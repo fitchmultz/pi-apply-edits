@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve as resolvePath } from "node:path";
 import type { AndroidReplacementSupport, ReplacementSupport } from "./contracts.ts";
 import { AtomicMoveUncertainError, errorMessage, PrivateEntryChangedError } from "./errors.ts";
-import { currentMacosAclSession, macosAclScript } from "./macos-acl.ts";
+import { macosAddon, macosSystemError, transferMacosAcl } from "./macos-acl.ts";
 import { lstatIfExists, sameIdentity, sameSnapshotStats } from "./observation.ts";
 
 type SupportedReplacement = Exclude<ReplacementSupport, { readonly supported: false }>;
@@ -84,11 +84,10 @@ async function detectReplacementSupport(): Promise<ReplacementSupport> {
     return { supported: false, reason: "Atomic replacement requires executable /bin/cp" };
   }
   if (process.platform === "darwin") {
-    if (!(await executableAvailable("/usr/bin/osascript"))) {
-      return {
-        supported: false,
-        reason: "ACL-preserving replacement requires executable /usr/bin/osascript",
-      };
+    try {
+      macosAddon();
+    } catch (error) {
+      return { supported: false, reason: errorMessage(error) };
     }
     return { supported: true, strategy: "hard-link", cp: "/bin/cp" };
   }
@@ -215,27 +214,6 @@ async function probeAndroidNoClobber(mv: string, directory: string): Promise<voi
   }
 }
 
-export async function transferMacosAcl(
-  source: string,
-  target: string,
-  mode: "inherit" | "copy",
-  signal?: AbortSignal,
-): Promise<void> {
-  if (process.platform !== "darwin") {
-    return;
-  }
-  const session = currentMacosAclSession();
-  if (session !== undefined) {
-    await session.transfer(mode, source, target, signal);
-    return;
-  }
-  await execText(
-    "/usr/bin/osascript",
-    ["-l", "JavaScript", macosAclScript, mode, source, target],
-    signal,
-  );
-}
-
 export async function readPreservableAndroidMetadata(
   path: string,
   support: AndroidReplacementSupport,
@@ -299,15 +277,16 @@ function nativeCopyArguments(source: string, target: string): string[] {
 interface CopiedFile {
   readonly source: string;
   readonly target: string;
+  readonly targetFd: number;
   readonly expectedAndroidMetadata?: string | undefined;
 }
 
 async function preserveCopiedMetadata(
   support: SupportedReplacement,
-  { source, target, expectedAndroidMetadata }: CopiedFile,
+  { source, target, targetFd, expectedAndroidMetadata }: CopiedFile,
   signal?: AbortSignal,
 ): Promise<void> {
-  await transferMacosAcl(source, target, "copy", signal);
+  await transferMacosAcl(source, targetFd, signal);
   if (support.strategy === "exchange") {
     const [sourceMetadata, targetMetadata] = await Promise.all([
       expectedAndroidMetadata ?? readPreservableAndroidMetadata(source, support, signal),
@@ -358,7 +337,7 @@ export async function clonePrivateFile(
     }
     await preserveCopiedMetadata(
       support,
-      { source, target: target.path, expectedAndroidMetadata },
+      { source, target: target.path, targetFd: handle.fd, expectedAndroidMetadata },
       signal,
     );
     return created;
@@ -404,24 +383,11 @@ export async function linkEntry(
     }
   }
   // macOS link(2) follows symlinks; linkat(2) flags=0 links the entry itself.
-  let result: string;
   try {
-    result = await execText("/usr/bin/osascript", [
-      "-l",
-      "JavaScript",
-      "-e",
-      `
-      ObjC.import("Foundation");
-      ObjC.bindFunction("linkat", ["int", ["int", "char *", "int", "char *", "int"]]);
-      ObjC.bindFunction("__error", ["int *", []]);
-      ObjC.bindFunction("strerror", ["char *", ["int"]]);
-      function run(args) {
-        return $.linkat(-2, args[0], -2, args[1], 0) === 0 ? "linked" : $.strerror($.__error()[0]);
-      }
-    `,
-      source,
-      target,
-    ]);
+    const errno = await macosAddon().linkEntry(source, target);
+    return errno === 0
+      ? { kind: "committed" }
+      : { kind: "not-published", cause: macosSystemError(errno, `Link ${source} to ${target}`) };
   } catch (cause) {
     return {
       kind: "uncertain",
@@ -431,13 +397,6 @@ export async function linkEntry(
       ),
     };
   }
-  if (result.trim() !== "linked") {
-    return {
-      kind: "not-published",
-      cause: new Error(`Could not link entry ${source} to ${target}: ${result.trim()}`),
-    };
-  }
-  return { kind: "committed" };
 }
 
 function pairMatches(

@@ -34,9 +34,9 @@ import {
   movePreparedFileNoReplace,
   type PublicationEvidence,
   replacementSupportInfo,
-  transferMacosAcl,
 } from "./platform.ts";
 import { preparePrivatePublicationFile } from "./preparation.ts";
+import { transferMacosAcl } from "./macos-acl.ts";
 
 type CreatePublication =
   | { readonly kind: "not-visible" }
@@ -148,7 +148,7 @@ class SingleCreation {
     const directory = await lstat(this.temporaryDirectory, { bigint: true });
     assertCreatedDirectoryOwner(directory, this.temporaryDirectory);
     this.temporaryDirectoryStats = directory;
-    await transferMacosAcl(this.directory, this.temporaryDirectory, "inherit", this.signal);
+    await transferMacosAcl(this.directory, this.temporaryDirectory, this.signal);
     this.handle = await open(this.temporary, "wx", 0o666);
     this.temporaryIdentity = await this.handle.stat({ bigint: true });
     await this.handle.writeFile(this.bytes, { signal: this.signal });

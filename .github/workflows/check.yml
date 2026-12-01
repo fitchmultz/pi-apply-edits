@@ -69,6 +69,11 @@ jobs:
             --source "$GITHUB_WORKSPACE/extension" --host official --target "$version" \
             --output "$RUNNER_TEMP/qualification"
           echo "Official Pi $version: strict quality gates, checker-isolation probes, package contracts and Git-consumer CLI probe passed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Rebuild and exercise the macOS addon after qualifying the shipped binary
+        working-directory: extension
+        run: |
+          npm run build:macos
+          node --test test/macos-acl.test.ts
       - name: Retain qualification evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

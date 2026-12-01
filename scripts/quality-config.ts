@@ -26,13 +26,6 @@ const frameworkOptions = {
     { source: "./test/racing.ts", name: "withRacingEditing", callback: 1 },
   ],
 };
-const jxaProfile = {
-  files: ["src/macos-acl.js"],
-  env: { node: false },
-  globals: { ObjC: "readonly", $: "readonly", Ref: "readonly" },
-  rules: { "no-unused-vars": ["error", { varsIgnorePattern: "^run$" }] },
-};
-
 /** Appendix A remains the baseline; this function owns only the repository's mappings. */
 function expectedLint(): Record<string, unknown> {
   const standard = readFileSync("docs/engineering-standard.md", "utf8");
@@ -66,7 +59,6 @@ function expectedLint(): Record<string, unknown> {
       ],
     },
     overrides: [
-      jxaProfile,
       {
         ...tests,
         files: ["test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}", ...tests.files],
@@ -126,10 +118,7 @@ function checkComposition(files: readonly string[]): readonly PolicyFinding[] {
           "Nested quality configuration and additional ignore files require a reviewed mapping",
       });
     }
-    if (
-      /(?:^|\/)(?:ts|js)config(?:\.[^/]+)?\.json$/u.test(path) &&
-      !["tsconfig.json", "tsconfig.jxa.json"].includes(path)
-    ) {
+    if (/(?:^|\/)(?:ts|js)config(?:\.[^/]+)?\.json$/u.test(path) && path !== "tsconfig.json") {
       findings.push({
         path,
         line: 1,
@@ -168,7 +157,6 @@ function checkCommands(): readonly PolicyFinding[] {
     lint: "oxlint --deny-warnings .",
     "format:check": "oxfmt --check .",
     typecheck: "tsc --noEmit",
-    "typecheck:jxa": "tsc --noEmit -p tsconfig.jxa.json",
     "policy:check": "node scripts/check-policy.ts",
     test: "node --test test/*.test.ts",
     "pack:check": "npm pack --dry-run",
@@ -194,7 +182,7 @@ export function checkQualityConfig(files: readonly string[]): readonly PolicyFin
           path: ".oxlintrc.json",
           line: 1,
           message:
-            "Restore Appendix A and the recorded QX-001, QX-004, and node:test mappings in scripts/quality-config.ts",
+            "Restore Appendix A and the recorded QX-001 and node:test mappings in scripts/quality-config.ts",
         },
       ];
   return [...findings, ...checkFormatter(), ...checkComposition(files), ...checkCommands()];

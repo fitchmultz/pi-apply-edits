@@ -1,14 +1,6 @@
 import { spawnSync } from "node:child_process";
 
-const gates = [
-  "policy:check",
-  "lint",
-  "format:check",
-  "typecheck",
-  "typecheck:jxa",
-  "test",
-  "pack:check",
-];
+const gates = ["policy:check", "lint", "format:check", "typecheck", "test", "pack:check"];
 
 for (const gate of gates) {
   process.stdout.write(`\n=== ${gate} ===\n`);

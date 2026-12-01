@@ -985,12 +985,9 @@ safeguard to retain.
 
 The root `.oxlintrc.json` starts with Appendix A. Its additions are the retained
 native Node plugin, existing Node assertion plugin, `test/` support profile,
-JXA globals, and the exceptions below. `scripts/quality-config.ts` checks this
+and the exceptions below. `scripts/quality-config.ts` checks this
 composition against Appendix A in this file. The main compiler project owns
-TypeScript implementation, tests, and tooling. `tsconfig.jxa.json` checks the
-macOS JavaScript and its handwritten bridge declarations with `checkJs: true`
-and `skipLibCheck: false`. Script module detection preserves `osascript` loading.
-Both projects retain all Section 4.2 minimums.
+TypeScript implementation, tests, and tooling, including checked JavaScript for the macOS build script. It retains all Section 4.2 minimums.
 
 Oxfmt owns supported maintained files. npm owns `package-lock.json`; its clean
 installation is verified independently. The native Linux C fixture retains its
@@ -998,7 +995,7 @@ existing style and compiler-backed tests. There is no generated application
 source or vendored JavaScript or TypeScript. Source coverage, public-consumer
 checks, ownership, commands, and remaining tool limits are listed in
 [quality coverage](../QUALITY.md). `npm run check:compat` runs every independent
-required gate, including both compiler projects.
+required gate.
 
 The exact checked revision, native platform evidence, mutation controls, hosted
 results, and completion status belong to the [qualification record](quality-qualification.md)
@@ -1120,27 +1117,9 @@ Removing the actual directives exposes the original assertion diagnostics.
 must assess each new site's argument; adding a manifest entry alone is not
 approval.
 
-### QX-004: the macOS script entrypoint
+### QX-004: retired macOS script entrypoint
 
-**Finding and contract.** Native `no-unused-vars` reports the script's `run`
-function because its caller is `/usr/bin/osascript`, not JavaScript source.
-JXA requires that entrypoint. ES module exports are not the script's execution
-contract, deleting the function prevents service, and a dummy read or extra
-invocation only to mark it used would add meaningless or repeated execution.
-
-**Adjustment.** The sole file override is `src/macos-acl.js`, with
-`no-unused-vars: ["error", { "varsIgnorePattern": "^run$" }]`. This records the
-existing exact runtime-name setting as an exception. It does not turn off the
-rule or any semantic check. Config parity binds the file, option, and name.
-
-**Evidence and protection.** `npm run policy:check` enforces exact parity for the `src/macos-acl.js`
-`varsIgnorePattern: "^run$"` override, `npm run lint` enforces `no-unused-vars` across all other
-files and symbols, and real macOS protocol and filesystem tests (`test/macos-acl.test.ts`) verify
-that `osascript` actually invokes the `run` entrypoint (synthetic negative probes were retired by
-owner decision). Detection is lost only for an otherwise unused binding named `run` in this file;
-the native runtime tests protect that binding's required role. Revisit after changing the script
-entry contract or native unused-symbol support. This exception receives the
-same independent adoption review.
+PAE-203 removed the JXA script and its `no-unused-vars` exception. The Apple Silicon C addon compiles against the Darwin SDK and Node-API headers with warnings as errors. CI runs filesystem tests against the shipped addon and direct addon tests after rebuilding it.
 
 ### QX-005: prerelease `tsrs` type-aware backend in place of stable `oxlint-tsgolint`
 

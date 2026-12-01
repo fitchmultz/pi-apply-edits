@@ -7,7 +7,6 @@ import {
 } from "../file-system.ts";
 import type { ReadonlyPlannedNewFile, ReadonlyPreparedNestedFiles } from "../fs/contracts.ts";
 import { isMissingPathError } from "../fs/errors.ts";
-import { MacosAclSession } from "../fs/macos-acl.ts";
 import {
   registerMutation,
   withMutationLocks,
@@ -105,8 +104,6 @@ class EditingBatch {
   private readonly options: ExecutionOptions;
   private readonly receipts: BatchReceipts;
   private resolved: ResolvedBatch = { resolved: [], targets: [] };
-  // Preparation and publication share one ACL helper; progress callbacks stay outside its scope.
-  private readonly acl = new MacosAclSession();
   constructor(files: readonly MutationInput[], options: ExecutionOptions) {
     this.files = files;
     this.options = options;
@@ -280,9 +277,7 @@ class EditingBatch {
   ): Promise<PreparedGroup> {
     try {
       const entries = indices.map((index) => preparedEntry(required(plans[index]).plan));
-      const files = await this.acl.run(() =>
-        preparePlannedNestedFiles(entries, this.options.signal),
-      );
+      const files = await preparePlannedNestedFiles(entries, this.options.signal);
       return { indices, files };
     } catch (error) {
       this.receipts.fail(indices);
@@ -302,11 +297,10 @@ class EditingBatch {
       this.options.onProgress?.(
         `Publishing ${names} (${this.receipts.completedCount()}/${plans.length} files complete).`,
       );
-      const warnings = await this.acl.run(() =>
+      const warnings =
         prepared === undefined
-          ? commitPlannedMutation(required(plans[index]).plan, this.options.signal)
-          : publishPreparedNestedFiles(prepared.files, this.options.signal),
-      );
+          ? await commitPlannedMutation(required(plans[index]).plan, this.options.signal)
+          : await publishPreparedNestedFiles(prepared.files, this.options.signal);
       this.receipts.warnings(required(group[0]), warnings);
       for (const item of group) {
         this.receipts.complete(item, required(plans[item]).plan);
@@ -359,8 +353,6 @@ class EditingBatch {
       failure =
         error instanceof BatchPublicationError ? error : this.receipts.failure(errorMessage(error));
     }
-    // An interrupted in-flight transfer already awaited its helper's exit; this ends an idle one.
-    await this.acl.close();
     const cleanupFailures = await this.cleanup(prepared);
     if (cleanupFailures.length > 0) {
       failure = this.receipts.failure(

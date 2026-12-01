@@ -307,25 +307,6 @@
   },
   "overrides": [
     {
-      "files": ["src/macos-acl.js"],
-      "env": {
-        "node": false
-      },
-      "globals": {
-        "ObjC": "readonly",
-        "$": "readonly",
-        "Ref": "readonly"
-      },
-      "rules": {
-        "no-unused-vars": [
-          "error",
-          {
-            "varsIgnorePattern": "^run$"
-          }
-        ]
-      }
-    },
-    {
       "files": [
         "test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
         "**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",

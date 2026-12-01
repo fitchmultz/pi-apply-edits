@@ -17,6 +17,8 @@
   "files": [
     "extensions",
     "src",
+    "native/macos-acl.c",
+    "native/darwin-arm64.node",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
@@ -30,7 +32,7 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "typecheck:jxa": "tsc --noEmit -p tsconfig.jxa.json",
+    "build:macos": "node scripts/build-macos-addon.mjs",
     "pack:check": "npm pack --dry-run",
     "lint": "oxlint --deny-warnings .",
     "lint:agent": "oxlint --deny-warnings --format=agent .",

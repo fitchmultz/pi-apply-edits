@@ -63,70 +63,29 @@ policy. These notices are not hidden by the acceptance runner.
 
 ## Normal acceptance controls
 
-`npm run check:compat` runs policy, full native lint, formatting, the main
-compiler, the JXA compiler and declarations, all Node tests, and pack inspection.
+`npm run check:compat` runs policy, full native lint, formatting, the TypeScript compiler, all Node tests, and pack inspection.
 The source inventory includes existing tracked and untracked maintained files.
 A physically deleted tracked file is not treated as existing source.
 
-| Contract                                                                                                                                               | Normal regression owner                                    |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
-| Stock lint rules, semantic cycles, allowances, and structural limits (configuration parity + real source execution; synthetic negative probes retired) | `npm run lint` and `npm run policy:check`                  |
-| Compiler strict minima and inherited checked-JS membership                                                                                             | `test/quality-scope.test.ts`, `typecheck`, `typecheck:jxa` |
-| Wrong file or operation, equal-count unauthorized replacement, duplication, stale records, unused directives, and literal examples                     | `test/quality-policy.test.ts`                              |
-| Assertion ownership and exhaustive exception eligibility                                                                                               | `test/quality-flow.test.ts`                                |
-| Representative explicit, category, semantic, structural, composition, formatter, and command downgrades                                                | `test/quality-integrity.test.ts`                           |
-| Public mutable and readonly consumer contracts, including explicit undefined                                                                           | `test/file-system.test-d.ts` and canonical compilation     |
-| Real accepted and rejected ACL worker requests and CLI behavior                                                                                        | `test/macos-acl.test.ts`                                   |
-| Real filesystem, cancellation, metadata, queue, loader, journal, and provider transport behavior                                                       | The remaining runtime and filesystem suites                |
+| Contract                                                                                                                                               | Normal regression owner                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ |
+| Stock lint rules, semantic cycles, allowances, and structural limits (configuration parity + real source execution; synthetic negative probes retired) | `npm run lint` and `npm run policy:check`              |
+| Compiler strict minima and inherited checked-JS membership                                                                                             | `test/quality-scope.test.ts`, `typecheck`              |
+| Wrong file or operation, equal-count unauthorized replacement, duplication, stale records, unused directives, and literal examples                     | `test/quality-policy.test.ts`                          |
+| Assertion ownership and exhaustive exception eligibility                                                                                               | `test/quality-flow.test.ts`                            |
+| Representative explicit, category, semantic, structural, composition, formatter, and command downgrades                                                | `test/quality-integrity.test.ts`                       |
+| Public mutable and readonly consumer contracts, including explicit undefined                                                                           | `test/file-system.test-d.ts` and canonical compilation |
+| Native ACL copying, descriptor pinning, error codes, and no-follow links                                                                               | `test/macos-acl.test.ts`                               |
+| Real filesystem, cancellation, metadata, queue, loader, journal, and provider transport behavior                                                       | The remaining runtime and filesystem suites            |
 
 Effective rule and compiler configuration parity is enforced by `npm run policy:check`, and the
 configured rules (`eslint/no-new`, `oxc/missing-throw`, floating Promises, and allowances) are
-executed against maintained sources by `npm run lint`, `typecheck`, and `typecheck:jxa`. Synthetic
+executed against maintained sources by `npm run lint` and `typecheck`. Synthetic
 negative compiler/linter probes were retired by owner decision.
 
-## macOS bridge evidence
+## macOS addon qualification
 
-The bridge declarations describe the APIs actually used by the standalone JXA
-script. They contain no `any` and do not replace the Node or Pi dependency
-closure. The JXA project checks the handwritten declarations with
-`skipLibCheck: false`; the main project excludes those runtime-only globals.
-
-The installed macOS SDK supplies the C and Objective-C contracts:
-
-- `usr/include/sys/acl.h:142-145` declares opaque ACL and reference types.
-  Lines 152-203 declare the bound allocation, entry, flag, copy, validation,
-  and free functions.
-- Foundation `NSData.h:141,594` declares byte length and mutable append.
-- Foundation `NSString.h:93,679,990` declares UTF-8 encoding and conversions.
-- Foundation `NSFileHandle.h:132,136,351` declares the standard handles and the
-  existing synchronous write method used by the script.
-
-Real `/usr/bin/osascript -l JavaScript` observations establish bridge
-representation, which the C headers alone cannot establish:
-
-```json
-{
-  "pointer": "function",
-  "reference": "function",
-  "initialReference": "undefined",
-  "length": "string",
-  "encoding": "string",
-  "decoded": "string",
-  "arrayAt": "b"
-}
-```
-
-The script therefore models an out-reference as a pointer or undefined and
-narrows its value after a successful C call. The compiler rejects passing an
-unwritten reference directly to the native pointer parameter. Foundation byte
-length and encoding bridge values are strings, and decoded NSString data unwraps
-to a JavaScript string. Native ACL, inheritance-depth, cancellation, helper-exit,
-and protocol tests exercise the declarations through the real bridge.
-
-The intentional behavior change validates worker request fields before transfer
-and rejects missing CLI paths explicitly. The valid mode and path contract,
-legacy non-inherit CLI copy behavior, error forwarding, ACL ordering, and cleanup
-remain covered by real process and filesystem tests.
+The macOS CI lanes exercise the shipped Apple Silicon addon through the official Pi hosts. They then compile `native/macos-acl.c` against the macOS SDK and Node-API headers and run the direct addon tests against the rebuild.
 
 ## Disposable qualification
 

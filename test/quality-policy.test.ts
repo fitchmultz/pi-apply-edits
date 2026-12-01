@@ -113,9 +113,13 @@ nodeTest(
       checkLanguageScope("src/new.ts", { assigned: false, checkJs: false })[0]?.message ?? "",
       /must belong to a checked compiler project/u,
     );
-    assert.deepEqual(checkLanguageScope("src/macos-acl.js", { assigned: true, checkJs: true }), []);
+    assert.deepEqual(
+      checkLanguageScope("scripts/build-macos-addon.mjs", { assigned: true, checkJs: true }),
+      [],
+    );
     assert.match(
-      checkLanguageScope("src/macos-acl.js", { assigned: true, checkJs: false })[0]?.message ?? "",
+      checkLanguageScope("scripts/build-macos-addon.mjs", { assigned: true, checkJs: false })[0]
+        ?.message ?? "",
       /project-wide allowJs and checkJs/u,
     );
   },
