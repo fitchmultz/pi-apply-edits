@@ -20,15 +20,14 @@ npm run check:compat
 
 `npm run check:compat` runs these independent gates through `scripts/check.ts`:
 
-| Gate                               | Owner                               |
-| ---------------------------------- | ----------------------------------- |
-| Policy and coverage                | `scripts/check-policy.ts`           |
-| Full semantic lint                 | `oxlint --deny-warnings .`          |
-| Supported-file formatting          | `oxfmt --check .`                   |
-| Main compiler project              | `tsc --noEmit`                      |
-| JXA and declaration project        | `tsc --noEmit -p tsconfig.jxa.json` |
-| Behavior and installed-tool probes | `node --test test/*.test.ts`        |
-| Distribution inventory             | `npm pack --dry-run`                |
+| Gate                               | Owner                        |
+| ---------------------------------- | ---------------------------- |
+| Policy and coverage                | `scripts/check-policy.ts`    |
+| Full semantic lint                 | `oxlint --deny-warnings .`   |
+| Supported-file formatting          | `oxfmt --check .`            |
+| Main compiler project              | `tsc --noEmit`               |
+| Behavior and installed-tool probes | `node --test test/*.test.ts` |
+| Distribution inventory             | `npm pack --dry-run`         |
 
 Every gate runs even when an earlier independent gate fails. Any failed gate
 makes the aggregate fail. The package uses native TypeScript, with no separate
@@ -41,24 +40,27 @@ these hosted checks.
 
 ## Maintained files
 
-| Files                               | Lint and formatting                                        | Compiler and behavior                                                    |
-| ----------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `extensions/**/*.ts`, `src/**/*.ts` | Oxlint and Oxfmt, production profile                       | `tsconfig.json`, runtime tests                                           |
-| `scripts/**/*.ts`                   | Oxlint and Oxfmt, production profile                       | `tsconfig.json`, policy and CLI probes                                   |
-| `test/**/*.ts`                      | Oxlint and Oxfmt, test profile                             | `tsconfig.json`, Node assertion checks and tests                         |
-| `src/macos-acl.js`                  | Semantic Oxlint and Oxfmt, production profile, JXA globals | `tsconfig.jxa.json` with `allowJs` and `checkJs`, native macOS ACL tests |
-| `src/macos-acl-runtime.d.ts`        | Applicable Oxlint and Oxfmt, declaration profile           | `tsconfig.jxa.json` with `skipLibCheck: false`                           |
-| JSON, Markdown, and YAML            | Oxfmt                                                      | Config validation where applicable                                       |
-| `package-lock.json`                 | npm                                                        | Clean locked installation                                                |
-| `test/fixtures/reject-xattr.c`      | Established C fixture style                                | Compiled by native Linux metadata tests                                  |
+| Files                                 | Lint and formatting                      | Compiler and behavior                            |
+| ------------------------------------- | ---------------------------------------- | ------------------------------------------------ |
+| `extensions/**/*.ts`, `src/**/*.ts`   | Oxlint and Oxfmt, production profile     | `tsconfig.json`, runtime tests                   |
+| `scripts/**/*.ts`, `scripts/**/*.mjs` | Oxlint and Oxfmt, production profile     | `tsconfig.json`, policy and CLI probes           |
+| `test/**/*.ts`                        | Oxlint and Oxfmt, test profile           | `tsconfig.json`, Node assertion checks and tests |
+| `native/macos-acl.c`                  | macOS C compiler with warnings as errors | Native filesystem tests on Apple Silicon         |
+| JSON, Markdown, and YAML              | Oxfmt                                    | Config validation where applicable               |
+| `package-lock.json`                   | npm                                      | Clean locked installation                        |
+| `test/fixtures/reject-xattr.c`        | Established C fixture style              | Compiled by native Linux metadata tests          |
+
+**Generated binary:** `scripts/build-macos-addon.mjs` compiles `native/macos-acl.c`
+into `native/darwin-arm64.node`. On Apple Silicon, `test/macos-acl.test.ts`
+checks the shipped binary's embedded SHA-256 against both input files. CI also
+runs the direct addon tests against an isolated rebuild.
 
 The policy gate inventories existing tracked and untracked files that Git does
 not ignore. It resolves compiler settings and imported-file membership through
 TypeScript, checks every maintained JavaScript and TypeScript file, and rejects
 literal relative production imports or re-exports of test-only support. New unassigned source
 fails coverage. Handwritten declarations must belong to a project that actually
-checks declarations. JXA runs under `osascript`, so its compiler project uses
-script detection, ES2024 libraries, and narrow native bridge declarations.
+checks declarations.
 
 Root quality settings are compared with the adopted standard and the explicit
 mappings in `scripts/quality-config.ts`. Additional nested configs, ignore files,
@@ -85,8 +87,6 @@ budget. The bounded exceptions are:
   five-parameter Pi `execute` callbacks, enumerated by operation.
 - `QX-003`: enumerated exhaustive variant assertions. Optional branches do not
   qualify merely because another assertion executes first.
-- `QX-004`: the `run` entrypoint in `src/macos-acl.js`, invoked by `osascript`.
-  Other names and files retain unused-symbol checks.
 - `QX-005`: prerelease `tsrs@7.1.0-beta.tsrs2` replacing stable `oxlint-tsgolint`
   under Section 5.1 (documented in Appendix B).
 

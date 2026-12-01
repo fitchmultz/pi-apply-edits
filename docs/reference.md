@@ -315,14 +315,10 @@ The package name, extension entry path, and keep-builtins switches are unchanged
   untouched. Combining content changes with a link-entry move is rejected; use
   separate calls.
 - Existing ownership, ordinary permissions, ACLs, and extended attributes are
-  preserved using native copying on macOS and Linux. macOS also uses the system
-  `osascript` command to retain inherited ACL entries exactly. One `osascript` process serves
-  an editing call's ACL transfers one at a time. Later editing calls in the same Pi agent
-  run reuse it while active, and it exits after 15 seconds idle, when the run settles, or
-  when the session shuts down. Direct API
-  callers get a process that exits before each call returns. An idle process never keeps
-  Pi running. Cancelling an in-flight transfer stops that process and waits for it to exit
-  before the transfer's private files are cleaned up. Text formatting is preserved
+  preserved using native copying on macOS and Linux. On Apple Silicon macOS,
+  a bundled Node-API addon copies the complete source ACL to the pinned
+  destination. Cancellation waits for native work to finish before cleanup.
+  Text formatting is preserved
   by default as described above. Setuid and setgid files are rejected without
   mutation. Linux also requires `getcap` and
   rejects capability-bearing files because the kernel can clear capabilities
@@ -336,8 +332,8 @@ The package name, extension entry path, and keep-builtins switches are unchanged
   GNU `mv --exchange` and `--no-clobber`; Pi's built-ins remain enabled if any
   required command or atomic operation is unavailable.
 - Creates preserve native macOS ACL inheritance, including direct-child-only
-  rules. The system `osascript` command calls the native ACL API for private
-  staging; no compiler or additional package is required. Inherited rights that
+  rules. The bundled addon calls the native ACL API for private staging; no
+  compiler or additional package is required. Inherited rights that
   prevent staging or content verification cause an explicit failure.
 - Missing parent directories are created only for an explicit create or move destination. Creates are
   fully staged before publication, and the missing root and every file name are

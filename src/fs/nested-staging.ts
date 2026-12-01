@@ -19,7 +19,7 @@ import {
 import { errorMessage, isCode, PrivateEntryChangedError, throwIfAborted } from "./errors.ts";
 import { sameIdentity, syncDirectory } from "./observation.ts";
 import { assertNewFilePlanCurrent, stagedTraversalDirectories } from "./planning.ts";
-import { transferMacosAcl } from "./platform.ts";
+import { transferMacosAcl } from "./macos-acl.ts";
 import { assertMoveSnapshot, prepareMoveReplacement } from "./preparation.ts";
 import { assertEntryCurrent } from "./snapshot.ts";
 import { inspectPreparedTree, type TreeInspection } from "./staged-tree.ts";
@@ -173,7 +173,7 @@ abstract class NestedStaging {
     const container = await lstat(this.container, { bigint: true });
     assertCreatedDirectoryOwner(container, this.container);
     this.containerStats = container;
-    await transferMacosAcl(this.firstPlan.ancestorPath, this.container, "inherit", signal);
+    await transferMacosAcl(this.firstPlan.ancestorPath, this.container, signal);
     // An unowned child blocks moving the container: relocation would disturb foreign work.
     await mkdir(this.quarantine, { mode: 0o700 });
     const quarantine = await lstat(this.quarantine, { bigint: true });

@@ -46,7 +46,7 @@ const cases = [
         path: ".oxlintrc.json",
         line: 1,
         message:
-          "Restore Appendix A and the recorded QX-001, QX-004, and node:test mappings in scripts/quality-config.ts",
+          "Restore Appendix A and the recorded QX-001 and node:test mappings in scripts/quality-config.ts",
       },
     ],
   },
@@ -60,7 +60,7 @@ const cases = [
         path: ".oxlintrc.json",
         line: 1,
         message:
-          "Restore Appendix A and the recorded QX-001, QX-004, and node:test mappings in scripts/quality-config.ts",
+          "Restore Appendix A and the recorded QX-001 and node:test mappings in scripts/quality-config.ts",
       },
     ],
   },
@@ -74,7 +74,7 @@ const cases = [
         path: ".oxlintrc.json",
         line: 1,
         message:
-          "Restore Appendix A and the recorded QX-001, QX-004, and node:test mappings in scripts/quality-config.ts",
+          "Restore Appendix A and the recorded QX-001 and node:test mappings in scripts/quality-config.ts",
       },
     ],
   },
@@ -91,7 +91,7 @@ const cases = [
         path: ".oxlintrc.json",
         line: 1,
         message:
-          "Restore Appendix A and the recorded QX-001, QX-004, and node:test mappings in scripts/quality-config.ts",
+          "Restore Appendix A and the recorded QX-001 and node:test mappings in scripts/quality-config.ts",
       },
     ],
   },

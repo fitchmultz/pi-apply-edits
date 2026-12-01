@@ -34,7 +34,7 @@ Use `npm run lint:agent` for diagnostics, `npm run lint:fix` for ordinary fixes,
 and `npm run format` for formatting. Inspect fixes before committing.
 
 `check:compat` runs policy and installed-tool probes, strict semantic lint,
-formatting checks, both canonical compiler projects, behavioral tests, and a
+formatting checks, the canonical compiler project, behavioral tests, and a
 pack dry-run. Each independent gate runs and contributes to the final status.
 Keep the checkout unchanged while checks run.
 
@@ -56,8 +56,11 @@ Pi owns the public same-file mutation queue. Batch reservations, prospective
 aliases, publication, and recovery remain package responsibilities.
 
 Linux metadata tests require `attr`, `acl`, `libcap` tools, and a C compiler.
-macOS tests use the native ACL API through `/usr/bin/osascript`. Temporary
-directories must allow the user to set the permission bits under test. On macOS,
+Apple Silicon macOS tests load the shipped `native/darwin-arm64.node`. To rebuild
+it, install the macOS command line tools and run `npm run build:macos` with
+Node's bundled headers installed. Consumers do not need a compiler or install hook.
+
+Temporary directories must allow the user to set the permission bits under test. On macOS,
 a directory inherited from `/tmp` can need its group set to the user's primary
 group before fixtures are created. Android tests require the actual Termux
 metadata and atomic-move tools. Platform skips are not platform qualification.

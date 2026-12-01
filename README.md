@@ -59,7 +59,7 @@ Paths bind to its selected directory before approval. Without that extension, pa
 
 Existing-file replacement requires these native tools:
 
-- Apple Silicon macOS: system `/bin/cp` and `osascript`.
+- Apple Silicon macOS: system `/bin/cp` and the bundled Node-API addon.
 - Linux: GNU `/bin/cp` and `getcap`.
 - Android/Termux: `pkg install coreutils attr libacl`. GNU `mv` must support `--exchange` and `--no-clobber`.
 

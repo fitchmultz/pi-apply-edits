@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import nodeChildProcess, { type ChildProcess } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -323,24 +322,11 @@ return [...[preview, created, edited, failed].map(select), {
 );
 
 nodeTest(
-  "macOS edit calls in one agent run reuse one ACL helper that exits when the run settles",
+  "macOS edit calls in one Pi agent run preserve source and inherited ACLs",
   { skip: process.platform !== "darwin", timeout: 30_000 },
   async (t) => {
-    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-acl-helper-")));
-    const helpers: ChildProcess[] = [];
-    const originalSpawn = nodeChildProcess.spawn;
-    const spawn = t.mock.method(
-      nodeChildProcess,
-      "spawn",
-      (...args: Readonly<[string, readonly string[]]>) => {
-        const child = originalSpawn(...args);
-        if (args[0] === "/usr/bin/osascript") {
-          helpers.push(child);
-        }
-        return child;
-      },
-    );
-    syncBuiltinESMExports();
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-runtime-acl-")));
+    execFileSync("/bin/chmod", ["+a", "user:_www allow read,file_inherit", root]);
     const runtime = await offlineRuntime(root);
     const model = runtime.getModel("offline-test", "scripted");
     assert(model);
@@ -372,8 +358,6 @@ nodeTest(
     });
     t.after(async () => {
       session.dispose();
-      spawn.mock.restore();
-      syncBuiltinESMExports();
       await rm(root, { recursive: true, force: true });
     });
     await session.bindExtensions({ mode: "print" });
@@ -392,9 +376,10 @@ nodeTest(
     );
     assert.equal(await readFile(join(root, "edited.txt"), "utf8"), "after\n");
     assert.equal(await readFile(join(root, "created.txt"), "utf8"), "created\n");
-    // Both calls transferred ACLs through one helper, which exited normally once the run settled.
-    assert.equal(helpers.length, 1);
-    assert.equal(helpers[0]?.exitCode, 0);
+    for (const path of ["edited.txt", "created.txt"]) {
+      const listing = execFileSync("/bin/ls", ["-lde", join(root, path)], { encoding: "utf8" });
+      assert.match(listing, /user:_www inherited allow read/u);
+    }
   },
 );
 

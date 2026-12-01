@@ -6,12 +6,7 @@ import type {
   SourceInfo,
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
-import {
-  onUnsupportedFilesystem,
-  releaseMacosAclHelper,
-  retainMacosAclHelper,
-  supportsExistingFileReplacement,
-} from "../src/file-system.ts";
+import { onUnsupportedFilesystem, supportsExistingFileReplacement } from "../src/file-system.ts";
 import { isRecord } from "../src/editing/contracts.ts";
 import { createEditingTools } from "../src/tools.ts";
 
@@ -58,7 +53,6 @@ export default function editingExtension(pi: ExtensionAPI): void {
       nativeContext = ctx;
     }
   });
-  reuseAclHelperPerRun(pi);
   pi.on("session_before_compact", (event) => {
     for (const message of [
       ...event.preparation.messagesToSummarize,
@@ -149,28 +143,6 @@ function isReplaceableWriter(tool: Readonly<ToolInfo>): boolean {
     (tool.name === "edit" || tool.name === "write") &&
     (tool.sourceInfo.source === "builtin" || isDirectoryOwner(tool.sourceInfo))
   );
-}
-
-/** Edit calls in one agent run share a warm macOS ACL helper, which expires on idle or when the run settles. */
-function reuseAclHelperPerRun(pi: ExtensionAPI): void {
-  const owner = {};
-  let retained = false;
-  pi.on("agent_start", () => {
-    // One run can start its loop more than once (retry/compaction continuations).
-    if (!retained) {
-      retained = true;
-      retainMacosAclHelper(owner);
-    }
-  });
-  const release = async () => {
-    if (!retained) {
-      return;
-    }
-    retained = false;
-    await releaseMacosAclHelper(owner);
-  };
-  pi.on("agent_settled", release);
-  pi.on("session_shutdown", release);
 }
 
 function resolveExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): string {

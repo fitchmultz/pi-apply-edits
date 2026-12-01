@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import nodeChildProcess, { execFile as execFileCallback, spawnSync } from "node:child_process";
 import nodeFs from "node:fs";
 import {
@@ -1831,7 +1832,7 @@ nodeTest(
 );
 
 nodeTest(
-  "macOS replacement support requires the native ACL command",
+  "macOS replacement support requires /bin/cp",
   { skip: process.platform !== "darwin" },
   async () => {
     await withRacingFileSystem(
@@ -1842,7 +1843,7 @@ nodeTest(
           "access",
           async (...args: Readonly<Parameters<typeof originalAccess>>) => {
             const [path] = args;
-            if (path === "/usr/bin/osascript") {
+            if (path === "/bin/cp") {
               throw Object.assign(new Error("missing"), { code: "ENOENT" });
             }
             return originalAccess(...args);
@@ -2049,11 +2050,10 @@ nodeTest(
 );
 
 nodeTest(
-  "macOS cancellation as an ACL reply arrives waits for the helper to exit before cleanup",
+  "macOS cancellation waits for native ACL completion before private cleanup",
   { skip: process.platform !== "darwin" },
-  async () => {
+  async (t) => {
     await inTemporaryDirectory(async (directory) => {
-      const originalSpawn = nodeChildProcess.spawn;
       const originalRmdir = nodeFs.promises.rmdir;
       const originalUnlink = nodeFs.promises.unlink;
       const controller = new AbortController();
@@ -2067,24 +2067,27 @@ nodeTest(
 
       await withRacingEditing(
         (mock) => {
-          mock.method(
-            nodeChildProcess,
-            "spawn",
-            (...args: Readonly<[string, readonly string[]]>) => {
-              const child = originalSpawn(...args);
-              if (args[0] === "/usr/bin/osascript") {
-                // Abort as the helper's real reply reaches its stdout reader, before it is parsed.
-                child.stdout.prependOnceListener("data", () => {
+          let transferId: number | undefined;
+          const hook = createHook({
+            init(id, type) {
+              if (type === "pi-apply-edits:macos-fs" && transferId === undefined) {
+                transferId = id;
+                // Abort after dispatch, before native completion can reach JS.
+                queueMicrotask(() => {
                   events.push("abort");
                   controller.abort();
                 });
-                child.once("close", () => {
-                  events.push("close");
-                });
               }
-              return child;
             },
-          );
+            before(id) {
+              if (id === transferId) {
+                events.push("native completion");
+              }
+            },
+          }).enable();
+          t.after(() => {
+            hook.disable();
+          });
           mock.method(
             nodeFs.promises,
             "rmdir",
@@ -2124,8 +2127,7 @@ nodeTest(
           assert.deepEqual(result.details.modifiedFiles, []);
         },
       );
-      // The reply received after cancellation settled nothing: private cleanup began after close.
-      assert.deepEqual(events.slice(0, 2), ["abort", "close"], events.join(", "));
+      assert.deepEqual(events.slice(0, 2), ["abort", "native completion"], events.join(", "));
       assert.ok(events.length > 2, events.join(", "));
       assert.ok(
         events.slice(2).every((event) => event.startsWith("cleanup ")),

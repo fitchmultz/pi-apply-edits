@@ -41,7 +41,6 @@ export { preparePlannedNestedFiles, discardPreparedNestedFiles } from "./fs/nest
 export { publishPreparedNestedFiles } from "./fs/nested-publication.ts";
 export { supportsExistingFileReplacement } from "./fs/platform.ts";
 export { onUnsupportedFilesystem } from "./fs/volume-support.ts";
-export { releaseMacosAclHelper, retainMacosAclHelper } from "./fs/macos-acl.ts";
 
 /** Keep the existing filesystem API; owners in fs/ implement each publication lifecycle. */
 export async function publishEntryMove(

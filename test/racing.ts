@@ -69,6 +69,13 @@ async function withPrivateSources(
       join(directory, "node_modules"),
       "junction",
     );
+    if (process.platform === "darwin") {
+      await symlink(
+        fileURLToPath(new URL("../native", import.meta.url)),
+        join(directory, "native"),
+        "junction",
+      );
+    }
     await probeTemporaryFilesystem(join(directory, "src"));
     patch(mock);
     syncBuiltinESMExports();

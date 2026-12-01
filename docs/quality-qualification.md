@@ -33,10 +33,10 @@ resolves each target independently. At adoption, latest official Pi resolves to
 1.4.0 and the Fitch fork to `0a0e06fb18ba206866d4051870c8f5cb420c9be9`.
 These resolved values do not substitute for executing the selected host.
 
-## Recorded local results
+## Historical local results (November 2026)
 
 Commands use the declared npm 12.2.0. All commands below exited zero except the
-intentional faults described under disposable qualification.
+intentional faults described in the adoption fault tests below.
 
 | Environment and command                      | Result                                                                                                   |
 | -------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -63,90 +63,55 @@ policy. These notices are not hidden by the acceptance runner.
 
 ## Normal acceptance controls
 
-`npm run check:compat` runs policy, full native lint, formatting, the main
-compiler, the JXA compiler and declarations, all Node tests, and pack inspection.
+`npm run check` and `npm run check:compat` run six gates: `policy:check`, `lint`,
+`format:check`, `typecheck`, `test`, and `pack:check`.
 The source inventory includes existing tracked and untracked maintained files.
 A physically deleted tracked file is not treated as existing source.
 
-| Contract                                                                                                                                               | Normal regression owner                                    |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
-| Stock lint rules, semantic cycles, allowances, and structural limits (configuration parity + real source execution; synthetic negative probes retired) | `npm run lint` and `npm run policy:check`                  |
-| Compiler strict minima and inherited checked-JS membership                                                                                             | `test/quality-scope.test.ts`, `typecheck`, `typecheck:jxa` |
-| Wrong file or operation, equal-count unauthorized replacement, duplication, stale records, unused directives, and literal examples                     | `test/quality-policy.test.ts`                              |
-| Assertion ownership and exhaustive exception eligibility                                                                                               | `test/quality-flow.test.ts`                                |
-| Representative explicit, category, semantic, structural, composition, formatter, and command downgrades                                                | `test/quality-integrity.test.ts`                           |
-| Public mutable and readonly consumer contracts, including explicit undefined                                                                           | `test/file-system.test-d.ts` and canonical compilation     |
-| Real accepted and rejected ACL worker requests and CLI behavior                                                                                        | `test/macos-acl.test.ts`                                   |
-| Real filesystem, cancellation, metadata, queue, loader, journal, and provider transport behavior                                                       | The remaining runtime and filesystem suites                |
+| Contract                                                                                                                                               | Normal regression owner                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ |
+| Stock lint rules, semantic cycles, allowances, and structural limits (configuration parity + real source execution; synthetic negative probes retired) | `npm run lint` and `npm run policy:check`              |
+| Compiler strict minima and inherited checked-JS membership                                                                                             | `test/quality-scope.test.ts`, `typecheck`              |
+| Wrong file or operation, equal-count unauthorized replacement, duplication, stale records, unused directives, and literal examples                     | `test/quality-policy.test.ts`                          |
+| Assertion ownership and exhaustive exception eligibility                                                                                               | `test/quality-flow.test.ts`                            |
+| Representative explicit, category, semantic, structural, composition, formatter, and command downgrades                                                | `test/quality-integrity.test.ts`                       |
+| Public mutable and readonly consumer contracts, including explicit undefined                                                                           | `test/file-system.test-d.ts` and canonical compilation |
+| Native ACL copying, descriptor pinning, error codes, and no-follow links                                                                               | `test/macos-acl.test.ts`                               |
+| Real filesystem, cancellation, metadata, queue, loader, journal, and provider transport behavior                                                       | The remaining runtime and filesystem suites            |
 
 Effective rule and compiler configuration parity is enforced by `npm run policy:check`, and the
 configured rules (`eslint/no-new`, `oxc/missing-throw`, floating Promises, and allowances) are
-executed against maintained sources by `npm run lint`, `typecheck`, and `typecheck:jxa`. Synthetic
+executed against maintained sources by `npm run lint` and `typecheck`. Synthetic
 negative compiler/linter probes were retired by owner decision.
 
-## macOS bridge evidence
+## macOS addon qualification
 
-The bridge declarations describe the APIs actually used by the standalone JXA
-script. They contain no `any` and do not replace the Node or Pi dependency
-closure. The JXA project checks the handwritten declarations with
-`skipLibCheck: false`; the main project excludes those runtime-only globals.
+The macOS CI lanes exercise the shipped Apple Silicon addon through the official
+Pi hosts. In the `test` gate, `test/macos-acl.test.ts` compares the digest
+embedded in the shipped binary with a fresh SHA-256 of `native/macos-acl.c`
+and `scripts/build-macos-addon.mjs`. Changing either input without rebuilding
+fails the test. CI then compiles the addon to a temporary path and runs the
+same direct addon tests against that binary, leaving the shipped copy untouched.
 
-The installed macOS SDK supplies the C and Objective-C contracts:
-
-- `usr/include/sys/acl.h:142-145` declares opaque ACL and reference types.
-  Lines 152-203 declare the bound allocation, entry, flag, copy, validation,
-  and free functions.
-- Foundation `NSData.h:141,594` declares byte length and mutable append.
-- Foundation `NSString.h:93,679,990` declares UTF-8 encoding and conversions.
-- Foundation `NSFileHandle.h:132,136,351` declares the standard handles and the
-  existing synchronous write method used by the script.
-
-Real `/usr/bin/osascript -l JavaScript` observations establish bridge
-representation, which the C headers alone cannot establish:
-
-```json
-{
-  "pointer": "function",
-  "reference": "function",
-  "initialReference": "undefined",
-  "length": "string",
-  "encoding": "string",
-  "decoded": "string",
-  "arrayAt": "b"
-}
-```
-
-The script therefore models an out-reference as a pointer or undefined and
-narrows its value after a successful C call. The compiler rejects passing an
-unwritten reference directly to the native pointer parameter. Foundation byte
-length and encoding bridge values are strings, and decoded NSString data unwraps
-to a JavaScript string. Native ACL, inheritance-depth, cancellation, helper-exit,
-and protocol tests exercise the declarations through the real bridge.
-
-The intentional behavior change validates worker request fields before transfer
-and rejects missing CLI paths explicitly. The valid mode and path contract,
-legacy non-inherit CLI copy behavior, error forwarding, ACL ordering, and cleanup
-remain covered by real process and filesystem tests.
-
-## Disposable qualification
+## Historical adoption fault tests (November 2026)
 
 Acceptance wiring uses isolated source copies, the installed published tools,
 real compiler projects, and the actual `npm run check:compat` command. Each fault
 must produce its intended diagnostic, fail the aggregate, and still reach every
 independent gate. These mutations are qualification inputs, not shipped source.
 
-All seven independent fault runs exited one and reached all seven gates. Each
-failed only the intended gate; all other gates passed.
+At adoption, seven independent fault runs each failed only their intended gate.
+The table retains the results for gates still in use. The separate compiler
+gate for the former macOS script has since been retired.
 
-| Fault                                                        | Intended finding and failed gate                                                       |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
-| Numeric loose equality                                       | `eslint(eqeqeq)` at `src/guide-control.ts:2:15`; lint                                  |
-| Assign parsed JSON directly to a string                      | `typescript(no-unsafe-assignment)` at `src/guide-control.ts:1:14`; lint                |
-| Assign string to numeric export                              | TS2322 at `src/guide-control.ts:1:14`; main compiler                                   |
-| Incorrect pointer-return JSDoc                               | TS2322 at `src/macos-acl.js:30:3`, with TS2345 at both pointer consumers; JXA compiler |
-| Unformatted numeric export                                   | Oxfmt identifies `src/guide-control.ts`; formatter                                     |
-| `assert.equal(1, 2, "guide acceptance assertion must fail")` | Native Node assertion failure; test                                                    |
-| Maintained root `unassigned.js` outside compiler projects    | Missing checked-project ownership at line 1; policy                                    |
+| Fault                                                        | Intended finding and failed gate                                        |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| Numeric loose equality                                       | `eslint(eqeqeq)` at `src/guide-control.ts:2:15`; lint                   |
+| Assign parsed JSON directly to a string                      | `typescript(no-unsafe-assignment)` at `src/guide-control.ts:1:14`; lint |
+| Assign string to numeric export                              | TS2322 at `src/guide-control.ts:1:14`; main compiler                    |
+| Unformatted numeric export                                   | Oxfmt identifies `src/guide-control.ts`; formatter                      |
+| `assert.equal(1, 2, "guide acceptance assertion must fail")` | Native Node assertion failure; test                                     |
+| Maintained root `unassigned.js` outside compiler projects    | Missing checked-project ownership at line 1; policy                     |
 
 Native exception ablation removes the actual QX-002 and QX-003 site directives.
 It exits one with exactly five original arity and 23 original conditional-assertion
