@@ -40,15 +40,20 @@ these hosted checks.
 
 ## Maintained files
 
-| Files                                            | Lint and formatting                      | Compiler and behavior                                       |
-| ------------------------------------------------ | ---------------------------------------- | ----------------------------------------------------------- |
-| `extensions/**/*.ts`, `src/**/*.ts`              | Oxlint and Oxfmt, production profile     | `tsconfig.json`, runtime tests                              |
-| `scripts/**/*.ts`, `scripts/**/*.mjs`            | Oxlint and Oxfmt, production profile     | `tsconfig.json`, policy and CLI probes                      |
-| `test/**/*.ts`                                   | Oxlint and Oxfmt, test profile           | `tsconfig.json`, Node assertion checks and tests            |
-| `native/macos-acl.c`, `native/darwin-arm64.node` | macOS C compiler with warnings as errors | Shipped addon filesystem tests, CI rebuild and direct tests |
-| JSON, Markdown, and YAML                         | Oxfmt                                    | Config validation where applicable                          |
-| `package-lock.json`                              | npm                                      | Clean locked installation                                   |
-| `test/fixtures/reject-xattr.c`                   | Established C fixture style              | Compiled by native Linux metadata tests                     |
+| Files                                 | Lint and formatting                      | Compiler and behavior                            |
+| ------------------------------------- | ---------------------------------------- | ------------------------------------------------ |
+| `extensions/**/*.ts`, `src/**/*.ts`   | Oxlint and Oxfmt, production profile     | `tsconfig.json`, runtime tests                   |
+| `scripts/**/*.ts`, `scripts/**/*.mjs` | Oxlint and Oxfmt, production profile     | `tsconfig.json`, policy and CLI probes           |
+| `test/**/*.ts`                        | Oxlint and Oxfmt, test profile           | `tsconfig.json`, Node assertion checks and tests |
+| `native/macos-acl.c`                  | macOS C compiler with warnings as errors | Native filesystem tests on Apple Silicon         |
+| JSON, Markdown, and YAML              | Oxfmt                                    | Config validation where applicable               |
+| `package-lock.json`                   | npm                                      | Clean locked installation                        |
+| `test/fixtures/reject-xattr.c`        | Established C fixture style              | Compiled by native Linux metadata tests          |
+
+**Generated binary:** `scripts/build-macos-addon.mjs` compiles `native/macos-acl.c`
+into `native/darwin-arm64.node`. On Apple Silicon, `test/macos-acl.test.ts`
+checks the shipped binary's embedded SHA-256 against both input files. CI also
+runs the direct addon tests against an isolated rebuild.
 
 The policy gate inventories existing tracked and untracked files that Git does
 not ignore. It resolves compiler settings and imported-file membership through

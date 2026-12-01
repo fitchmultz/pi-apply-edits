@@ -3,6 +3,7 @@ import { getSystemErrorMessage, getSystemErrorName } from "node:util";
 import { throwIfAborted } from "./errors.ts";
 
 interface MacosAddon {
+  readonly sourceDigest: string;
   readonly copyAcl: (source: string, targetFd: number) => Promise<number>;
   readonly inheritAcl: (source: string, target: string) => Promise<number>;
   readonly linkEntry: (source: string, target: string) => Promise<number>;
@@ -27,6 +28,8 @@ function isMacosAddon(value: unknown): value is MacosAddon {
   return (
     typeof value === "object" &&
     value !== null &&
+    "sourceDigest" in value &&
+    typeof value.sourceDigest === "string" &&
     "copyAcl" in value &&
     typeof value.copyAcl === "function" &&
     "inheritAcl" in value &&

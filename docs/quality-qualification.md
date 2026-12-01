@@ -33,10 +33,10 @@ resolves each target independently. At adoption, latest official Pi resolves to
 1.4.0 and the Fitch fork to `0a0e06fb18ba206866d4051870c8f5cb420c9be9`.
 These resolved values do not substitute for executing the selected host.
 
-## Recorded local results
+## Historical local results (November 2026)
 
 Commands use the declared npm 12.2.0. All commands below exited zero except the
-intentional faults described under disposable qualification.
+intentional faults described in the adoption fault tests below.
 
 | Environment and command                      | Result                                                                                                   |
 | -------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -63,7 +63,8 @@ policy. These notices are not hidden by the acceptance runner.
 
 ## Normal acceptance controls
 
-`npm run check:compat` runs policy, full native lint, formatting, the TypeScript compiler, all Node tests, and pack inspection.
+`npm run check` and `npm run check:compat` run six gates: `policy:check`, `lint`,
+`format:check`, `typecheck`, `test`, and `pack:check`.
 The source inventory includes existing tracked and untracked maintained files.
 A physically deleted tracked file is not treated as existing source.
 
@@ -85,27 +86,32 @@ negative compiler/linter probes were retired by owner decision.
 
 ## macOS addon qualification
 
-The macOS CI lanes exercise the shipped Apple Silicon addon through the official Pi hosts. They then compile `native/macos-acl.c` against the macOS SDK and Node-API headers and run the direct addon tests against the rebuild.
+The macOS CI lanes exercise the shipped Apple Silicon addon through the official
+Pi hosts. In the `test` gate, `test/macos-acl.test.ts` compares the digest
+embedded in the shipped binary with a fresh SHA-256 of `native/macos-acl.c`
+and `scripts/build-macos-addon.mjs`. Changing either input without rebuilding
+fails the test. CI then compiles the addon to a temporary path and runs the
+same direct addon tests against that binary, leaving the shipped copy untouched.
 
-## Disposable qualification
+## Historical adoption fault tests (November 2026)
 
 Acceptance wiring uses isolated source copies, the installed published tools,
 real compiler projects, and the actual `npm run check:compat` command. Each fault
 must produce its intended diagnostic, fail the aggregate, and still reach every
 independent gate. These mutations are qualification inputs, not shipped source.
 
-All seven independent fault runs exited one and reached all seven gates. Each
-failed only the intended gate; all other gates passed.
+At adoption, seven independent fault runs each failed only their intended gate.
+The table retains the results for gates still in use. The separate compiler
+gate for the former macOS script has since been retired.
 
-| Fault                                                        | Intended finding and failed gate                                                       |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
-| Numeric loose equality                                       | `eslint(eqeqeq)` at `src/guide-control.ts:2:15`; lint                                  |
-| Assign parsed JSON directly to a string                      | `typescript(no-unsafe-assignment)` at `src/guide-control.ts:1:14`; lint                |
-| Assign string to numeric export                              | TS2322 at `src/guide-control.ts:1:14`; main compiler                                   |
-| Incorrect pointer-return JSDoc                               | TS2322 at `src/macos-acl.js:30:3`, with TS2345 at both pointer consumers; JXA compiler |
-| Unformatted numeric export                                   | Oxfmt identifies `src/guide-control.ts`; formatter                                     |
-| `assert.equal(1, 2, "guide acceptance assertion must fail")` | Native Node assertion failure; test                                                    |
-| Maintained root `unassigned.js` outside compiler projects    | Missing checked-project ownership at line 1; policy                                    |
+| Fault                                                        | Intended finding and failed gate                                        |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| Numeric loose equality                                       | `eslint(eqeqeq)` at `src/guide-control.ts:2:15`; lint                   |
+| Assign parsed JSON directly to a string                      | `typescript(no-unsafe-assignment)` at `src/guide-control.ts:1:14`; lint |
+| Assign string to numeric export                              | TS2322 at `src/guide-control.ts:1:14`; main compiler                    |
+| Unformatted numeric export                                   | Oxfmt identifies `src/guide-control.ts`; formatter                      |
+| `assert.equal(1, 2, "guide acceptance assertion must fail")` | Native Node assertion failure; test                                     |
+| Maintained root `unassigned.js` outside compiler projects    | Missing checked-project ownership at line 1; policy                     |
 
 Native exception ablation removes the actual QX-002 and QX-003 site directives.
 It exits one with exactly five original arity and 23 original conditional-assertion

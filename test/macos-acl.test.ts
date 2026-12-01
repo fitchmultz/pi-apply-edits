@@ -16,6 +16,7 @@ import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { promisify } from "node:util";
+import { sourceDigest } from "../scripts/build-macos-addon.mjs";
 import { macosAddon, transferMacosAcl } from "../src/fs/macos-acl.ts";
 
 const execFile = promisify(execFileCallback);
@@ -25,6 +26,10 @@ async function acl(path: string): Promise<string> {
   const result = await execFile("/bin/ls", ["-lde", path]);
   return result.stdout.split("\n").slice(1).join("\n");
 }
+
+nodeTest("shipped macOS addon matches its C source and build script", { skip }, () => {
+  assert.equal(macosAddon().sourceDigest, sourceDigest(), "Rebuild with npm run build:macos");
+});
 
 nodeTest(
   "exact ACL transfer uses the pinned destination even after rename",

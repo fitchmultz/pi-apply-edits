@@ -152,6 +152,14 @@ static napi_value submit(napi_env env, napi_callback_info info) {
 }
 
 NAPI_MODULE_INIT() {
+  napi_value digest;
+  if (napi_create_string_utf8(env, PI_APPLY_EDITS_SOURCE_DIGEST,
+                              NAPI_AUTO_LENGTH, &digest) != napi_ok ||
+      napi_set_named_property(env, exports, "sourceDigest", digest) !=
+          napi_ok) {
+    napi_throw_error(env, NULL, "Could not export macOS addon source digest");
+    return NULL;
+  }
   static enum operation ops[] = {COPY, INHERIT, LINK};
   const char *names[] = {"copyAcl", "inheritAcl", "linkEntry"};
   for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {

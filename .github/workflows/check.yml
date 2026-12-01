@@ -72,8 +72,12 @@ jobs:
       - name: Rebuild and exercise the macOS addon after qualifying the shipped binary
         working-directory: extension
         run: |
-          npm run build:macos
-          node --test test/macos-acl.test.ts
+          npm run build:macos -- --out "$RUNNER_TEMP/darwin-arm64.node"
+          fixture="$RUNNER_TEMP/addon-test"
+          mkdir "$fixture"
+          git archive HEAD | tar -x -C "$fixture"
+          mv "$RUNNER_TEMP/darwin-arm64.node" "$fixture/native/darwin-arm64.node"
+          node --test "$fixture/test/macos-acl.test.ts"
       - name: Retain qualification evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
