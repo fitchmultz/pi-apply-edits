@@ -1,3 +1,4 @@
+import type { RuleMeta } from "@oxlint/plugins";
 import type { Rule } from "eslint";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -34,7 +35,7 @@ function assertionRule(rule: string): Rule.RuleModule {
     meta: {
       type: "problem",
       schema: [optionsSchema],
-    },
+    } satisfies RuleMeta,
     create(context) {
       const options = Value.Check(optionsSchema, context.options[0]) ? context.options[0] : {};
       return new NodeTestCollector(

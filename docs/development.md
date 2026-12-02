@@ -33,7 +33,7 @@ PI_OFFLINE=1 npm run check:compat
 Use `npm run lint:agent` for diagnostics, `npm run lint:fix` for ordinary fixes,
 and `npm run format` for formatting. Inspect fixes before committing.
 
-`check:compat` runs policy and installed-tool probes, strict semantic lint,
+`check:compat` runs policy and repository-owned quality tests, strict semantic lint,
 formatting checks, the canonical compiler project, behavioral tests, and a
 pack dry-run. Each independent gate runs and contributes to the final status.
 Keep the checkout unchanged while checks run.
@@ -67,8 +67,8 @@ metadata and atomic-move tools. Platform skips are not platform qualification.
 
 ## Change quality policy
 
-Follow [the engineering standard](engineering-standard.md), version 5.1.2.
-Record an evidence-backed exception in Appendix B before changing an applicable
+Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md).
+Record an evidence-backed exception in the [local Appendix B](quality-qualification.md) before relaxing an applicable
 rule or authorized operation. Update the operation inventory and its controls in
 the same review. [Quality coverage](../QUALITY.md) lists source owners, required
 gates, editor behavior, and known tool limits.

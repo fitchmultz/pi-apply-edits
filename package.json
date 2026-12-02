@@ -2,18 +2,27 @@
   "name": "pi-apply-edits",
   "version": "1.1.0",
   "description": "Focused patch, replacement, write, and preview tools for Pi.",
-  "type": "module",
   "keywords": [
-    "pi-package",
+    "apply-edits",
+    "atomic",
+    "edit",
+    "extension",
     "pi",
     "pi-extension",
-    "extension",
-    "apply-edits",
-    "edit",
-    "write",
-    "atomic",
-    "typescript"
+    "pi-package",
+    "typescript",
+    "write"
   ],
+  "homepage": "https://github.com/fitchmultz/pi-apply-edits#readme",
+  "bugs": {
+    "url": "https://github.com/fitchmultz/pi-apply-edits/issues"
+  },
+  "license": "MIT",
+  "author": "Mitch Fultz (https://github.com/fitchmultz)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fitchmultz/pi-apply-edits.git"
+  },
   "files": [
     "extensions",
     "src",
@@ -24,11 +33,7 @@
     "LICENSE",
     "LICENSE-codex"
   ],
-  "pi": {
-    "extensions": [
-      "./extensions/apply-edits.ts"
-    ]
-  },
+  "type": "module",
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
@@ -45,21 +50,21 @@
     "check:compat": "npm run check",
     "prepublishOnly": "npm run check"
   },
-  "engines": {
-    "node": ">=24.22.3 <25 || >=26.13.1"
+  "dependencies": {
+    "diff": "9.0.0"
   },
-  "packageManager": "npm@12.2.0",
   "devDependencies": {
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
     "@earendil-works/pi-tui": "1.7.0",
+    "@oxlint/plugins": "1.96.0",
     "@types/eslint": "9.6.1",
     "@types/node": "24.19.1",
     "oxc-parser": "0.156.0",
-    "oxfmt": "0.79.0",
-    "oxlint": "1.94.0",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
     "pi-change-working-dir": "git+https://github.com/fitchmultz/pi-change-working-dir.git#c55109c12f23e240389719ae22c9240c846692fc",
-    "tsrs": "7.1.0-beta.tsrs2",
+    "tsrs": "7.1.0-beta.tsrs8",
     "typebox": "1.3.34",
     "typescript": "7.0.2"
   },
@@ -83,17 +88,13 @@
       "optional": true
     }
   },
-  "author": "Mitch Fultz (https://github.com/fitchmultz)",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/fitchmultz/pi-apply-edits.git"
+  "engines": {
+    "node": ">=24.22.3 <25 || >=26.13.1"
   },
-  "bugs": {
-    "url": "https://github.com/fitchmultz/pi-apply-edits/issues"
-  },
-  "homepage": "https://github.com/fitchmultz/pi-apply-edits#readme",
-  "dependencies": {
-    "diff": "9.0.0"
+  "packageManager": "npm@12.2.0",
+  "pi": {
+    "extensions": [
+      "./extensions/apply-edits.ts"
+    ]
   }
 }

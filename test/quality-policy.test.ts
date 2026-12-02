@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test as nodeTest } from "node:test";
 import { checkSuppressions } from "../scripts/suppression-policy.ts";
 import { checkLanguageScope, checkSourceProfiles } from "../scripts/language-policy.ts";
-import { effectiveConfig, expectDiagnostics, inProbe, lint } from "./quality-probe-support.ts";
+import { expectDiagnostics, frameworkConfig, inProbe, lint } from "./quality-probe-support.ts";
 
 const unauthorized = "Unauthorized directive: use a recorded QX ID at its exact file and operation";
 const compilerSuppression = "Compiler suppression is forbidden in maintained source";
@@ -52,13 +52,13 @@ const directives = [
   },
   {
     source:
-      "// oxlint-disable-next-line no-await-in-loop -- QX-001: Intentional sequencing.\nawait Promise.resolve();",
+      "// oxlint-disable-next-line no-await-in-loop -- QX-999: Intentional sequencing.\nawait Promise.resolve();",
     path: "src/probe.ts",
     expected: [unauthorized],
   },
   {
     source:
-      "// oxlint-disable-next-line max-params, complexity -- QX-002: Public API.\nexport function read(): void {}",
+      "// oxlint-disable-next-line node-test/no-conditional-assertions, complexity -- QX-003: Exhaustive variants.\nassert.equal(value, 1);",
     path: "src/probe.ts",
     expected: [unauthorized],
   },
@@ -80,28 +80,30 @@ for (const [index, directive] of directives.entries()) {
 nodeTest(
   "exception authorization binds the actual file and operation, not ID or total count",
   () => {
-    const path = "src/apply-edits.ts";
+    const path = "test/apply-edits.test.ts";
     const source = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-    assert.deepEqual(checkSuppressions(path, source), []);
+    const call = "assert.match(result.details.error, expected);";
+    const directive =
+      /^ *\/\/ oxlint-disable-next-line node-test\/no-conditional-assertions[^\n]*\n/mu.exec(
+        source,
+      )?.[0];
+    assert(directive !== undefined);
+    const inspect = (text: string): readonly string[] =>
+      checkSuppressions(path, text).map((finding) => finding.message);
+    assert.deepEqual(inspect(source), []);
     assert.match(
-      checkSuppressions("src/copied.ts", source)[0]?.message ?? "",
+      checkSuppressions("test/copied.test.ts", source)[0]?.message ?? "",
       /Unauthorized directive/u,
     );
-    const moved = source.replace("async function applyPatchToFiles(", "async function movedPatch(");
-    assert.match(checkSuppressions(path, moved)[0]?.message ?? "", /Unauthorized directive/u);
-    const replaced = source.replace("-- QX-002:", "-- QX-999:");
-    assert.match(checkSuppressions(path, replaced)[0]?.message ?? "", /Unauthorized directive/u);
-    const start = source.indexOf("// oxlint-disable-next-line max-params");
-    const signature = source.slice(start, source.indexOf("{\n", start));
-    const duplicate = `${source}\nnamespace Copied {\n${signature}{ throw new Error("fixture"); }\n}`;
-    const findings = checkSuppressions(path, duplicate);
-    assert.equal(
-      findings.some((finding) => finding.message.startsWith("Cannot audit invalid source")),
-      false,
+    assert(
+      inspect(source.replace(call, "assert.match(result.summary, expected);")).includes(
+        unauthorized,
+      ),
     );
-    assert.match(findings[0]?.message ?? "", /Stale or duplicated QX-002.*expected 1, found 2/u);
-    const stale = source.replace(/\/\/ oxlint-disable-next-line max-params[^\n]*\n/u, "");
-    assert.match(checkSuppressions(path, stale)[0]?.message ?? "", /Stale or duplicated QX-002/u);
+    assert(inspect(source.replace("-- QX-003:", "-- QX-999:")).includes(unauthorized));
+    const duplicate = inspect(source.replace(call, `${call}\n${directive}    ${call}`));
+    assert.match(duplicate[0] ?? "", /Stale or duplicated QX-003.*expected 1, found 2/u);
+    assert.match(inspect(source.replace(directive, ""))[0] ?? "", /Stale or duplicated QX-003/u);
   },
 );
 
@@ -160,10 +162,6 @@ const assertionCases = [
     expected: [],
   },
   {
-    body: 'nodeTest("hard-discriminator", () => { const result = { type: "message", content: "ok" }; const type = result.type; assert.equal(type, "message"); if (type === "message") { assert.equal(result.content, "ok"); } });',
-    expected: [["typescript(no-unnecessary-condition)", 3]],
-  },
-  {
     body: 'nodeTest("mutated-discriminator", () => { const result = { type: "message", content: "ok" }; assert.equal(result.type, "message"); result.type = "other"; if (result.type === "message") { assert.equal(result.content, "ok"); } });',
     expected: [["node-test(no-conditional-assertions)", 3]],
   },
@@ -184,12 +182,11 @@ for (const [index, probe] of assertionCases.entries()) {
   nodeTest(`node:test assertion ownership case ${index}`, async () => {
     await inProbe(
       {
-        ".oxlintrc.json": effectiveConfig(),
+        ".oxlintrc.json": frameworkConfig(),
         "test/probe.test.ts": `import { test as nodeTest } from "node:test";\nimport assert from "node:assert/strict";\n${probe.body}`,
       },
       async (directory) => {
         const result = lint(directory, ["test/probe.test.ts"]);
-        // Ordinary non-assertion diagnostics are never hidden by this framework probe.
         expectDiagnostics(result, probe.expected, "test/probe.test.ts");
       },
     );

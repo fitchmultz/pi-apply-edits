@@ -1,40 +1,5 @@
 [
   {
-    "path": "src/apply-edits.ts",
-    "rule": "max-params",
-    "id": "QX-002",
-    "selector": "function applyPatchToFiles > async function applyPatchToFiles( input: string, cwd: string, preview = false, signal?: AbortSignal, onProgress?: (summary: string) => void, ): Promise<EditingExecution>",
-    "count": 1
-  },
-  {
-    "path": "src/file-system.ts",
-    "rule": "max-params",
-    "id": "QX-002",
-    "selector": "function publishNewFile > async function publishNewFile( inputTargetPath: string, bytes: Buffer, signal?: AbortSignal, plan?: ReadonlyNewFilePlan, hooks?: ReadonlyNewFilePublishHooks, ): Promise<string[]>",
-    "count": 1
-  },
-  {
-    "path": "src/tools.ts",
-    "rule": "max-params",
-    "id": "QX-002",
-    "selector": "function createPatchTool > method execute > (_id, params, signal, onUpdate, ctx)",
-    "count": 1
-  },
-  {
-    "path": "src/tools.ts",
-    "rule": "max-params",
-    "id": "QX-002",
-    "selector": "function createReplaceTool > method execute > (_id, params, signal, onUpdate, ctx)",
-    "count": 1
-  },
-  {
-    "path": "src/tools.ts",
-    "rule": "max-params",
-    "id": "QX-002",
-    "selector": "function createWriteTool > method execute > (_id, params, signal, onUpdate, ctx)",
-    "count": 1
-  },
-  {
     "path": "test/apply-edits.test.ts",
     "rule": "node-test/no-conditional-assertions",
     "id": "QX-003",

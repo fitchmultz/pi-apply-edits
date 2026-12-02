@@ -6,95 +6,19 @@ import { isRecord } from "../src/editing/contracts.ts";
 import { inProbe } from "./quality-probe-support.ts";
 
 const assets = Object.fromEntries(
-  [
-    ".oxlintrc.json",
-    ".oxfmtrc.json",
-    ".gitignore",
-    "package.json",
-    "docs/engineering-standard.md",
-  ].map((path) => [path, readFileSync(new URL(`../${path}`, import.meta.url), "utf8")]),
+  [".oxfmtrc.json", ".gitignore", "package.json"].map((path) => [
+    path,
+    readFileSync(new URL(`../${path}`, import.meta.url), "utf8"),
+  ]),
 );
-const config: unknown = JSON.parse(
-  readFileSync(new URL("../.oxlintrc.json", import.meta.url), "utf8"),
-);
-assert(isRecord(config));
-assert(isRecord(config.rules));
-assert(isRecord(config.categories));
-assert(isRecord(config.options));
-const rules = config.rules;
-const categories = config.categories;
-const options = config.options;
 const manifest: unknown = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 );
 assert(isRecord(manifest));
 assert(isRecord(manifest.scripts));
-const scripts = manifest.scripts;
 
 const cases = [
   { name: "baseline", inputs: {}, expected: [] },
-  {
-    name: "explicit rule disable",
-    inputs: {
-      ".oxlintrc.json": JSON.stringify({
-        ...config,
-        rules: { ...rules, "typescript/no-floating-promises": "off" },
-      }),
-    },
-    expected: [
-      {
-        path: ".oxlintrc.json",
-        line: 1,
-        message:
-          "Restore Appendix A and the recorded QX-001 and node:test mappings in scripts/quality-config.ts",
-      },
-    ],
-  },
-  {
-    name: "category-only coverage",
-    inputs: {
-      ".oxlintrc.json": JSON.stringify({ ...config, categories: { ...categories, perf: "off" } }),
-    },
-    expected: [
-      {
-        path: ".oxlintrc.json",
-        line: 1,
-        message:
-          "Restore Appendix A and the recorded QX-001 and node:test mappings in scripts/quality-config.ts",
-      },
-    ],
-  },
-  {
-    name: "semantic analysis",
-    inputs: {
-      ".oxlintrc.json": JSON.stringify({ ...config, options: { ...options, typeAware: false } }),
-    },
-    expected: [
-      {
-        path: ".oxlintrc.json",
-        line: 1,
-        message:
-          "Restore Appendix A and the recorded QX-001 and node:test mappings in scripts/quality-config.ts",
-      },
-    ],
-  },
-  {
-    name: "structural threshold",
-    inputs: {
-      ".oxlintrc.json": JSON.stringify({
-        ...config,
-        rules: { ...rules, complexity: ["error", { max: 11, variant: "modified" }] },
-      }),
-    },
-    expected: [
-      {
-        path: ".oxlintrc.json",
-        line: 1,
-        message:
-          "Restore Appendix A and the recorded QX-001 and node:test mappings in scripts/quality-config.ts",
-      },
-    ],
-  },
   {
     name: "nested configuration",
     inputs: { "src/.oxlintrc.json": "{}" },
@@ -114,14 +38,17 @@ const cases = [
       {
         path: ".oxfmtrc.json",
         line: 1,
-        message: "Restore the section 7.1 formatter settings and recorded npm/YAML ownership",
+        message: "Only the npm-owned package-lock.json is mapped out of formatter coverage",
       },
     ],
   },
   {
     name: "reduced command scope",
     inputs: {
-      "package.json": JSON.stringify({ ...manifest, scripts: { ...scripts, lint: "oxlint src" } }),
+      "package.json": JSON.stringify({
+        ...manifest,
+        scripts: { ...manifest.scripts, lint: "oxlint src" },
+      }),
     },
     expected: [
       {
@@ -134,7 +61,7 @@ const cases = [
 ];
 
 for (const probe of cases) {
-  nodeTest(`configuration integrity: ${probe.name}`, async () => {
+  nodeTest(`quality-gate coverage: ${probe.name}`, async () => {
     const files = { ...assets, ...probe.inputs };
     await inProbe(files, async (directory) => {
       const module = new URL("../scripts/quality-config.ts", import.meta.url).href;

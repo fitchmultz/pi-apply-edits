@@ -9,7 +9,7 @@ import {
   type ResolvedCallEvent,
 } from "../scripts/test-flow.ts";
 
-function normalizationBoundary(raw: RawFunctionFlow, event: RawCallEvent): void {
+export function normalizationBoundary(raw: RawFunctionFlow, event: RawCallEvent): void {
   const resolved = normalizedFlow(raw, [raw]);
   const summaries = flowSummaries([resolved], [], [], []);
   const context = { tests: new Set<number>(), helpers: [], wrappers: [] };
@@ -25,18 +25,15 @@ function normalizationBoundary(raw: RawFunctionFlow, event: RawCallEvent): void 
   normalizedFlow(resolved, [raw]);
 }
 
-function evidenceBoundary(event: ResolvedCallEvent, producer: number): void {
-  const immediate: CallEvidence = { kind: "immediate" };
-  const deferred: CallEvidence = { kind: "deferred" };
-  const consumed: CallEvidence = { kind: "consumed", producer };
-  // @ts-expect-error consumed evidence requires the original producer offset
-  const missingProducer: CallEvidence = { kind: "consumed" };
-  // @ts-expect-error deferred work cannot also carry consumed-producer evidence
-  const prematureProducer: CallEvidence = { kind: "deferred", producer };
-  // @ts-expect-error producer offsets are available only after consumed narrowing
-  const unqualifiedProducer: unknown = event.evidence.producer;
-  void [immediate, deferred, consumed, missingProducer, prematureProducer, unqualifiedProducer];
-}
+declare const event: ResolvedCallEvent;
+declare const producer: number;
 
-void normalizationBoundary;
-void evidenceBoundary;
+export const immediate: CallEvidence = { kind: "immediate" };
+export const deferred: CallEvidence = { kind: "deferred" };
+export const consumed: CallEvidence = { kind: "consumed", producer };
+// @ts-expect-error consumed evidence requires the original producer offset
+export const missingProducer: CallEvidence = { kind: "consumed" };
+// @ts-expect-error deferred work cannot also carry consumed-producer evidence
+export const prematureProducer: CallEvidence = { kind: "deferred", producer };
+// @ts-expect-error producer offsets are available only after consumed narrowing
+export const unqualifiedProducer: unknown = event.evidence.producer;
