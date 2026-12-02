@@ -8,9 +8,9 @@
 
 ## Quality and delivery
 
-Follow [the engineering standard](docs/engineering-standard.md), version 5.1.2.
-Use its evidence-based exception process and update its Appendix B records and
-`scripts/quality-exceptions.json` when an authorized operation changes.
+Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md).
+Use its evidence-based exception process and update the [local Appendix B records](docs/quality-qualification.md)
+when an authorized operation changes.
 
 Use the declared npm version and `npm ci`. Run `npm run check:compat` against
 both the declared and latest official Pi hosts and the current Fitch fork.

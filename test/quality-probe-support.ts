@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -7,8 +7,10 @@ import { readFileSync } from "node:fs";
 import { isRecord } from "../src/editing/contracts.ts";
 
 const root = resolve(import.meta.dirname, "..");
-const policy: unknown = JSON.parse(readFileSync(join(root, ".oxlintrc.json"), "utf8"));
 const lintExecutable = join(root, "node_modules", ".bin", "oxlint");
+const policy: unknown = JSON.parse(
+  execFileSync(lintExecutable, ["--print-config"], { cwd: root, encoding: "utf8" }),
+);
 const compilerPolicy: unknown = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
 assert(isRecord(compilerPolicy));
 assert(isRecord(compilerPolicy.compilerOptions));
@@ -25,14 +27,6 @@ export interface ProbeResult {
   readonly diagnostics: readonly Diagnostic[];
   readonly stdout: string;
   readonly stderr: string;
-}
-
-export function effectiveConfig(): string {
-  assert(isRecord(policy));
-  return JSON.stringify({
-    ...policy,
-    jsPlugins: [{ name: "node-test", specifier: join(root, "scripts", "node-test-plugin.ts") }],
-  });
 }
 
 /** Keep the repository's exact runner rule options while isolating control-flow diagnostics. */

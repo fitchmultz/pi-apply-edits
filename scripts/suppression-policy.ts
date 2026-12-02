@@ -43,7 +43,7 @@ function authorizedSite(
   if (directive === undefined) {
     return;
   }
-  const selector = exceptionSite(path, source, offset, directive.rule);
+  const selector = exceptionSite(path, source, offset);
   return authorized.find(
     (entry) =>
       entry.path === path &&
@@ -131,12 +131,13 @@ function compilerSuppressionError(path: string, text: string): string | undefine
 }
 
 export function checkExceptionInventory(files: readonly string[]): readonly PolicyFinding[] {
-  const ids = new Map([
-    ["max-params", "QX-002"],
-    ["node-test/no-conditional-assertions", "QX-003"],
-  ]);
   return authorized
-    .filter((site) => !files.includes(site.path) || ids.get(site.rule) !== site.id)
+    .filter(
+      (site) =>
+        !files.includes(site.path) ||
+        site.rule !== "node-test/no-conditional-assertions" ||
+        site.id !== "QX-003",
+    )
     .map((site) => ({
       path: site.path,
       line: 1,

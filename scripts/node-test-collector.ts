@@ -422,21 +422,18 @@ export class NodeTestCollector {
     for (let pass = 0; pass <= flows.length; pass += 1) {
       for (const event of events.values()) {
         if (
-          subtestCall(event, contexts) &&
-          !this.registrations.some((entry) => entry.offset === event.offset)
+          !subtestCall(event, contexts) ||
+          this.registrations.some((entry) => entry.offset === event.offset)
         ) {
-          this.registerChild(event).forEach((target) => {
-            contexts.add(target);
-          });
+          continue;
+        }
+        const target = [...event.callbacks.values()].at(-1);
+        this.registrations.push({ offset: event.offset, line: event.line, target });
+        if (target !== undefined) {
+          contexts.add(target);
         }
       }
     }
-  }
-
-  private registerChild(event: ResolvedCallEvent): readonly number[] {
-    const target = [...event.callbacks.values()].at(-1);
-    this.registrations.push({ offset: event.offset, line: event.line, target });
-    return target === undefined ? [] : [target];
   }
 
   private checkPassingPaths(summaries: ReadonlyMap<number, FlowSummary>): void {

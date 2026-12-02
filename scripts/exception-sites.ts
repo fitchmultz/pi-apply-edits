@@ -7,40 +7,22 @@ interface Span {
 interface Owner extends Span {
   readonly label: string;
 }
-interface Operation extends Span {
-  readonly text: string;
-  readonly kind: "call" | "function";
-}
-
 function collect(
   source: string,
   path: string,
 ): {
   readonly owners: readonly Owner[];
-  readonly operations: readonly Operation[];
+  readonly calls: readonly Span[];
 } {
   const owners: Owner[] = [];
-  const operations: Operation[] = [];
-  const text = (node: Span): string =>
-    source.slice(node.start, node.end).replace(/\s+/gu, " ").trim();
-  const fn = (node: Span & { readonly body: Span | null }): void => {
-    if (node.body !== null) {
-      operations.push({
-        ...node,
-        kind: "function",
-        text: text({ start: node.start, end: node.body.start }),
-      });
-    }
-  };
+  const calls: Span[] = [];
+  const text = (node: Span): string => siteText(source, node);
   new Visitor({
     FunctionDeclaration(node) {
-      fn(node);
       if (node.id !== null) {
         owners.push({ ...node, label: `function ${node.id.name}` });
       }
     },
-    FunctionExpression: fn,
-    ArrowFunctionExpression: fn,
     Property(node) {
       if (node.method && node.key.type === "Identifier") {
         owners.push({ ...node, label: `method ${node.key.name}` });
@@ -52,7 +34,7 @@ function collect(
       }
     },
     CallExpression(node) {
-      operations.push({ ...node, kind: "call", text: text(node) });
+      calls.push(node);
       const callee = node.callee;
       let name = "";
       if (callee.type === "Identifier") {
@@ -76,36 +58,29 @@ function collect(
       owners.push({ ...node, label: node.test === null ? "default" : `case ${text(node.test)}` });
     },
   }).visit(parseSync(path, source).program);
-  return { owners, operations };
+  return { owners, calls };
+}
+
+function siteText(source: string, node: Span): string {
+  return source.slice(node.start, node.end).replace(/\s+/gu, " ").trim();
 }
 
 /** File + enclosing test/function + branch + actual operation, independent of line numbers. */
-export function exceptionSite(
-  path: string,
-  source: string,
-  offset: number,
-  rule: string,
-): string | undefined {
+export function exceptionSite(path: string, source: string, offset: number): string | undefined {
   const start = source.indexOf("\n", offset) + 1;
   const newline = source.indexOf("\n", start);
   const end = newline < 0 ? source.length : newline;
-  const { owners, operations } = collect(source, path);
-  const kind = rule === "max-params" ? "function" : "call";
-  const targets = operations
-    .filter(
-      (operation) => operation.kind === kind && operation.start >= start && operation.start < end,
-    )
+  const { owners, calls } = collect(source, path);
+  const targets = calls
+    .filter((call) => call.start >= start && call.start < end)
     .sort((a, b) => a.start - b.start);
   const target = targets[0];
   if (target === undefined || targets.some((operation) => operation.start > target.end)) {
-    return;
-  }
-  if (kind === "function" && targets.length !== 1) {
     return;
   }
   const context = owners
     .filter((owner) => owner.start <= target.start && owner.end >= target.end)
     .sort((a, b) => (a.start === b.start ? b.end - a.end : a.start - b.start))
     .map((owner) => owner.label);
-  return [...context, target.text].join(" > ");
+  return [...context, siteText(source, target)].join(" > ");
 }

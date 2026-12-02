@@ -13,7 +13,7 @@ import {
 } from "../src/file-system.ts";
 
 /** Callers may revise returned results and assemble public option objects incrementally. */
-async function reviseMutableResults(path: string): Promise<void> {
+export async function reviseMutableResults(path: string): Promise<void> {
   const snapshot = await captureSnapshot(path);
   const plan = await planNewFile(path);
   plan.inputPath = path;
@@ -60,7 +60,7 @@ async function reviseMutableResults(path: string): Promise<void> {
 }
 
 /** Prepared and planned results reference caller values, so readonly values stay readonly. */
-async function keepReadonlyInputsReadonly(path: string): Promise<void> {
+export async function keepReadonlyInputsReadonly(path: string): Promise<void> {
   const plan: Omit<NewFilePlan, "missingDirectories"> & { missingDirectories: readonly string[] } =
     await planNewFile(path);
   const entries: readonly PlannedNewFile[] = [
@@ -84,6 +84,3 @@ async function keepReadonlyInputsReadonly(path: string): Promise<void> {
     move.entry.inputPath = path;
   }
 }
-
-void reviseMutableResults;
-void keepReadonlyInputsReadonly;

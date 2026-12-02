@@ -7,10 +7,10 @@
 /package-lock.json @fitchmultz
 /scripts/ @fitchmultz
 /QUALITY.md @fitchmultz
-/docs/engineering-standard.md @fitchmultz
 /docs/quality-qualification.md @fitchmultz
 /test/quality*.test.ts @fitchmultz
 /test/quality-probe-support.ts @fitchmultz
 /test/racing.ts @fitchmultz
 /.github/ @fitchmultz
 /AGENTS.md @fitchmultz
+/CLAUDE.md @fitchmultz
