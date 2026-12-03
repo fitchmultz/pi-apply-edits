@@ -1,5 +1,5 @@
 import { StringEnum } from "@earendil-works/pi-ai";
-import type { Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text } from "@earendil-works/pi-tui";
 import { Type, type Static, type TSchema } from "typebox";
 import {
@@ -123,6 +123,102 @@ type PatchTool = ToolDefinition<typeof patchSchema, Details, unknown>;
 type ReplaceTool = ToolDefinition<typeof replaceTextSchema, Details, unknown>;
 type WriteTool = ToolDefinition<typeof writeFilesSchema, Details, unknown>;
 export type EditingTools = [PatchTool, ReplaceTool, WriteTool];
+export type EditingCwdResolver = (ctx?: ExtensionContext) => string;
+
+export interface EditingCallTracker {
+  readonly start: (toolCallId: string, rawArgs: unknown) => void;
+  readonly end: (toolCallId: string) => void;
+  readonly clear: () => void;
+}
+
+interface TrackerState {
+  readonly pendingIds: WeakMap<object, string[]>;
+  readonly callCwds: Map<string, string>;
+}
+
+interface CwdAdmission {
+  readonly prepare: <T extends object>(
+    raw: unknown,
+    build: (resolveCwd: () => string | undefined) => T,
+  ) => T;
+  readonly resolve: (id: string, params: object, ctx: ExtensionContext) => string;
+}
+
+const trackerStates = new WeakMap<EditingCallTracker, TrackerState>();
+
+export function createEditingCallTracker(): EditingCallTracker {
+  const pendingIds = new WeakMap<object, string[]>();
+  const callCwds = new Map<string, string>();
+  const tracker: EditingCallTracker = {
+    start(toolCallId, rawArgs) {
+      if (!isRecord(rawArgs)) {
+        return;
+      }
+      const queue = pendingIds.get(rawArgs);
+      if (queue === undefined) {
+        pendingIds.set(rawArgs, [toolCallId]);
+      } else {
+        queue.push(toolCallId);
+      }
+    },
+    end(toolCallId) {
+      callCwds.delete(toolCallId);
+    },
+    clear() {
+      callCwds.clear();
+    },
+  };
+  trackerStates.set(tracker, { pendingIds, callCwds });
+  return tracker;
+}
+
+function shiftPendingId(state: TrackerState | undefined, raw: unknown): string | undefined {
+  if (state === undefined || !isRecord(raw)) {
+    return undefined;
+  }
+  const queue = state.pendingIds.get(raw);
+  if (queue === undefined) {
+    return undefined;
+  }
+  const id = queue.shift();
+  if (queue.length === 0) {
+    state.pendingIds.delete(raw);
+  }
+  return id;
+}
+
+function createCwdAdmission(
+  getCwd: EditingCwdResolver | undefined,
+  tracker: EditingCallTracker | undefined,
+): CwdAdmission {
+  const admittedCwds = new WeakMap<object, string>();
+  const state = tracker === undefined ? undefined : trackerStates.get(tracker);
+  return {
+    prepare(raw, build) {
+      const toolCallId = shiftPendingId(state, raw);
+      let resolvedCwd: string | undefined;
+      const prepared = build(() => {
+        resolvedCwd ??= getCwd?.();
+        return resolvedCwd;
+      });
+      if (resolvedCwd !== undefined) {
+        admittedCwds.set(prepared, resolvedCwd);
+        if (toolCallId !== undefined) {
+          state?.callCwds.set(toolCallId, resolvedCwd);
+        }
+      }
+      return prepared;
+    },
+    resolve(id, params, ctx) {
+      const tracked = state?.callCwds.get(id);
+      if (tracked !== undefined) {
+        state?.callCwds.delete(id);
+        return tracked;
+      }
+      return admittedCwds.get(params) ?? getCwd?.(ctx) ?? ctx.cwd;
+    },
+  };
+}
 
 const nestedReceiptGuideline =
   "Nested editing calls, such as codemode's, return full receipts with generated diffs in files[].diff. For compact output, emit the summary and needed fields; on error include error, modifiedFiles, and each file's path and status before retrying.";
@@ -136,15 +232,19 @@ const shared: Pick<
   renderResult: editingResultRenderer,
 };
 
-export function createEditingTools(getCwd?: () => string): EditingTools {
-  return [createPatchTool(getCwd), createReplaceTool(getCwd), createWriteTool(getCwd)];
+export function createEditingTools(
+  getCwd?: EditingCwdResolver,
+  tracker?: EditingCallTracker,
+): EditingTools {
+  const admission = createCwdAdmission(getCwd, tracker);
+  return [createPatchTool(admission), createReplaceTool(admission), createWriteTool(admission)];
 }
 
 /**
  * OpenAI grammar sampling carries only the patch text, so `preview` exists only where the
  * provider sends JSON arguments.
  */
-function createPatchTool(getCwd: (() => string) | undefined): PatchTool {
+function createPatchTool(admission: CwdAdmission): PatchTool {
   return {
     ...shared,
     name: "apply_patch",
@@ -160,24 +260,22 @@ function createPatchTool(getCwd: (() => string) | undefined): PatchTool {
     parameters: patchSchema,
     constrainedSampling: { type: "grammar", variants: { openai_lark: PATCH_GRAMMAR } },
     prepareArguments(raw) {
-      if (!isRecord(raw) || typeof raw.input !== "string") {
-        throw new Error("input must be a patch string");
-      }
-      optionalType(raw, "preview", "boolean");
-      const input = getCwd === undefined ? raw.input : bindPatchPaths(raw.input, getCwd());
-      return { ...raw, input };
+      return admission.prepare(raw, (resolveCwd) => {
+        if (!isRecord(raw) || typeof raw.input !== "string") {
+          throw new Error("input must be a patch string");
+        }
+        optionalType(raw, "preview", "boolean");
+        const cwd = resolveCwd();
+        const input = cwd === undefined ? raw.input : bindPatchPaths(raw.input, cwd);
+        return { ...raw, input };
+      });
     },
-    async execute(_id, params, signal, onUpdate, ctx) {
+    async execute(id, params, signal, onUpdate, ctx) {
+      const cwd = admission.resolve(id, params, ctx);
       return toolResult(
-        await applyPatchToFiles(
-          params.input,
-          ctx.cwd,
-          params.preview === true,
-          signal,
-          (summary) => {
-            onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
-          },
-        ),
+        await applyPatchToFiles(params.input, cwd, params.preview === true, signal, (summary) => {
+          onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
+        }),
       );
     },
     renderCall(args, theme, context) {
@@ -209,7 +307,7 @@ function createPatchTool(getCwd: (() => string) | undefined): PatchTool {
   };
 }
 
-function createReplaceTool(getCwd: (() => string) | undefined): ReplaceTool {
+function createReplaceTool(admission: CwdAdmission): ReplaceTool {
   return {
     ...shared,
     name: "replace_text",
@@ -219,13 +317,19 @@ function createReplaceTool(getCwd: (() => string) | undefined): ReplaceTool {
     promptSnippet: "Compact repeated replacements, anchored ranges, and inserts.",
     parameters: replaceTextSchema,
     prepareArguments(raw) {
-      const input = structuredInput(raw);
-      const cwd = getCwd?.();
-      return { ...input, files: input.files.map((file: unknown) => prepareReplaceFile(file, cwd)) };
+      return admission.prepare(raw, (resolveCwd) => {
+        const input = structuredInput(raw);
+        const cwd = resolveCwd();
+        return {
+          ...input,
+          files: input.files.map((file: unknown) => prepareReplaceFile(file, cwd)),
+        };
+      });
     },
-    async execute(_id, params, signal, onUpdate, ctx) {
+    async execute(id, params, signal, onUpdate, ctx) {
+      const cwd = admission.resolve(id, params, ctx);
       return toolResult(
-        await replaceTextInFiles(params, ctx.cwd, signal, (summary) => {
+        await replaceTextInFiles(params, cwd, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
         }),
       );
@@ -236,7 +340,7 @@ function createReplaceTool(getCwd: (() => string) | undefined): ReplaceTool {
   };
 }
 
-function createWriteTool(getCwd: (() => string) | undefined): WriteTool {
+function createWriteTool(admission: CwdAdmission): WriteTool {
   return {
     ...shared,
     name: "write_files",
@@ -246,13 +350,19 @@ function createWriteTool(getCwd: (() => string) | undefined): WriteTool {
     promptSnippet: "Complete file writes with explicit create/replace modes.",
     parameters: writeFilesSchema,
     prepareArguments(raw) {
-      const input = structuredInput(raw);
-      const cwd = getCwd?.();
-      return { ...input, files: input.files.map((file: unknown) => prepareWriteFile(file, cwd)) };
+      return admission.prepare(raw, (resolveCwd) => {
+        const input = structuredInput(raw);
+        const cwd = resolveCwd();
+        return {
+          ...input,
+          files: input.files.map((file: unknown) => prepareWriteFile(file, cwd)),
+        };
+      });
     },
-    async execute(_id, params, signal, onUpdate, ctx) {
+    async execute(id, params, signal, onUpdate, ctx) {
+      const cwd = admission.resolve(id, params, ctx);
       return toolResult(
-        await writeFiles(params, ctx.cwd, signal, (summary) => {
+        await writeFiles(params, cwd, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
         }),
       );

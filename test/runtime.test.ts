@@ -25,7 +25,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import applyEditsExtension from "../extensions/apply-edits.ts";
 import { isRecord } from "../src/editing/contracts.ts";
-import type { WriteFilesParameters } from "../src/tools.ts";
+import { createEditingTools, type WriteFilesParameters } from "../src/tools.ts";
 
 async function offlineRuntime(root: string): Promise<ModelRuntime> {
   const runtime = await ModelRuntime.create({
@@ -1021,3 +1021,251 @@ for (const scenario of [
     assert.equal(network.mock.callCount(), 0);
   });
 }
+
+nodeTest(
+  "active change_dir directory governs summaries, diffs, tilde hints, and direct execute calls",
+  { timeout: 30_000 },
+  async (t) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-cwd-")));
+    const workspace = join(root, "workspace");
+    const pkgA = join(workspace, "packages", "pkg-a");
+    const outside = join(root, "outside");
+    const agentDir = join(root, "agent");
+    const sessions: AgentSession[] = [];
+    t.after(async () => {
+      for (const owned of sessions) {
+        owned.dispose();
+      }
+      await rm(root, { recursive: true, force: true });
+    });
+    const network = t.mock.method(globalThis, "fetch", async () => {
+      throw new Error("No network allowed");
+    });
+    await mkdir(pkgA, { recursive: true });
+    await mkdir(outside, { recursive: true });
+    const runtime = await offlineRuntime(root);
+    const model = runtime.getModel("offline-test", "scripted");
+    assert(model);
+    const settings = SettingsManager.inMemory({
+      compaction: { enabled: false },
+      retry: { enabled: false },
+    });
+    const manager = SessionManager.inMemory(workspace);
+    const loader = new DefaultResourceLoader({
+      cwd: workspace,
+      agentDir,
+      settingsManager: settings,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      additionalExtensionPaths: [
+        fileURLToPath(import.meta.resolve("pi-change-working-dir/index.ts")),
+      ],
+      extensionFactories: [applyEditsExtension],
+    });
+    await loader.reload({ resolveProjectTrust: async () => false });
+    assert.deepEqual(loader.getExtensions().errors, []);
+    const { session } = await createAgentSession({
+      cwd: workspace,
+      agentDir,
+      resourceLoader: loader,
+      modelRuntime: runtime,
+      model,
+      thinkingLevel: "off",
+      sessionManager: manager,
+      settingsManager: settings,
+    });
+    sessions.push(session);
+    const errors: unknown[] = [];
+    await session.bindExtensions({
+      mode: "print",
+      onError: (error) => {
+        errors.push(error);
+      },
+    });
+    const updatesByCall = new Map<string, string[]>();
+    session.subscribe((event) => {
+      if (event.type !== "tool_execution_update") {
+        return;
+      }
+      const partial: unknown = event.partialResult;
+      if (!isRecord(partial) || !Array.isArray(partial.content)) {
+        return;
+      }
+      const text = partial.content
+        .flatMap((item: unknown) =>
+          isRecord(item) && typeof item.text === "string" ? [item.text] : [],
+        )
+        .join("");
+      const list = updatesByCall.get(event.toolCallId) ?? [];
+      list.push(text);
+      updatesByCall.set(event.toolCallId, list);
+    });
+
+    scriptCalls(session, [
+      [
+        call("cd-sub", { path: "packages/pkg-a" }, "change_dir"),
+        call("sub-write", {
+          files: [{ path: "hello.ts", content: "export const v = 1;\n", mode: "create" }],
+        }),
+        call(
+          "sub-replace",
+          {
+            files: [
+              {
+                path: "hello.ts",
+                edits: [{ oldText: "v = 1", newText: "v = 2" }],
+              },
+            ],
+          },
+          "replace_text",
+        ),
+        call(
+          "sub-patch",
+          { input: patch("hello.ts", "export const v = 2;", "export const v = 3;") },
+          "apply_patch",
+        ),
+        call(
+          "sub-missing",
+          {
+            files: [{ path: "missing.ts", edits: [{ oldText: "a", newText: "b" }] }],
+          },
+          "replace_text",
+        ),
+      ],
+      [
+        call("cd-outside", { path: outside }, "change_dir"),
+        call(
+          "outside-tilde",
+          {
+            files: [{ path: "~/foo.ts", edits: [{ oldText: "a", newText: "b" }] }],
+          },
+          "replace_text",
+        ),
+      ],
+    ]);
+
+    await session.prompt("Verify change_dir execution directory handling.");
+    await session.waitForIdle();
+    assert.deepEqual(errors, []);
+
+    const results = new Map(
+      session.messages
+        .filter((message) => message.role === "toolResult")
+        .map((message) => [message.toolCallId, message]),
+    );
+
+    const subWrite = results.get("sub-write");
+    const subReplace = results.get("sub-replace");
+    const subPatch = results.get("sub-patch");
+    const subMissing = results.get("sub-missing");
+    const outsideTilde = results.get("outside-tilde");
+    assert(subWrite && subReplace && subPatch && subMissing && outsideTilde);
+
+    assert.equal(contentText(subWrite.content), "Created 1 file (+1/-0): hello.ts.");
+    assert.equal(contentText(subReplace.content), "Updated 1 file (+1/-1): hello.ts.");
+    assert.equal(contentText(subPatch.content), "Updated 1 file (+1/-1): hello.ts.");
+    for (const id of ["sub-write", "sub-replace", "sub-patch"]) {
+      const callUpdates = updatesByCall.get(id) ?? [];
+      assert(callUpdates.length > 0, id);
+      for (const update of callUpdates) {
+        assert(update.includes("hello.ts"), update);
+        assert(!update.includes("packages/pkg-a/hello.ts"), update);
+      }
+    }
+    for (const message of [subWrite, subReplace, subPatch]) {
+      assert(isRecord(message.details) && Array.isArray(message.details.files));
+      const firstFile: unknown = message.details.files[0];
+      assert(isRecord(firstFile) && typeof firstFile.diff === "string");
+      assert.match(firstFile.diff, /^--- hello\.ts\n\+\+\+ hello\.ts\n/);
+    }
+    assert.equal(subMissing.isError, true);
+    assert.match(contentText(subMissing.content), /Cannot edit missing file missing\.ts\./);
+    assert.doesNotMatch(contentText(subMissing.content), /packages\/pkg-a\/missing\.ts/);
+
+    assert.equal(outsideTilde.isError, true);
+    assert.match(contentText(outsideTilde.content), /Cannot edit missing file \.\/~\/foo\.ts\./);
+    assert.match(contentText(outsideTilde.content), /Paths are literal, so ~ is not expanded\./);
+
+    const toolCtx: ExtensionToolContext = session.extensionRunner.createToolContext(
+      "direct",
+      undefined,
+    );
+    assert.equal(toolCtx.cwd, workspace);
+    const writeDef = session.getToolDefinition("write_files");
+    const replaceDef = session.getToolDefinition("replace_text");
+    const patchDef = session.getToolDefinition("apply_patch");
+    assert(writeDef && replaceDef && patchDef);
+
+    const directWrite = await writeDef.execute(
+      "direct-write",
+      { files: [{ path: "direct.ts", content: "const d = 1;\n", mode: "create" }] },
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    assert.equal(directWrite.isError, false);
+    assert.equal(contentText(directWrite.content), "Created 1 file (+1/-0): direct.ts.");
+
+    const directReplace = await replaceDef.execute(
+      "direct-replace",
+      { files: [{ path: "direct.ts", edits: [{ oldText: "d = 1", newText: "d = 2" }] }] },
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    assert.equal(directReplace.isError, false);
+    assert.equal(contentText(directReplace.content), "Updated 1 file (+1/-1): direct.ts.");
+
+    const directPatch = await patchDef.execute(
+      "direct-patch",
+      { input: patch("direct.ts", "const d = 2;", "const d = 3;") },
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    assert.equal(directPatch.isError, false);
+    assert.equal(contentText(directPatch.content), "Updated 1 file (+1/-1): direct.ts.");
+    assert.equal(await readFile(join(outside, "direct.ts"), "utf8"), "const d = 3;\n");
+    await assert.rejects(readFile(join(workspace, "direct.ts")), /ENOENT/);
+
+    let standaloneQueries = 0;
+    let standaloneCwd = pkgA;
+    const [, , standaloneWrite] = createEditingTools(() => {
+      standaloneQueries++;
+      return standaloneCwd;
+    });
+    assert(standaloneWrite.prepareArguments);
+    const preparedStandalone = standaloneWrite.prepareArguments({
+      files: [{ path: "admitted.ts", content: "const a = 1;\n", mode: "create" }],
+    });
+    standaloneCwd = outside;
+    const standaloneResult = await standaloneWrite.execute(
+      "standalone-admitted",
+      preparedStandalone,
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    assert.equal(standaloneQueries, 1);
+    assert.equal(standaloneResult.isError, false);
+    assert.equal(contentText(standaloneResult.content), "Created 1 file (+1/-0): admitted.ts.");
+    assert.equal(await readFile(join(pkgA, "admitted.ts"), "utf8"), "const a = 1;\n");
+
+    await rm(outside, { recursive: true, force: true });
+    await assert.rejects(
+      writeDef.execute(
+        "direct-deleted-cwd",
+        { files: [{ path: "after-delete.ts", content: "nope\n", mode: "create" }] },
+        undefined,
+        undefined,
+        toolCtx,
+      ),
+      /Working directory unavailable/,
+    );
+    await assert.rejects(readFile(join(workspace, "after-delete.ts")), /ENOENT/);
+    assert.equal(network.mock.callCount(), 0);
+  },
+);

@@ -8,23 +8,29 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { onUnsupportedFilesystem, supportsExistingFileReplacement } from "../src/file-system.ts";
 import { isRecord } from "../src/editing/contracts.ts";
-import { createEditingTools } from "../src/tools.ts";
+import {
+  createEditingCallTracker,
+  createEditingTools,
+  type EditingCallTracker,
+} from "../src/tools.ts";
 
 export default function editingExtension(pi: ExtensionAPI): void {
   let nativeContext: ExtensionContext | undefined;
+  const tracker = createEditingCallTracker();
   pi.registerFlag("apply-edits-with-builtins", {
     type: "boolean",
     default: false,
     description: "Keep Pi's built-in edit and write tools active alongside the editing tools",
   });
-  const tools = createEditingTools(() => {
-    if (nativeContext === undefined) {
+  const tools = createEditingTools((ctx) => {
+    const current = ctx ?? nativeContext;
+    if (current === undefined) {
       throw new Error(
         "Editing session context is not initialized. Start a session or prompt first.",
       );
     }
-    return resolveExecutionCwd(pi, nativeContext);
-  });
+    return resolveExecutionCwd(pi, current);
+  }, tracker);
   const [apply, replace, write] = tools;
   pi.registerTool(apply);
   pi.registerTool(replace);
@@ -36,6 +42,7 @@ export default function editingExtension(pi: ExtensionAPI): void {
         pi.getAllTools().find((registered) => registered.name === name)?.parameters ===
           tool.parameters,
     );
+  registerCallTracking(pi, ownsTool, tracker);
 
   const replaceBuiltins = builtinWriterReplacement(pi, ownsTool);
   const start = async (ctx: ExtensionContext) => {
@@ -72,6 +79,24 @@ export default function editingExtension(pi: ExtensionAPI): void {
         }
       }
     }
+  });
+}
+
+function registerCallTracking(
+  pi: ExtensionAPI,
+  ownsTool: (name: string) => boolean,
+  tracker: EditingCallTracker,
+): void {
+  pi.on("tool_execution_start", (event) => {
+    if (ownsTool(event.toolName)) {
+      tracker.start(event.toolCallId, event.args);
+    }
+  });
+  pi.on("tool_execution_end", (event) => {
+    tracker.end(event.toolCallId);
+  });
+  pi.on("session_shutdown", () => {
+    tracker.clear();
   });
 }
 
