@@ -4,6 +4,8 @@ Detailed tool formats, integration behavior, and filesystem guarantees for pi-ap
 
 ## Loading and tool selection
 
+Use Pi 1.8.0 or later.
+
 ```sh
 pi install git:github.com/fitchmultz/pi-apply-edits
 ```

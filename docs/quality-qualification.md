@@ -4,7 +4,7 @@
 
 `fitchmultz/pi-apply-edits` adopts the [Strict Oxlint and Oxfmt Engineering Standard v5.8](https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md). The [adoption pull request](https://github.com/fitchmultz/pi-apply-edits/pulls?q=is%3Apr+head%3Achore%2Foxlint-oxfmt-v5-8) records the verified revision, local command results, and hosted checks.
 
-The extension supports Node 24.22.3 through 24.x and Node 26.13.1 or later. Development uses npm 12.2.0. The locked official Pi host is 1.7.0. Hosted CI also resolves latest official Pi and current Fitch Pi independently.
+The extension supports Node 24.22.3 through 24.x and Node 26.13.1 or later. Development uses npm 12.2.0. The locked official Pi host is 1.8.0. Hosted CI also resolves latest official Pi and current Fitch Pi independently.
 
 | Tool            | Installed version |
 | --------------- | ----------------- |
