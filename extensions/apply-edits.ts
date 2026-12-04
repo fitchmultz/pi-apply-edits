@@ -213,9 +213,14 @@ function directoryReply(result: unknown): string {
   return result.cwd;
 }
 
+const DIRECTORY_OWNER_PACKAGE_NAMES = new Set([
+  "pi-change-working-dir",
+  "@fitchmultz/pi-change-working-dir",
+]);
+
 function isDirectoryOwner(source: Readonly<SourceInfo>): boolean {
   if (
-    /^(?:npm:pi-change-working-dir|git:github\.com\/fitchmultz\/pi-change-working-dir(?:\.git)?)(?:@.+)?$/.test(
+    /^(?:npm:(?:@fitchmultz\/)?pi-change-working-dir|git:github\.com\/fitchmultz\/pi-change-working-dir(?:\.git)?)(?:@.+)?$/.test(
       source.source,
     )
   ) {
@@ -228,7 +233,11 @@ function isDirectoryOwner(source: Readonly<SourceInfo>): boolean {
     }
     try {
       const manifest: unknown = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
-      return isRecord(manifest) && manifest.name === "pi-change-working-dir";
+      return (
+        isRecord(manifest) &&
+        typeof manifest.name === "string" &&
+        DIRECTORY_OWNER_PACKAGE_NAMES.has(manifest.name)
+      );
     } catch {
       return false;
     }

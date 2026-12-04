@@ -146,15 +146,30 @@ nodeTest(
     });
     await custom.session.extensionRunner.emit({ type: "session_start", reason: "new" });
     assert(custom.state.active.includes("write"));
-    const wrapped = await harness(t);
-    wrapped.sources.set("write", {
+    for (const ownerSource of [
+      "git:github.com/fitchmultz/pi-change-working-dir@v0.5.0",
+      "npm:pi-change-working-dir@0.6.0",
+      "npm:@fitchmultz/pi-change-working-dir@0.6.1",
+    ]) {
+      const wrapped = await harness(t);
+      wrapped.sources.set("write", {
+        path: "cwd",
+        source: ownerSource,
+        scope: "user",
+        origin: "top-level",
+      });
+      await wrapped.session.extensionRunner.emit({ type: "session_start", reason: "new" });
+      assert.equal(wrapped.state.active.includes("write"), !supported);
+    }
+    const foreignScoped = await harness(t);
+    foreignScoped.sources.set("write", {
       path: "cwd",
-      source: "git:github.com/fitchmultz/pi-change-working-dir@v0.5.0",
+      source: "npm:@other/pi-change-working-dir@1.0.0",
       scope: "user",
       origin: "top-level",
     });
-    await wrapped.session.extensionRunner.emit({ type: "session_start", reason: "new" });
-    assert.equal(wrapped.state.active.includes("write"), !supported);
+    await foreignScoped.session.extensionRunner.emit({ type: "session_start", reason: "new" });
+    assert(foreignScoped.state.active.includes("write"));
     const collision = await harness(t, ["edit", "write", "apply_patch"]);
     const registered = collision.tools.get("apply_patch");
     assert(registered);
@@ -406,7 +421,7 @@ nodeTest(
     const renderApply = apply.renderResult;
     assert(renderWrite);
     assert(renderApply);
-    const body = `${"line\n".repeat(3_000)}FINAL-LINE\n`;
+    const body = `${`${"x".repeat(300)}\n`.repeat(200)}FINAL-LINE\n`;
     const preview = await write.execute(
       "preview",
       { files: [{ path: "new", content: body, mode: "create" }], preview: true },
@@ -423,7 +438,7 @@ nodeTest(
       /Preview truncated/,
     );
     assert.partialDeepStrictEqual(preview.structuredContent, {
-      summary: "Would create 1 file (+3001/-0): new. No files written.",
+      summary: "Would create 1 file (+201/-0): new. No files written.",
       preview: true,
       modifiedFiles: [],
       previewDiffTruncated: true,
@@ -485,9 +500,9 @@ nodeTest(
     assert.equal(written.isError, false);
     assert.equal(await readFile(join(directory, "new"), "utf8"), body);
     assert.partialDeepStrictEqual(written.structuredContent, {
-      summary: "Created 1 file (+3001/-0): new.",
+      summary: "Created 1 file (+201/-0): new.",
       modifiedFiles: [join(directory, "new")],
-      files: [{ path: join(directory, "new"), status: "applied", addedLines: 3_001 }],
+      files: [{ path: join(directory, "new"), status: "applied", addedLines: 201 }],
     });
     assert.match(written.details?.files[0]?.diff ?? "", /FINAL-LINE/);
 

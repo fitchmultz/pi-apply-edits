@@ -1,29 +1,44 @@
-name: Pi extension checks
+name: Pi compatibility
 
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      official-version:
+        description: Official stable version resolved for this run; blank resolves latest
+        type: string
+        default: ''
+      fork-ref:
+        description: Maintained fork commit resolved for this run; blank resolves main
+        type: string
+        default: ''
+      release-qualification:
+        description: True when called from npm-release.yml to qualify a release commit
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: pi-apply-edits-${{ github.workflow }}-${{ github.ref }}
+  group: pi-compatibility-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  PI_AUTOMATION_REF: cad44b229af2d6fae39b516548de9eaf8ae91e07 # main
-
 jobs:
-  resolve:
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@cad44b229af2d6fae39b516548de9eaf8ae91e07 # main
+  hosts:
+    if: >-
+      inputs.release-qualification == true || github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release): ')
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
     with:
-      automation-ref: cad44b229af2d6fae39b516548de9eaf8ae91e07 # main
+      official-version: ${{ inputs.official-version }}
+      fork-ref: ${{ inputs.fork-ref }}
 
   official:
-    needs: resolve
+    needs: hosts
     name: ${{ matrix.name }}
     runs-on: macos-latest
     timeout-minutes: 30
@@ -43,7 +58,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: fitchmultz/.github
-          ref: ${{ env.PI_AUTOMATION_REF }}
+          ref: ${{ needs.hosts.outputs.automation-ref }}
           path: automation
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -52,13 +67,15 @@ jobs:
           check-latest: true
           package-manager-cache: false
       - name: Use the declared npm version
-        run: npm install --global "$(node -p 'require("./extension/package.json").packageManager')" --no-audit --no-fund
+        run: |
+          PM="$(node -p 'require("./extension/package.json").packageManager')"
+          npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
       - name: Qualify official Pi and Git consumer
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           OFFICIAL_TARGET: ${{ matrix.target }}
-          OFFICIAL_VERSION: ${{ needs.resolve.outputs.official-version }}
+          OFFICIAL_VERSION: ${{ needs.hosts.outputs.official-version }}
         run: |
           case "$OFFICIAL_TARGET" in
             declared) version="$(node -p 'require("./extension/package.json").devDependencies["@earendil-works/pi-coding-agent"]')" ;;
@@ -88,7 +105,7 @@ jobs:
           retention-days: 3
 
   fork:
-    needs: resolve
+    needs: hosts
     name: Fitch fork / Linux / Node 24
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -100,13 +117,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: fitchmultz/.github
-          ref: ${{ env.PI_AUTOMATION_REF }}
+          ref: ${{ needs.hosts.outputs.automation-ref }}
           path: automation
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: fitchmultz/pi
-          ref: ${{ needs.resolve.outputs.fork-ref }}
+          ref: ${{ needs.hosts.outputs.fork-ref }}
           path: fork
           persist-credentials: false
       - name: Cache built fork package
@@ -114,14 +131,16 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fork-package
-          key: fork-package-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.fork-ref }}-${{ env.PI_AUTOMATION_REF }}-${{ hashFiles('fork/package-lock.json') }}
+          key: fork-package-${{ runner.os }}-${{ runner.arch }}-${{ needs.hosts.outputs.fork-ref }}-${{ needs.hosts.outputs.automation-ref }}-${{ hashFiles('fork/package-lock.json') }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
           check-latest: true
           package-manager-cache: false
       - name: Use the declared npm version
-        run: npm install --global "$(node -p 'require("./extension/package.json").packageManager')" --no-audit --no-fund
+        run: |
+          PM="$(node -p 'require("./extension/package.json").packageManager')"
+          npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
       - name: Install Linux metadata tools
         run: |
           sudo apt-get update
@@ -131,7 +150,7 @@ jobs:
         if: steps.fork-cache.outputs.cache-hit != 'true'
         working-directory: fork
         env:
-          FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
+          FORK_REF: ${{ needs.hosts.outputs.fork-ref }}
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run hydrate:model-data
@@ -142,7 +161,7 @@ jobs:
       - name: Qualify fork and Git consumer
         env:
           GH_TOKEN: ${{ github.token }}
-          PI_COMPAT_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
+          PI_COMPAT_FORK_REF: ${{ needs.hosts.outputs.fork-ref }}
         run: |
           GITHUB_STEP_SUMMARY='' node automation/scripts/qualify.mjs --repo pi-apply-edits \
             --source "$GITHUB_WORKSPACE/extension" --host fork \
@@ -159,14 +178,17 @@ jobs:
 
   compatibility:
     name: compatibility / compatibility
-    if: always()
-    needs: [resolve, official, fork]
+    if: >-
+      always() &&
+      (inputs.release-qualification == true || github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release): '))
+    needs: [hosts, official, fork]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
       - name: Require resolution and every qualification lane
         env:
-          RESOLVE: ${{ needs.resolve.result }}
+          HOSTS: ${{ needs.hosts.result }}
           OFFICIAL: ${{ needs.official.result }}
           FORK: ${{ needs.fork.result }}
-        run: test "$RESOLVE" = success && test "$OFFICIAL" = success && test "$FORK" = success
+        run: test "$HOSTS" = success && test "$OFFICIAL" = success && test "$FORK" = success

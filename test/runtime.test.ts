@@ -905,6 +905,7 @@ for (const bind of [true, false]) {
 // Exercise real SourceInfo from both package and direct-file loading, including tool exclusion.
 for (const scenario of [
   "legacy",
+  "legacy-scoped",
   "excluded",
   "excluded-collision",
   "direct",
@@ -928,10 +929,16 @@ for (const scenario of [
     const packageDir = join(root, "pi-change-working-dir");
     await mkdir(packageDir);
     await writeFile(join(root, "package.json"), JSON.stringify({ name: "pi-change-working-dir" }));
+    let fixtureName = "pi-change-working-dir";
+    if (scenario === "unrelated") {
+      fixtureName = "unrelated-fixture";
+    } else if (scenario === "legacy-scoped") {
+      fixtureName = "@fitchmultz/pi-change-working-dir";
+    }
     await writeFile(
       join(packageDir, "package.json"),
       JSON.stringify({
-        name: scenario === "unrelated" ? "unrelated-fixture" : "pi-change-working-dir",
+        name: fixtureName,
         type: "module",
         pi: { extensions: ["./index.ts"] },
       }),
