@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.1 - 2026-12-04
 
 - Recover numeric `apply_patch` headers using unique original-file context or a trailing literal anchor. Numeric coordinates never select a line or turn an additions-only hunk into an append.
 - Accept bare blank context lines in Update File and let adjacent chunks share untouched trailing context. Actual edits still apply in original-file order.
