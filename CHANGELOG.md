@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 1.1.2 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+
 - Expand leading `~` and `~/` paths to the home directory across `apply_patch`, `replace_text`, and `write_files`, matching `read` and `change_dir`.
+
+<!-- npm-release:unreleased:end -->
+
+- Expand leading ~ and ~/ paths across editing tools (PAE-205) (#158) ([56b29ac](https://github.com/fitchmultz/pi-apply-edits/commit/56b29ac30dd7040662ea975f84aa09b33a9b80f1))
+
+### What's Changed
+
+- Expand leading ~ and ~/ paths across editing tools (PAE-205) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/158
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.1...v1.1.2
 
 ## 1.1.1 - 2026-12-04
 
