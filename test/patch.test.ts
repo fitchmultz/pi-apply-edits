@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { applyPatchToFiles } from "../src/apply-edits.ts";
@@ -229,10 +229,11 @@ nodeTest("validates Unicode and NUL in paths, patch bodies and original text", (
   assert.equal(apply("🙂\n", "@@\n-🙂\n+🧭").text, "🧭\n");
 });
 
-nodeTest("binds original UTF-16 header spans only, with literal path spelling", () => {
+nodeTest("binds original UTF-16 header spans only, expanding leading ~/", () => {
   const paths = [
     "🙂 @ ~ file\u00a0 ",
-    "~/literal",
+    "~/expanded",
+    "./~/literal",
     "@name",
     "file://literal",
     "  ",
@@ -255,9 +256,16 @@ nodeTest("binds original UTF-16 header spans only, with literal path spelling", 
   const cwd = resolve("/tmp", "literal-cwd");
   const bound = bindPatchPaths(input, cwd);
   const rebound = parsePatch(bound);
+  const home = homedir();
+  const homePrefix = home.endsWith("/") ? home : `${home}/`;
   assert.deepEqual(
     rebound.paths.map((span) => span.path),
-    parsed.paths.map((span) => (isAbsolute(span.path) ? span.path : `${cwd}/${span.path}`)),
+    parsed.paths.map((span) => {
+      if (span.path.startsWith("~/")) {
+        return `${homePrefix}${span.path.slice(2)}`;
+      }
+      return isAbsolute(span.path) ? span.path : `${cwd}/${span.path}`;
+    }),
   );
   const withoutPaths = (text: string) => {
     const spans = parsePatch(text).paths;

@@ -3407,29 +3407,54 @@ nodeTest("literal Unicode spaces and leading @ path segments are never rewritten
 
     const literalTilde = join(directory, "~");
     await mkdir(literalTilde);
-    assert.equal(resolveInputPath("~", directory), literalTilde);
+    assert.equal(resolveInputPath("~", directory), homedir());
+    assert.equal(resolveInputPath("~/file.txt", directory), join(homedir(), "file.txt"));
     assert.equal(resolveInputPath("./~", directory), `${directory}/./~`);
     assert.equal(await realpath(resolveInputPath("./~", directory)), await realpath(literalTilde));
   });
 });
 
-nodeTest("literal ~ paths are not reported as home paths", async () => {
+nodeTest("leading ~/ expands to home while literal cwd ~ paths stay prefixed with ./", async () => {
   await inTemporaryDirectory(async (directory) => {
-    const created = await writeFiles(
-      { files: [{ path: "~/settings.json", content: "{}\n", mode: "create" }] },
-      directory,
-    );
-    assert.equal(created.summary, "Created 1 file (+1/-0): ./~/settings.json.");
-    assert.equal(await readFile(join(directory, "~", "settings.json"), "utf8"), "{}\n");
+    const home = join(directory, "home");
+    const workspace = join(directory, "workspace");
+    await mkdir(home);
+    await mkdir(workspace);
+    const previousHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      const homeCreated = await writeFiles(
+        { files: [{ path: "~/settings.json", content: "{}\n", mode: "create" }] },
+        workspace,
+      );
+      assert.equal(homeCreated.summary, `Created 1 file (+1/-0): ${join(home, "settings.json")}.`);
+      assert.equal(await readFile(join(home, "settings.json"), "utf8"), "{}\n");
+      await assert.rejects(lstat(join(workspace, "~")), /ENOENT/);
 
-    const missing = await replaceTextInFiles(
-      { files: [{ path: "~/.zshrc", edits: [{ oldText: "a", newText: "b" }] }] },
-      directory,
-    );
-    assert.equal(
-      missing.details.error,
-      `files[0]: Cannot edit missing file ./~/.zshrc. Paths are literal, so ~ is not expanded. To edit a file in the home directory, use its absolute path: ${join(homedir(), ".zshrc")}. To create this path under the working directory instead, use write_files with mode: "create".`,
-    );
+      const created = await writeFiles(
+        {
+          files: [{ path: join(workspace, "~", "settings.json"), content: "{}\n", mode: "create" }],
+        },
+        workspace,
+      );
+      assert.equal(created.summary, "Created 1 file (+1/-0): ./~/settings.json.");
+      assert.equal(await readFile(join(workspace, "~", "settings.json"), "utf8"), "{}\n");
+
+      const missing = await replaceTextInFiles(
+        { files: [{ path: "~/.zshrc", edits: [{ oldText: "a", newText: "b" }] }] },
+        workspace,
+      );
+      assert.equal(
+        missing.details.error,
+        `files[0]: Cannot edit missing file ${join(home, ".zshrc")}. Use write_files with mode: "create" to create it.`,
+      );
+    } finally {
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+    }
   });
 });
 

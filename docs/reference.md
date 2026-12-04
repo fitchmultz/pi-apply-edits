@@ -290,15 +290,15 @@ The package name, extension entry path, and keep-builtins switches are unchanged
 
 ## Filesystem behavior
 
-- Relative paths use the admitted execution directory. `..` and absolute paths can address files outside the
-  working directory; this tool is not a filesystem sandbox. All other path characters
-  are literal: `~`, `file://`, Unicode spaces, and leading `@` segments are never
-  expanded or rewritten. POSIX traversal is native: `link/../file` follows the link
-  before visiting its parent, and trailing separators still require directories.
-- Receipts and errors show a working-directory path that starts with `~` as
-  `./~/...`, so it is not mistaken for a home-directory path. Editing a missing
-  `~/...` file reports the absolute home path, as well as how to create the
-  literal path.
+- Relative paths use the admitted execution directory, and leading `~` or `~/`
+  expands to the user's home directory. `..`, `~/...`, and absolute paths can
+  address files outside the working directory; this tool is not a filesystem
+  sandbox. All other path characters are literal: `./~`, `file://`, Unicode
+  spaces, and leading `@` segments are never expanded or rewritten. POSIX
+  traversal is native: `link/../file` follows the link before visiting its
+  parent, and trailing separators still require directories.
+- Receipts and errors show a literal working-directory path named `~` (such as
+  `./~/...`) with a `./` prefix so it is not mistaken for a home-directory path.
 - Overlapping single-file and batch calls retain invocation order and share Pi's
   mutation queue. Calls on unrelated files remain parallel.
 - Existing files are published by same-directory atomic replacement from a

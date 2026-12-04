@@ -444,3 +444,94 @@ nodeTest("failed publication cleans only owned prospective traversal directories
   await assert.rejects(lstat(join(cwd, "missing")), /ENOENT/);
   await assert.rejects(lstat(join(cwd, "actual", "created")), /ENOENT/);
 });
+
+nodeTest(
+  "leading ~ and ~/ expand to the home directory across apply_patch, replace_text, and write_files",
+  async (t) => {
+    const cwd = await fixture(t);
+    const home = await realpath(await mkdtemp(join(tmpdir(), "pi-tilde-home-")));
+    const previousHome = process.env.HOME;
+    process.env.HOME = home;
+    t.after(async () => {
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+      await rm(home, { recursive: true, force: true });
+    });
+
+    await mkdir(join(home, "actual", "inner"), { recursive: true });
+    await symlink("actual/inner", join(home, "link"));
+
+    const [patchTool, replaceTool, writeTool] = createEditingTools(() => cwd);
+    assert(
+      patchTool.prepareArguments && replaceTool.prepareArguments && writeTool.prepareArguments,
+    );
+
+    const preparedWrite = writeTool.prepareArguments({
+      files: [{ path: "~/link/../probe.txt", content: "v1\n", mode: "create" }],
+    });
+    const created = await writeFiles(preparedWrite, cwd);
+    assert.equal(created.details.error, undefined, created.summary);
+    assert.equal(await readFile(join(home, "actual", "probe.txt"), "utf8"), "v1\n");
+
+    const preparedReplace = replaceTool.prepareArguments({
+      files: [{ path: "~/actual/probe.txt", edits: [{ oldText: "v1", newText: "v2" }] }],
+    });
+    const replaced = await replaceTextInFiles(preparedReplace, cwd);
+    assert.equal(replaced.details.error, undefined, replaced.summary);
+    assert.equal(await readFile(join(home, "actual", "probe.txt"), "utf8"), "v2\n");
+
+    const preparedPatch = patchTool.prepareArguments({
+      input:
+        "*** Begin Patch\n" +
+        "*** Update File: ~/actual/probe.txt\n" +
+        "*** Move to: ~/moved.txt\n" +
+        "@@\n" +
+        "-v2\n" +
+        "+v3\n" +
+        "*** Add File: ~/added.txt\n" +
+        "+added\n" +
+        "*** End Patch",
+    });
+    const patched = await applyPatchToFiles(preparedPatch.input, cwd);
+    assert.equal(patched.details.error, undefined, patched.summary);
+    assert.equal(await readFile(join(home, "moved.txt"), "utf8"), "v3\n");
+    assert.equal(await readFile(join(home, "added.txt"), "utf8"), "added\n");
+
+    const deleted = await applyPatchToFiles(
+      "*** Begin Patch\n*** Delete File: ~/added.txt\n*** End Patch",
+      cwd,
+    );
+    assert.equal(deleted.details.error, undefined, deleted.summary);
+    await assert.rejects(lstat(join(home, "added.txt")), /ENOENT/);
+
+    const bareHome = await writeFiles(
+      { files: [{ path: "~", content: "directory", mode: "create" }] },
+      cwd,
+    );
+    assert(bareHome.details.error !== undefined && bareHome.details.error.length > 0);
+    await assert.rejects(lstat(join(cwd, "~")), /ENOENT/);
+
+    const literalLocal = await writeFiles(
+      { files: [{ path: "./~/local.txt", content: "local\n", mode: "create" }] },
+      cwd,
+    );
+    assert.equal(literalLocal.details.error, undefined, literalLocal.summary);
+    assert.equal(await readFile(join(cwd, "~", "local.txt"), "utf8"), "local\n");
+
+    await symlink("~/local.txt", join(cwd, "tilde-target-link"));
+    const linkBatch = await writeFiles(
+      {
+        files: [
+          { path: "tilde-target-link", content: "via-link\n", mode: "replace" },
+          { path: "./~/other.txt", content: "other\n", mode: "create" },
+        ],
+      },
+      cwd,
+    );
+    assert.equal(linkBatch.details.error, undefined, linkBatch.summary);
+    assert.equal(await readFile(join(cwd, "~", "local.txt"), "utf8"), "via-link\n");
+  },
+);

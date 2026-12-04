@@ -815,7 +815,7 @@ for (const bind of [true, false]) {
             preview: true,
             files: [
               { path: "same.txt", content: "preview\n", mode: "replace" },
-              { path: "~", content: "literal tilde\n", mode: "create" },
+              { path: "./~", content: "literal tilde\n", mode: "create" },
             ],
           }),
         ],
@@ -843,7 +843,7 @@ for (const bind of [true, false]) {
       assert(previewInput);
       assert(appliedInput);
       assert.equal(previewInput.files.at(0)?.path, join(b, "same.txt"));
-      assert.equal(previewInput.files.at(1)?.path, join(b, "~"));
+      assert.equal(previewInput.files.at(1)?.path, `${b}/./~`);
       assert.equal(appliedInput.files.at(1)?.path, join(b, "@literal\u00a0file.txt"));
       const results = session.messages.filter((message) => message.role === "toolResult");
       assert.equal(results.length, 3);
@@ -1030,16 +1030,24 @@ for (const scenario of [
 }
 
 nodeTest(
-  "active change_dir directory governs summaries, diffs, tilde hints, and direct execute calls",
+  "active change_dir directory governs summaries, diffs, tilde expansion, and direct execute calls",
   { timeout: 30_000 },
   async (t) => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-cwd-")));
     const workspace = join(root, "workspace");
     const pkgA = join(workspace, "packages", "pkg-a");
     const outside = join(root, "outside");
+    const home = join(root, "home");
     const agentDir = join(root, "agent");
+    const previousHome = process.env.HOME;
+    process.env.HOME = home;
     const sessions: AgentSession[] = [];
     t.after(async () => {
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
       for (const owned of sessions) {
         owned.dispose();
       }
@@ -1050,6 +1058,7 @@ nodeTest(
     });
     await mkdir(pkgA, { recursive: true });
     await mkdir(outside, { recursive: true });
+    await mkdir(home, { recursive: true });
     const runtime = await offlineRuntime(root);
     const model = runtime.getModel("offline-test", "scripted");
     assert(model);
@@ -1144,6 +1153,21 @@ nodeTest(
       ],
       [
         call("cd-outside", { path: outside }, "change_dir"),
+        call("home-write", {
+          files: [{ path: "~/home-probe.ts", content: "export const h = 1;\n", mode: "create" }],
+        }),
+        call(
+          "home-replace",
+          {
+            files: [{ path: "~/home-probe.ts", edits: [{ oldText: "h = 1", newText: "h = 2" }] }],
+          },
+          "replace_text",
+        ),
+        call(
+          "home-patch",
+          { input: patch("~/home-probe.ts", "export const h = 2;", "export const h = 3;") },
+          "apply_patch",
+        ),
         call(
           "outside-tilde",
           {
@@ -1192,9 +1216,22 @@ nodeTest(
     assert.match(contentText(subMissing.content), /Cannot edit missing file missing\.ts\./);
     assert.doesNotMatch(contentText(subMissing.content), /packages\/pkg-a\/missing\.ts/);
 
+    const homeWrite = results.get("home-write");
+    const homeReplace = results.get("home-replace");
+    const homePatch = results.get("home-patch");
+    assert(homeWrite && homeReplace && homePatch);
+    assert.equal(homeWrite.isError, false, contentText(homeWrite.content));
+    assert.equal(homeReplace.isError, false, contentText(homeReplace.content));
+    assert.equal(homePatch.isError, false, contentText(homePatch.content));
+    assert.equal(await readFile(join(home, "home-probe.ts"), "utf8"), "export const h = 3;\n");
+    await assert.rejects(readFile(join(outside, "~", "home-probe.ts")), /ENOENT/);
+    await assert.rejects(readFile(join(workspace, "~", "home-probe.ts")), /ENOENT/);
+
     assert.equal(outsideTilde.isError, true);
-    assert.match(contentText(outsideTilde.content), /Cannot edit missing file \.\/~\/foo\.ts\./);
-    assert.match(contentText(outsideTilde.content), /Paths are literal, so ~ is not expanded\./);
+    assert.equal(
+      contentText(outsideTilde.content),
+      `files[0]: Cannot edit missing file ${join(home, "foo.ts")}. Use write_files with mode: "create" to create it.`,
+    );
 
     const toolCtx: ExtensionToolContext = session.extensionRunner.createToolContext(
       "direct",
