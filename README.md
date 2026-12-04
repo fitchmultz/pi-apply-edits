@@ -66,8 +66,8 @@ Existing-file replacement requires these native tools:
 Android/Termux rejects extended ACLs and non-SELinux extended attributes.
 Pi's default write tools stay active when file replacement is unavailable.
 
-Paths are literal. The tools do not expand `~` or `file://`.
-Absolute paths and `..` can access files outside the working directory.
+Leading `~` and `~/` expand to the home directory. Other path characters stay literal, including `file://`.
+Absolute paths, `~/...`, and `..` can access files outside the working directory.
 Check the target paths before you approve changes.
 
 Text writes reject non-UTF-8, NUL-containing, hard-linked, and non-regular targets.

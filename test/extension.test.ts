@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import {
@@ -203,27 +203,37 @@ nodeTest("environment opt-in and later manual selection survive the first turn",
   assert.deepEqual(fixture.state.active, ["read", "write"]);
 });
 
-nodeTest("preparation binds literal paths and leaves optional-null validation to the host", () => {
-  const [apply, , write] = createEditingTools(() => "/root");
-  const prepareApply = apply.prepareArguments;
-  const prepareWrite = write.prepareArguments;
-  assert(prepareApply);
-  assert(prepareWrite);
-  const input = patch("@ literal file", "*** Update File: body", "*** Move to: body");
-  assert.deepEqual(prepareApply({ input }), {
-    input: input.replace("File: @ literal file", "File: /root/@ literal file"),
-  });
-  const raw = {
-    files: [
-      { path: "~", content: String.raw`C:\new\file\n`, mode: "create", preserveFormatting: null },
-    ],
-    preview: null,
-  };
-  assert.deepEqual(prepareWrite(raw), { ...raw, files: [{ ...raw.files[0], path: "/root/~" }] });
-  assert.equal(raw.files[0]?.path, "~");
-  assert.throws(() => prepareWrite({ path: "x", content: "y" }), /files must be an array/);
-  assert.throws(() => prepareApply({ input: "not a patch" }), /patch/i);
-});
+nodeTest(
+  "preparation expands leading ~, binds literal paths, and leaves optional-null validation to the host",
+  () => {
+    const [apply, , write] = createEditingTools(() => "/root");
+    const prepareApply = apply.prepareArguments;
+    const prepareWrite = write.prepareArguments;
+    assert(prepareApply);
+    assert(prepareWrite);
+    const input = patch("@ literal file", "*** Update File: body", "*** Move to: body");
+    assert.deepEqual(prepareApply({ input }), {
+      input: input.replace("File: @ literal file", "File: /root/@ literal file"),
+    });
+    const raw = {
+      files: [
+        { path: "~", content: String.raw`C:\new\file\n`, mode: "create", preserveFormatting: null },
+        { path: "./~", content: "literal\n", mode: "create", preserveFormatting: null },
+      ],
+      preview: null,
+    };
+    assert.deepEqual(prepareWrite(raw), {
+      ...raw,
+      files: [
+        { ...raw.files[0], path: homedir() },
+        { ...raw.files[1], path: "/root/./~" },
+      ],
+    });
+    assert.equal(raw.files[0]?.path, "~");
+    assert.throws(() => prepareWrite({ path: "x", content: "y" }), /files must be an array/);
+    assert.throws(() => prepareApply({ input: "not a patch" }), /patch/i);
+  },
+);
 
 nodeTest(
   "compaction includes partial commits while ignoring previews and uncertain paths",

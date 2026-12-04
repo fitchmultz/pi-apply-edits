@@ -1,11 +1,32 @@
 import { lstat, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { isCode, isMissingPathError } from "./fs/errors.ts";
 
-export function operationPath(input: string, cwd = process.cwd()): string {
-  const directory = isAbsolute(cwd) ? cwd : operationPath(cwd);
+function expandTilde(input: string): string {
+  if (input === "~") {
+    return homedir();
+  }
+  if (input.startsWith("~/") || (sep === "\\" && input.startsWith("~\\"))) {
+    const home = homedir();
+    const prefix = home.endsWith(sep) ? home : `${home}${sep}`;
+    return `${prefix}${input.slice(2)}`;
+  }
+  return input;
+}
+
+export function relativePath(input: string, directory: string): string {
   const prefix = directory.endsWith(sep) ? directory : `${directory}${sep}`;
   return isAbsolute(input) ? input : `${prefix}${input}`;
+}
+
+export function operationPath(input: string, cwd = process.cwd()): string {
+  const expanded = expandTilde(input);
+  if (isAbsolute(expanded)) {
+    return expanded;
+  }
+  const directory = isAbsolute(cwd) ? cwd : operationPath(cwd);
+  return relativePath(expanded, directory);
 }
 
 export async function nativeRealpath(path: string): Promise<string> {

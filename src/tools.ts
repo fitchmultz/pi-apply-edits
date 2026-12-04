@@ -19,8 +19,7 @@ import { receiptSchema, toolResult } from "./tool-results.ts";
 export const EDITING_TOOL_NAMES = ["apply_patch", "replace_text", "write_files"] as const;
 const pathSchema = Type.String({
   minLength: 1,
-  description:
-    "Literal path, relative to the current working directory or absolute; ~ is not expanded.",
+  description: "Path relative to the current working directory, absolute, or starting with ~/.",
 });
 const previewSchema = Type.Optional(
   Type.Boolean({ description: "Read-only preview. No writes, staging, or publication probes." }),

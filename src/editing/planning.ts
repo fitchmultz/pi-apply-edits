@@ -1,6 +1,4 @@
 import { lstat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import {
   assertSafeToReplace,
   assertSnapshotCurrent,
@@ -133,12 +131,6 @@ async function entryContent(
     matches: result.matches,
   };
 }
-function missingFileHint(displayPath: string): string {
-  if (!displayPath.startsWith("./~/")) {
-    return 'Use write_files with mode: "create" to create it.';
-  }
-  return `Paths are literal, so ~ is not expanded. To edit a file in the home directory, use its absolute path: ${join(homedir(), displayPath.slice(3))}. To create this path under the working directory instead, use write_files with mode: "create".`;
-}
 function assertSourceMode(
   input: ContentMutationInput,
   snapshot: ReadonlyFileSnapshot | undefined,
@@ -153,7 +145,9 @@ function assertSourceMode(
     return;
   }
   if (input.kind !== "write") {
-    throw new Error(`Cannot edit missing file ${displayPath}. ${missingFileHint(displayPath)}`);
+    throw new Error(
+      `Cannot edit missing file ${displayPath}. Use write_files with mode: "create" to create it.`,
+    );
   }
   if (input.mode === "replace") {
     throw new Error(

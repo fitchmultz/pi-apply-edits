@@ -80,7 +80,7 @@ function unchangedEditWarnings(plan: PlannedMutation): string[] {
   const names = unchanged.map((match) => `edits[${match.index}]`).join(", ");
   return [`${names} in ${plan.displayPath} made no change: oldText and newText are identical.`];
 }
-/** Pi's read tool expands `~` and `~/`, so a literal cwd-relative `~` must not read as home. */
+/** Leading `~` and `~/` expand to home, so a literal cwd-relative `~` keeps `./` in receipts. */
 function literalTilde(display: string): string {
   return display === "~" || display.startsWith("~/") ? `./${display}` : display;
 }

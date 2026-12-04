@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Expand leading `~` and `~/` paths to the home directory across `apply_patch`, `replace_text`, and `write_files`, matching `read` and `change_dir`.
+
 ## 1.1.1 - 2026-12-04
 
 - Recover numeric `apply_patch` headers using unique original-file context or a trailing literal anchor. Numeric coordinates never select a line or turn an additions-only hunk into an append.

@@ -8,6 +8,7 @@ import {
   operationPath,
   prospectiveDirectory,
   prospectiveTarget,
+  relativePath,
 } from "../native-path.ts";
 import { required } from "./contracts.ts";
 
@@ -157,7 +158,7 @@ export async function changedLinkInPath(
         continue;
       }
       seen.add(key);
-      const linked = await walk(operationPath(await readlink(entry), directory));
+      const linked = await walk(relativePath(await readlink(entry), directory));
       if (linked !== undefined) {
         return linked;
       }
