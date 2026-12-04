@@ -1,5 +1,5 @@
 {
-  "name": "pi-apply-edits",
+  "name": "@fitchmultz/pi-apply-edits",
   "version": "1.1.0",
   "description": "Focused patch, replacement, write, and preview tools for Pi.",
   "keywords": [
@@ -34,6 +34,9 @@
     "LICENSE-codex"
   ],
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",

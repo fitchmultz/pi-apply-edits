@@ -146,15 +146,30 @@ nodeTest(
     });
     await custom.session.extensionRunner.emit({ type: "session_start", reason: "new" });
     assert(custom.state.active.includes("write"));
-    const wrapped = await harness(t);
-    wrapped.sources.set("write", {
+    for (const ownerSource of [
+      "git:github.com/fitchmultz/pi-change-working-dir@v0.5.0",
+      "npm:pi-change-working-dir@0.6.0",
+      "npm:@fitchmultz/pi-change-working-dir@0.6.1",
+    ]) {
+      const wrapped = await harness(t);
+      wrapped.sources.set("write", {
+        path: "cwd",
+        source: ownerSource,
+        scope: "user",
+        origin: "top-level",
+      });
+      await wrapped.session.extensionRunner.emit({ type: "session_start", reason: "new" });
+      assert.equal(wrapped.state.active.includes("write"), !supported);
+    }
+    const foreignScoped = await harness(t);
+    foreignScoped.sources.set("write", {
       path: "cwd",
-      source: "git:github.com/fitchmultz/pi-change-working-dir@v0.5.0",
+      source: "npm:@other/pi-change-working-dir@1.0.0",
       scope: "user",
       origin: "top-level",
     });
-    await wrapped.session.extensionRunner.emit({ type: "session_start", reason: "new" });
-    assert.equal(wrapped.state.active.includes("write"), !supported);
+    await foreignScoped.session.extensionRunner.emit({ type: "session_start", reason: "new" });
+    assert(foreignScoped.state.active.includes("write"));
     const collision = await harness(t, ["edit", "write", "apply_patch"]);
     const registered = collision.tools.get("apply_patch");
     assert(registered);
