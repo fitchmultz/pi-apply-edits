@@ -802,6 +802,18 @@ for (const fixture of [
     forbidden: [/Retry for line/],
   },
   {
+    name: "insert before shows distinguishing context without advertising a prefixed retry anchor",
+    original: "first\ntarget\r\nbody\nsecond\ntarget\r\nbody\n",
+    edits: [{ oldText: "target\r\nbody", newText: "!", insert: "before" } satisfies TargetedEdit],
+    expected: [
+      /oldText matched 2 locations.*\(lines 2, 5\)\./,
+      /Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:/,
+      /Above line 2 \(line 1\):\nfirst/,
+      /Above line 5 \(line 4\):\nsecond/,
+    ],
+    forbidden: [/Retry for line/, /Unique snippet for line/],
+  },
+  {
     name: "an ordered edit shows unpublished context and line numbers",
     original: "original heading\ntarget\nsecond heading\ntarget\n",
     edits: [
@@ -848,7 +860,6 @@ for (const fixture of [
     original: "long heading\ntarget\nheading\ntarget\n",
     initial: { oldText: "target", newText: "changed" } satisfies TargetedEdit,
     guidance: /Use a retry string as oldText and keep the added prefix in newText/,
-    forbidden: /Unique snippet for line/,
     label: "Retry for line 4: ",
     anchor: "target\nheading\ntarget",
     retry: (anchor: string): TargetedEdit => ({
@@ -862,7 +873,6 @@ for (const fixture of [
     original: "first = target\nsecond = target\n",
     initial: { oldText: "target", newText: "changed" } satisfies TargetedEdit,
     guidance: /Use a retry string as oldText and keep the added prefix in newText/,
-    forbidden: /Unique snippet for line/,
     label: "Retry for line 1: ",
     anchor: "first = target",
     retry: (anchor: string): TargetedEdit => ({ oldText: anchor, newText: "first = changed" }),
@@ -877,7 +887,6 @@ for (const fixture of [
       newText: "changed",
     } satisfies TargetedEdit,
     guidance: /Use a retry string as endText without changing newText/,
-    forbidden: /Unique snippet for line/,
     label: "Retry for line 6: ",
     anchor: "heading\r\ntarget",
     retry: (anchor: string): TargetedEdit => ({
@@ -892,7 +901,6 @@ for (const fixture of [
     original: "first = target\nsecond = target\n",
     initial: { oldText: "target", newText: "!", insert: "after" } satisfies TargetedEdit,
     guidance: /Use a retry string as oldText with insert: "after" without changing newText/,
-    forbidden: /Unique snippet for line/,
     label: "Retry for line 1: ",
     anchor: "first = target",
     retry: (anchor: string): TargetedEdit => ({
@@ -901,32 +909,6 @@ for (const fixture of [
       insert: "after",
     }),
     expected: "first = target!\nsecond = target\n",
-  },
-  {
-    name: "guides insert before to a plain replacement so the insertion point stays intact",
-    original: "first = target\nsecond = target\n",
-    initial: { oldText: "target", newText: "new_", insert: "before" } satisfies TargetedEdit,
-    guidance:
-      /Prepending context to insert: "before" moves the insertion point before the added prefix; omit insert and replace a unique snippet below with prefix \+ newText \+ matched source text instead/,
-    forbidden: /Retry for line/,
-    label: "Unique snippet for line 1: ",
-    anchor: "first = target",
-    split: '(prefix "first = " + matched "target")',
-    retry: (anchor: string): TargetedEdit => ({ oldText: anchor, newText: "first = new_target" }),
-    expected: "first = new_target\nsecond = target\n",
-  },
-  {
-    name: "guides normalized insert before with actual matched source bytes",
-    original: "first\ncan\u2019t\nsecond\ncan\u2019t\n",
-    initial: { oldText: "can't", newText: "!", insert: "before" } satisfies TargetedEdit,
-    guidance:
-      /Prepending context to insert: "before" moves the insertion point before the added prefix; omit insert and replace a unique snippet below with prefix \+ newText \+ matched source text instead/,
-    forbidden: /Retry for line/,
-    label: "Unique snippet for line 2: ",
-    anchor: "first\ncan\u2019t",
-    split: '(prefix "first\\n" + matched "can\u2019t")',
-    retry: (anchor: string): TargetedEdit => ({ oldText: anchor, newText: "first\n!can\u2019t" }),
-    expected: "first\n!can\u2019t\nsecond\ncan\u2019t\n",
   },
 ]) {
   nodeTest(`ambiguous text retry: ${fixture.name}`, async () => {
@@ -940,7 +922,6 @@ for (const fixture of [
       const error = refused.details.error ?? "";
       assert.match(error, /(?:oldText|endText) matched 2 locations/);
       assert.match(error, fixture.guidance);
-      assert.doesNotMatch(error, fixture.forbidden);
       assert.deepEqual(refused.details.modifiedFiles, []);
       assert.deepEqual(
         refused.details.files.map((file) => file.status),
@@ -950,12 +931,7 @@ for (const fixture of [
 
       const advice = error.split("\n").find((line) => line.startsWith(fixture.label));
       assert(advice !== undefined, error);
-      const payload = advice.slice(fixture.label.length);
-      const suffix = fixture.split === undefined ? "" : ` ${fixture.split}`;
-      assert.equal(payload.endsWith(suffix), true, payload);
-      const anchor: unknown = JSON.parse(
-        suffix === "" ? payload : payload.slice(0, -suffix.length),
-      );
+      const anchor: unknown = JSON.parse(advice.slice(fixture.label.length));
       assert.equal(anchor, fixture.anchor);
       assert(typeof anchor === "string");
       const retry = await replaceTextInFiles(

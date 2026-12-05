@@ -192,9 +192,7 @@ function targetedHint(
           ? `Before the match on line ${item.line}`
           : `Above line ${item.line} (${depth === 1 ? `line ${item.line - 1}` : `lines ${item.line - depth}-${item.line - 1}`})`;
       if (scope.mode === "insert-before") {
-        const rawPrefix = JSON.stringify(scope.content.slice(start, item.matchStart));
-        const matched = JSON.stringify(scope.content.slice(item.matchStart, item.matchEnd));
-        return `${heading}:\n${prefix}\nUnique snippet for line ${item.line}: ${anchor} (prefix ${rawPrefix} + matched ${matched})`;
+        return `${heading}:\n${prefix}`;
       }
       return `${heading}:\n${prefix}\nRetry for line ${item.line}: ${anchor}`;
     }
@@ -211,7 +209,7 @@ function ambiguityGuidance(mode: AmbiguityMode): string {
     case "insert-after":
       return 'Distinguishing context. Use a retry string as oldText with insert: "after" without changing newText:';
     case "insert-before":
-      return 'Distinguishing context. Prepending context to insert: "before" moves the insertion point before the added prefix; omit insert and replace a unique snippet below with prefix + newText + matched source text instead:';
+      return 'Distinguishing context. Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:';
     case "replace":
       return "Distinguishing context. Use a retry string as oldText and keep the added prefix in newText:";
   }

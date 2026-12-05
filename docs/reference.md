@@ -201,15 +201,13 @@ before publication.
 
 Ambiguous `oldText` or `endText` errors can show context before each of the first
 four matches. They check the prefix on the same line and look back up to eight
-lines. Each suggested string is verified to match exactly once in the applicable
-search scope. Guidance matches the edit mode: replacements and range starts use
-the retry string as `oldText` and keep the added prefix in `newText`; `endText`
-and `insert: "after"` use the retry string as the anchor without changing
-`newText`; `insert: "before"` shows a unique replacement snippet with its exact `prefix`
-and `matched` source text instead of a drop-in insert anchor because prepending
-context would move the insertion point before the added prefix (omit `insert`
-and replace the snippet with `prefix + newText + matched`, preserving exact
-source bytes even when matching normalized typography or indentation).
+lines. Guidance matches the edit mode: replacements and range starts offer a
+verified unique retry string for `oldText` (keep the added prefix in `newText`);
+`endText` and `insert: "after"` offer a verified unique retry string for the
+anchor without changing `newText`; `insert: "before"` shows only distinguishing
+context without a prefixed retry anchor because prepending context would move the
+insertion point earlier (add trailing context after `oldText` instead, or switch
+to a plain replacement or `apply_patch`).
 The error counts additional matches and omits suggestions when unique context
 cannot be verified within the diagnostic budget. `endText` excerpts never include
 the line where `oldText` ends or anything above it. For later ordered edits, the
