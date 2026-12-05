@@ -16,16 +16,19 @@ function minimumIndentWidth(lines: readonly string[]): number {
     .map((line) => indentationWidth(leadingWhitespace(line)));
   return widths.length > 0 ? Math.min(...widths) : 0;
 }
-export function indentationSignature(lines: readonly string[]): string[] {
+export function relativeIndentation(lines: readonly string[]): (line: string) => string {
   const common = minimumIndentWidth(lines);
-  return lines.map((line) => {
+  return (line) => {
     if (line.trim().length === 0) {
       return "";
     }
     const leading = leadingWhitespace(line);
     const body = line.slice(leading.length);
-    return `${Math.max(0, indentationWidth(leading) - common)}:${normalizeTypography(body).trimEnd()}`;
-  });
+    return `${indentationWidth(leading) - common}:${normalizeTypography(body).trimEnd()}`;
+  };
+}
+export function indentationSignature(lines: readonly string[]): string[] {
+  return lines.map(relativeIndentation(lines));
 }
 function targetIndentation(lines: readonly string[]): ReadonlyMap<number, string | null> {
   const indents = new Map<number, string | null>();

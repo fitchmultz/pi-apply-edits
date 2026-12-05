@@ -53,13 +53,25 @@ export function normalizeLine(line: string): string {
 export function hasFinalLineEnding(text: string): boolean {
   return text.endsWith("\n") || text.endsWith("\r");
 }
+function endsLineAt(text: string, index: number): boolean {
+  return text[index] === "\n" || (text[index] === "\r" && text[index + 1] !== "\n");
+}
+/** Returns the physical line start only if it is within the bounded search. */
+export function lineStartAt(text: string, offset: number, floor: number): number | undefined {
+  for (let start = offset; start > floor; start--) {
+    if (endsLineAt(text, start - 1)) {
+      return start;
+    }
+  }
+  return floor === 0 || endsLineAt(text, floor - 1) ? floor : undefined;
+}
 export function countTextLines(text: string): number {
   if (text.length === 0) {
     return 0;
   }
   let lines = 1;
   for (let index = 0; index < text.length; index++) {
-    if (text[index] === "\n" || (text[index] === "\r" && text[index + 1] !== "\n")) {
+    if (endsLineAt(text, index)) {
       lines++;
     }
   }
@@ -92,7 +104,7 @@ export function lineNumbersAt(content: string, offsets: readonly number[]): numb
   let cursor = 0;
   for (const offset of offsets) {
     while (cursor < offset) {
-      if (content[cursor] === "\n" || (content[cursor] === "\r" && content[cursor + 1] !== "\n")) {
+      if (endsLineAt(content, cursor)) {
         line++;
       }
       cursor++;

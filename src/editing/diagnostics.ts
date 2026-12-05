@@ -1,8 +1,10 @@
 import {
+  EDIT_DIAGNOSTIC_WORK,
   MIN_SIMILARITY,
   diceSimilarityTo,
   failedMatchPercentage,
   normalizeForSimilarity,
+  sampleWindowStarts,
 } from "./similarity.ts";
 import {
   findOccurrences,
@@ -21,6 +23,11 @@ interface MissingEdit {
   readonly field?: "oldText" | "endText";
   readonly correctionSkipped?: boolean;
 }
+export function orderedEditState(index: number): string {
+  return index > 0
+    ? "\nExcerpts and line numbers below describe the in-memory state after preceding edits; this state has not been written to disk. Keep preceding edits when retrying the complete ordered request."
+    : "";
+}
 export function missingEditMessage(content: string, edit: MissingEdit): string {
   const offsets = edit.newText.length > 0 ? findOccurrences(content, edit.newText, 7) : [];
   const lines = lineNumbersAt(content, offsets.slice(0, 6));
@@ -31,10 +38,7 @@ export function missingEditMessage(content: string, edit: MissingEdit): string {
       : "";
   const closest = findClosestBlock(content, edit.oldText);
   const field = edit.field ?? "oldText";
-  const state =
-    edit.index > 0
-      ? "\nExcerpts and line numbers below describe the in-memory state after preceding edits; this state has not been written to disk. Keep preceding edits when retrying the complete ordered request."
-      : "";
+  const state = orderedEditState(edit.index);
   const budget =
     edit.correctionSkipped === true
       ? `\nCorrected matching was skipped because its size or work budget was exceeded. Use exact ${field} or a smaller search block.`
@@ -104,18 +108,12 @@ function findClosestBlock(content: string, search: string): SimilarBlock | undef
   }
   const similarity = diceSimilarityTo(wanted);
   const totalWindows = lines.content.length - lines.search.length + 1;
-  const windows = Math.min(totalWindows, Math.max(1, Math.floor(2_000_000 / wanted.length)));
+  const windows = Math.min(
+    totalWindows,
+    Math.max(1, Math.floor(EDIT_DIAGNOSTIC_WORK / wanted.length)),
+  );
   let best: { start: number; score: number; text: string } | undefined;
-  let previousStart = -1;
-  for (let sample = 0; sample < windows; sample++) {
-    const start =
-      windows === totalWindows
-        ? sample
-        : Math.floor((sample * (totalWindows - 1)) / Math.max(1, windows - 1));
-    if (start === previousStart) {
-      continue;
-    }
-    previousStart = start;
+  for (const start of sampleWindowStarts(totalWindows, windows)) {
     const text = lines.content
       .slice(start, start + lines.search.length)
       .map((line) => line.body)

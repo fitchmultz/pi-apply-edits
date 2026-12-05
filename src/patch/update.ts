@@ -111,10 +111,12 @@ class PatchUpdater {
   }
 
   private scope(kind: MatchScope["kind"], eof: boolean, chunk: number): MatchScope {
+    const precedingChars = this.offsetAt(this.#cursor);
     return {
       start: this.#cursor,
       eof,
-      scopedChars: this.#body.length - this.offsetAt(this.#cursor),
+      scopedChars: this.#body.length - precedingChars,
+      precedingChars,
       kind,
       chunk,
     };

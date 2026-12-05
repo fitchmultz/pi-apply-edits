@@ -249,7 +249,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     name: "apply_patch",
     label: "apply patch",
     description:
-      "Apply a Codex-format patch: Add File, Update File, Delete File, and Move to. Plans all files before publishing. Add/move never overwrite an existing destination. Ambiguous context or missing named anchors fail. Each chunk's context must match exactly one place in the rest of the file, not just the first; add context lines to short or repeated text. Preserves BOM, local line endings, and unchanged bytes; added indentation is literal. Partial publication is reported, never automatically retried.",
+      'Apply a Codex-format patch: Add File, Update File, Delete File, and Move to. Plans all files before publishing. Add/move never overwrite an existing destination. Ambiguous context or missing named anchors fail. Each chunk\'s context must match exactly one place in the rest of the file, not just the first; add context lines to short or repeated text. Preserves BOM, local line endings, and unchanged bytes; added indentation is literal. Partial publication is reported, never automatically retried. In codemode, call tools.apply_patch({ input: "..." }).',
     promptSnippet: "Focused multi-file patches, creates, deletes, and moves.",
     promptGuidelines: [
       "Use apply_patch for focused edits, replace_text for repeated replacements or large anchored ranges, and write_files for complete files. Preview only when needed.",
@@ -315,6 +315,7 @@ function createReplaceTool(admission: CwdAdmission): ReplaceTool {
       "Apply ordered text replacements, inclusive endText ranges, or zero-separator inserts in files. Unique anchors required unless all:true. Exact matching first, then unambiguous complete-line typography/trailing-space or uniform-indentation correction. All files are planned before publication; failures can leave a partial batch. preview:true is read-only.",
     promptSnippet: "Compact repeated replacements, anchored ranges, and inserts.",
     parameters: replaceTextSchema,
+    constrainedSampling: { type: "json_schema", strict: "prefer" },
     prepareArguments(raw) {
       return admission.prepare(raw, (resolveCwd) => {
         const input = structuredInput(raw);
@@ -348,6 +349,7 @@ function createWriteTool(admission: CwdAdmission): WriteTool {
       "Write complete UTF-8 files in one planned batch. mode:create exclusively creates a missing file; mode:replace requires an existing file. Replacements preserve BOM/dominant line ending unless preserveFormatting:false; creates use exact content. All files are planned before publication; failures can leave a partial batch. preview:true is read-only.",
     promptSnippet: "Complete file writes with explicit create/replace modes.",
     parameters: writeFilesSchema,
+    constrainedSampling: { type: "json_schema", strict: "prefer" },
     prepareArguments(raw) {
       return admission.prepare(raw, (resolveCwd) => {
         const input = structuredInput(raw);
