@@ -306,6 +306,15 @@ function receiptFiles(result: unknown): readonly unknown[] | undefined {
 
 const succeededStatuses = new Set(["applied", "unchanged"]);
 
+function entryPaths(entry: Event, cwd: string): readonly string[] {
+  if (typeof entry.path !== "string") {
+    return [];
+  }
+  return typeof entry.moveTo === "string"
+    ? [resolve(cwd, entry.path), resolve(cwd, entry.moveTo)]
+    : [resolve(cwd, entry.path)];
+}
+
 function receiptTargetOutcomes(result: unknown, cwd: string): ReceiptTargetOutcomes | undefined {
   const files = receiptFiles(result);
   if (files === undefined) {
@@ -314,9 +323,9 @@ function receiptTargetOutcomes(result: unknown, cwd: string): ReceiptTargetOutco
   const succeeded: string[] = [];
   const failed: string[] = [];
   for (const entry of files) {
-    if (isRecord(entry) && typeof entry.path === "string" && typeof entry.status === "string") {
-      const target = resolve(cwd, entry.path);
-      (succeededStatuses.has(entry.status) ? succeeded : failed).push(target);
+    if (isRecord(entry) && typeof entry.status === "string") {
+      const bucket = succeededStatuses.has(entry.status) ? succeeded : failed;
+      bucket.push(...entryPaths(entry, cwd));
     }
   }
   return succeeded.length > 0 || failed.length > 0 ? { succeeded, failed } : undefined;

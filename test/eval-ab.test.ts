@@ -364,6 +364,36 @@ nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
   assert.deepEqual(metrics.errorCategories, { ambiguity: 1 });
 });
 
+nodeTest("a failed move receipt tracks moveTo for destination-side recovery", () => {
+  const metrics = parseMetrics(
+    stream(
+      start("move", "apply_patch", {
+        input:
+          "*** Begin Patch\n*** Update File: src/slug.ts\n*** Move to: src/text/slug.ts\n*** End Patch",
+      }),
+      {
+        type: "tool_execution_end",
+        toolCallId: "move",
+        toolName: "apply_patch",
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "Destination already exists" }],
+          details: {
+            files: [{ path: "src/slug.ts", moveTo: "src/text/slug.ts", status: "failed" }],
+          },
+        },
+      },
+      start("read-dest", "read", { path: "src/text/slug.ts" }),
+      start("write-dest", "write_files", { files: [{ path: "src/text/slug.ts" }] }),
+      end("write-dest", "write_files"),
+    ),
+  );
+  assert.equal(metrics.postErrorReads, 1);
+  assert.equal(metrics.retryCount, 1);
+  assert.equal(metrics.firstTryEditCalls, 1);
+  assert.equal(metrics.firstTryEditSuccesses, 0);
+});
+
 nodeTest("a partial batch failure marks only non-applied files for recovery", () => {
   const metrics = parseMetrics(
     stream(
