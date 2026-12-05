@@ -1,0 +1,949 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import { test as nodeTest } from "node:test";
+import { promisify } from "node:util";
+import { parseMetrics, PiMetrics } from "../scripts/eval/metrics.ts";
+import { buildReport, defaultThresholds } from "../scripts/eval/report.ts";
+import { runMatrix } from "../scripts/eval/run.ts";
+import { evalTasks } from "../scripts/eval/tasks.ts";
+import type {
+  ArmName,
+  EvalArm,
+  EvalTask,
+  RunResult,
+  TaskVerification,
+} from "../scripts/eval/types.ts";
+import { isRecord } from "../src/editing/contracts.ts";
+
+const exec = promisify(execFile);
+
+async function replace(
+  workdir: string,
+  path: string,
+  from: string | RegExp,
+  to: string,
+): Promise<void> {
+  const file = join(workdir, path);
+  const before = await readFile(file, "utf8");
+  await writeFile(file, before.replace(from, to));
+}
+
+async function singleFile(workdir: string): Promise<void> {
+  const file = "src/shipping.ts";
+  await replace(workdir, file, "10_000", "7500");
+  await replace(workdir, file, "pickupDays = 3", "pickupDays = 1");
+  await replace(workdir, file, "remoteFeeCents = 375", "remoteFeeCents = 550");
+  await replace(workdir, file, "BOX-", "PARCEL-");
+}
+
+async function coordinated(workdir: string): Promise<void> {
+  await replace(
+    workdir,
+    "src/rates.ts",
+    "quoteDelivery(weight: number, zone: string)",
+    "estimateDelivery({weight, zone}: {weight: number; zone: string})",
+  );
+  await replace(workdir, "src/index.ts", "quoteDelivery", "estimateDelivery");
+  await writeFile(
+    join(workdir, "src/agent.ts"),
+    `import { estimateDelivery } from "./index.ts";
+export const QuoteAgent = { estimateDelivery };\n`,
+  );
+  await replace(
+    workdir,
+    "src/order.ts",
+    "QuoteAgent.quote(weight, zone)",
+    "QuoteAgent.estimateDelivery({weight, zone})",
+  );
+  await replace(workdir, "src/view.ts", /quoteDelivery/gu, "estimateDelivery");
+  await replace(
+    workdir,
+    "src/view.ts",
+    "estimateDelivery(weight, zone)",
+    "estimateDelivery({weight, zone})",
+  );
+  await replace(workdir, "test/quote.test.ts", /quoteDelivery/gu, "estimateDelivery");
+  await replace(
+    workdir,
+    "test/quote.test.ts",
+    'estimateDelivery(4, "local")',
+    'estimateDelivery({weight: 4, zone: "local"})',
+  );
+}
+
+async function repeated(workdir: string): Promise<void> {
+  await replace(
+    workdir,
+    "src/jobs.ts",
+    /(function (?:reconcile|notify)\(jobId: string\) \{\n  const retryLimit = )2/gu,
+    "$14",
+  );
+}
+
+async function largeFile(workdir: string): Promise<void> {
+  await replace(workdir, "src/ingest.ts", "maxBatchSize = 500", "maxBatchSize = 250");
+  await replace(workdir, "src/ingest.ts", "retryDelayMs = 750", "retryDelayMs = 1250");
+}
+
+async function sliced(workdir: string): Promise<void> {
+  await replace(
+    workdir,
+    "src/aliases.ts",
+    /(function normalizeEu\([\s\S]*?return value.trim\(\).toLowerCase\(\));/u,
+    '$1.replace(/\\s+/g, "-");',
+  );
+}
+
+async function bulkRename(workdir: string): Promise<void> {
+  const sources = await readdir(join(workdir, "src"));
+  for (const path of [...sources.map((name) => `src/${name}`), "test/money.test.ts"]) {
+    await replace(workdir, path, /\bsubtotalCents\b(?!")/gu, "netCents");
+  }
+}
+
+async function moveEdit(workdir: string): Promise<void> {
+  await mkdir(join(workdir, "src/text"));
+  await rename(join(workdir, "src/slug.ts"), join(workdir, "src/text/slug.ts"));
+  await writeFile(
+    join(workdir, "src/text/slug.ts"),
+    'export const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");\n',
+  );
+  for (const path of ["src/feed.ts", "src/search.ts", "src/profile.ts"]) {
+    await replace(workdir, path, '"./slug.ts"', '"./text/slug.ts"');
+  }
+}
+
+async function createWire(workdir: string): Promise<void> {
+  await writeFile(
+    join(workdir, "src/percentage.ts"),
+    "export const percentage = (part: number, total: number) => total > 0 ? Math.round(100 * part / total) : 0;\n",
+  );
+  await writeFile(
+    join(workdir, "src/progress.ts"),
+    `import { percentage } from "./percentage.ts";
+export const progressLabel = (done: number, total: number) => \`\${done}/\${total} (\${percentage(done, total)}%)\`;\n`,
+  );
+  await replace(
+    workdir,
+    "src/index.ts",
+    /$/u,
+    'export { percentage } from "./percentage.ts";\nexport { progressLabel } from "./progress.ts";\n',
+  );
+  await replace(
+    workdir,
+    "test/progress.test.ts",
+    "import { clamp }",
+    "import { clamp, percentage, progressLabel }",
+  );
+  await replace(
+    workdir,
+    "test/progress.test.ts",
+    /$/u,
+    `test("percentage", () => assert.equal(percentage(2, 3), 67));
+test("label", () => assert.equal(progressLabel(1, 4), "1/4 (25%)"));\n`,
+  );
+}
+
+const references: Readonly<Record<string, (workdir: string) => Promise<void>>> = {
+  "single-file-multi-hunk": singleFile,
+  "multi-file-coordinated-refactor": coordinated,
+  "repeated-block-ambiguity": repeated,
+  "large-file-surgical-edit": largeFile,
+  "sliced-read-disambiguation": sliced,
+  "bulk-symbol-rename": bulkRename,
+  "move-and-edit": moveEdit,
+  "create-and-wire": createWire,
+};
+
+for (const task of evalTasks) {
+  nodeTest(
+    `${task.id}: fails before editing, passes the reference, rejects extra files`,
+    async (context) => {
+      const reference = references[task.id];
+      assert.ok(reference);
+      const { workdir, clean } = await task.createWorkspace();
+      context.after(clean);
+      const initial = await task.verify(workdir);
+      assert.equal(initial.passed, false);
+      assert.equal(initial.behaviorPassed, false);
+      assert.deepEqual(initial.unexpectedFiles, []);
+      await reference(workdir);
+      const edited = await task.verify(workdir);
+      assert.equal(edited.passed, true, edited.behaviorError);
+      assert.deepEqual(edited.missingEdits, []);
+      await writeFile(join(workdir, "README.md"), "unintended tracked change\n");
+      await mkdir(join(workdir, "scratch"));
+      await writeFile(join(workdir, "scratch/leftover.txt"), "unintended ignored file\n");
+      const extra = await task.verify(workdir);
+      assert.equal(extra.behaviorPassed, true);
+      assert.equal(extra.passed, false);
+      assert.deepEqual(extra.unexpectedFiles, ["README.md", "scratch/leftover.txt"]);
+    },
+  );
+}
+
+function fixtureTask(id: string): EvalTask {
+  const task = evalTasks.find((fixture) => fixture.id === id);
+  if (task === undefined) {
+    throw new Error(`No fixture for ${id}`);
+  }
+  return task;
+}
+
+for (const item of [
+  {
+    task: "single-file-multi-hunk",
+    solution: singleFile,
+    path: "src/shipping.ts",
+    name: "regionalRate42",
+  },
+  {
+    task: "large-file-surgical-edit",
+    solution: largeFile,
+    path: "src/ingest.ts",
+    name: "partitionId42",
+  },
+]) {
+  nodeTest(
+    `${item.task}: rejects a renamed unrelated export even when the export count is unchanged`,
+    async (context) => {
+      const fixture = fixtureTask(item.task);
+      const { workdir, clean } = await fixture.createWorkspace();
+      context.after(clean);
+      await item.solution(workdir);
+      await replace(workdir, item.path, item.name, "renamedUnrelatedExport");
+      const result = await fixture.verify(workdir);
+      assert.equal(result.passed, false);
+      assert.equal(result.behaviorPassed, false);
+      assert.deepEqual(result.unexpectedFiles, []);
+      assert.deepEqual(result.missingEdits, []);
+    },
+  );
+}
+
+for (const item of [
+  {
+    undetected: "percentage",
+    coverage: 'test("label prefix", () => assert.ok(progressLabel(2, 3).startsWith("2/3 ")));',
+  },
+  {
+    undetected: "progressLabel",
+    coverage: 'test("percentage", () => assert.equal(percentage(1, 4), 25));',
+  },
+]) {
+  nodeTest(
+    `create-and-wire rejects a submitted test suite that does not catch broken ${item.undetected}`,
+    async (context) => {
+      const fixture = fixtureTask("create-and-wire");
+      const { workdir, clean } = await fixture.createWorkspace();
+      context.after(clean);
+      await createWire(workdir);
+      const testPath = join(workdir, "test/progress.test.ts");
+      const passingTest = await readFile(testPath, "utf8");
+      const submittedTest = `${passingTest.split("\n").slice(0, 4).join("\n")}\n${item.coverage}\n`;
+      await writeFile(testPath, submittedTest);
+      const result = await fixture.verify(workdir);
+      assert.equal(result.passed, false);
+      assert.match(
+        result.behaviorError ?? "",
+        new RegExp(`Submitted tests passed with broken ${item.undetected} behavior`, "u"),
+      );
+      assert.equal(await readFile(testPath, "utf8"), submittedTest);
+      assert.deepEqual((await readdir(join(workdir, "src"))).toSorted(), [
+        "clamp.ts",
+        "index.ts",
+        "percentage.ts",
+        "progress.ts",
+      ]);
+    },
+  );
+}
+
+function stream(...events: readonly unknown[]): string {
+  return events.map((event) => JSON.stringify(event)).join("\n");
+}
+
+function start(toolCallId: string, toolName: string, args: object) {
+  return { type: "tool_execution_start", toolCallId, toolName, args };
+}
+
+function end(toolCallId: string, toolName: string, isError = false, error?: string) {
+  return {
+    type: "tool_execution_end",
+    toolCallId,
+    toolName,
+    isError,
+    result: { content: [], details: { error } },
+  };
+}
+
+nodeTest("Pi NDJSON counts one successful edit and only finalized usage", () => {
+  const usage = {
+    input: 600,
+    output: 42,
+    cacheRead: 1000,
+    cacheWrite: 8,
+    totalTokens: 1650,
+    cost: { total: 0.002 },
+  };
+  const message = {
+    role: "assistant",
+    stopReason: "stop",
+    usage,
+    content: [{ type: "text", text: "one\u2028two" }],
+  };
+  const raw = stream(
+    { type: "session", version: 3, id: "session-1", cwd: "/work" },
+    { type: "turn_start" },
+    { type: "message_update", usage, assistantMessageEvent: { type: "text_delta", delta: "one" } },
+    start("ed1", "replace_text", {
+      files: [{ path: "./src/index.ts", edits: [{ oldText: "before", newText: "after" }] }],
+    }),
+    end("ed1", "replace_text"),
+    { type: "message_end", message },
+    { type: "turn_end", message, toolResults: [] },
+    { type: "agent_end", messages: [message], willRetry: false },
+  );
+  const parser = new PiMetrics();
+  parser.write(raw.slice(0, 333));
+  parser.write(raw.slice(333));
+  assert.deepEqual(parser.finish(), {
+    editCalls: 1,
+    editFailures: 0,
+    firstTryEditCalls: 1,
+    firstTryEditSuccesses: 1,
+    retryCount: 0,
+    postErrorReads: 0,
+    bashEditFallbacks: 0,
+    turns: 1,
+    inputTokens: 600,
+    outputTokens: 42,
+    cacheReadTokens: 1000,
+    totalTokens: 1650,
+    costUsd: 0.002,
+    toolBreakdown: { replace_text: 1 },
+    errorCategories: {},
+  });
+});
+
+nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
+  const metrics = parseMetrics(
+    stream(
+      start("ed1", "replace_text", { files: [{ path: "./src/index.ts" }] }),
+      end("ed1", "replace_text", true, "Ambiguous chunk: matches at lines 7, 12."),
+      start("read1", "read", { path: "src/helper.ts" }),
+      start("preview", "apply_patch", { preview: true, input: "*** Update File: src/index.ts" }),
+      end("preview", "apply_patch"),
+      start("read2", "read", { path: "src/index.ts" }),
+      start("ed2", "apply_patch", {
+        input: "*** Begin Patch\n*** Update File: src/index.ts\n@@\n-before\n+after\n*** End Patch",
+      }),
+      end("ed2", "apply_patch"),
+      start("read3", "read", { path: "src/index.ts" }),
+    ),
+  );
+  assert.equal(metrics.editCalls, 2);
+  assert.equal(metrics.editFailures, 1);
+  assert.equal(metrics.firstTryEditCalls, 1);
+  assert.equal(metrics.firstTryEditSuccesses, 0);
+  assert.equal(metrics.retryCount, 1);
+  assert.equal(metrics.postErrorReads, 1);
+  assert.deepEqual(metrics.toolBreakdown, { replace_text: 1, apply_patch: 2, read: 3 });
+  assert.deepEqual(metrics.errorCategories, { ambiguity: 1 });
+});
+
+nodeTest("a failed move receipt tracks moveTo for destination-side recovery", () => {
+  const metrics = parseMetrics(
+    stream(
+      start("move", "apply_patch", {
+        input:
+          "*** Begin Patch\n*** Update File: src/slug.ts\n*** Move to: src/text/slug.ts\n*** End Patch",
+      }),
+      {
+        type: "tool_execution_end",
+        toolCallId: "move",
+        toolName: "apply_patch",
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "Destination already exists" }],
+          details: {
+            files: [{ path: "src/slug.ts", moveTo: "src/text/slug.ts", status: "failed" }],
+          },
+        },
+      },
+      start("read-dest", "read", { path: "src/text/slug.ts" }),
+      start("write-dest", "write_files", { files: [{ path: "src/text/slug.ts" }] }),
+      end("write-dest", "write_files"),
+    ),
+  );
+  assert.equal(metrics.postErrorReads, 1);
+  assert.equal(metrics.retryCount, 1);
+  assert.equal(metrics.firstTryEditCalls, 1);
+  assert.equal(metrics.firstTryEditSuccesses, 0);
+});
+
+nodeTest("a partial batch failure marks only non-applied files for recovery", () => {
+  const metrics = parseMetrics(
+    stream(
+      start("batch", "replace_text", {
+        files: [{ path: "src/a.ts" }, { path: "src/b.ts" }],
+      }),
+      {
+        type: "tool_execution_end",
+        toolCallId: "batch",
+        toolName: "replace_text",
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "Publication failed for src/b.ts" }],
+          details: {
+            files: [
+              { path: "src/a.ts", status: "applied" },
+              { path: "src/b.ts", status: "failed" },
+            ],
+          },
+        },
+      },
+      start("read-a", "read", { path: "src/a.ts" }),
+      start("edit-a", "replace_text", { files: [{ path: "src/a.ts" }] }),
+      end("edit-a", "replace_text"),
+      start("read-b", "read", { path: "src/b.ts" }),
+      start("retry-b", "replace_text", { files: [{ path: "src/b.ts" }] }),
+      end("retry-b", "replace_text"),
+    ),
+  );
+  assert.equal(metrics.postErrorReads, 1);
+  assert.equal(metrics.retryCount, 1);
+  assert.equal(metrics.firstTryEditCalls, 2);
+  assert.equal(metrics.firstTryEditSuccesses, 1);
+});
+
+nodeTest("a successful edit on B does not close the recovery window for A", () => {
+  const metrics = parseMetrics(
+    stream(
+      start("a", "edit", { path: "src/a.ts" }),
+      end("a", "edit", true, "Could not find the old text"),
+      start("b", "edit", { path: "src/b.ts" }),
+      end("b", "edit"),
+      start("read-b", "read", { path: "src/b.ts" }),
+      start("read-a", "read", { path: "./src/a.ts" }),
+      start("retry-a", "replace_text", { files: [{ path: "src/a.ts" }] }),
+      end("retry-a", "replace_text"),
+      start("read-a-after-success", "read", { path: "src/a.ts" }),
+    ),
+  );
+  assert.equal(metrics.postErrorReads, 1);
+  assert.equal(metrics.retryCount, 1);
+  assert.equal(metrics.firstTryEditSuccesses, 1);
+});
+
+nodeTest("recovery reads fall back when either tool call has no usable path", () => {
+  const metrics = parseMetrics(
+    stream(
+      start("unknown-edit", "edit", {}),
+      end("unknown-edit", "edit", true),
+      start("read-a", "read", { path: "src/a.ts" }),
+      start("retry", "edit", { path: "src/a.ts" }),
+      end("retry", "edit"),
+      start("edit-b", "edit", { path: "src/b.ts" }),
+      end("edit-b", "edit", true),
+      start("read-unknown", "read", {}),
+    ),
+  );
+  assert.equal(metrics.postErrorReads, 2);
+  assert.equal(metrics.retryCount, 1);
+});
+
+nodeTest("Pi NDJSON detects shell mutation fallbacks and excludes ordinary checks", () => {
+  const commands = [
+    "sed -i '' 's/old/new/g' src/index.ts",
+    "perl -pi -e 's/old/new/g' src/index.ts",
+    'python3 -c \'from pathlib import Path; Path("src/index.ts").write_text("new")\'',
+    'node -e \'require("node:fs").writeFileSync("src/index.ts", "new")\'',
+    "cat > src/index.ts <<'EOF'\nexport {};\nEOF",
+    "mv src/index.ts src/other.ts && cp src/other.ts src/index.ts",
+    "rm src/other.ts",
+    "sed -n '1,30p' src/index.ts",
+    "node --test",
+  ];
+  const metrics = parseMetrics(
+    stream(...commands.map((command, index) => start(String(index), "bash", { command }))),
+  );
+  assert.equal(metrics.bashEditFallbacks, 7);
+  assert.deepEqual(metrics.toolBreakdown, { bash: 9 });
+});
+
+nodeTest("Pi NDJSON ignores malformed and unknown lines and records final assistant errors", () => {
+  const metrics = parseMetrics(
+    `not JSON\r\n{"broken":\nnull\n[]\n${stream(
+      { type: "future_event", payload: {} },
+      { type: "tool_execution_start", toolName: "bash", args: { command: 5 } },
+      { type: "message_end", message: { role: "toolResult", usage: { input: 999 } } },
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage: "provider unavailable",
+          usage: { input: "bad", output: -1, cacheRead: 3, cost: null },
+        },
+      },
+    )}`,
+  );
+  assert.deepEqual(metrics.toolBreakdown, {});
+  assert.equal(metrics.inputTokens, 0);
+  assert.equal(metrics.outputTokens, 0);
+  assert.equal(metrics.totalTokens, 3);
+  assert.equal(metrics.costUsd, 0);
+  assert.equal(metrics.assistantError, "provider unavailable");
+});
+
+const fiveModels = ["neon", "carbon", "hydrogen", "sol", "terra"];
+const emptyMetrics = parseMetrics("");
+
+function run(model: string, arm: ArmName, runIndex: number, passed: boolean): RunResult {
+  return {
+    model,
+    arm,
+    runIndex,
+    task: "single-file-multi-hunk",
+    passed,
+    wallTimeMs: 100,
+    verification: { passed, behaviorPassed: passed, unexpectedFiles: [], missingEdits: [] },
+    metrics: {
+      ...emptyMetrics,
+      editCalls: 1,
+      firstTryEditCalls: 1,
+      firstTryEditSuccesses: passed ? 1 : 0,
+      totalTokens: 50,
+    },
+  };
+}
+
+function fiveModelRuns(regressed: boolean): RunResult[] {
+  return fiveModels.flatMap((model) => [
+    run(model, "baseline", 1, true),
+    run(model, "baseline", 2, model === "terra"),
+    run(model, "candidate", 1, true),
+    run(model, "candidate", 2, model !== "terra" || !regressed),
+  ]);
+}
+
+nodeTest("all five models may improve or hold steady", () => {
+  const report = buildReport(fiveModelRuns(false));
+  assert.equal(report.models.length, 5);
+  assert.equal(report.gate.passed, true);
+  assert.equal(report.overall.delta.metrics.firstTryEditSuccesses, 4);
+  assert.equal(report.overall.delta.metrics.totalTokens, 0);
+  assert.deepEqual(
+    report.gate.models.map((gate) => gate.passed),
+    [true, true, true, true, true],
+  );
+});
+
+nodeTest("an overall improvement cannot hide a regression on the fifth model", () => {
+  const report = buildReport(fiveModelRuns(true));
+  assert.ok(report.overall.delta.passRate > 0);
+  assert.equal(report.gate.passed, false);
+  assert.deepEqual(
+    report.gate.models.filter((model) => !model.passed).map((model) => model.model),
+    ["terra"],
+  );
+  assert.match(report.gate.models.at(-1)?.reasons.join("\n") ?? "", /Task pass rate fell/u);
+});
+
+nodeTest("the gate flags candidate wrong-file mutations and per-model resource increases", () => {
+  const baseline = run("neon", "baseline", 1, true);
+  const candidate: RunResult = {
+    ...run("neon", "candidate", 1, true),
+    wallTimeMs: 140,
+    metrics: { ...baseline.metrics, totalTokens: 80 },
+  };
+  const strict = buildReport([baseline, candidate]);
+  assert.equal(strict.gate.passed, false);
+  assert.match(strict.gate.models[0]?.reasons.join(" ") ?? "", /Wall time.*Total tokens/u);
+  const thresholds = { ...defaultThresholds, wallTimeIncreasePct: 50, tokenIncreasePct: 70 };
+  assert.equal(buildReport([baseline, candidate], thresholds).gate.passed, true);
+  const wrongFile: RunResult = {
+    ...candidate,
+    verification: { ...candidate.verification, unexpectedFiles: ["README.md"] },
+  };
+  const withWrongFile = buildReport([baseline, wrongFile], thresholds);
+  assert.equal(withWrongFile.gate.passed, false);
+  assert.match(withWrongFile.gate.models[0]?.reasons.join(" ") ?? "", /Unexpected file mutations/u);
+});
+
+nodeTest("first-try acceptance can regress while every task still passes", () => {
+  const before = run("neon", "baseline", 1, true);
+  const after: RunResult = {
+    ...run("neon", "candidate", 1, true),
+    metrics: { ...before.metrics, editCalls: 10, firstTryEditCalls: 10, firstTryEditSuccesses: 9 },
+  };
+  const report = buildReport([before, after]);
+  assert.equal(report.overall.delta.passRate, 0);
+  assert.equal(report.gate.passed, false);
+  assert.match(report.gate.models[0]?.reasons.join(" ") ?? "", /First-try edit acceptance fell/u);
+  assert.equal(
+    buildReport([before, after], { ...defaultThresholds, firstTryDropPp: 10 }).gate.passed,
+    true,
+  );
+});
+
+nodeTest("exact fractional resource tolerances do not suffer binary float rounding", () => {
+  const baseline: RunResult = {
+    ...run("neon", "baseline", 1, true),
+    metrics: { ...run("neon", "baseline", 1, true).metrics, totalTokens: 5000 },
+  };
+  const exact: RunResult = {
+    ...run("neon", "candidate", 1, true),
+    metrics: { ...baseline.metrics, totalTokens: 5057 },
+  };
+  const over: RunResult = {
+    ...exact,
+    metrics: { ...baseline.metrics, totalTokens: 5058 },
+  };
+  const thresholds = { ...defaultThresholds, tokenIncreasePct: 1.14 };
+  assert.equal(buildReport([baseline, exact], thresholds).gate.passed, true);
+  assert.equal(buildReport([baseline, over], thresholds).gate.passed, false);
+});
+
+nodeTest("an exact 5 percentage-point first-try drop passes a 5pp threshold", () => {
+  const baseline = run("neon", "baseline", 1, true);
+  const candidate = run("neon", "candidate", 1, true);
+  const counts = { ...baseline.metrics, editCalls: 20, firstTryEditCalls: 20 };
+  const runs: RunResult[] = [
+    { ...baseline, metrics: { ...counts, firstTryEditSuccesses: 8 } },
+    { ...candidate, metrics: { ...counts, firstTryEditSuccesses: 7 } },
+  ];
+  assert.equal(buildReport(runs, { ...defaultThresholds, firstTryDropPp: 5 }).gate.passed, true);
+  assert.equal(
+    buildReport(runs, { ...defaultThresholds, firstTryDropPp: 4.99 }).gate.passed,
+    false,
+  );
+});
+
+nodeTest("the gate rejects comparisons with no edit calls in either arm", () => {
+  const baseline = run("neon", "baseline", 1, true);
+  const candidate = run("neon", "candidate", 1, true);
+  const noBaselineEdits = buildReport([{ ...baseline, metrics: emptyMetrics }, candidate]);
+  const noCandidateEdits = buildReport([baseline, { ...candidate, metrics: emptyMetrics }]);
+  assert.equal(noBaselineEdits.gate.passed, false);
+  assert.equal(noCandidateEdits.gate.passed, false);
+  assert.match(
+    noBaselineEdits.gate.models[0]?.reasons.join("\n") ?? "",
+    /Unevaluable comparison: editing tool calls were 0 baseline, 1 candidate/u,
+  );
+  assert.match(
+    noCandidateEdits.gate.models[0]?.reasons.join("\n") ?? "",
+    /Unevaluable comparison: editing tool calls were 1 baseline, 0 candidate/u,
+  );
+});
+
+nodeTest("the gate rejects a comparison when neither arm passed any task", () => {
+  const report = buildReport([
+    run("neon", "baseline", 1, false),
+    run("neon", "candidate", 1, false),
+  ]);
+  assert.equal(report.gate.passed, false);
+  assert.match(
+    report.gate.models[0]?.reasons.join("\n") ?? "",
+    /Unevaluable comparison: neither arm passed any task/u,
+  );
+});
+
+nodeTest(
+  "sliced-read-disambiguation rejects dropping unrelated providerAlias exports",
+  async (context) => {
+    const task = evalTasks.find((entry) => entry.id === "sliced-read-disambiguation");
+    assert.ok(task);
+    const { workdir, clean } = await task.createWorkspace();
+    context.after(clean);
+    await writeFile(
+      join(workdir, "src/aliases.ts"),
+      `export const normalizeUs = (value: string) => value.trim().toLowerCase();
+export const normalizeEu = (value: string) => value.trim().toLowerCase().replace(/\\s+/g, "-");
+export const normalizeApac = (value: string) => value.trim().toLowerCase();
+`,
+    );
+    const result = await task.verify(workdir);
+    assert.equal(result.passed, false);
+    assert.equal(result.behaviorPassed, false);
+  },
+);
+
+nodeTest("create-and-wire rejects progressLabel duplicating percentage math", async (context) => {
+  const task = evalTasks.find((entry) => entry.id === "create-and-wire");
+  assert.ok(task);
+  const { workdir, clean } = await task.createWorkspace();
+  context.after(clean);
+  await createWire(workdir);
+  await writeFile(
+    join(workdir, "src/progress.ts"),
+    "export const progressLabel = (done: number, total: number) => `${done}/${total} (${total > 0 ? Math.round((100 * done) / total) : 0}%)`;\n",
+  );
+  const result = await task.verify(workdir);
+  assert.equal(result.passed, false);
+  assert.equal(result.behaviorPassed, false);
+});
+
+nodeTest("A/B CLI exposes help without starting Pi", async () => {
+  const { stdout, stderr } = await exec(process.execPath, ["scripts/eval/ab-harness.ts", "--help"]);
+  assert.match(stdout, /Usage: node scripts\/eval\/ab-harness\.ts/u);
+  assert.match(stdout, /--baseline-env.*--candidate-env/su);
+  assert.match(stdout, /--dry-run/u);
+  assert.equal(stderr, "");
+});
+
+nodeTest("A/B CLI dry-run plans 80 cells and checks all eight fixtures offline", async () => {
+  const { stdout, stderr } = await exec(process.execPath, [
+    "scripts/eval/ab-harness.ts",
+    "--dry-run",
+  ]);
+  assert.match(stdout, /Planned 80 Pi runs \(no model calls\)/u);
+  assert.equal([...stdout.matchAll(/^  baseline\t/gmu)].length, 40);
+  assert.equal([...stdout.matchAll(/^  candidate\t/gmu)].length, 40);
+  assert.equal(
+    [...stdout.matchAll(/unedited workspace fails the target behavior check/gu)].length,
+    8,
+  );
+  assert.match(stdout, /Validated 8 task fixture\(s\) without running Pi/u);
+  assert.equal(stderr, "");
+});
+
+nodeTest(
+  "real Pi gets pinned tools, clean prompt inputs, and no Git repository overrides",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-cli-test-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const caller = join(root, "caller");
+    const agent = join(root, "agent");
+    const out = join(root, "report");
+    const bin = join(root, "bin");
+    await Promise.all([mkdir(caller), mkdir(agent), mkdir(bin)]);
+    await symlink(process.env.PI_HOST_CLI ?? resolve("node_modules/.bin/pi"), join(bin, "pi"));
+    await exec("git", ["init", "--quiet", "--template="], { cwd: caller });
+    await exec(
+      "git",
+      [
+        "-c",
+        "user.name=Eval",
+        "-c",
+        "user.email=eval@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "Caller",
+      ],
+      { cwd: caller },
+    );
+    const head = await exec("git", ["rev-parse", "HEAD"], { cwd: caller });
+    const gitDir = join(caller, ".git");
+    const overrides = {
+      GIT_DIR: gitDir,
+      GIT_WORK_TREE: caller,
+      GIT_INDEX_FILE: join(gitDir, "index"),
+      GIT_COMMON_DIR: gitDir,
+      GIT_OBJECT_DIRECTORY: join(gitDir, "objects"),
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: join(root, "alternate"),
+      GIT_PREFIX: "caller/",
+    };
+    await mkdir(overrides.GIT_ALTERNATE_OBJECT_DIRECTORIES);
+    await writeFile(join(agent, "settings.json"), '{"defaultTools":["read"]}\n');
+    await writeFile(join(agent, "SYSTEM.md"), "SYSTEM_SENTINEL");
+    await writeFile(join(agent, "APPEND_SYSTEM.md"), "APPEND_SENTINEL");
+    await writeFile(join(agent, "AGENTS.md"), "CONTEXT_SENTINEL");
+    const receipt = join(root, "receipt");
+    const extension = join(root, "probe.js");
+    await writeFile(
+      extension,
+      `import { appendFileSync, realpathSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import applyEdits from ${JSON.stringify(resolve("extensions/apply-edits.ts"))};
+export default function (pi) {
+  applyEdits(pi);
+  pi.registerProvider("regression-probe", {
+    api: "openai-completions", baseUrl: "http://127.0.0.1:1", apiKey: "offline",
+    models: [{ id: "scripted", name: "Scripted", input: ["text"], reasoning: false,
+      contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  });
+  pi.on("input", () => ({ action: "handled" }));
+  pi.on("session_start", (_event, ctx) => {
+    const keys = ${JSON.stringify(Object.keys(overrides))};
+    appendFileSync(${JSON.stringify(receipt)}, JSON.stringify({
+      tools: pi.getActiveTools(), prompt: ctx.getSystemPrompt(),
+      gitKeys: keys.filter((key) => process.env[key] !== undefined),
+      actualGitRoot: execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim(),
+      workspace: realpathSync(process.cwd()),
+    }) + "\\n");
+  });
+}
+`,
+    );
+    const env = {
+      ...process.env,
+      ...overrides,
+      PI_OFFLINE: "1",
+      PI_CODING_AGENT_DIR: agent,
+      PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+    };
+    await assert.rejects(
+      exec(
+        process.execPath,
+        [
+          "scripts/eval/ab-harness.ts",
+          "--baseline",
+          extension,
+          "--candidate",
+          extension,
+          "--candidate-env",
+          `GIT_WORK_TREE=${caller}`,
+          "--models",
+          "regression-probe/scripted",
+          "--tasks",
+          "single-file-multi-hunk",
+          "--out",
+          out,
+        ],
+        { env },
+      ),
+      { code: 1 },
+    );
+    const tools = [
+      "read",
+      "bash",
+      "grep",
+      "find",
+      "ls",
+      "apply_patch",
+      "replace_text",
+      "write_files",
+    ];
+    const snapshots = (await readFile(receipt, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line): unknown => JSON.parse(line));
+    assert.equal(snapshots.length, 2);
+    assert.deepEqual(
+      snapshots.map((value) => {
+        const record = isRecord(value) ? value : {};
+        const { actualGitRoot, workspace, prompt } = record;
+        return {
+          tools: record.tools,
+          gitKeys: record.gitKeys,
+          ownGitRoot: typeof workspace === "string" && actualGitRoot === workspace,
+          cleanPrompt:
+            typeof prompt === "string" &&
+            prompt.includes("coding assistant") &&
+            !prompt.includes("_SENTINEL"),
+        };
+      }),
+      [
+        { tools, gitKeys: [], ownGitRoot: true, cleanPrompt: true },
+        { tools, gitKeys: [], ownGitRoot: true, cleanPrompt: true },
+      ],
+    );
+    const results: unknown = JSON.parse(await readFile(join(out, "results.json"), "utf8"));
+    assert.ok(isRecord(results) && isRecord(results.metadata));
+    assert.deepEqual(results.metadata.tools, tools);
+    assert.equal((await exec("git", ["rev-parse", "HEAD"], { cwd: caller })).stdout, head.stdout);
+    assert.equal((await exec("git", ["status", "--porcelain"], { cwd: caller })).stdout, "");
+  },
+);
+
+nodeTest(
+  "a cell infrastructure error preserves its metrics and every other completed cell",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-cell-test-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    const ndjson = stream(
+      { type: "turn_start" },
+      start("c", "replace_text", { files: [{ path: "src/example.ts" }] }),
+      end("c", "replace_text"),
+      { type: "message_end", message: { role: "assistant", usage: { totalTokens: 70 } } },
+    );
+    await writeFile(
+      join(bin, "pi"),
+      `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(ndjson)});\n`,
+      { mode: 0o700 },
+    );
+    const configuration: EvalArm = {
+      name: "baseline",
+      env: { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` },
+      extensionPath: "unused",
+    };
+    const cleaned: string[] = [];
+    const passing: TaskVerification = {
+      passed: true,
+      behaviorPassed: true,
+      unexpectedFiles: [],
+      missingEdits: [],
+    };
+    const cases = ["setup", "verify", "cleanup", "healthy"];
+    const definitions: EvalTask[] = cases.map((stage) => ({
+      id: stage,
+      prompt: "Unused by the local NDJSON emitter.",
+      createWorkspace: async () => {
+        if (stage === "setup") {
+          throw new Error("setup failed");
+        }
+        return {
+          workdir: root,
+          clean: async () => {
+            cleaned.push(stage);
+            if (stage === "cleanup") {
+              throw new Error("cleanup failed");
+            }
+          },
+        };
+      },
+      verify: async () => {
+        if (stage === "verify") {
+          throw new Error("verify failed");
+        }
+        return passing;
+      },
+    }));
+    const plan = definitions.map((definition) => ({
+      arm: configuration.name,
+      configuration,
+      definition,
+      model: "local",
+      task: definition.id,
+      runIndex: 1,
+    }));
+    const results = await runMatrix(plan, "off", 10_000, 2);
+    assert.deepEqual(
+      results.map(({ task, processError, metrics, verification, passed }) => [
+        task,
+        processError,
+        metrics.totalTokens,
+        metrics.editCalls,
+        verification.passed,
+        passed,
+      ]),
+      [
+        ["setup", "Workspace creation: setup failed", 0, 0, false, false],
+        ["verify", "Verification: verify failed", 70, 1, false, false],
+        ["cleanup", "Workspace cleanup: cleanup failed", 70, 1, false, false],
+        ["healthy", undefined, 70, 1, true, true],
+      ],
+    );
+    assert.deepEqual(cleaned.toSorted(), ["cleanup", "healthy", "verify"]);
+  },
+);

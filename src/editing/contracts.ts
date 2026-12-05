@@ -8,6 +8,7 @@ import type { ReadonlyPatchUpdate } from "../patch/source.ts";
 
 export { errorMessage } from "../fs/errors.ts";
 
+export const EDITING_TOOL_NAMES = ["apply_patch", "replace_text", "write_files"] as const;
 export type InsertPosition = "before" | "after";
 export type MatchStrategy =
   | "exact"

@@ -16,7 +16,7 @@ import { bindPatchPaths, parsePatch, PATCH_GRAMMAR } from "./patch.ts";
 import { editingResultRenderer } from "./tool-rendering.ts";
 import { receiptSchema, toolResult } from "./tool-results.ts";
 
-export const EDITING_TOOL_NAMES = ["apply_patch", "replace_text", "write_files"] as const;
+export { EDITING_TOOL_NAMES } from "./editing/contracts.ts";
 const pathSchema = Type.String({
   minLength: 1,
   description: "Path relative to the current working directory, absolute, or starting with ~/.",

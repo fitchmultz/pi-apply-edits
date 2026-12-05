@@ -1,0 +1,228 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { performance } from "node:perf_hooks";
+import { EDITING_TOOL_NAMES } from "../../src/editing/contracts.ts";
+import { errorMessage, isCode } from "../../src/fs/errors.ts";
+import { withoutGitRepositoryOverrides } from "./environment.ts";
+import { PiMetrics } from "./metrics.ts";
+import type { EvalArm, EvalCell, EvalTask, RunMetrics, RunResult, TaskWorkspace } from "./types.ts";
+
+export interface PlannedCell extends EvalCell {
+  readonly definition: EvalTask;
+  readonly configuration: EvalArm;
+}
+
+interface Invocation {
+  readonly metrics: RunMetrics;
+  readonly processError?: string;
+  readonly wallTimeMs: number;
+}
+
+// Give Pi the same grace period it gives subprocesses before escalating (core/exec.ts).
+const forceKillDelayMs = 5_000;
+export const pinnedTools: readonly string[] = [
+  "read",
+  "bash",
+  "grep",
+  "find",
+  "ls",
+  ...EDITING_TOOL_NAMES,
+];
+
+function forceKill(child: ChildProcess): void {
+  if (process.platform === "win32" || child.pid === undefined) {
+    child.kill("SIGKILL");
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch (error: unknown) {
+    if (!isCode(error, "ESRCH")) {
+      child.kill("SIGKILL");
+    }
+  }
+}
+
+function piArgs(cell: PlannedCell, thinking: string): string[] {
+  return [
+    "-p",
+    "--mode",
+    "json",
+    "--no-session",
+    "--no-extensions",
+    "--no-mcp",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-context-files",
+    // An explicit empty source skips file discovery but retains Pi's generated system prompt.
+    "--system-prompt",
+    "",
+    "--append-system-prompt",
+    "",
+    "--tools",
+    pinnedTools.join(","),
+    "-e",
+    cell.configuration.extensionPath,
+    "--model",
+    cell.model,
+    "--thinking",
+    thinking,
+    "--",
+    cell.definition.prompt,
+  ];
+}
+
+function invokePi(
+  cell: PlannedCell,
+  cwd: string,
+  thinking: string,
+  timeoutMs: number,
+): Promise<Invocation> {
+  const start = performance.now();
+  const metrics = new PiMetrics(cwd);
+  const child = spawn("pi", piArgs(cell, thinking), {
+    cwd,
+    env: withoutGitRepositoryOverrides({ ...process.env, ...cell.configuration.env }),
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32",
+  });
+  let launchError: string | undefined;
+  let timedOut = false;
+  let killTimer: NodeJS.Timeout | undefined;
+  const stderr: string[] = [];
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => metrics.write(chunk));
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr.push(chunk);
+  });
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTimer = setTimeout(() => forceKill(child), forceKillDelayMs);
+      child.kill("SIGTERM");
+    }, timeoutMs);
+    child.once("error", (error: Error) => {
+      launchError = error.message;
+    });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      if (timedOut) {
+        forceKill(child);
+      }
+      const parsed = metrics.finish();
+      const processError = finishError(
+        { launchError, timedOut, code, signal, stderr: stderr.join("").trim() },
+        parsed,
+        timeoutMs,
+      );
+      resolve({
+        metrics: parsed,
+        wallTimeMs: Math.round(performance.now() - start),
+        ...(processError === undefined ? {} : { processError }),
+      });
+    });
+  });
+}
+
+interface ProcessOutcome {
+  readonly launchError: string | undefined;
+  readonly timedOut: boolean;
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stderr: string;
+}
+
+function finishError(
+  outcome: ProcessOutcome,
+  metrics: RunMetrics,
+  timeoutMs: number,
+): string | undefined {
+  if (outcome.timedOut) {
+    return `Pi exceeded the ${timeoutMs} ms timeout.`;
+  }
+  if (outcome.launchError !== undefined) {
+    return outcome.launchError;
+  }
+  if (outcome.code !== 0) {
+    const status = outcome.signal ?? `exit ${String(outcome.code)}`;
+    return outcome.stderr === ""
+      ? `Pi failed (${status}).`
+      : `Pi failed (${status}): ${outcome.stderr}`;
+  }
+  if (metrics.assistantError !== undefined) {
+    return metrics.assistantError;
+  }
+  if (metrics.turns === 0) {
+    return outcome.stderr === ""
+      ? "Pi emitted no turns."
+      : `Pi emitted no turns: ${outcome.stderr}`;
+  }
+  return undefined;
+}
+
+function failedCell(result: RunResult, stage: string, error: unknown): RunResult {
+  const message = `${stage}: ${errorMessage(error)}`;
+  return {
+    ...result,
+    processError:
+      result.processError === undefined ? message : `${result.processError}\n${message}`,
+    verification: { ...result.verification, passed: false },
+    passed: false,
+  };
+}
+
+async function cleanWorkspace(workspace: TaskWorkspace, result: RunResult): Promise<RunResult> {
+  try {
+    await workspace.clean();
+    return result;
+  } catch (error: unknown) {
+    return failedCell(result, "Workspace cleanup", error);
+  }
+}
+
+async function runCell(cell: PlannedCell, thinking: string, timeoutMs: number): Promise<RunResult> {
+  const { arm, model, task, runIndex } = cell;
+  let result: RunResult = {
+    arm,
+    model,
+    task,
+    runIndex,
+    metrics: new PiMetrics().finish(),
+    wallTimeMs: 0,
+    verification: { passed: false, behaviorPassed: false, unexpectedFiles: [], missingEdits: [] },
+    passed: false,
+  };
+  let workspace: TaskWorkspace | undefined;
+  let stage = "Workspace creation";
+  try {
+    workspace = await cell.definition.createWorkspace();
+    stage = "Pi execution";
+    result = { ...result, ...(await invokePi(cell, workspace.workdir, thinking, timeoutMs)) };
+    stage = "Verification";
+    const verification = await cell.definition.verify(workspace.workdir, timeoutMs);
+    result = {
+      ...result,
+      verification,
+      passed: verification.passed && result.processError === undefined,
+    };
+  } catch (error: unknown) {
+    result = failedCell(result, stage, error);
+  }
+  return workspace === undefined ? result : cleanWorkspace(workspace, result);
+}
+
+export async function runMatrix(
+  plan: readonly PlannedCell[],
+  thinking: string,
+  timeoutMs: number,
+  concurrency: number,
+): Promise<readonly RunResult[]> {
+  const queue = plan.entries();
+  const results: RunResult[] = [];
+  async function worker(): Promise<void> {
+    for (const [index, cell] of queue) {
+      results[index] = await runCell(cell, thinking, timeoutMs);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, plan.length) }, worker));
+  return results;
+}

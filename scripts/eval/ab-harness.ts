@@ -1,0 +1,257 @@
+#!/usr/bin/env node
+import { access, mkdir, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { errorMessage } from "../../src/fs/errors.ts";
+import {
+  buildReport,
+  defaultThresholds,
+  formatJson,
+  formatMarkdown,
+  formatScoreboard,
+} from "./report.ts";
+import { pinnedTools, runMatrix, type PlannedCell } from "./run.ts";
+import { evalTasks } from "./tasks.ts";
+import {
+  DEFAULT_TIMEOUT_MS,
+  type ArmName,
+  type EvalArm,
+  type EvalTask,
+  type GateThresholds,
+  type ModelId,
+} from "./types.ts";
+
+const defaultModels: readonly ModelId[] = [
+  "google/gemini-4-neon",
+  "google/gemini-4-carbon",
+  "google/gemini-4-hydrogen",
+  "openai-codex/gpt-6.2-sol",
+  "openai-codex/gpt-6.1-terra",
+];
+const defaultExtension = "./extensions/apply-edits.ts";
+const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+const help = `Usage: node scripts/eval/ab-harness.ts [options]
+
+Compare Pi editing extensions with deterministic task checks. Live runs use your Pi model credentials.
+
+  --baseline <path>            Baseline extension (default ${defaultExtension})
+  --candidate <path>           Candidate extension (default ${defaultExtension})
+  --baseline-env <KEY=VAL>     Baseline-only environment override (repeatable)
+  --candidate-env <KEY=VAL>    Candidate-only environment override (repeatable)
+  --models <csv>               Pi model IDs (default ${defaultModels.join(",")})
+  --thinking <level>           Pi thinking level (default medium)
+  --tasks <csv>                Task IDs (default all: ${evalTasks.map((task) => task.id).join(",")})
+  --runs <n>                   Repeats per arm/model/task (default 1)
+  --concurrency <n>            Concurrent Pi runs (default 3)
+  --timeout-ms <ms>            Timeout per Pi process (default ${DEFAULT_TIMEOUT_MS})
+  --out <dir>                  Report directory (default .dogfood/eval-ab/<iso-timestamp>)
+  --first-try-drop-pp <n>      Maximum first-try acceptance drop in percentage points (default ${defaultThresholds.firstTryDropPp})
+  --wall-time-increase-pct <n> Maximum wall time increase in percent (default ${defaultThresholds.wallTimeIncreasePct})
+  --token-increase-pct <n>     Maximum total token increase in percent (default ${defaultThresholds.tokenIncreasePct})
+  --dry-run                    List cells and verify untouched fixtures without invoking Pi
+  --help                       Show this help
+`;
+
+function options() {
+  return parseArgs({
+    options: {
+      baseline: { type: "string", default: defaultExtension },
+      candidate: { type: "string", default: defaultExtension },
+      "baseline-env": { type: "string", multiple: true, default: [] },
+      "candidate-env": { type: "string", multiple: true, default: [] },
+      models: { type: "string", default: defaultModels.join(",") },
+      thinking: { type: "string", default: "medium" },
+      tasks: { type: "string" },
+      runs: { type: "string", default: "1" },
+      concurrency: { type: "string", default: "3" },
+      "timeout-ms": { type: "string", default: String(DEFAULT_TIMEOUT_MS) },
+      out: { type: "string" },
+      "first-try-drop-pp": { type: "string", default: String(defaultThresholds.firstTryDropPp) },
+      "wall-time-increase-pct": {
+        type: "string",
+        default: String(defaultThresholds.wallTimeIncreasePct),
+      },
+      "token-increase-pct": { type: "string", default: String(defaultThresholds.tokenIncreasePct) },
+      "dry-run": { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  }).values;
+}
+
+function positiveInteger(flag: string, raw: string): number {
+  const value = Number(raw);
+  if (!/^\d+$/u.test(raw) || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`--${flag} must be a positive integer.`);
+  }
+  return value;
+}
+
+function percentage(flag: string, raw: string): number {
+  const value = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`--${flag} must be a nonnegative number.`);
+  }
+  return value;
+}
+
+function csv(flag: string, raw: string): readonly string[] {
+  const values = raw.split(",").map((value) => value.trim());
+  if (values.includes("") || new Set(values).size !== values.length) {
+    throw new Error(`--${flag} must contain distinct, nonempty comma-separated values.`);
+  }
+  return values;
+}
+
+function selectTasks(raw: string | undefined): readonly EvalTask[] {
+  if (raw === undefined) {
+    return evalTasks;
+  }
+  return csv("tasks", raw).map((id) => {
+    const task = evalTasks.find((item) => item.id === id);
+    if (task === undefined) {
+      throw new Error(`Unknown task: ${id}. Run with --help for task IDs.`);
+    }
+    return task;
+  });
+}
+
+function configureArm(name: ArmName, extensionPath: string, entries: readonly string[]): EvalArm {
+  const env = Object.fromEntries(
+    entries.map((entry) => {
+      const equals = entry.indexOf("=");
+      const key = entry.slice(0, equals);
+      if (equals < 1 || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) {
+        throw new Error(`--${name}-env requires KEY=VAL.`);
+      }
+      return [key, entry.slice(equals + 1)];
+    }),
+  );
+  return { name, extensionPath: resolve(extensionPath), env };
+}
+
+function makePlan(
+  arms: readonly EvalArm[],
+  models: readonly ModelId[],
+  tasks: readonly EvalTask[],
+  runs: number,
+): readonly PlannedCell[] {
+  return Array.from({ length: runs }, (_, index) => index + 1).flatMap((runIndex) =>
+    tasks.flatMap((definition, taskIndex) =>
+      models.flatMap((model, modelIndex) => {
+        // Alternate arm order across cases so one arm doesn't always run first in each pair.
+        const pair = (runIndex + taskIndex + modelIndex) % 2 === 1 ? arms : arms.toReversed();
+        return pair.map((configuration) => ({
+          arm: configuration.name,
+          model,
+          task: definition.id,
+          runIndex,
+          definition,
+          configuration,
+        }));
+      }),
+    ),
+  );
+}
+
+async function dryRun(plan: readonly PlannedCell[], tasks: readonly EvalTask[]): Promise<void> {
+  process.stdout.write(`Planned ${plan.length} Pi runs (no model calls):\n`);
+  for (const { arm, model, task, runIndex } of plan) {
+    process.stdout.write(`  ${arm}\t${model}\t${task}\t${runIndex}\n`);
+  }
+  for (const task of tasks) {
+    const workspace = await task.createWorkspace();
+    try {
+      const initial = await task.verify(workspace.workdir);
+      if (initial.passed || initial.behaviorPassed || initial.unexpectedFiles.length > 0) {
+        throw new Error(`Unedited fixture failed dry-run validation: ${task.id}.`);
+      }
+      process.stdout.write(
+        `  ${task.id}: builds; unedited workspace fails the target behavior check\n`,
+      );
+    } finally {
+      await workspace.clean();
+    }
+  }
+  process.stdout.write(`Validated ${tasks.length} task fixture(s) without running Pi.\n`);
+}
+
+function timeLimit(raw: string): number {
+  const value = positiveInteger("timeout-ms", raw);
+  // Node clamps larger setTimeout delays to 1 ms.
+  if (value > 2_147_483_647) {
+    throw new Error("--timeout-ms must be at most 2147483647 (Node's maximum timer delay).");
+  }
+  return value;
+}
+
+function thresholdsFrom(values: ReturnType<typeof options>): GateThresholds {
+  return {
+    firstTryDropPp: percentage("first-try-drop-pp", values["first-try-drop-pp"]),
+    wallTimeIncreasePct: percentage("wall-time-increase-pct", values["wall-time-increase-pct"]),
+    tokenIncreasePct: percentage("token-increase-pct", values["token-increase-pct"]),
+  };
+}
+
+async function main(): Promise<void> {
+  const values = options();
+  if (values.help) {
+    process.stdout.write(help);
+    return;
+  }
+  const arms = [
+    configureArm("baseline", values.baseline, values["baseline-env"]),
+    configureArm("candidate", values.candidate, values["candidate-env"]),
+  ];
+  const models = csv("models", values.models);
+  const tasks = selectTasks(values.tasks);
+  const repeats = positiveInteger("runs", values.runs);
+  const concurrency = positiveInteger("concurrency", values.concurrency);
+  const timeoutMs = timeLimit(values["timeout-ms"]);
+  const thresholds = thresholdsFrom(values);
+  const { thinking } = values;
+  if (!thinkingLevels.includes(thinking)) {
+    throw new Error(`--thinking must be one of: ${thinkingLevels.join(", ")}.`);
+  }
+  await Promise.all(arms.map((arm) => access(arm.extensionPath)));
+  const plan = makePlan(arms, models, tasks, repeats);
+  if (values["dry-run"]) {
+    await dryRun(plan, tasks);
+    return;
+  }
+  const startedAt = new Date().toISOString();
+  const out = resolve(values.out ?? join(".dogfood", "eval-ab", startedAt.replaceAll(":", "-")));
+  const results = await runMatrix(plan, thinking, timeoutMs, concurrency);
+  const report = buildReport(results, thresholds);
+  const metadata = {
+    startedAt,
+    thinking,
+    tools: pinnedTools,
+    repeats,
+    concurrency,
+    timeoutMs,
+    models,
+    tasks: tasks.map((task) => task.id),
+    arms: arms.map(({ name, extensionPath, env }) => ({
+      name,
+      extensionPath,
+      environmentKeys: Object.keys(env).toSorted(),
+    })),
+  };
+  await mkdir(out, { recursive: true });
+  await Promise.all([
+    writeFile(join(out, "results.json"), formatJson(report, results, metadata)),
+    writeFile(join(out, "report.md"), formatMarkdown(report)),
+  ]);
+  process.stdout.write(`${formatScoreboard(report)}\n\nReports: ${out}\n`);
+  if (!report.gate.passed) {
+    process.exitCode = 1;
+  }
+}
+
+try {
+  await main();
+} catch (error: unknown) {
+  process.stderr.write(`A/B evaluation: ${errorMessage(error)}\n`);
+  process.exitCode = 1;
+}

@@ -65,6 +65,13 @@ a directory inherited from `/tmp` can need its group set to the user's primary
 group before fixtures are created. Android tests require the actual Termux
 metadata and atomic-move tools. Platform skips are not platform qualification.
 
+## Compare editing extensions
+
+Run `node scripts/eval/ab-harness.ts --dry-run` to check all eight fixtures and list the 80 planned runs without calling models.
+To compare two checkouts, run `node scripts/eval/ab-harness.ts --baseline ../before/extensions/apply-edits.ts --candidate ../after/extensions/apply-edits.ts`.
+Live runs use Pi's configured model credentials and write `results.json` and `report.md` under `.dogfood/eval-ab/`.
+Run with `--help` to select models and tasks or change the per-model regression thresholds.
+
 ## Change quality policy
 
 Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md).
