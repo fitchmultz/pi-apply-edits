@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 1.1.4 - 2026-12-05
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Add 5-model A/B evaluation harness for editing changes (#160) ([982d3e9](https://github.com/fitchmultz/pi-apply-edits/commit/982d3e9bd33ab4b831181037eeaf74a1b996a70d))
+
+### What's Changed
+
+- Add 5-model A/B evaluation harness for editing changes by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/160
+- Reuse EDIT_DIAGNOSTIC_WORK in patch similarity by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/161
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.3...v1.1.4
+
 ## 1.1.3 - 2026-12-05
 
 <!-- npm-release:unreleased:start -->
