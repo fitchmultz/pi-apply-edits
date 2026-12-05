@@ -94,10 +94,13 @@ export function distinguishingLinesAbove(matches: AmbiguousMatches): string {
   );
 }
 
+export type AmbiguityMode = "replace" | "endText" | "insert-before" | "insert-after";
+
 interface TargetedScope {
   readonly content: string;
   readonly offset: number;
   readonly prefixLimit: number;
+  readonly mode: AmbiguityMode;
 }
 
 /** Nearest physical line first, followed by at most eight whole lines above it. */
@@ -188,7 +191,11 @@ function targetedHint(
         depth === 0
           ? `Before the match on line ${item.line}`
           : `Above line ${item.line} (${depth === 1 ? `line ${item.line - 1}` : `lines ${item.line - depth}-${item.line - 1}`})`;
-      return `${heading}:\n${prefix}\nRetry for line ${item.line}: ${anchor}`;
+      const label =
+        scope.mode === "insert-before"
+          ? `Unique snippet for line ${item.line}: ${anchor}`
+          : `Retry for line ${item.line}: ${anchor}`;
+      return `${heading}:\n${prefix}\n${label}`;
     }
   }
   return starts.length <= EXCERPT_LINES
@@ -196,13 +203,31 @@ function targetedHint(
     : `Line ${item.line}: nothing unique within ${EXCERPT_LINES} lines above it.`;
 }
 
-export function targetedAmbiguity(content: string, match: MatchResult, offset: number): string {
+function ambiguityGuidance(mode: AmbiguityMode): string {
+  switch (mode) {
+    case "endText":
+      return "Distinguishing context. Use a retry string as endText without changing newText:";
+    case "insert-after":
+      return 'Distinguishing context. Use a retry string as oldText with insert: "after" without changing newText:';
+    case "insert-before":
+      return 'Distinguishing context. Prepending context to insert: "before" moves the insertion point before the added prefix; omit insert and replace a unique snippet below (prefix + newText + original oldText) instead:';
+    case "replace":
+      return "Distinguishing context. Use a retry string as oldText and keep the added prefix in newText:";
+  }
+}
+
+export function targetedAmbiguity(
+  content: string,
+  match: MatchResult,
+  offset: number,
+  mode: AmbiguityMode,
+): string {
   const listed = match.replacements.slice(0, LISTED_MATCHES);
   const more = match.replacements.length - listed.length;
   // Bound prefix comparisons and line scanning even when the matcher reports thousands of hits.
   const comparisons = listed.length * (EXCERPT_LINES + 1) * match.replacements.length;
   const prefixLimit = Math.min(EXCERPT_BYTES, Math.floor(EDIT_DIAGNOSTIC_WORK / comparisons));
-  const scope = { content, offset, prefixLimit };
+  const scope = { content, offset, prefixLimit, mode };
   const context =
     match.strategy === "exact"
       ? []
@@ -220,7 +245,7 @@ export function targetedAmbiguity(content: string, match: MatchResult, offset: n
     return targetedHint(scope, match, item, minimumDepth);
   });
   return (
-    `\nDistinguishing context. Use a retry string as the anchor and preserve added context in the edit:\n${hints.join("\n")}` +
+    `\n${ambiguityGuidance(mode)}\n${hints.join("\n")}` +
     (more > 0 ? `\n${more} more matches not shown.` : "")
   );
 }

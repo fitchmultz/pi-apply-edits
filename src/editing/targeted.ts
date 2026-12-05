@@ -12,7 +12,7 @@ import {
 } from "./contracts.ts";
 import { findMatch, toReplacement, type MatchAttempt } from "./matching.ts";
 import { missingEditMessage, orderedEditState } from "./diagnostics.ts";
-import { targetedAmbiguity } from "./ambiguity.ts";
+import { targetedAmbiguity, type AmbiguityMode } from "./ambiguity.ts";
 import { hasFinalLineEnding, lineNumbersAt } from "./text.ts";
 import { applyReplacements, hasOverlaps, nonOverlapping } from "./replacements.ts";
 
@@ -117,7 +117,12 @@ function assertUniqueRange(
   throw new Error(
     `${ambiguityHeader(match, location, field)} Add enough surrounding text to make the range ${direction} unique. ${allNote}No changes were written.` +
       orderedEditState(location.index) +
-      targetedAmbiguity(content, match, rangeStart?.matchEnd ?? 0),
+      targetedAmbiguity(
+        content,
+        match,
+        rangeStart?.matchEnd ?? 0,
+        field === "endText" ? "endText" : "replace",
+      ),
   );
 }
 /** Searches only after oldText, so earlier occurrences cannot make the range end ambiguous. */
@@ -198,19 +203,25 @@ function rangeMatch(
     ],
   };
 }
+function ambiguityMode(mode: EditMode): AmbiguityMode {
+  if (mode.kind !== "insert") {
+    return "replace";
+  }
+  return mode.direction === "before" ? "insert-before" : "insert-after";
+}
 function assertUnique(
   content: string,
   match: MatchResult,
-  applyAll: boolean,
+  mode: EditMode,
   location: EditLocation,
 ): void {
-  if (applyAll || match.replacements.length <= 1) {
+  if (mode.applyAll || match.replacements.length <= 1) {
     return;
   }
   throw new Error(
     `${ambiguityHeader(match, location, "oldText")} Add enough surrounding text to make it unique, or set all: true only when every match should change. No changes were written.` +
       orderedEditState(location.index) +
-      targetedAmbiguity(content, match, 0),
+      targetedAmbiguity(content, match, 0, ambiguityMode(mode)),
   );
 }
 function preserveCrLf(content: string, item: Replacement, mode: EditMode): Replacement {
@@ -234,7 +245,7 @@ function effectiveReplacements(
   mode: EditMode,
   location: EditLocation,
 ): readonly Replacement[] {
-  assertUnique(content, match, mode.applyAll, location);
+  assertUnique(content, match, mode, location);
   const candidates = mode.applyAll
     ? nonOverlapping(match.replacements)
     : match.replacements.slice(0, 1);

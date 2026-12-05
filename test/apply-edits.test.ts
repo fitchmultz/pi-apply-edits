@@ -846,44 +846,87 @@ for (const fixture of [
   {
     name: "expands past a heading that is a suffix of another heading",
     original: "long heading\ntarget\nheading\ntarget\n",
-    start: undefined,
-    line: 4,
+    initial: { oldText: "target", newText: "changed" } satisfies TargetedEdit,
+    guidance: /Use a retry string as oldText and keep the added prefix in newText/,
+    forbidden: /Unique snippet for line/,
+    label: "Retry for line 4: ",
     anchor: "target\nheading\ntarget",
-    replacement: "target\nheading\nchanged",
+    retry: (anchor: string): TargetedEdit => ({
+      oldText: anchor,
+      newText: "target\nheading\nchanged",
+    }),
     expected: "long heading\ntarget\nheading\nchanged\n",
   },
   {
     name: "includes the same-line prefix for a mid-line match",
     original: "first = target\nsecond = target\n",
-    start: undefined,
-    line: 1,
+    initial: { oldText: "target", newText: "changed" } satisfies TargetedEdit,
+    guidance: /Use a retry string as oldText and keep the added prefix in newText/,
+    forbidden: /Unique snippet for line/,
+    label: "Retry for line 1: ",
     anchor: "first = target",
-    replacement: "first = changed",
+    retry: (anchor: string): TargetedEdit => ({ oldText: anchor, newText: "first = changed" }),
     expected: "first = changed\nsecond = target\n",
   },
   {
-    name: "verifies endText only after the range start",
+    name: "verifies endText only after the range start and keeps newText unchanged",
     original: "heading\r\ntarget\r\nrange start\r\ntarget\r\nheading\r\ntarget\r\n",
-    start: "range start\r\n",
-    line: 6,
+    initial: {
+      oldText: "range start\r\n",
+      endText: "target",
+      newText: "changed",
+    } satisfies TargetedEdit,
+    guidance: /Use a retry string as endText without changing newText/,
+    forbidden: /Unique snippet for line/,
+    label: "Retry for line 6: ",
     anchor: "heading\r\ntarget",
-    replacement: "changed",
+    retry: (anchor: string): TargetedEdit => ({
+      oldText: "range start\r\n",
+      endText: anchor,
+      newText: "changed",
+    }),
     expected: "heading\r\ntarget\r\nchanged\r\n",
+  },
+  {
+    name: "keeps insert after anchored at matchEnd without changing newText",
+    original: "first = target\nsecond = target\n",
+    initial: { oldText: "target", newText: "!", insert: "after" } satisfies TargetedEdit,
+    guidance: /Use a retry string as oldText with insert: "after" without changing newText/,
+    forbidden: /Unique snippet for line/,
+    label: "Retry for line 1: ",
+    anchor: "first = target",
+    retry: (anchor: string): TargetedEdit => ({
+      oldText: anchor,
+      newText: "!",
+      insert: "after",
+    }),
+    expected: "first = target!\nsecond = target\n",
+  },
+  {
+    name: "guides insert before to a plain replacement so the insertion point stays intact",
+    original: "first = target\nsecond = target\n",
+    initial: { oldText: "target", newText: "new_", insert: "before" } satisfies TargetedEdit,
+    guidance:
+      /Prepending context to insert: "before" moves the insertion point before the added prefix; omit insert and replace a unique snippet below/,
+    forbidden: /Retry for line/,
+    label: "Unique snippet for line 1: ",
+    anchor: "first = target",
+    retry: (anchor: string): TargetedEdit => ({ oldText: anchor, newText: "first = new_target" }),
+    expected: "first = new_target\nsecond = target\n",
   },
 ]) {
   nodeTest(`ambiguous text retry: ${fixture.name}`, async () => {
     await inTemporaryDirectory(async (directory) => {
       const path = join(directory, "file.ts");
       await writeFile(path, fixture.original);
-      const edit = (anchor: string, newText: string): TargetedEdit =>
-        fixture.start === undefined
-          ? { oldText: anchor, newText }
-          : { oldText: fixture.start, endText: anchor, newText };
       const refused = await replaceTextInFiles(
-        { files: [{ path, edits: [edit("target", "changed")] }] },
+        { files: [{ path, edits: [fixture.initial] }] },
         directory,
       );
-      assert.match(refused.details.error ?? "", /(?:oldText|endText) matched 2 locations/);
+      const error = refused.details.error ?? "";
+      assert.match(error, /(?:oldText|endText) matched 2 locations/);
+      assert.match(error, fixture.guidance);
+      assert.doesNotMatch(error, fixture.forbidden);
       assert.deepEqual(refused.details.modifiedFiles, []);
       assert.deepEqual(
         refused.details.files.map((file) => file.status),
@@ -891,14 +934,13 @@ for (const fixture of [
       );
       assert.equal(await readFile(path, "utf8"), fixture.original);
 
-      const marker = `Retry for line ${fixture.line}: `;
-      const advice = refused.details.error?.split("\n").find((line) => line.startsWith(marker));
-      assert(advice !== undefined, refused.details.error);
-      const anchor: unknown = JSON.parse(advice.slice(marker.length));
+      const advice = error.split("\n").find((line) => line.startsWith(fixture.label));
+      assert(advice !== undefined, error);
+      const anchor: unknown = JSON.parse(advice.slice(fixture.label.length));
       assert.equal(anchor, fixture.anchor);
       assert(typeof anchor === "string");
       const retry = await replaceTextInFiles(
-        { files: [{ path, edits: [edit(anchor, fixture.replacement)] }] },
+        { files: [{ path, edits: [fixture.retry(anchor)] }] },
         directory,
       );
       assert.equal(retry.details.error, undefined);
