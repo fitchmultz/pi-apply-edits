@@ -730,6 +730,250 @@ for (const fixture of [
   });
 }
 
+for (const fixture of [
+  {
+    name: "oldText shows the minimum context above each match",
+    original: "first block\nsame heading\ntarget\nsecond block\nsame heading\ntarget\n",
+    edits: [{ oldText: "target", newText: "changed" }],
+    expected: [
+      /oldText matched 2 locations.*\(lines 3, 6\)\. Add enough surrounding text/,
+      /Above line 3 \(lines 1-2\):\nfirst block\nsame heading\n/,
+      /Above line 6 \(lines 4-5\):\nsecond block\nsame heading/,
+    ],
+    forbidden: [],
+  },
+  {
+    name: "endText excerpts exclude the oldText end line and everything above it",
+    original: "before range\nend\nstart\nend of start\nend\nsecond end heading\nend\n",
+    edits: [{ oldText: "start\nend of start", endText: "end\n", newText: "changed" }],
+    expected: [
+      /endText matched 2 locations.*\(lines 5, 7\)\./,
+      /Line 5: nothing unique above it inside the search scope/,
+      /Above line 7 \(line 6\):\nsecond end heading/,
+    ],
+    forbidden: [/before range/, /end of start/],
+  },
+  {
+    name: "shows four excerpts and counts the rest",
+    original: Array.from({ length: 6 }, (_, i) => `heading ${i + 1}\ntarget\n`).join(""),
+    edits: [{ oldText: "target", newText: "changed" }],
+    expected: [
+      /oldText matched 6 locations.*\(lines 2, 4, 6, 8, 10, 12\)\./,
+      /Above line 2[\s\S]*heading 1[\s\S]*Above line 4[\s\S]*heading 2/,
+      /Above line 6[\s\S]*heading 3[\s\S]*Above line 8[\s\S]*heading 4/,
+      /2 more matches/,
+    ],
+    forbidden: [/heading [56]/],
+  },
+  {
+    name: "normalized matches compare the preceding lines under normalization",
+    original: "parent A\n‘shared’  \n‘target’\nparent B\n’shared’\n’target’\n",
+    edits: [{ oldText: "'target'", newText: "changed" }],
+    expected: [
+      /Above line 3 \(lines 1-2\):\nparent A\n‘shared’  /,
+      /Above line 6 \(lines 4-5\):\nparent B\n’shared’/,
+    ],
+    forbidden: [],
+  },
+  {
+    name: "indent-normalized matches compare context relative to each match",
+    original:
+      "parent A\n  shared\n    target\n      value\nparent B\n    shared\n      target\n        value\n",
+    edits: [{ oldText: "target\n  value\n", newText: "changed\n" }],
+    expected: [/Above line 3 \(lines 1-2\)/, /Above line 7 \(lines 5-6\)/],
+    forbidden: [],
+  },
+  {
+    name: "reports when all eight lines above are shared or there are no lines above",
+    original: `target\n${`${"same\n".repeat(8)}target\n`.repeat(2)}`,
+    edits: [{ oldText: "target", newText: "changed" }],
+    expected: [
+      /Line 1: nothing unique above it inside the search scope/,
+      /Line 10: nothing unique within 8 lines above it/,
+      /Line 19: nothing unique within 8 lines above it/,
+    ],
+    forbidden: [/Above line/i],
+  },
+  {
+    name: "many matches still refuse the edit when context exceeds the diagnostic budget",
+    original: Array.from({ length: 10_000 }, (_, i) => `heading ${i + 1}\ntarget\n`).join(""),
+    edits: [{ oldText: "target", newText: "changed" }],
+    expected: [/oldText matched 10000 locations/, /Line 2: nothing unique/, /9996 more matches/],
+    forbidden: [/Retry for line/],
+  },
+  {
+    name: "insert before shows distinguishing context without advertising a prefixed retry anchor",
+    original: "first\ntarget\r\nbody\nsecond\ntarget\r\nbody\n",
+    edits: [{ oldText: "target\r\nbody", newText: "!", insert: "before" } satisfies TargetedEdit],
+    expected: [
+      /oldText matched 2 locations.*\(lines 2, 5\)\./,
+      /Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:/,
+      /Above line 2 \(line 1\):\nfirst/,
+      /Above line 5 \(line 4\):\nsecond/,
+    ],
+    forbidden: [/Retry for line/, /Unique snippet for line/],
+  },
+  {
+    name: "an ordered edit shows unpublished context and line numbers",
+    original: "original heading\ntarget\nsecond heading\ntarget\n",
+    edits: [
+      { oldText: "original heading", newText: "new line\nnew heading" },
+      { oldText: "target", endText: "unused", newText: "changed" },
+    ],
+    expected: [
+      /edits\[1\]\.oldText matched 2 locations.*\(lines 3, 5\)\./,
+      /Excerpts and line numbers below describe the in-memory state after preceding edits; this state has not been written to disk/,
+      /Above line 3 \(line 2\):\nnew heading/,
+    ],
+    forbidden: [/original heading/],
+  },
+]) {
+  nodeTest(`ambiguous text recovery: ${fixture.name}`, async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const path = join(directory, "file.ts");
+      await writeFile(path, fixture.original);
+      const result = await replaceTextInFiles(
+        { files: [{ path, edits: fixture.edits }] },
+        directory,
+      );
+      const message = result.details.error ?? "";
+      for (const expected of fixture.expected) {
+        assert.match(message, expected);
+      }
+      for (const forbidden of fixture.forbidden) {
+        assert.doesNotMatch(message, forbidden);
+      }
+      assert.match(message, /No changes were written/);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => [file.path, file.status]),
+        [[path, "failed"]],
+      );
+      assert.equal(await readFile(path, "utf8"), fixture.original);
+    });
+  });
+}
+
+for (const fixture of [
+  {
+    name: "expands past a heading that is a suffix of another heading",
+    original: "long heading\ntarget\nheading\ntarget\n",
+    initial: { oldText: "target", newText: "changed" } satisfies TargetedEdit,
+    guidance: /Use a retry string as oldText and keep the added prefix in newText/,
+    label: "Retry for line 4: ",
+    anchor: "target\nheading\ntarget",
+    retry: (anchor: string): TargetedEdit => ({
+      oldText: anchor,
+      newText: "target\nheading\nchanged",
+    }),
+    expected: "long heading\ntarget\nheading\nchanged\n",
+  },
+  {
+    name: "includes the same-line prefix for a mid-line match",
+    original: "first = target\nsecond = target\n",
+    initial: { oldText: "target", newText: "changed" } satisfies TargetedEdit,
+    guidance: /Use a retry string as oldText and keep the added prefix in newText/,
+    label: "Retry for line 1: ",
+    anchor: "first = target",
+    retry: (anchor: string): TargetedEdit => ({ oldText: anchor, newText: "first = changed" }),
+    expected: "first = changed\nsecond = target\n",
+  },
+  {
+    name: "verifies endText only after the range start and keeps newText unchanged",
+    original: "heading\r\ntarget\r\nrange start\r\ntarget\r\nheading\r\ntarget\r\n",
+    initial: {
+      oldText: "range start\r\n",
+      endText: "target",
+      newText: "changed",
+    } satisfies TargetedEdit,
+    guidance: /Use a retry string as endText without changing newText/,
+    label: "Retry for line 6: ",
+    anchor: "heading\r\ntarget",
+    retry: (anchor: string): TargetedEdit => ({
+      oldText: "range start\r\n",
+      endText: anchor,
+      newText: "changed",
+    }),
+    expected: "heading\r\ntarget\r\nchanged\r\n",
+  },
+  {
+    name: "keeps insert after anchored at matchEnd without changing newText",
+    original: "first = target\nsecond = target\n",
+    initial: { oldText: "target", newText: "!", insert: "after" } satisfies TargetedEdit,
+    guidance: /Use a retry string as oldText with insert: "after" without changing newText/,
+    label: "Retry for line 1: ",
+    anchor: "first = target",
+    retry: (anchor: string): TargetedEdit => ({
+      oldText: anchor,
+      newText: "!",
+      insert: "after",
+    }),
+    expected: "first = target!\nsecond = target\n",
+  },
+]) {
+  nodeTest(`ambiguous text retry: ${fixture.name}`, async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const path = join(directory, "file.ts");
+      await writeFile(path, fixture.original);
+      const refused = await replaceTextInFiles(
+        { files: [{ path, edits: [fixture.initial] }] },
+        directory,
+      );
+      const error = refused.details.error ?? "";
+      assert.match(error, /(?:oldText|endText) matched 2 locations/);
+      assert.match(error, fixture.guidance);
+      assert.deepEqual(refused.details.modifiedFiles, []);
+      assert.deepEqual(
+        refused.details.files.map((file) => file.status),
+        ["failed"],
+      );
+      assert.equal(await readFile(path, "utf8"), fixture.original);
+
+      const advice = error.split("\n").find((line) => line.startsWith(fixture.label));
+      assert(advice !== undefined, error);
+      const anchor: unknown = JSON.parse(advice.slice(fixture.label.length));
+      assert.equal(anchor, fixture.anchor);
+      assert(typeof anchor === "string");
+      const retry = await replaceTextInFiles(
+        { files: [{ path, edits: [fixture.retry(anchor)] }] },
+        directory,
+      );
+      assert.equal(retry.details.error, undefined);
+      assert.deepEqual(retry.details.modifiedFiles, [await realpath(path)]);
+      assert.equal(await readFile(path, "utf8"), fixture.expected);
+    });
+  });
+}
+
+nodeTest("ambiguous exact matches in half a million lines fit in a small heap", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "file.txt");
+    const original = `${"\n".repeat(250_000)}first heading\ntarget\n${"\n".repeat(250_000)}second heading\ntarget\n`;
+    await writeFile(path, original);
+    const worker = `
+      import assert from "node:assert/strict";
+      import { replaceTextInFiles } from ${JSON.stringify(new URL("../src/apply-edits.ts", import.meta.url).href)};
+      const [directory, path] = process.argv.slice(1);
+      const { details } = await replaceTextInFiles(
+        { files: [{ path, edits: [{ oldText: "target", newText: "changed" }] }] },
+        directory,
+      );
+      assert.match(details.error, /oldText matched 2 locations/);
+      assert.match(details.error, /Above line 250002 \\(line 250001\\):\\nfirst heading/);
+      assert.match(details.error, /Above line 500004 \\(line 500003\\):\\nsecond heading/);
+      assert.deepEqual(details.modifiedFiles, []);
+      assert.deepEqual(details.files.map((file) => file.status), ["failed"]);
+    `;
+    const result = spawnSync(
+      process.execPath,
+      ["--max-old-space-size=64", "--input-type=module", "-e", worker, directory, path],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    assert.equal(await readFile(path, "utf8"), original);
+  });
+});
+
 nodeTest("all must be a boolean even through the core API", () => {
   assert.throws(() => {
     Reflect.apply(applyTargetedEdits, undefined, [

@@ -11,7 +11,8 @@ import {
   type InsertPosition,
 } from "./contracts.ts";
 import { findMatch, toReplacement, type MatchAttempt } from "./matching.ts";
-import { missingEditMessage } from "./diagnostics.ts";
+import { missingEditMessage, orderedEditState } from "./diagnostics.ts";
+import { targetedAmbiguity, type AmbiguityMode } from "./ambiguity.ts";
 import { hasFinalLineEnding, lineNumbersAt } from "./text.ts";
 import { applyReplacements, hasOverlaps, nonOverlapping } from "./replacements.ts";
 
@@ -92,20 +93,36 @@ interface EditLocation {
   readonly path: string;
   readonly index: number;
 }
-function assertUniqueRange(
+function ambiguityHeader(
   match: MatchResult,
   location: EditLocation,
   field: "oldText" | "endText",
+): string {
+  const lines = match.replacements.slice(0, 8).map((item) => item.line);
+  const suffix = match.replacements.length > lines.length ? ", …" : "";
+  return `edits[${location.index}].${field} matched ${match.replacements.length} locations in ${location.path} (lines ${lines.join(", ")}${suffix}).`;
+}
+function assertUniqueRange(
+  content: string,
+  match: MatchResult,
+  location: EditLocation,
+  field: "oldText" | "endText",
+  rangeStart?: Replacement,
 ): void {
   if (match.replacements.length <= 1) {
     return;
   }
-  const lines = match.replacements.slice(0, 8).map((item) => item.line);
-  const suffix = match.replacements.length > lines.length ? ", …" : "";
   const direction = field === "oldText" ? "start" : "end";
   const allNote = field === "oldText" ? "endText ranges do not support all: true. " : "";
   throw new Error(
-    `edits[${location.index}].${field} matched ${match.replacements.length} locations in ${location.path} (lines ${lines.join(", ")}${suffix}). Add enough surrounding text to make the range ${direction} unique. ${allNote}No changes were written.`,
+    `${ambiguityHeader(match, location, field)} Add enough surrounding text to make the range ${direction} unique. ${allNote}No changes were written.` +
+      orderedEditState(location.index) +
+      targetedAmbiguity(
+        content,
+        match,
+        rangeStart?.matchEnd ?? 0,
+        field === "endText" ? "endText" : "replace",
+      ),
   );
 }
 /** Searches only after oldText, so earlier occurrences cannot make the range end ambiguous. */
@@ -169,10 +186,10 @@ function rangeMatch(
   if (startMatch.strategy === "missing") {
     return startMatch;
   }
-  assertUniqueRange(startMatch, location, "oldText");
+  assertUniqueRange(content, startMatch, location, "oldText");
   const start = required(startMatch.replacements[0]);
   const endMatch = endMatchAfter(content, start, endText, location);
-  assertUniqueRange(endMatch, location, "endText");
+  assertUniqueRange(content, endMatch, location, "endText", start);
   const end = required(endMatch.replacements[0]);
   return {
     strategy: combinedStrategy(startMatch.strategy, endMatch.strategy),
@@ -186,14 +203,25 @@ function rangeMatch(
     ],
   };
 }
-function assertUnique(match: MatchResult, applyAll: boolean, location: EditLocation): void {
-  if (applyAll || match.replacements.length <= 1) {
+function ambiguityMode(mode: EditMode): AmbiguityMode {
+  if (mode.kind !== "insert") {
+    return "replace";
+  }
+  return mode.direction === "before" ? "insert-before" : "insert-after";
+}
+function assertUnique(
+  content: string,
+  match: MatchResult,
+  mode: EditMode,
+  location: EditLocation,
+): void {
+  if (mode.applyAll || match.replacements.length <= 1) {
     return;
   }
-  const lines = match.replacements.slice(0, 8).map((item) => item.line);
-  const suffix = match.replacements.length > lines.length ? ", …" : "";
   throw new Error(
-    `edits[${location.index}].oldText matched ${match.replacements.length} locations in ${location.path} (lines ${lines.join(", ")}${suffix}). Add enough surrounding text to make it unique, or set all: true only when every match should change. No changes were written.`,
+    `${ambiguityHeader(match, location, "oldText")} Add enough surrounding text to make it unique, or set all: true only when every match should change. No changes were written.` +
+      orderedEditState(location.index) +
+      targetedAmbiguity(content, match, 0, ambiguityMode(mode)),
   );
 }
 function preserveCrLf(content: string, item: Replacement, mode: EditMode): Replacement {
@@ -217,7 +245,7 @@ function effectiveReplacements(
   mode: EditMode,
   location: EditLocation,
 ): readonly Replacement[] {
-  assertUnique(match, mode.applyAll, location);
+  assertUnique(content, match, mode, location);
   const candidates = mode.applyAll
     ? nonOverlapping(match.replacements)
     : match.replacements.slice(0, 1);

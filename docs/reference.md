@@ -53,11 +53,15 @@ Each call plans all its files before publication. A later publication failure ca
 still leave a partial batch; inspect the receipt instead of replaying the entire call.
 Previews are optional, never a required extra editing step.
 
+`replace_text` and `write_files` request strict JSON-schema sampling (`strict: "prefer"`).
+Pi can fall back to normal JSON sampling when the provider does not support it.
+
 ### Patches
 
 `apply_patch` accepts one string, `input`, and an optional `preview` flag. Models
 supporting native grammar tools send patch text directly and cannot set `preview`;
 other models use the same string in a normal JSON call and can add `preview: true`.
+In codemode, pass the patch as `tools.apply_patch({ input: patchText })`.
 
 ```text
 *** Begin Patch
@@ -115,14 +119,19 @@ recovery, which still requires a match on old lines.
 
 Missing-match errors show bounded requested text and the original-source search
 scope. Later chunks also report the last original line consumed by the search.
-When a non-EOF scope is longer than eight lines and within the size and similarity
-scan limits, failures show the closest matching window in scope (`Closest
-match in scope (lines X-Y, N% similar):`), centering an 8-line slice around the
-first differing line and noting `[Showing lines X-Y of matched lines A-B.]` when
-a longer match is sliced. Otherwise, or when no window is sufficiently similar,
-they fall back to the scope's first lines (or actual tail for EOF matching).
-Clipped excerpts are marked. The similarity work budget limits suggestions
-without skipping normalized matching.
+If a later non-EOF chunk's context matches exactly in the consumed prefix, with
+or without whitespace or typography correction, the error reports those line
+numbers as an ordering hint. It does not show earlier near-matches.
+
+For a non-EOF scope longer than eight lines and within the size limits, the
+error looks for a similar window. If an exhaustive scan would exceed the work
+budget, the tool scores candidates found by distinctive lines and falls back to
+evenly spaced samples if needed. It shows a nearby match as
+`Closest match in scope (lines X-Y, N% similar):`, with up to eight lines around
+the first difference and the full window's line range when clipped by line count.
+If the scan is skipped or finds nothing similar enough, the error shows the
+scope's first lines or the file's tail for EOF matching. Clipped excerpts are
+marked.
 
 Ambiguous-context errors list the first four matching lines and count the rest.
 For each listed match they print the fewest lines directly above it, up to eight,
@@ -189,6 +198,20 @@ Unicode typography, trailing whitespace, or a uniform indentation shift. Every
 correction is reported. Replacement indentation follows that shift; inserts retain
 literal indentation. Ambiguous matches and unrepresentable tab corrections fail
 before publication.
+
+Ambiguous `oldText` or `endText` errors can show context before each of the first
+four matches. They check the prefix on the same line and look back up to eight
+lines. Guidance matches the edit mode: replacements and range starts offer a
+verified unique retry string for `oldText` (keep the added prefix in `newText`);
+`endText` and `insert: "after"` offer a verified unique retry string for the
+anchor without changing `newText`; `insert: "before"` shows only distinguishing
+context without a prefixed retry anchor because prepending context would move the
+insertion point earlier (add trailing context after `oldText` instead, or switch
+to a plain replacement or `apply_patch`).
+The error counts additional matches and omits suggestions when unique context
+cannot be verified within the diagnostic budget. `endText` excerpts never include
+the line where `oldText` ends or anything above it. For later ordered edits, the
+line numbers and excerpts describe the unpublished state after the preceding edits.
 
 Missing-match errors explain when size or work limits skipped corrective matching;
 retry with exact text rather than assuming correction ran. Clipped nearby blocks
@@ -377,8 +400,9 @@ The package name, extension entry path, and keep-builtins switches are unchanged
   groups that published out of input order. Inspect those paths and any named
   recovery files before submitting remaining changes; partial batches are never
   automatically retried.
-- Corrective matching and diff generation have explicit work budgets. Oversized
-  fuzzy matches fail for a more exact retry. Diffs use native time/edit-distance
+- Corrective matching and closest-match suggestions have size limits. Work
+  budgets bound targeted correction, diagnostic scoring, and diff generation.
+  Diffs use native time/edit-distance
   limits plus 1 MiB of combined input and 20,000 total lines; omitted diffs and
   unavailable counts are stated, not guessed. Sparse edits in large files still
   produce useful patches within those limits.

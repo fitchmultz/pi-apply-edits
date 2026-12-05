@@ -1,6 +1,7 @@
 import { normalizeTypography } from "./text.ts";
 
 export const MIN_SIMILARITY = 0.35;
+export const EDIT_DIAGNOSTIC_WORK = 2_000_000;
 
 /** Normalization, bigram counts, and rounding can give a failed match a perfect score. */
 export function failedMatchPercentage(score: number): number {
@@ -9,6 +10,13 @@ export function failedMatchPercentage(score: number): number {
 
 export function normalizeForSimilarity(value: string): string {
   return normalizeTypography(value).replace(/\s+/g, " ").trim();
+}
+
+/** Enumerates evenly spaced window starts, including both ends when there are two or more. */
+export function* sampleWindowStarts(total: number, count: number): IterableIterator<number> {
+  for (let sample = 0; sample < count; sample++) {
+    yield Math.floor((sample * (total - 1)) / Math.max(1, count - 1));
+  }
 }
 
 export function diceSimilarityTo(left: string): (right: string) => number {

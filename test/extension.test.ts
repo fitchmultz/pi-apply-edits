@@ -99,7 +99,7 @@ const patch = (path: string, before = "before", after = "after") =>
   `*** Begin Patch\n*** Update File: ${path}\n@@\n-${before}\n+${after}\n*** End Patch`;
 
 nodeTest(
-  "registers exactly three focused tools with native grammar and no legacy alias",
+  "registers exactly three focused tools with constrained sampling and no legacy alias",
   async (t) => {
     const { tools } = await harness(t);
     assert.deepEqual([...tools.keys()], EDITING_TOOL_NAMES);
@@ -116,6 +116,12 @@ nodeTest(
       "grammar",
     );
     assert.partialDeepStrictEqual(patchTool.parameters, { required: ["input"] });
+    for (const name of ["replace_text", "write_files"]) {
+      assert.deepEqual(tools.get(name)?.constrainedSampling, {
+        type: "json_schema",
+        strict: "prefer",
+      });
+    }
   },
 );
 
