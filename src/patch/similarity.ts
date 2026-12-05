@@ -1,11 +1,12 @@
 import {
+  EDIT_DIAGNOSTIC_WORK,
   MIN_SIMILARITY,
   diceSimilarityTo,
   normalizeForSimilarity,
   sampleWindowStarts,
 } from "../editing/similarity.ts";
 
-const FUZZY_WORK = 2_000_000;
+// Heuristic cap on scored starts when short windows would otherwise allow thousands within EDIT_DIAGNOSTIC_WORK.
 const MAX_CANDIDATES = 64;
 
 interface WindowScope {
@@ -136,14 +137,14 @@ export function closestPatchWindow(
   const total = source.length - scope.start - length + 1;
   // Each scoped character is in at most `length` windows. Count one unit per line too.
   const exhaustiveWork = scope.scopedChars * pattern.length + total * length;
-  if (exhaustiveWork <= FUZZY_WORK) {
-    return bestScoredWindow(search, scopedStarts(scope.start, total, total), FUZZY_WORK);
+  if (exhaustiveWork <= EDIT_DIAGNOSTIC_WORK) {
+    return bestScoredWindow(search, scopedStarts(scope.start, total, total), EDIT_DIAGNOSTIC_WORK);
   }
 
   const anchors = distinctiveLines(pattern);
   const votes = voteForStarts(search, scope.start, anchors);
   // Allow each pass to score even the largest in-limit window and reserve work for the fallback.
-  const budget = FUZZY_WORK / 2;
+  const budget = EDIT_DIAGNOSTIC_WORK / 2;
   const anchored = bestScoredWindow(
     search,
     topVotedStarts(votes, scope.start, anchors.size),
