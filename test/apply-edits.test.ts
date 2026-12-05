@@ -907,12 +907,26 @@ for (const fixture of [
     original: "first = target\nsecond = target\n",
     initial: { oldText: "target", newText: "new_", insert: "before" } satisfies TargetedEdit,
     guidance:
-      /Prepending context to insert: "before" moves the insertion point before the added prefix; omit insert and replace a unique snippet below/,
+      /Prepending context to insert: "before" moves the insertion point before the added prefix; omit insert and replace a unique snippet below with prefix \+ newText \+ matched source text instead/,
     forbidden: /Retry for line/,
     label: "Unique snippet for line 1: ",
     anchor: "first = target",
+    split: '(prefix "first = " + matched "target")',
     retry: (anchor: string): TargetedEdit => ({ oldText: anchor, newText: "first = new_target" }),
     expected: "first = new_target\nsecond = target\n",
+  },
+  {
+    name: "guides normalized insert before with actual matched source bytes",
+    original: "first\ncan\u2019t\nsecond\ncan\u2019t\n",
+    initial: { oldText: "can't", newText: "!", insert: "before" } satisfies TargetedEdit,
+    guidance:
+      /Prepending context to insert: "before" moves the insertion point before the added prefix; omit insert and replace a unique snippet below with prefix \+ newText \+ matched source text instead/,
+    forbidden: /Retry for line/,
+    label: "Unique snippet for line 2: ",
+    anchor: "first\ncan\u2019t",
+    split: '(prefix "first\\n" + matched "can\u2019t")',
+    retry: (anchor: string): TargetedEdit => ({ oldText: anchor, newText: "first\n!can\u2019t" }),
+    expected: "first\n!can\u2019t\nsecond\ncan\u2019t\n",
   },
 ]) {
   nodeTest(`ambiguous text retry: ${fixture.name}`, async () => {
@@ -936,7 +950,12 @@ for (const fixture of [
 
       const advice = error.split("\n").find((line) => line.startsWith(fixture.label));
       assert(advice !== undefined, error);
-      const anchor: unknown = JSON.parse(advice.slice(fixture.label.length));
+      const payload = advice.slice(fixture.label.length);
+      const suffix = fixture.split === undefined ? "" : ` ${fixture.split}`;
+      assert.equal(payload.endsWith(suffix), true, payload);
+      const anchor: unknown = JSON.parse(
+        suffix === "" ? payload : payload.slice(0, -suffix.length),
+      );
       assert.equal(anchor, fixture.anchor);
       assert(typeof anchor === "string");
       const retry = await replaceTextInFiles(

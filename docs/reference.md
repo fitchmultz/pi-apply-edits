@@ -205,10 +205,11 @@ lines. Each suggested string is verified to match exactly once in the applicable
 search scope. Guidance matches the edit mode: replacements and range starts use
 the retry string as `oldText` and keep the added prefix in `newText`; `endText`
 and `insert: "after"` use the retry string as the anchor without changing
-`newText`; `insert: "before"` shows a unique replacement snippet instead of a
-drop-in insert anchor because prepending context would move the insertion point
-before the added prefix (omit `insert` and replace the snippet with
-`prefix + newText + original oldText`).
+`newText`; `insert: "before"` shows a unique replacement snippet with its exact `prefix`
+and `matched` source text instead of a drop-in insert anchor because prepending
+context would move the insertion point before the added prefix (omit `insert`
+and replace the snippet with `prefix + newText + matched`, preserving exact
+source bytes even when matching normalized typography or indentation).
 The error counts additional matches and omits suggestions when unique context
 cannot be verified within the diagnostic budget. `endText` excerpts never include
 the line where `oldText` ends or anything above it. For later ordered edits, the
