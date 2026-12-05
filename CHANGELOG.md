@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.3 - 2026-12-05
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Improve edit recovery diagnostics and enable strict tool schemas (#159) ([71d4ff1](https://github.com/fitchmultz/pi-apply-edits/commit/71d4ff15381c268f7439421e0484d1f746a7fe37))
+
+### What's Changed
+
+- Improve edit recovery diagnostics and enable strict tool schemas by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/159
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.2...v1.1.3
+
 ## 1.1.2 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
