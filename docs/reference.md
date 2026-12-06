@@ -49,6 +49,13 @@ guidance rather than silently using a different directory.
 | Repeated replacements, large anchored ranges, inserts | `replace_text` |
 | New files or complete replacements                    | `write_files`  |
 
+In Pi's default system prompt, when both `apply_patch` and `replace_text` are
+active, Gemini 4 gets guidance to prefer `replace_text` for targeted edits (and
+`write_files` for complete files when active). The guidance still recommends
+`apply_patch` for deletes, moves, and multi-file diffs when appropriate. Other
+models keep the default guidance, custom `--system-prompt` prompts remain
+untouched, and switching models does not change the active tools or their order.
+
 Each call plans all its files before publication. A later publication failure can
 still leave a partial batch; inspect the receipt instead of replaying the entire call.
 Previews are optional, never a required extra editing step.
