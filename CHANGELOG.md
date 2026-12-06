@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.5 - 2026-12-06
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(apply-edits): steer Gemini 4 toward replace_text via before_agent_start guidance (#162) ([871c049](https://github.com/fitchmultz/pi-apply-edits/commit/871c0496b2e07fb13c1f0d83401478c1172fe536))
+
+### What's Changed
+
+- feat(apply-edits): steer Gemini 4 toward replace_text via before_agent_start guidance by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/162
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.4...v1.1.5
+
 ## 1.1.4 - 2026-12-05
 
 <!-- npm-release:unreleased:start -->

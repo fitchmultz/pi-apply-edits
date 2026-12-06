@@ -1,6 +1,6 @@
 {
   "name": "@fitchmultz/pi-apply-edits",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "description": "Focused patch, replacement, write, and preview tools for Pi.",
   "keywords": [
     "apply-edits",
