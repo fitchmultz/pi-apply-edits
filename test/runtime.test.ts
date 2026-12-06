@@ -25,7 +25,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import applyEditsExtension from "../extensions/apply-edits.ts";
 import { isRecord } from "../src/editing/contracts.ts";
-import { createEditingTools, type WriteFilesParameters } from "../src/tools.ts";
+import {
+  createEditingTools,
+  DEFAULT_EDITING_GUIDELINE,
+  EDITING_TOOL_NAMES,
+  type WriteFilesParameters,
+} from "../src/tools.ts";
 
 async function offlineRuntime(root: string): Promise<ModelRuntime> {
   const runtime = await ModelRuntime.create({
@@ -39,17 +44,15 @@ async function offlineRuntime(root: string): Promise<ModelRuntime> {
     api: "openai-completions",
     apiKey: "unused-offline-key",
     baseUrl: "http://127.0.0.1:1",
-    models: [
-      {
-        id: "scripted",
-        name: "Scripted",
-        reasoning: false,
-        input: ["text"],
-        contextWindow: 200_000,
-        maxTokens: 4096,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      },
-    ],
+    models: ["scripted", "gpt-6.1-terra", "gemini-4-neon"].map((id) => ({
+      id,
+      name: id,
+      reasoning: false,
+      input: ["text"],
+      contextWindow: 200_000,
+      maxTokens: 4096,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    })),
   });
   return runtime;
 }
@@ -105,6 +108,87 @@ function scriptCalls(session: AgentSession, steps: readonly (readonly ScriptedCa
     return stream;
   };
 }
+
+nodeTest(
+  "Gemini 4 receives replace_text-first guidance across model switches without changing active tools",
+  async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-model-switch-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const runtime = await offlineRuntime(cwd);
+    const openai = runtime.getModel("offline-test", "gpt-6.1-terra");
+    const gemini = runtime.getModel("offline-test", "gemini-4-neon");
+    assert(openai && gemini);
+    const settings = SettingsManager.inMemory({ compaction: { enabled: false } });
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir: join(cwd, "agent"),
+      settingsManager: settings,
+      noExtensions: true,
+      noSkills: true,
+      noContextFiles: true,
+      extensionFactories: [applyEditsExtension],
+    });
+    await loader.reload({ resolveProjectTrust: async () => false });
+    assert.deepEqual(loader.getExtensions().errors, []);
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir: join(cwd, "agent"),
+      modelRuntime: runtime,
+      model: openai,
+      settingsManager: settings,
+      resourceLoader: loader,
+      tools: [...EDITING_TOOL_NAMES],
+      sessionManager: SessionManager.inMemory(cwd),
+    });
+    t.after(() => session.dispose());
+
+    const prompts: string[] = [];
+    session.subscribe((event) => {
+      if (event.type === "agent_start") {
+        prompts.push(session.systemPrompt);
+      }
+    });
+
+    for (const model of [openai, gemini, openai]) {
+      await session.setModel(model);
+      scriptCalls(session, []);
+      await session.prompt("Check prompt guidance.");
+      await session.waitForIdle();
+      assert.deepEqual(session.getActiveToolNames(), EDITING_TOOL_NAMES);
+    }
+
+    const [openaiPrompt, geminiPrompt, restoredPrompt] = prompts;
+    assert(openaiPrompt !== undefined);
+    assert(openaiPrompt.includes(DEFAULT_EDITING_GUIDELINE));
+    assert.equal(restoredPrompt, openaiPrompt);
+    const geminiGuideline =
+      "Prefer replace_text for targeted edits in existing files and write_files for new or complete files. Use apply_patch for deletes, moves, or multi-file diffs when appropriate. Preview only when needed.";
+    assert.equal(geminiPrompt, openaiPrompt.replace(DEFAULT_EDITING_GUIDELINE, geminiGuideline));
+
+    await session.setModel(gemini);
+    session.setActiveToolsByName(["apply_patch", "write_files"]);
+    scriptCalls(session, []);
+    await session.prompt("Keep the selected tools.");
+    await session.waitForIdle();
+    assert.deepEqual(session.getActiveToolNames(), ["apply_patch", "write_files"]);
+    const restrictedPrompt = prompts.at(-1);
+    assert(restrictedPrompt !== undefined);
+    assert(restrictedPrompt.includes(DEFAULT_EDITING_GUIDELINE));
+    assert(!restrictedPrompt.includes(geminiGuideline));
+
+    session.setActiveToolsByName(["apply_patch", "replace_text"]);
+    scriptCalls(session, []);
+    await session.prompt("Omit write_files clause when write_files is inactive.");
+    await session.waitForIdle();
+    const noWritePrompt = prompts.at(-1);
+    assert(noWritePrompt !== undefined);
+    assert(
+      noWritePrompt.includes(
+        "Prefer replace_text for targeted edits in existing files. Use apply_patch for deletes, moves, or multi-file diffs when appropriate. Preview only when needed.",
+      ),
+    );
+  },
+);
 
 // Only the provider response is scripted: loading, validation, policy, execution, and settlement are real Pi.
 nodeTest(

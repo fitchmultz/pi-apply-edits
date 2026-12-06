@@ -231,6 +231,9 @@ const shared: Pick<
   renderResult: editingResultRenderer,
 };
 
+export const DEFAULT_EDITING_GUIDELINE =
+  "Use apply_patch for focused edits, replace_text for repeated replacements or large anchored ranges, and write_files for complete files. Preview only when needed.";
+
 export function createEditingTools(
   getCwd?: EditingCwdResolver,
   tracker?: EditingCallTracker,
@@ -252,7 +255,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
       'Apply a Codex-format patch: Add File, Update File, Delete File, and Move to. Plans all files before publishing. Add/move never overwrite an existing destination. Ambiguous context or missing named anchors fail. Each chunk\'s context must match exactly one place in the rest of the file, not just the first; add context lines to short or repeated text. Preserves BOM, local line endings, and unchanged bytes; added indentation is literal. Partial publication is reported, never automatically retried. In codemode, call tools.apply_patch({ input: "..." }).',
     promptSnippet: "Focused multi-file patches, creates, deletes, and moves.",
     promptGuidelines: [
-      "Use apply_patch for focused edits, replace_text for repeated replacements or large anchored ranges, and write_files for complete files. Preview only when needed.",
+      DEFAULT_EDITING_GUIDELINE,
       "Inspect the verified, failed, uncertain, and unattempted paths in an error result before retrying. Never replay a whole partially applied batch.",
       nestedReceiptGuideline,
     ],

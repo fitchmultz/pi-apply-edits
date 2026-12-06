@@ -11,6 +11,7 @@ import { isRecord } from "../src/editing/contracts.ts";
 import {
   createEditingCallTracker,
   createEditingTools,
+  DEFAULT_EDITING_GUIDELINE,
   type EditingCallTracker,
 } from "../src/tools.ts";
 
@@ -52,12 +53,26 @@ export default function editingExtension(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     await start(ctx);
   });
-  pi.on("before_agent_start", async (_event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     // Bare SDK prompts do not emit session_start.
     if (nativeContext === undefined) {
       await start(ctx);
     } else {
       nativeContext = ctx;
+    }
+    const { selectedTools, toolGuidelines } = event.systemPromptOptions;
+    if (
+      /gemini(?:-live)?-4/i.test(ctx.model?.id ?? "") &&
+      selectedTools.includes("replace_text") &&
+      selectedTools.includes("apply_patch")
+    ) {
+      const writeClause = selectedTools.includes("write_files")
+        ? " and write_files for new or complete files"
+        : "";
+      const geminiGuideline = `Prefer replace_text for targeted edits in existing files${writeClause}. Use apply_patch for deletes, moves, or multi-file diffs when appropriate. Preview only when needed.`;
+      toolGuidelines.apply_patch = (toolGuidelines.apply_patch ?? []).map((guideline) =>
+        guideline === DEFAULT_EDITING_GUIDELINE ? geminiGuideline : guideline,
+      );
     }
   });
   pi.on("session_before_compact", (event) => {
