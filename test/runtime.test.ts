@@ -44,7 +44,14 @@ async function offlineRuntime(root: string): Promise<ModelRuntime> {
     api: "openai-completions",
     apiKey: "unused-offline-key",
     baseUrl: "http://127.0.0.1:1",
-    models: ["scripted", "gpt-6.1-terra", "gemini-4-neon"].map((id) => ({
+    models: [
+      "scripted",
+      "gpt-6.1-terra",
+      "gemini-4-neon",
+      "google/gemini-4-hydrogen",
+      "gemini-40",
+      "not-gemini-4",
+    ].map((id) => ({
       id,
       name: id,
       reasoning: false,
@@ -117,7 +124,10 @@ nodeTest(
     const runtime = await offlineRuntime(cwd);
     const openai = runtime.getModel("offline-test", "gpt-6.1-terra");
     const gemini = runtime.getModel("offline-test", "gemini-4-neon");
-    assert(openai && gemini);
+    const prefixedGemini = runtime.getModel("offline-test", "google/gemini-4-hydrogen");
+    const gemini40 = runtime.getModel("offline-test", "gemini-40");
+    const notGemini4 = runtime.getModel("offline-test", "not-gemini-4");
+    assert(openai && gemini && prefixedGemini && gemini40 && notGemini4);
     const settings = SettingsManager.inMemory({ compaction: { enabled: false } });
     const loader = new DefaultResourceLoader({
       cwd,
@@ -149,7 +159,7 @@ nodeTest(
       }
     });
 
-    for (const model of [openai, gemini, openai]) {
+    for (const model of [openai, gemini, prefixedGemini, gemini40, notGemini4, openai]) {
       await session.setModel(model);
       scriptCalls(session, []);
       await session.prompt("Check prompt guidance.");
@@ -157,13 +167,23 @@ nodeTest(
       assert.deepEqual(session.getActiveToolNames(), EDITING_TOOL_NAMES);
     }
 
-    const [openaiPrompt, geminiPrompt, restoredPrompt] = prompts;
+    const [
+      openaiPrompt,
+      geminiPrompt,
+      prefixedGeminiPrompt,
+      gemini40Prompt,
+      notGemini4Prompt,
+      restoredPrompt,
+    ] = prompts;
     assert(openaiPrompt !== undefined);
     assert(openaiPrompt.includes(DEFAULT_EDITING_GUIDELINE));
     assert.equal(restoredPrompt, openaiPrompt);
+    assert.equal(gemini40Prompt, openaiPrompt);
+    assert.equal(notGemini4Prompt, openaiPrompt);
     const geminiGuideline =
       "Prefer replace_text for targeted edits in existing files and write_files for new or complete files. Use apply_patch for deletes, moves, or multi-file diffs when appropriate. Preview only when needed.";
     assert.equal(geminiPrompt, openaiPrompt.replace(DEFAULT_EDITING_GUIDELINE, geminiGuideline));
+    assert.equal(prefixedGeminiPrompt, geminiPrompt);
 
     await session.setModel(gemini);
     session.setActiveToolsByName(["apply_patch", "write_files"]);

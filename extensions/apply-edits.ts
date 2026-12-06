@@ -62,7 +62,7 @@ export default function editingExtension(pi: ExtensionAPI): void {
     }
     const { selectedTools, toolGuidelines } = event.systemPromptOptions;
     if (
-      /gemini(?:-live)?-4/i.test(ctx.model?.id ?? "") &&
+      /^(?:.*\/)?gemini(?:-live)?-4(?:$|[.-])/i.test(ctx.model?.id ?? "") &&
       selectedTools.includes("replace_text") &&
       selectedTools.includes("apply_patch")
     ) {
