@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.7 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(deps): override transitive minimatch to 11.0.10 (#164) ([af222b2](https://github.com/fitchmultz/pi-apply-edits/commit/af222b251222dff5395959dd96620461f7a257f5))
+
+### What's Changed
+
+- chore(deps): override transitive minimatch to 11.0.10 by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/164
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.6...v1.1.7
+
 ## 1.1.6 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->
