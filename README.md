@@ -77,7 +77,7 @@ A call supports up to 64 files. `replace_text` supports up to 100 edits per file
 
 [Editing reference](docs/reference.md): tool examples, matching rules, previews, file results, migration notes, and filesystem guarantees.
 
-[Development](docs/development.md) · [Code quality](QUALITY.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/fitchmultz/pi-apply-edits/issues)
+[Development](docs/development.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/fitchmultz/pi-apply-edits/issues)
 
 ## License
 
