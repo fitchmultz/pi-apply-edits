@@ -33,4 +33,4 @@ Live runs write `results.json` and `report.md` under `.dogfood/eval-ab/`.
 
 ## Quality exceptions
 
-`scripts/quality-exceptions.json` binds `QX-003` (`node-test/no-conditional-assertions` on exhaustive variant branches) to exact file, rule, and operation selectors, while `node-test/valid-exceptions` still verifies assertion ownership in every branch. Update `scripts/quality-exceptions.json` and its tests together if an authorized test operation changes.
+`scripts/quality-exceptions.json` binds `QX-003` (`node-test/no-conditional-assertions` on exhaustive variant branches; decision record in [`quality-qualification.md`](quality-qualification.md)) to exact file, rule, and operation selectors, while `node-test/valid-exceptions` still verifies assertion ownership in every branch. Update `scripts/quality-exceptions.json`, `docs/quality-qualification.md`, and the quality tests together if an authorized test operation changes.

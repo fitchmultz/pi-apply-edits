@@ -6,6 +6,7 @@
 /package.json @fitchmultz
 /package-lock.json @fitchmultz
 /scripts/ @fitchmultz
+/docs/quality-qualification.md @fitchmultz
 /test/quality*.test.ts @fitchmultz
 /test/quality-probe-support.ts @fitchmultz
 /test/racing.ts @fitchmultz

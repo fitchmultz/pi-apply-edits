@@ -7,4 +7,4 @@
 - Editing functions return error receipts rather than rejecting. Assert `details.error` plus the `applied`, `failed`, `unattempted`, and `uncertain` file outcomes; a fulfilled promise alone never proves publication.
 - Preserve native filesystem, queue, metadata, work-budget, lifecycle, and transport guards. Platform skips are not platform qualification.
 - Do not edit source or tests while `npm run check:compat` is running in the same checkout.
-- `scripts/quality-exceptions.json` authorizes exhaustive variant assertions (`QX-003`); `npm run check:compat` enforces policy, lint, formatting, compiler, tests, and `npm pack --dry-run`.
+- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (Appendix B adoption and `QX-003` exception record in [`docs/quality-qualification.md`](docs/quality-qualification.md), bound in `scripts/quality-exceptions.json`). `npm run check:compat` enforces policy, lint, formatting, compiler, tests, and `npm pack --dry-run`.
