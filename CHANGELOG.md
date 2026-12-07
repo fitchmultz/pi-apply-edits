@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.6 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(docs): audit, enforce, and ablate unstructured agent docs (#163) ([2366450](https://github.com/fitchmultz/pi-apply-edits/commit/2366450171731873aea319b2f8eb803e4d06c031))
+
+### What's Changed
+
+- chore(docs): audit, enforce, and ablate unstructured agent docs by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/163
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.5...v1.1.6
+
 ## 1.1.5 - 2026-12-06
 
 <!-- npm-release:unreleased:start -->
