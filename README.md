@@ -7,7 +7,7 @@ The tools preserve existing text formats by default and report which changes com
 
 ## Install and start
 
-See [host requirements](docs/reference.md#requirements) and [platform requirements](#platform-requirements).
+See [host requirements](https://github.com/fitchmultz/pi-apply-edits/blob/main/docs/reference.md#requirements) and [platform requirements](#platform-requirements).
 
 ```sh
 pi install git:github.com/fitchmultz/pi-apply-edits
