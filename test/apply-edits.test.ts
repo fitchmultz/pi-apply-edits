@@ -351,7 +351,8 @@ nodeTest("corrected replace-all allows later matches to shrink the final result"
 });
 
 nodeTest("replace-all amplification is rejected under a bounded heap", () => {
-  const moduleUrl = new URL("../src/apply-edits.ts", import.meta.url).href;
+  // Measure replacement memory without loading Pi's SDK through the file mutation queue.
+  const moduleUrl = new URL("../src/editing/targeted.ts", import.meta.url).href;
   const program = `
     import { applyTargetedEdits } from ${JSON.stringify(moduleUrl)};
     const content = "a\\n".repeat(10_000);
@@ -369,7 +370,6 @@ nodeTest("replace-all amplification is rejected under a bounded heap", () => {
   `;
   const result = spawnSync(
     process.execPath,
-    // Importing Pi itself exceeds 32 MB on Node 24; 48 MB still proves no 100 MB result is built.
     ["--max-old-space-size=48", "--input-type=module", "--eval", program],
     { encoding: "utf8", maxBuffer: 1024 * 1024 },
   );
