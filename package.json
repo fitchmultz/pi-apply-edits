@@ -32,6 +32,11 @@
     "LICENSE",
     "LICENSE-codex"
   ],
+  "os": [
+    "darwin",
+    "linux",
+    "android"
+  ],
   "type": "module",
   "publishConfig": {
     "access": "public"
