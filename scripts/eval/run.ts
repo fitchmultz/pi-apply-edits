@@ -29,7 +29,7 @@ export const pinnedTools: readonly string[] = [
 ];
 
 function forceKill(child: ChildProcess): void {
-  if (process.platform === "win32" || child.pid === undefined) {
+  if (child.pid === undefined) {
     child.kill("SIGKILL");
     return;
   }
@@ -83,7 +83,7 @@ function invokePi(
     cwd,
     env: withoutGitRepositoryOverrides({ ...process.env, ...cell.configuration.env }),
     stdio: ["ignore", "pipe", "pipe"],
-    detached: process.platform !== "win32",
+    detached: true,
   });
   let launchError: string | undefined;
   let timedOut = false;

@@ -7,8 +7,7 @@ The tools preserve existing text formats by default and report which changes com
 
 ## Install and start
 
-The extension requires Node 24.22.3 (24.x) or 26.13.1 and later and Pi 1.8.0+. You can use official Pi or Fitch Pi.
-See [tool examples](docs/reference.md#choose-a-tool) and [platform requirements](#platform-requirements) for details.
+See [host requirements](https://github.com/fitchmultz/pi-apply-edits/blob/main/docs/reference.md#requirements) and [platform requirements](#platform-requirements).
 
 ```sh
 pi install git:github.com/fitchmultz/pi-apply-edits

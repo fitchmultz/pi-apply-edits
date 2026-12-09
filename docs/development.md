@@ -19,7 +19,7 @@ PI_OFFLINE=1 npm run check:compat
 - **Linux:** Metadata tests require GNU `cp`, `attr`, `acl`, `libcap` (`getcap`), and a C compiler for `test/fixtures/reject-xattr.c`.
 - **Android/Termux:** Requires `coreutils` (GNU `mv --exchange` and `--no-clobber`), `attr`, and `libacl`.
 
-Platform skips are not platform qualification. Hosted CI qualifies both official Pi and `fitchmultz/pi`.
+Platform skips are not platform qualification. Hosted CI qualifies both official Pi and `fitchmultz/pi`. See the [host requirements](reference.md#requirements) for the supported floor.
 
 ## A/B evaluation harness
 
