@@ -101,9 +101,15 @@ const patch = (path: string, before = "before", after = "after") =>
 nodeTest(
   "registers exactly three focused tools with constrained sampling and no legacy alias",
   async (t) => {
-    const { tools } = await harness(t);
+    const { tools, session } = await harness(t);
     assert.deepEqual([...tools.keys()], EDITING_TOOL_NAMES);
+    const catalog = session.getAllTools();
     for (const tool of tools.values()) {
+      assert.ok(tool.outputSchema);
+      assert.deepEqual(
+        catalog.find(({ name }) => name === tool.name)?.outputSchema,
+        tool.outputSchema,
+      );
       assert.equal(tool.executionMode, "parallel");
       assert.partialDeepStrictEqual(tool.parameters, { additionalProperties: false });
       assert.equal("freeform" in tool, false);
