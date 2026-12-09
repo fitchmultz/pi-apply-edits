@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.8 - 2026-12-09
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Raise the Pi floor to 1.9.0 (PEA-243) (#165) ([6b2a55a](https://github.com/fitchmultz/pi-apply-edits/commit/6b2a55a4ddb6a3042f831342ed3c0a4f1c4954a1))
+
+### What's Changed
+
+- Raise the Pi floor to 1.9.0 (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/165
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.7...v1.1.8
+
 ## 1.1.7 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->
