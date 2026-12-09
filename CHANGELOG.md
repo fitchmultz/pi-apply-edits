@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 1.1.9 - 2026-12-09
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Isolate the replace-all heap test from Pi SDK startup (#167) ([9f10f8e](https://github.com/fitchmultz/pi-apply-edits/commit/9f10f8ee8c1802ffc8d1afe759fbd4ebbdef420b))
+
+### What's Changed
+
+- Isolate the replace-all heap test from Pi SDK startup by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/167
+- Declare supported POSIX and Android OS targets in package.json (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/166
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.8...v1.1.9
+
 ## 1.1.8 - 2026-12-09
 
 <!-- npm-release:unreleased:start -->
