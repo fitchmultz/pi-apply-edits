@@ -1,3 +1,5 @@
+import { EXCERPT_BYTES, EXCERPT_LINES } from "./ambiguity.ts";
+import { FUZZY_PATTERN_BYTES, FUZZY_PATTERN_LINES } from "./contracts.ts";
 import {
   EDIT_DIAGNOSTIC_WORK,
   MIN_SIMILARITY,
@@ -46,13 +48,11 @@ export function missingEditMessage(content: string, edit: MissingEdit): string {
   const hint = closest === undefined ? fileHeadHint(content) : closestBlockHint(closest, field);
   return `Could not find edits[${edit.index}].${field} in ${edit.path}.${state}${budget}${alreadyPresent}${hint}\nNo changes were written.`;
 }
-const MAX_DIAGNOSTIC_SEARCH_BYTES = 32 * 1024;
-const MAX_DIAGNOSTIC_SEARCH_LINES = 200;
-const PROBE_LINES = 12;
-const PROBE_HALF_LINES = 6;
+// Under EDIT_DIAGNOSTIC_WORK (400k), probing a full 200-line (~8 KB) search block can only
+// sample ~50 windows and misses deep blocks. Probing EXCERPT_LINES (4 head + 4 tail lines)
+// scans every window on ~1,200-line files, then full-block Dice re-scores the top 16 hits.
+const PROBE_HALF_LINES = EXCERPT_LINES / 2;
 const MAX_FULL_SCORE_CANDIDATES = 16;
-const DIFF_WINDOW_LINES = 10;
-const EXCERPT_BYTES = 1_200;
 
 function formatLineRange(start: number, end: number): string {
   return start === end ? `line ${start}` : `lines ${start}-${end}`;
@@ -75,14 +75,14 @@ function fileHeadHint(content: string): string {
   }
   let end = 0;
   let lines = 1;
-  const scanLimit = Math.min(content.length, 1_200);
-  while (end < scanLimit && lines <= 8) {
+  const scanLimit = Math.min(content.length, EXCERPT_BYTES);
+  while (end < scanLimit && lines <= EXCERPT_LINES) {
     const char = content[end++];
     if (char === "\n" || (char === "\r" && content[end] !== "\n")) {
       lines++;
     }
   }
-  const excerpt = truncateUtf8(content.slice(0, end).replace(/\r\n|\r/g, "\n"), 1_200).text;
+  const excerpt = truncateUtf8(content.slice(0, end).replace(/\r\n|\r/g, "\n"), EXCERPT_BYTES).text;
   return `\nFile starts with:\n${excerpt}${end < content.length ? "\n..." : ""}\nRe-read the target area and retry with the current text.`;
 }
 interface SimilarBlock {
@@ -103,11 +103,11 @@ function diagnosticLines(
   content: string,
   search: string,
 ): { readonly content: readonly TextLine[]; readonly search: readonly TextLine[] } | undefined {
-  if (Buffer.byteLength(search) > MAX_DIAGNOSTIC_SEARCH_BYTES) {
+  if (Buffer.byteLength(search) > FUZZY_PATTERN_BYTES) {
     return;
   }
   const searchLines = splitLines(search);
-  if (searchLines.length === 0 || searchLines.length > MAX_DIAGNOSTIC_SEARCH_LINES) {
+  if (searchLines.length === 0 || searchLines.length > FUZZY_PATTERN_LINES) {
     return;
   }
   if (content.length > 500_000 || countTextLines(content) > 20_000) {
@@ -139,7 +139,7 @@ function renderClosestExcerpt(
     return { excerpt: fullExcerpt.text, truncated: false };
   }
   const diffOffset = firstDifferingOffset(matched, search);
-  const windowLength = Math.min(matched.length, DIFF_WINDOW_LINES);
+  const windowLength = Math.min(matched.length, EXCERPT_LINES);
   const windowStart = Math.max(0, Math.min(diffOffset - 2, matched.length - windowLength));
   const windowEnd = windowStart + windowLength;
   const sliced = matched
@@ -202,7 +202,7 @@ function bestProbeWindows(
   contentLines: readonly TextLine[],
   searchLines: readonly TextLine[],
 ): { readonly candidates: readonly ScoredWindow[]; readonly sampled: boolean } | undefined {
-  const useHeadTail = searchLines.length > PROBE_LINES;
+  const useHeadTail = searchLines.length > EXCERPT_LINES;
   const probeText = useHeadTail
     ? [
         ...searchLines.slice(0, PROBE_HALF_LINES),
@@ -245,7 +245,7 @@ function findClosestBlock(content: string, search: string): SimilarBlock | undef
   if (probed === undefined) {
     return;
   }
-  const useHeadTail = lines.search.length > PROBE_LINES;
+  const useHeadTail = lines.search.length > EXCERPT_LINES;
   let winner: ScoredWindow | undefined;
   if (!useHeadTail) {
     winner = probed.candidates[0];

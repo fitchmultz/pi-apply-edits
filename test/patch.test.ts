@@ -1186,10 +1186,20 @@ nodeTest(
       },
     );
     // When a later exact hit shadows the weaker match in that suffix, only one ordered
-    // assignment actually exists under exact-first matching rules.
+    // assignment actually exists under exact-first matching rules—even across many repeats.
     assert.equal(
       apply("a\nb\na\n b\nc\nb\n", "@@\n-a\n+A\n@@\n-b\n+B\n@@\n-c\n+C").text,
       "A\nB\na\n b\nC\nb\n",
+    );
+    const repeatedShadowed = `a\nb\n${"a\n".repeat(40)} b\nc\nb\n`;
+    assert.equal(
+      apply(repeatedShadowed, "@@\n-a\n+A\n@@\n-b\n+B\n@@\n-c\n+C").text,
+      `A\nB\n${"a\n".repeat(40)} b\nC\nb\n`,
+    );
+    const hugeShadowed = `a\nb\n${"a\n".repeat(5_000)} b\nc\nb\n`;
+    assert.equal(
+      apply(hugeShadowed, "@@\n-a\n+A\n@@\n-b\n+B\n@@\n-c\n+C").text,
+      `A\nB\n${"a\n".repeat(5_000)} b\nC\nb\n`,
     );
   },
 );

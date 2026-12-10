@@ -1,11 +1,11 @@
+import {
+  FUZZY_CONTENT_CHARS,
+  FUZZY_CONTENT_LINES,
+  FUZZY_PATTERN_BYTES,
+  FUZZY_PATTERN_LINES,
+} from "../editing/contracts.ts";
 import type { MatchStrategy, PatchMatch } from "./source.ts";
 import { ambiguousPatchMessage, missingPatchMessage, type DiagnosticScope } from "./diagnostics.ts";
-
-// Corrected-match ceilings mirror targeted edits; exact matching has no size ceiling.
-const FUZZY_PATTERN_BYTES = 64 * 1024;
-const FUZZY_PATTERN_LINES = 200;
-export const FUZZY_CONTENT_CHARS = 1_000_000;
-export const FUZZY_CONTENT_LINES = 50_000;
 
 const trimEnd = (text: string): string => text.replace(/\p{White_Space}+$/u, "");
 const trim = (text: string): string => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
@@ -140,79 +140,6 @@ export class PatchMatcher {
       }
     }
     return undefined;
-  }
-
-  /**
-   * Returns the latest start index `<= maxStart` that matches `pattern` under ANY
-   * matching pass (exact, whitespace, typography, or BOM boundary) within `[scope.start, end)`.
-   * Used to prove sequence disambiguation never prunes an alternative valid assignment that
-   * relies on a weaker normalization tier in a later suffix.
-   */
-  latestMatchAcrossAllPasses(
-    pattern: readonly string[],
-    scope: MatchScope,
-    maxStart: number,
-    fuzzyTailStart: number,
-  ): number | undefined {
-    const end = Math.min(this.#source.length, maxStart + pattern.length);
-    if (!this.canMatchInRange(pattern, scope, maxStart, end)) {
-      return undefined;
-    }
-    const allowFuzzy =
-      pattern.length <= FUZZY_PATTERN_LINES &&
-      Buffer.byteLength(pattern.join("\n")) <= FUZZY_PATTERN_BYTES;
-    let latest: number | undefined;
-    for (const pass of passes) {
-      const hit = this.latestForPass(pattern, scope, {
-        pass,
-        end,
-        maxStart,
-        fuzzyTailStart,
-        allowFuzzy,
-      });
-      if (hit !== undefined && (latest === undefined || hit > latest)) {
-        latest = hit;
-      }
-    }
-    return latest;
-  }
-
-  private canMatchInRange(
-    pattern: readonly string[],
-    scope: MatchScope,
-    maxStart: number,
-    end: number,
-  ): boolean {
-    return (
-      pattern.length > 0 &&
-      maxStart >= scope.start &&
-      end - scope.start >= pattern.length &&
-      (!scope.eof || this.#source.length - pattern.length <= maxStart)
-    );
-  }
-
-  private latestForPass(
-    pattern: readonly string[],
-    scope: MatchScope,
-    options: {
-      readonly pass: NormalizationPass;
-      readonly end: number;
-      readonly maxStart: number;
-      readonly fuzzyTailStart: number;
-      readonly allowFuzzy: boolean;
-    },
-  ): number | undefined {
-    const { pass, end, maxStart, fuzzyTailStart, allowFuzzy } = options;
-    const isExact = pass.strategy === "exact";
-    const start = isExact ? scope.start : Math.max(scope.start, fuzzyTailStart);
-    if (!isExact && (!allowFuzzy || end - start < pattern.length)) {
-      return undefined;
-    }
-    const hit = this.latestInRange(pattern, { start, end, eof: scope.eof }, pass);
-    if (hit !== undefined) {
-      return hit;
-    }
-    return start === 0 && maxStart >= 0 && this.matchesBom(pattern, scope, pass) ? 0 : undefined;
   }
 
   /** Returns undefined when nothing matches; ambiguity still throws. */

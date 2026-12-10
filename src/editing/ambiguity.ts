@@ -7,7 +7,7 @@ import { findOccurrences, lineStartAt, normalizeLine, splitLines, truncateUtf8 }
 // first two matches differ within three lines above them. Go as far as one excerpt can show.
 export const LISTED_MATCHES = 4;
 export const EXCERPT_LINES = 8;
-const EXCERPT_BYTES = 1_200;
+export const EXCERPT_BYTES = 1_200;
 
 export function renderExcerpt(
   lines: readonly string[],

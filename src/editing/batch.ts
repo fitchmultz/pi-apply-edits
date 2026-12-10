@@ -36,6 +36,7 @@ import {
 import { IDENTICAL_PAIR } from "./targeted.ts";
 import { validateBatch } from "./validation.ts";
 import {
+  MAX_REPORTED_FAILURES,
   required,
   errorMessage,
   type MutationInput,
@@ -43,8 +44,6 @@ import {
   type PlannedMutation,
   type EditingExecution,
 } from "./contracts.ts";
-
-const MAX_REPORTED_BATCH_FAILURES = 4;
 
 interface ResolvedMutation extends QueueTarget {
   readonly file: MutationInput;
@@ -247,7 +246,7 @@ class EditingBatch {
           throw this.receipts.failure(`files[${item.index}]: ${errorMessage(error)}`);
         }
         totalContentFailures++;
-        if (contentFailures.length < MAX_REPORTED_BATCH_FAILURES) {
+        if (contentFailures.length < MAX_REPORTED_FAILURES) {
           contentFailures.push(`files[${item.index}]: ${errorMessage(error)}`);
         }
       }

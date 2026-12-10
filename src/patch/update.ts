@@ -2,6 +2,10 @@
 import {
   FUZZY_CONTENT_CHARS,
   FUZZY_CONTENT_LINES,
+  MAX_EDIT_EXPANSION_CHARS,
+  MAX_REPORTED_FAILURES,
+} from "../editing/contracts.ts";
+import {
   PatchMatcher,
   type ContextMatch,
   type MatchCandidates,
@@ -18,7 +22,6 @@ import {
 } from "./source.ts";
 
 import {
-  MAX_REPORTED_CHUNK_ERRORS,
   SequencePlanner,
   chunkCursorDelta,
   formatChunkErrors,
@@ -30,7 +33,6 @@ import {
   type PlannedStep,
 } from "./sequence.ts";
 
-const MAX_EXPANSION = 8 * 1024 * 1024;
 const UNIFIED_DIFF_ANCHOR = /^-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@(?:\s+(\S.*)?)?$/;
 interface Replacement {
   readonly start: number;
@@ -308,6 +310,7 @@ class PatchUpdater {
           pattern: context,
           scope,
           found,
+          retryLines,
           retryPattern:
             retryContext !== undefined && retryContext.length > 0 ? retryContext : undefined,
           retryDelta: retryLines === undefined ? undefined : chunkCursorDelta(retryLines),
@@ -379,6 +382,7 @@ class PatchUpdater {
     readonly pattern: readonly string[];
     readonly scope: MatchScope;
     readonly found: MatchCandidates;
+    readonly retryLines?: readonly ChunkLine[] | undefined;
     readonly retryPattern?: readonly string[] | undefined;
     readonly retryDelta?: number | undefined;
     readonly retryAllowsEmptyAddition?: boolean | undefined;
@@ -392,6 +396,7 @@ class PatchUpdater {
       strategy: input.found.strategy,
       includesBomAtZero: input.found.includesBomAtZero,
       pinnedToPrevious: false,
+      retryLines: input.retryLines,
       retryPattern: input.retryPattern,
       retryDelta: input.retryDelta,
       retryAllowsEmptyAddition: input.retryAllowsEmptyAddition,
@@ -412,7 +417,7 @@ class PatchUpdater {
     let minStart = 0;
     const recordError = (chunkNumber: number, message: string): void => {
       totalErrors++;
-      if (errors.length < MAX_REPORTED_CHUNK_ERRORS) {
+      if (errors.length < MAX_REPORTED_FAILURES) {
         errors.push({ chunkNumber, message });
       }
     };
@@ -470,7 +475,7 @@ class PatchUpdater {
         continue;
       }
       total++;
-      if (errors.length < MAX_REPORTED_CHUNK_ERRORS) {
+      if (errors.length < MAX_REPORTED_FAILURES) {
         const previous = steps[index - 1];
         const start = previous === undefined ? step.scope.start : minNextCursor(previous);
         const narrowed = this.scope(
@@ -584,7 +589,7 @@ class PatchUpdater {
     const start = this.offsetAt(run.start);
     const end = this.offsetAt(run.end);
     this.#projectedLength += text.length - (end - start);
-    if (this.#projectedLength > this.#body.length + MAX_EXPANSION) {
+    if (this.#projectedLength > this.#body.length + MAX_EDIT_EXPANSION_CHARS) {
       throw new Error(
         "Patch would expand the file by more than 8 MiB; use a whole-file write or smaller patches",
       );

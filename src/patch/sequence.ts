@@ -1,7 +1,6 @@
-import type { MatchScope, PatchMatcher } from "./matching.ts";
+import { MAX_REPORTED_FAILURES } from "../editing/contracts.ts";
+import type { MatchCandidates, MatchScope, PatchMatcher } from "./matching.ts";
 import type { PatchMatch, ReadonlyPatchChunk } from "./source.ts";
-
-export const MAX_REPORTED_CHUNK_ERRORS = 4;
 
 export type ChunkLine = ReadonlyPatchChunk["lines"][number];
 
@@ -14,6 +13,7 @@ export interface PlannedStep {
   readonly strategy: PatchMatch["strategy"];
   readonly includesBomAtZero: boolean;
   readonly pinnedToPrevious: boolean;
+  readonly retryLines?: readonly ChunkLine[] | undefined;
   readonly retryPattern?: readonly string[] | undefined;
   readonly retryDelta?: number | undefined;
   readonly retryAllowsEmptyAddition?: boolean | undefined;
@@ -28,6 +28,27 @@ export interface ChunkError {
   readonly chunkNumber: number;
   readonly message: string;
 }
+
+interface Interval {
+  readonly lo: number;
+  readonly hi: number;
+}
+
+type StepSegment =
+  | {
+      readonly kind: "indexed";
+      readonly start: number;
+      readonly end: number;
+      readonly indices: readonly number[];
+      readonly delta: number;
+    }
+  | { readonly kind: "identity"; readonly start: number; readonly end: number }
+  | {
+      readonly kind: "constant";
+      readonly start: number;
+      readonly end: number;
+      readonly value: number;
+    };
 
 export const oldSide = (lines: readonly ChunkLine[]): string[] =>
   lines.filter((line) => line.kind !== "add").map((line) => line.text);
@@ -121,9 +142,110 @@ export function sliceIndices(
   return indices.slice(start, low);
 }
 
+function largestAtMost(indices: readonly number[], limit: number): number | undefined {
+  let low = 0;
+  let high = indices.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if ((indices[mid] ?? 0) <= limit) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low === 0 ? undefined : indices[low - 1];
+}
+
+function coalesceIntervals(intervals: readonly Interval[]): Interval[] {
+  if (intervals.length <= 1) {
+    return [...intervals];
+  }
+  const sorted = intervals.toSorted((left, right) => left.lo - right.lo);
+  const merged: Interval[] = [];
+  for (const interval of sorted) {
+    const previous = merged.at(-1);
+    if (previous !== undefined && interval.lo <= previous.hi + 1) {
+      merged[merged.length - 1] = { lo: previous.lo, hi: Math.max(previous.hi, interval.hi) };
+    } else {
+      merged.push(interval);
+    }
+  }
+  return merged;
+}
+
+function pointInIntervals(point: number, intervals: readonly Interval[]): boolean {
+  return intervals.some((interval) => point >= interval.lo && point <= interval.hi);
+}
+
+function intersectIntervals(range: Interval, intervals: readonly Interval[]): Interval[] {
+  const result: Interval[] = [];
+  for (const interval of intervals) {
+    const lo = Math.max(range.lo, interval.lo);
+    const hi = Math.min(range.hi, interval.hi);
+    if (lo <= hi) {
+      result.push({ lo, hi });
+    }
+  }
+  return result;
+}
+
+function maxFeasibleHit(
+  indices: readonly number[],
+  delta: number,
+  feasible: readonly Interval[],
+): number | undefined {
+  for (let index = feasible.length - 1; index >= 0; index--) {
+    const interval = feasible[index];
+    if (interval === undefined) {
+      continue;
+    }
+    const hit = largestAtMost(indices, interval.hi - delta);
+    if (hit !== undefined && hit + delta >= interval.lo) {
+      return hit;
+    }
+  }
+  return undefined;
+}
+
+function preimageOfSegment(segment: StepSegment, feasible: readonly Interval[]): Interval[] {
+  switch (segment.kind) {
+    case "identity":
+      return intersectIntervals({ lo: segment.start, hi: segment.end }, feasible);
+    case "constant":
+      return pointInIntervals(segment.value, feasible)
+        ? [{ lo: segment.start, hi: segment.end }]
+        : [];
+    case "indexed": {
+      const hit = maxFeasibleHit(segment.indices, segment.delta, feasible);
+      return hit !== undefined && hit >= segment.start
+        ? [{ lo: segment.start, hi: Math.min(hit, segment.end) }]
+        : [];
+    }
+  }
+}
+
+function filterIndicesByFeasible(
+  indices: readonly number[],
+  delta: number,
+  feasible: readonly Interval[],
+): readonly number[] {
+  if (indices.length === 0 || feasible.length === 0) {
+    return [];
+  }
+  const only = feasible[0];
+  if (feasible.length === 1 && only !== undefined) {
+    return sliceIndices(indices, only.lo - delta, only.hi - delta);
+  }
+  const kept: number[] = [];
+  for (const interval of feasible) {
+    kept.push(...sliceIndices(indices, interval.lo - delta, interval.hi - delta));
+  }
+  return kept;
+}
+
 export function formatChunkErrors(errors: readonly ChunkError[], total: number): string {
   const ordered = errors.toSorted((left, right) => left.chunkNumber - right.chunkNumber);
-  const limited = ordered.slice(0, MAX_REPORTED_CHUNK_ERRORS);
+  const limited = ordered.slice(0, MAX_REPORTED_FAILURES);
   const first = limited[0];
   if (total === 1 && first !== undefined) {
     return first.message;
@@ -150,10 +272,10 @@ export interface SequenceHost {
 }
 
 /**
- * Forward-backward interval feasibility over the ordered anchor/chunk sequence.
- * Keeps only positions that belong to at least one valid strictly-ordered sequence under
- * exact-first matching rules, never pruning a candidate that could complete under a weaker
- * normalization tier or fallback in a later suffix.
+ * Exact backward-forward feasibility over the ordered anchor/chunk sequence.
+ * Decomposes each step into its exact-first suffix tier segments (at most 4-8 per step),
+ * keeping strictly those positions that can complete sequentially under PatchMatcher rules
+ * in linear time without candidate-count cutoffs.
  */
 export class SequencePlanner {
   readonly #host: SequenceHost;
@@ -164,15 +286,12 @@ export class SequencePlanner {
 
   prune(initialSteps: readonly PlannedStep[]): PlannedStep[] {
     let steps = [...initialSteps];
-    if (steps.length <= 1) {
+    if (steps.length <= 1 || !this.hasAmbiguousContextStep(steps)) {
       return steps;
     }
-    const upperBounds = this.hasAmbiguousContextStep(steps)
-      ? this.computeUpperStartBounds(steps)
-      : undefined;
     let changed = true;
     while (changed) {
-      const backward = this.pruneBackward(steps, upperBounds, false);
+      const backward = this.pruneBackward(steps, false);
       steps = backward.steps;
       const forward = this.pruneForward(steps);
       steps = forward.steps;
@@ -186,8 +305,7 @@ export class SequencePlanner {
     if (initialSteps.length <= 1 || !this.hasAmbiguousContextStep(initialSteps)) {
       return [...initialSteps];
     }
-    const upperBounds = this.computeUpperStartBounds(initialSteps);
-    return this.pruneBackward(initialSteps, upperBounds, true).steps;
+    return this.pruneBackward(initialSteps, true).steps;
   }
 
   private hasAmbiguousContextStep(steps: readonly PlannedStep[]): boolean {
@@ -196,198 +314,188 @@ export class SequencePlanner {
     );
   }
 
-  private latestPatternStart(
-    pattern: readonly string[] | undefined,
-    delta: number | undefined,
-    scope: MatchScope,
-    limit: number,
-    fuzzyTailStart: number,
-  ): number {
-    if (pattern === undefined || delta === undefined) {
-      return -1;
-    }
-    const maxStart = limit - delta;
-    if (maxStart < scope.start) {
-      return -1;
-    }
-    return (
-      this.#host.matcher.latestMatchAcrossAllPasses(pattern, scope, maxStart, fuzzyTailStart) ?? -1
-    );
-  }
-
-  private maxValidStartForStep(step: PlannedStep, limit: number, fuzzyTailStart: number): number {
-    if (
-      step.pinnedToPrevious ||
-      step.retryAllowsEmptyAddition === true ||
-      step.numericFallbackAllowsEmpty === true
-    ) {
-      return Math.min(limit, this.#host.lineCount);
-    }
-    if (step.pattern.length === 0) {
-      const candidate = maxStartIndex(step);
-      return candidate >= 0 && candidate <= limit ? candidate : -1;
-    }
-    return Math.max(
-      this.latestPatternStart(step.pattern, step.delta, step.scope, limit, fuzzyTailStart),
-      this.latestPatternStart(
-        step.retryPattern,
-        step.retryDelta,
-        step.scope,
-        limit,
-        fuzzyTailStart,
-      ),
-      this.latestPatternStart(step.numericFallbackPattern, 1, step.scope, limit, fuzzyTailStart),
-    );
-  }
-
-  private computeUpperStartBounds(steps: readonly PlannedStep[]): readonly number[] {
-    const bounds = Array.from<number>({ length: steps.length }).fill(this.#host.lineCount);
-    const fuzzyTailStart = this.#host.fuzzyTailStart();
-    let limit = this.#host.lineCount;
-    for (let index = steps.length - 1; index >= 0; index--) {
-      const step = steps[index];
-      if (step === undefined) {
-        continue;
-      }
-      const upper = this.maxValidStartForStep(step, limit, fuzzyTailStart);
-      bounds[index] = upper;
-      limit = upper;
-    }
-    return bounds;
-  }
-
-  private earliestStepAdvance(step: PlannedStep, start: number): number | undefined {
-    if (step.pinnedToPrevious) {
-      return start;
-    }
-    if (step.pattern.length === 0) {
-      const candidate = maxStartIndex(step);
-      return candidate >= start ? candidate : undefined;
-    }
+  private findForStep(
+    step: PlannedStep,
+    pattern: readonly string[],
+    start: number,
+    numericHeader: boolean,
+  ): MatchCandidates | undefined {
     const scope = this.#host.scope(
       step.scope.kind,
       step.scope.eof,
       step.chunkNumber,
       start,
-      step.scope.numericHeader,
+      numericHeader || step.scope.numericHeader,
     );
-    const primary = this.#host.matcher.findCandidates(step.pattern, scope);
-    if (primary !== undefined && primary.indices[0] !== undefined) {
-      return primary.indices[0] + step.delta;
-    }
-    return step.kind === "anchor"
-      ? this.earliestAnchorFallback(step, start, scope)
-      : this.earliestContextFallback(step, scope);
+    return this.#host.matcher.findCandidates(pattern, scope);
   }
 
-  private earliestAnchorFallback(
+  private appendPatternSegments(input: {
+    readonly step: PlannedStep;
+    readonly pattern: readonly string[];
+    readonly delta: number;
+    readonly start: number;
+    readonly clampEnd: number;
+    readonly numericHeader: boolean;
+    readonly segments: StepSegment[];
+  }): number {
+    let cursor = input.start;
+    while (cursor <= input.clampEnd) {
+      const found = this.findForStep(input.step, input.pattern, cursor, input.numericHeader);
+      const end = found?.indices.at(-1);
+      if (found === undefined || end === undefined) {
+        break;
+      }
+      input.segments.push({
+        kind: "indexed",
+        start: cursor,
+        end: Math.min(end, input.clampEnd),
+        indices: found.indices,
+        delta: input.delta,
+      });
+      if (end >= input.clampEnd) {
+        return input.clampEnd + 1;
+      }
+      cursor = end + 1;
+    }
+    return cursor;
+  }
+
+  private appendFallbackSegments(
     step: PlannedStep,
     start: number,
-    scope: MatchScope,
-  ): number | undefined {
-    if (step.numericFallbackAllowsEmpty === true) {
-      return start;
+    clampEnd: number,
+    segments: StepSegment[],
+  ): void {
+    if (start > clampEnd) {
+      return;
     }
-    if (step.numericFallbackPattern === undefined) {
-      return undefined;
+    if (step.kind === "anchor") {
+      if (step.numericFallbackAllowsEmpty === true) {
+        segments.push({ kind: "identity", start, end: clampEnd });
+      } else if (step.numericFallbackPattern !== undefined) {
+        this.appendPatternSegments({
+          step,
+          pattern: step.numericFallbackPattern,
+          delta: 1,
+          start,
+          clampEnd,
+          numericHeader: true,
+          segments,
+        });
+      }
+      return;
     }
-    const fallback = this.#host.matcher.findCandidates(step.numericFallbackPattern, {
-      ...scope,
-      numericHeader: true,
-    });
-    return fallback?.indices[0] === undefined ? undefined : fallback.indices[0] + 1;
-  }
-
-  private earliestContextFallback(step: PlannedStep, scope: MatchScope): number | undefined {
     if (step.retryAllowsEmptyAddition === true) {
-      return this.#host.lineCount;
+      segments.push({ kind: "constant", start, end: clampEnd, value: this.#host.lineCount });
+    } else if (step.retryPattern !== undefined && step.retryDelta !== undefined) {
+      this.appendPatternSegments({
+        step,
+        pattern: step.retryPattern,
+        delta: step.retryDelta,
+        start,
+        clampEnd,
+        numericHeader: false,
+        segments,
+      });
     }
-    if (step.retryPattern === undefined || step.retryDelta === undefined) {
+  }
+
+  private buildSegments(step: PlannedStep): StepSegment[] {
+    if (step.pinnedToPrevious) {
+      return [{ kind: "identity", start: 0, end: this.#host.lineCount }];
+    }
+    if (step.pattern.length === 0) {
+      const candidate = maxStartIndex(step);
+      return candidate >= 0
+        ? [{ kind: "constant", start: 0, end: candidate, value: candidate }]
+        : [];
+    }
+    const segments: StepSegment[] = [];
+    const fuzzyStart = this.#host.fuzzyTailStart();
+    let cursor = step.scope.start;
+    if (cursor < fuzzyStart) {
+      // Exact-only prefix before normalized matching becomes eligible at fuzzyStart.
+      const exact = this.findForStep(step, step.pattern, cursor, false);
+      const end = exact?.indices.at(-1);
+      if (exact !== undefined && end !== undefined) {
+        segments.push({
+          kind: "indexed",
+          start: cursor,
+          end,
+          indices: exact.indices,
+          delta: step.delta,
+        });
+        cursor = end + 1;
+      }
+      if (cursor < fuzzyStart) {
+        this.appendFallbackSegments(step, cursor, fuzzyStart - 1, segments);
+        cursor = fuzzyStart;
+      }
+    }
+    cursor = this.appendPatternSegments({
+      step,
+      pattern: step.pattern,
+      delta: step.delta,
+      start: cursor,
+      clampEnd: this.#host.lineCount,
+      numericHeader: false,
+      segments,
+    });
+    this.appendFallbackSegments(step, cursor, this.#host.lineCount, segments);
+    return segments;
+  }
+
+  private preimageOfStep(step: PlannedStep, feasible: readonly Interval[]): Interval[] {
+    if (feasible.length === 0) {
+      return [];
+    }
+    const ranges: Interval[] = [];
+    for (const segment of this.buildSegments(step)) {
+      ranges.push(...preimageOfSegment(segment, feasible));
+    }
+    return coalesceIntervals(ranges);
+  }
+
+  private pruneBackwardStep(
+    step: PlannedStep,
+    nextStep: PlannedStep | undefined,
+    feasible: readonly Interval[],
+    bestEffort: boolean,
+  ): PlannedStep | undefined {
+    if (step.kind !== "context" || step.pinnedToPrevious || nextStep === undefined) {
       return undefined;
     }
-    const retry = this.#host.matcher.findCandidates(step.retryPattern, scope);
-    return retry?.indices[0] === undefined ? undefined : retry.indices[0] + step.retryDelta;
-  }
-
-  private canCompleteFrom(
-    steps: readonly PlannedStep[],
-    startStep: number,
-    startCursor: number,
-  ): boolean {
-    let cursor = startCursor;
-    for (let index = startStep; index < steps.length; index++) {
-      const step = steps[index];
-      if (step === undefined) {
-        continue;
+    const filtered = filterIndicesByFeasible(step.indices, step.delta, feasible);
+    if (filtered.length === 0) {
+      if (!bestEffort) {
+        this.throwNarrowedMissing(nextStep, minNextCursor(step));
       }
-      const nextCursor = this.earliestStepAdvance(step, cursor);
-      if (nextCursor === undefined) {
-        return false;
-      }
-      cursor = nextCursor;
+      return undefined;
     }
-    return true;
-  }
-
-  private filterBackwardCandidates(
-    steps: readonly PlannedStep[],
-    index: number,
-    step: PlannedStep,
-    nextStep: PlannedStep,
-    soundLimit: number | undefined,
-  ): readonly number[] {
-    const candidateLimit = maxStartIndex(nextStep);
-    if (soundLimit === undefined || soundLimit <= candidateLimit) {
-      return sliceIndices(step.indices, Number.NEGATIVE_INFINITY, candidateLimit - step.delta);
-    }
-    const base = sliceIndices(step.indices, Number.NEGATIVE_INFINITY, candidateLimit - step.delta);
-    const extra = sliceIndices(
-      step.indices,
-      candidateLimit - step.delta + 1,
-      soundLimit - step.delta,
-    );
-    if (extra.length === 0) {
-      return base;
-    }
-    // Keep conservative sound bounds on huge repeated bands to guarantee linear time.
-    if (extra.length > 32) {
-      return sliceIndices(step.indices, Number.NEGATIVE_INFINITY, soundLimit - step.delta);
-    }
-    const verifiedExtra = extra.filter((value) =>
-      this.canCompleteFrom(steps, index + 1, value + step.delta),
-    );
-    return verifiedExtra.length === 0 ? base : [...base, ...verifiedExtra];
+    return filtered.length < step.indices.length ? { ...step, indices: filtered } : undefined;
   }
 
   private pruneBackward(
     steps: readonly PlannedStep[],
-    upperBounds: readonly number[] | undefined,
     bestEffort: boolean,
   ): { readonly steps: PlannedStep[]; readonly changed: boolean } {
     const next = [...steps];
     let changed = false;
-    for (let index = next.length - 2; index >= 0; index--) {
+    let feasible: readonly Interval[] = [{ lo: 0, hi: this.#host.lineCount }];
+    for (let index = next.length - 1; index >= 0; index--) {
       const step = next[index];
-      const nextStep = next[index + 1];
-      if (step === undefined || nextStep === undefined || step.kind === "anchor") {
+      if (step === undefined) {
         continue;
       }
-      const filtered = this.filterBackwardCandidates(
-        next,
-        index,
-        step,
-        nextStep,
-        upperBounds?.[index + 1],
-      );
-      if (filtered.length === 0) {
-        if (bestEffort) {
-          continue;
-        }
-        this.throwNarrowedMissing(nextStep, minNextCursor(step));
-      }
-      if (filtered.length < step.indices.length) {
-        next[index] = { ...step, indices: filtered };
+      const narrowed = this.pruneBackwardStep(step, next[index + 1], feasible, bestEffort);
+      if (narrowed !== undefined) {
+        next[index] = narrowed;
         changed = true;
+      }
+      if (index > 0) {
+        const prior = this.preimageOfStep(step, feasible);
+        feasible = bestEffort && prior.length === 0 ? [{ lo: 0, hi: this.#host.lineCount }] : prior;
       }
     }
     return { steps: next, changed };
@@ -417,13 +525,23 @@ export class SequencePlanner {
       const filtered = sliceIndices(step.indices, floor, Number.POSITIVE_INFINITY);
       if (filtered.length === 0) {
         // Re-search in the narrowed suffix before failing: an earlier exact hit may have
-        // shadowed a normalized match that exists after `floor`.
+        // shadowed a normalized or retry match that exists after `floor`.
         next[index] = this.researchStepFrom(step, floor);
         changed = true;
         continue;
       }
       if (filtered.length < step.indices.length) {
-        next[index] = { ...step, indices: filtered };
+        next[index] = {
+          ...step,
+          scope: this.#host.scope(
+            step.scope.kind,
+            step.scope.eof,
+            step.chunkNumber,
+            floor,
+            step.scope.numericHeader,
+          ),
+          indices: filtered,
+        };
         changed = true;
       }
     }
@@ -442,12 +560,71 @@ export class SequencePlanner {
       step.pattern.length === 0
         ? undefined
         : this.#host.matcher.findCandidates(step.pattern, narrowed);
-    if (found === undefined) {
-      throw this.#host.matcher.missing(step.pattern, narrowed);
+    if (found !== undefined) {
+      return this.withFound(step, narrowed, found);
     }
+    const fallback = this.researchFallback(step, narrowed);
+    if (fallback !== undefined) {
+      return fallback;
+    }
+    throw this.#host.matcher.missing(step.pattern, narrowed);
+  }
+
+  private researchFallback(step: PlannedStep, narrowed: MatchScope): PlannedStep | undefined {
+    if (step.kind === "anchor") {
+      if (step.numericFallbackPattern !== undefined) {
+        const trailingScope = { ...narrowed, numericHeader: true };
+        const found = this.#host.matcher.findCandidates(step.numericFallbackPattern, trailingScope);
+        return found === undefined
+          ? undefined
+          : {
+              ...this.withFound(step, trailingScope, found),
+              pattern: step.numericFallbackPattern,
+              numericFallbackPattern: undefined,
+              numericFallbackAllowsEmpty: false,
+            };
+      }
+      return undefined;
+    }
+    if (step.retryPattern !== undefined && step.retryDelta !== undefined) {
+      const found = this.#host.matcher.findCandidates(step.retryPattern, narrowed);
+      return found === undefined
+        ? undefined
+        : {
+            ...this.withFound(step, narrowed, found),
+            lines: step.retryLines ?? step.lines,
+            pattern: step.retryPattern,
+            delta: step.retryDelta,
+            retryLines: undefined,
+            retryPattern: undefined,
+            retryDelta: undefined,
+            retryAllowsEmptyAddition: false,
+          };
+    }
+    if (step.retryAllowsEmptyAddition === true) {
+      return {
+        ...step,
+        lines: step.retryLines ?? step.lines,
+        pattern: [],
+        delta: 0,
+        strategy: "exact",
+        includesBomAtZero: false,
+        retryLines: undefined,
+        retryPattern: undefined,
+        retryDelta: undefined,
+        retryAllowsEmptyAddition: false,
+        scope: narrowed,
+        normalize: (text) => text,
+        indices: [this.#host.lineCount],
+      };
+    }
+    return undefined;
+  }
+
+  private withFound(step: PlannedStep, scope: MatchScope, found: MatchCandidates): PlannedStep {
     return {
       ...step,
-      scope: narrowed,
+      scope,
       strategy: found.strategy,
       includesBomAtZero: found.includesBomAtZero,
       normalize: found.normalize,

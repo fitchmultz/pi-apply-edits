@@ -1,6 +1,7 @@
 import {
   MAX_EDITS_PER_FILE,
   MAX_EDIT_EXPANSION_CHARS,
+  MAX_REPORTED_FAILURES,
   errorMessage,
   required,
   type ReadonlyTargetedEdit,
@@ -345,8 +346,6 @@ function applyEdit(
     detail: editDetail(location.index, match.strategy, effective),
   };
 }
-const MAX_REPORTED_EDIT_FAILURES = 4;
-
 function formatEditFailures(failures: readonly string[], total: number): string {
   const first = failures[0];
   if (total === 1 && first !== undefined) {
@@ -409,7 +408,7 @@ export function editTargetedText(
         throw error;
       }
       totalFailures++;
-      if (failures.length < MAX_REPORTED_EDIT_FAILURES) {
+      if (failures.length < MAX_REPORTED_FAILURES) {
         failures.push(message);
       }
     }

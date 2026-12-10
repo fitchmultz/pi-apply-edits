@@ -1,4 +1,8 @@
 import {
+  FUZZY_CONTENT_CHARS,
+  FUZZY_CONTENT_LINES,
+  FUZZY_PATTERN_BYTES,
+  FUZZY_PATTERN_LINES,
   MAX_REPLACEMENTS,
   type EditSearch,
   type MatchResult,
@@ -98,6 +102,9 @@ interface SearchLines {
 }
 const NO_MATCH: MatchFailure = { strategy: "missing", correctionSkipped: false };
 const CORRECTION_LIMIT: MatchFailure = { strategy: "missing", correctionSkipped: true };
+// Caps worst-case inner verification on degenerate files where every window passes the
+// 3-point prefilter (e.g. 50,000 identical indented lines with a 200-line search block =
+// 10M comparisons without a guard; 2M finishes in ~15 ms while normal 250 KB+ files pass).
 const MAX_NORMALIZED_LINE_COMPARISONS = 2_000_000;
 
 export function findMatch(content: string, search: EditSearch): MatchAttempt {
@@ -126,17 +133,17 @@ export function findMatch(content: string, search: EditSearch): MatchAttempt {
   return NO_MATCH;
 }
 function searchableLines(content: string, search: string): SearchLines | MatchFailure {
-  if (Buffer.byteLength(search) > 64 * 1024) {
+  if (Buffer.byteLength(search) > FUZZY_PATTERN_BYTES) {
     return CORRECTION_LIMIT;
   }
   const searchLines = splitLines(search);
-  if (searchLines.length > 200) {
+  if (searchLines.length > FUZZY_PATTERN_LINES) {
     return CORRECTION_LIMIT;
   }
   if (searchLines.length === 0) {
     return NO_MATCH;
   }
-  if (content.length > 1_000_000 || countTextLines(content) > 50_000) {
+  if (content.length > FUZZY_CONTENT_CHARS || countTextLines(content) > FUZZY_CONTENT_LINES) {
     return CORRECTION_LIMIT;
   }
   const contentLines = splitLines(content);
