@@ -28,7 +28,7 @@ export const patchSchema = Type.Object(
   {
     input: Type.String({
       description:
-        "Patch between *** Begin Patch and *** End Patch. Headers: *** Add File:, *** Update File: (optional *** Move to:), *** Delete File:. Use bare @@ or @@ <literal source line>, never unified-diff line numbers. Put chunks in original-file order. Prefix context with one space, removals with -, and additions with +. In Add File, prefix every line (including blank lines) with +; no @@.",
+        "Patch between *** Begin Patch and *** End Patch. Headers: *** Add File:, *** Update File: (optional *** Move to:), *** Delete File:. Use bare @@ or @@ <literal source line>, never unified-diff line numbers. Give each chunk unique context (never just closing lines like } or });), and put *** End of File after the last chunk when appending at EOF. Put chunks in original-file order. Prefix context with one space, removals with -, and additions with +. In Add File, prefix every line (including blank lines) with +; no @@.",
     }),
     preview: previewSchema,
   },
@@ -252,7 +252,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     name: "apply_patch",
     label: "apply patch",
     description:
-      'Apply a Codex-format patch: Add File, Update File, Delete File, and Move to. Add/move never overwrite an existing destination. Each file\'s chunks are planned completely before writing that file; in multi-file patches, valid files still apply when another file fails content matching (retry only failed or unattempted files). Whole-file ordered chunk sequences disambiguate repeated context when only one assignment fits; remaining ambiguity or missing anchors fail. Preserves BOM, local line endings, and unchanged bytes; added indentation is literal. In codemode, call tools.apply_patch({ input: "..." }).',
+      "Apply a Codex-format patch: Add File, Update File, Delete File, and Move to. Add/move never overwrite an existing destination. Each file's chunks are planned completely before writing that file; in multi-file patches, valid files still apply when another file fails content matching (retry only failed or unattempted files). Each chunk's context must match uniquely in the remaining file, not just the first match: never anchor solely on closing lines like `}` or `});`—include 2–3 distinctive context lines or a `@@ <unique line>` header, and use `*** End of File` when appending at EOF. Preserves BOM, local line endings, and unchanged bytes; added indentation is literal. In codemode, call tools.apply_patch({ input: \"...\" }).",
     promptSnippet: "Focused multi-file patches, creates, deletes, and moves.",
     promptGuidelines: [
       DEFAULT_EDITING_GUIDELINE,

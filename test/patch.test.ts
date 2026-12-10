@@ -592,14 +592,14 @@ for (const fixture of [
     forbidden: [/Closest match in scope/],
   },
   {
-    name: "out-of-order chunk identifies an earlier normalized exact match",
-    original: "prefix\n  earlier\n  block\ncheckpoint\nremaining\n",
+    name: "ambiguous out-of-order chunk identifies an earlier normalized exact match",
+    original: "prefix\n  earlier\n  block\n  earlier\n  block\ncheckpoint\nremaining\n",
     body: "@@\n-checkpoint\n+changed\n@@\n earlier\n-block\n+new",
     preview: false,
     expected: [
       /Could not find context in chunk 2/,
-      /matched earlier in the original file at lines 2-3 \(before last consumed line 4\)/,
-      /Search scope: original source lines 5-5\./,
+      /matched earlier in the original file at lines 4-5 \(before last consumed line 6\)/,
+      /Search scope: original source lines 7-7\./,
     ],
     forbidden: [/\n  earlier/, /\n  block/],
   },
@@ -1026,16 +1026,17 @@ nodeTest("EOF matches the actual tail and never falls back to an unrelated inter
 
 nodeTest("actual edits and context-only chunks consume original lines in source order", () => {
   for (const patch of [
-    "@@\n-b\n+B\n@@\n-a\n+A", // reversed
     "@@\n a\n-b\n+B\n@@\n b\n-c\n+C", // context overlaps a consumed edit
     "@@\n a\n b\n@@\n-b\n+B", // a context-only chunk still advances
-    "@@\n b\n+insert\n c\n@@\n-a\n+A", // cannot edit before a pure insertion
+    "@@\n b\n c\n@@\n-a\n+A", // a context-only chunk scopes forward rather than reordering
     "@@\n-a\n+A\n@@\n-A\n+again", // cannot match newly produced text
     "@@\n+tail\n@@\n-a\n+A", // cannot return to the interior after append
   ]) {
     assert.throws(() => apply("a\nb\nc\n", patch), /Could not find/);
   }
   assert.equal(apply("a\nb\nc\n", "@@\n-a\n+A\n@@\n-b\n+B").text, "A\nB\nc\n");
+  assert.equal(apply("a\nb\nc\n", "@@\n-b\n+B\n@@\n-a\n+A").text, "A\nB\nc\n");
+  assert.equal(apply("a\nb\nc\n", "@@\n b\n+insert\n c\n@@\n-a\n+A").text, "A\nb\ninsert\nc\n");
 });
 
 nodeTest("bounded corrections do not restrict exact matching on a 150,000-line file", () => {
@@ -1228,5 +1229,43 @@ nodeTest("reports ambiguous and missing chunks together in one error", () => {
       assert.match(error.message, /Could not find context in chunk 2/);
       return true;
     },
+  );
+});
+
+nodeTest("disjoint whole-file-unique out-of-order chunks apply in source order", () => {
+  const normalized = apply(
+    "prefix\n  earlier\n  block\ncheckpoint\nremaining\n",
+    "@@\n-checkpoint\n+changed\n@@\n earlier\n-block\n+new",
+  );
+  assert.equal(normalized.text, "prefix\n  earlier\nnew\nchanged\nremaining\n");
+
+  const anchored = apply(
+    "fn alpha() {\n  body_alpha();\n}\nfn beta() {\n  body_beta();\n}\n",
+    "@@ fn beta() {\n-  body_beta();\n+  body_beta_v2();\n@@ fn alpha() {\n-  body_alpha();\n+  body_alpha_v2();",
+  );
+  assert.equal(
+    anchored.text,
+    "fn alpha() {\n  body_alpha_v2();\n}\nfn beta() {\n  body_beta_v2();\n}\n",
+  );
+
+  const withBom = apply("\uFEFFhead\nmiddle\ntail\n", "@@\n-tail\n+TAIL\n@@\n-head\n+HEAD");
+  assert.equal(withBom.text, "\uFEFFHEAD\nmiddle\nTAIL\n");
+});
+
+nodeTest("overlapping, ambiguous, or unanchored-addition out-of-order chunks still fail", () => {
+  // Touching another chunk's matched context span is rejected rather than reordered.
+  assert.throws(
+    () => apply("a\nb\nc\n", "@@\n b\n-c\n+C\n@@\n-b\n+B"),
+    /Could not find context in chunk 2[\s\S]*matched earlier in the original file at line 2/,
+  );
+  // Repeated text that is not whole-file unique still refuses to guess.
+  assert.throws(
+    () => apply("dup\nmid\ndup\nend\n", "@@\n-end\n+END\n@@\n-dup\n+DUP"),
+    /Could not find context in chunk 2[\s\S]*matched earlier in the original file at line 3/,
+  );
+  // Unanchored non-EOF pure addition cannot be reordered safely.
+  assert.throws(
+    () => apply("head\ntail\n", "@@\n+appended\n@@\n-head\n+HEAD"),
+    /Could not find context in chunk 2/,
   );
 });
