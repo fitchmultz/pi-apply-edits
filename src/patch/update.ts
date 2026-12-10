@@ -50,6 +50,7 @@ interface IndependentChunk {
   readonly chunk: ReadonlyPatchChunk;
   readonly spanStart: number;
   readonly spanEnd: number;
+  readonly steps: readonly PlannedStep[];
 }
 /** Each call allocates a fresh result; ownership transfers to the caller. */
 export interface PatchUpdateResult {
@@ -485,12 +486,14 @@ class PatchUpdater {
         readonly recoveredAnchor: boolean;
         readonly firstAnchorStart: number | undefined;
         readonly previousAnchor: PlannedStep | undefined;
+        readonly anchorSteps: readonly PlannedStep[];
       }
     | undefined {
     let minStart = 0;
     let recoveredAnchor = false;
     let firstAnchorStart: number | undefined;
     let previousAnchor: PlannedStep | undefined;
+    const anchorSteps: PlannedStep[] = [];
     for (const anchor of chunk.anchors) {
       const planned = this.planAnchorStep(anchor, chunkNumber, hasContext, minStart);
       recoveredAnchor ||= planned.recoveredNumericHeader;
@@ -506,9 +509,10 @@ class PatchUpdater {
       }
       firstAnchorStart ??= anchorIndex;
       previousAnchor = planned.step;
+      anchorSteps.push(planned.step);
       minStart = minNextCursor(planned.step);
     }
-    return { minStart, recoveredAnchor, firstAnchorStart, previousAnchor };
+    return { minStart, recoveredAnchor, firstAnchorStart, previousAnchor, anchorSteps };
   }
 
   private uniqueStart(step: PlannedStep | undefined): number | undefined {
@@ -560,7 +564,34 @@ class PatchUpdater {
       chunk,
       spanStart,
       spanEnd: contextStart + contextStep.pattern.length,
+      steps: [...anchors.anchorSteps, contextStep],
     };
+  }
+
+  private stepIdentity(step: PlannedStep): string | undefined {
+    const start = this.uniqueStart(step);
+    if (start === undefined) {
+      return undefined;
+    }
+    const lineKey = (step.lines ?? []).map((line) => `${line.kind}:${line.text}`).join("\0");
+    return `${step.kind}|${start}|${step.pattern.length}|${step.delta}|${step.strategy}|${String(step.includesBomAtZero)}|${lineKey}`;
+  }
+
+  private matchesExpectedSteps(
+    sorted: readonly IndependentChunk[],
+    actualSteps: readonly PlannedStep[],
+  ): boolean {
+    const expectedSteps = sorted.flatMap((item) => item.steps);
+    if (expectedSteps.length !== actualSteps.length) {
+      return false;
+    }
+    return expectedSteps.every((expected, index) => {
+      const actual = actualSteps[index];
+      const expectedId = this.stepIdentity(expected);
+      return (
+        actual !== undefined && expectedId !== undefined && expectedId === this.stepIdentity(actual)
+      );
+    });
   }
 
   private tryReorderDisjointUniqueChunks(
@@ -598,9 +629,7 @@ class PatchUpdater {
     }
     try {
       const finalized = this.#sequence.prune(replanned.steps);
-      return finalized.some((step) => !step.pinnedToPrevious && step.indices.length !== 1)
-        ? undefined
-        : finalized;
+      return this.matchesExpectedSteps(sorted, finalized) ? finalized : undefined;
     } catch {
       return undefined;
     }

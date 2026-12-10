@@ -1268,4 +1268,11 @@ nodeTest("overlapping, ambiguous, or unanchored-addition out-of-order chunks sti
     () => apply("head\ntail\n", "@@\n+appended\n@@\n-head\n+HEAD"),
     /Could not find context in chunk 2/,
   );
+  // Replanning after an earlier chunk must not silently switch to a different match when a
+  // narrowed suffix crosses the 50,000-line normalization threshold.
+  const padded = `${"pad\n".repeat(50_000)}checkpoint\ntarget\n  target\n\nend\n`;
+  assert.throws(
+    () => apply(padded, "@@\n-end\n+END\n@@\n-target\n-\n+NEW\n@@\n-checkpoint\n+CHECKPOINT"),
+    /Could not find context in chunk 2/,
+  );
 });
