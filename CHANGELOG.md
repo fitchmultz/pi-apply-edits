@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 1.1.13 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Use the shared APT installer for Linux compatibility CI (#171) ([190a441](https://github.com/fitchmultz/pi-apply-edits/commit/190a4419abfa40cbfe18a3096516657dfce771a8))
+
+### What's Changed
+
+- Use the shared APT installer for Linux compatibility CI by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/171
+- fix: sharpen apply_patch context guidance and allow disjoint unique out-of-order chunks by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/172
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.12...v1.1.13
+
 ## 1.1.12 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
