@@ -7965,6 +7965,11 @@ nodeTest(
         directory,
       );
       assert.match(hardlinkResult.summary, /hard-linked file/);
+      assert.match(hardlinkResult.details.error ?? "", /hard-linked file/);
+      assert.deepEqual(
+        hardlinkResult.details.files.map((file) => file.status),
+        ["unattempted", "failed"],
+      );
       assert.deepEqual(hardlinkResult.details.modifiedFiles, []);
       assert.equal(await readFile(sibling, "utf8"), "before\n");
 
@@ -7981,6 +7986,11 @@ nodeTest(
         directory,
       );
       assert.match(invalidOptionsResult.summary, /all cannot be combined with endText/);
+      assert.match(invalidOptionsResult.details.error ?? "", /all cannot be combined with endText/);
+      assert.deepEqual(
+        invalidOptionsResult.details.files.map((file) => file.status),
+        ["unattempted", "unattempted"],
+      );
       assert.deepEqual(invalidOptionsResult.details.modifiedFiles, []);
       assert.equal(await readFile(sibling, "utf8"), "before\n");
 
@@ -7992,6 +8002,11 @@ nodeTest(
         directory,
       );
       assert.match(missingMoveConflict.summary, /Move destination already exists/);
+      assert.match(missingMoveConflict.details.error ?? "", /Move destination already exists/);
+      assert.deepEqual(
+        missingMoveConflict.details.files.map((file) => file.status),
+        ["unattempted", "failed"],
+      );
       assert.deepEqual(missingMoveConflict.details.modifiedFiles, []);
       assert.equal(await readFile(sibling, "utf8"), "before\n");
       assert.equal(await readFile(occupied, "utf8"), "keep\n");
@@ -8154,7 +8169,15 @@ nodeTest(
         partial.summary,
         /^Applied 1\/3 files \(changed\.txt\), 1 unchanged; 1 file failed/,
       );
+      assert.match(
+        partial.details.error ?? "",
+        /^Applied 1\/3 files \(changed\.txt\), 1 unchanged; 1 file failed/,
+      );
       assert.doesNotMatch(partial.summary, /No changes were written/);
+      assert.deepEqual(
+        partial.details.files.map((file) => file.status),
+        ["applied", "unchanged", "failed"],
+      );
       assert.deepEqual(partial.details.modifiedFiles, [await realpath(changed)]);
       assert.equal(await readFile(changed, "utf8"), "after\n");
     });
