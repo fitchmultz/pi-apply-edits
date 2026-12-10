@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.11 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Omit OS allowlist from package metadata (PAE-208) (#169) ([94c69f7](https://github.com/fitchmultz/pi-apply-edits/commit/94c69f7507a3b05ce2c1e68260ed31b9a484476b))
+
+### What's Changed
+
+- Omit OS allowlist from package metadata (PAE-208) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/169
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.10...v1.1.11
+
 ## 1.1.10 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
