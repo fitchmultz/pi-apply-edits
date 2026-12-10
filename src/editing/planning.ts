@@ -82,6 +82,23 @@ function patchResult(original: string, patch: ReadonlyPatchUpdate): TextEditResu
     throw asContentPlanError(error);
   }
 }
+async function assertMissingMoveDestination(
+  moveTo: string,
+  options: ExecutionOptions,
+): Promise<void> {
+  const destinationPath = resolveInputPath(moveTo, options.cwd);
+  const moveDisplay = displayPathFor(destinationPath, options.cwd);
+  assertPlannedPathBudget(moveDisplay, [destinationPath]);
+  const destinationPlan = await planNewFile(destinationPath, !options.preview);
+  if (await targetExists(destinationPlan.targetPath)) {
+    throw new Error(
+      `Move destination already exists: ${destinationPlan.inputPath}. No changes were written.`,
+    );
+  }
+  if (!options.preview) {
+    assertCreatePathBudget(destinationPlan, moveDisplay);
+  }
+}
 async function planEntry(
   input: EntryMutationInput,
   inputPath: string,
@@ -91,13 +108,7 @@ async function planEntry(
   const entry = await captureEntrySnapshot(inputPath, !options.preview);
   if (entry === undefined) {
     if (input.kind === "patch" && input.patch.moveTo !== undefined) {
-      const destinationPath = resolveInputPath(input.patch.moveTo, options.cwd);
-      const moveDisplay = displayPathFor(destinationPath, options.cwd);
-      assertPlannedPathBudget(moveDisplay, [destinationPath]);
-      if (!options.preview) {
-        const destinationPlan = await planNewFile(destinationPath, true);
-        assertCreatePathBudget(destinationPlan, moveDisplay);
-      }
+      await assertMissingMoveDestination(input.patch.moveTo, options);
     }
     throw new FileContentPlanError(`File does not exist: ${displayPath}. No changes were written.`);
   }

@@ -27,6 +27,7 @@ import { promisify } from "node:util";
 import { applyPatch } from "diff";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import {
+  applyPatchToFiles,
   writeFiles,
   applyTargetedEdits,
   replaceTextInFiles,
@@ -7982,6 +7983,18 @@ nodeTest(
       assert.match(invalidOptionsResult.summary, /all cannot be combined with endText/);
       assert.deepEqual(invalidOptionsResult.details.modifiedFiles, []);
       assert.equal(await readFile(sibling, "utf8"), "before\n");
+
+      const occupied = join(directory, "occupied.txt");
+      await writeFile(occupied, "keep\n");
+      const missingMoveConflict = await applyPatchToFiles(
+        `*** Begin Patch\n*** Update File: ${sibling}\n@@\n-before\n+after\n` +
+          `*** Update File: ${join(directory, "missing-src.txt")}\n*** Move to: ${occupied}\n*** End Patch`,
+        directory,
+      );
+      assert.match(missingMoveConflict.summary, /Move destination already exists/);
+      assert.deepEqual(missingMoveConflict.details.modifiedFiles, []);
+      assert.equal(await readFile(sibling, "utf8"), "before\n");
+      assert.equal(await readFile(occupied, "utf8"), "keep\n");
     });
   },
 );

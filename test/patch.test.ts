@@ -1185,6 +1185,12 @@ nodeTest(
         return true;
       },
     );
+    // When a later exact hit shadows the weaker match in that suffix, only one ordered
+    // assignment actually exists under exact-first matching rules.
+    assert.equal(
+      apply("a\nb\na\n b\nc\nb\n", "@@\n-a\n+A\n@@\n-b\n+B\n@@\n-c\n+C").text,
+      "A\nB\na\n b\nC\nb\n",
+    );
   },
 );
 

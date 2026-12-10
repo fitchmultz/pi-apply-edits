@@ -19,12 +19,11 @@ import {
 
 import {
   MAX_REPORTED_CHUNK_ERRORS,
+  SequencePlanner,
   chunkCursorDelta,
   formatChunkErrors,
-  maxStartIndex,
   minNextCursor,
   oldSide,
-  sliceIndices,
   withoutFinalNewline,
   type ChunkError,
   type ChunkLine,
@@ -56,6 +55,7 @@ class PatchUpdater {
   readonly #body: string;
   readonly #lines: readonly SourceLine[];
   readonly #matcher: PatchMatcher;
+  readonly #sequence: SequencePlanner;
   readonly #matches: PatchMatch[] = [];
   readonly #replacements: Replacement[] = [];
   #projectedLength: number;
@@ -69,6 +69,13 @@ class PatchUpdater {
       this.#lines.map((line) => line.text),
       this.#bom,
     );
+    this.#sequence = new SequencePlanner({
+      lineCount: this.#lines.length,
+      matcher: this.#matcher,
+      fuzzyTailStart: () => this.fuzzyTailStart(),
+      scope: (kind, eof, chunk, start, numericHeader) =>
+        this.scope(kind, eof, chunk, start, numericHeader),
+    });
     this.#projectedLength = this.#body.length;
   }
 
@@ -82,12 +89,12 @@ class PatchUpdater {
       totalErrors: totalMissing,
     } = this.planSteps(operation.chunks);
     if (totalMissing > 0) {
-      const narrowed = this.pruneBestEffort(planned);
+      const narrowed = this.#sequence.pruneBestEffort(planned);
       const ambiguity = this.collectAmbiguousSteps(narrowed);
       const combined = [...missingErrors, ...ambiguity.errors];
       throw new Error(formatChunkErrors(combined, totalMissing + ambiguity.total));
     }
-    const steps = this.pruneSequence(planned);
+    const steps = this.#sequence.prune(planned);
     this.assertUniqueSteps(steps);
     this.commitSteps(steps);
     return { text: this.reconstruct(), matches: this.#matches };
@@ -450,222 +457,6 @@ class PatchUpdater {
       }
     }
     return { steps, errors, totalErrors };
-  }
-
-  /**
-   * Computes the latest start index at which `step` could match under ANY normalization tier,
-   * BOM boundary, trailing-empty-line retry, or numeric-header fallback, while ending `<= limit`.
-   */
-  private latestPatternStart(
-    pattern: readonly string[] | undefined,
-    delta: number | undefined,
-    scope: MatchScope,
-    limit: number,
-    fuzzyTailStart: number,
-  ): number {
-    if (pattern === undefined || delta === undefined) {
-      return -1;
-    }
-    const maxStart = limit - delta;
-    if (maxStart < scope.start) {
-      return -1;
-    }
-    return this.#matcher.latestMatchAcrossAllPasses(pattern, scope, maxStart, fuzzyTailStart) ?? -1;
-  }
-
-  /**
-   * Computes the latest start index at which `step` could match under ANY normalization tier,
-   * BOM boundary, trailing-empty-line retry, or numeric-header fallback, while ending `<= limit`.
-   */
-  private maxValidStartForStep(step: PlannedStep, limit: number, fuzzyTailStart: number): number {
-    if (
-      step.pinnedToPrevious ||
-      step.retryAllowsEmptyAddition === true ||
-      step.numericFallbackAllowsEmpty === true
-    ) {
-      return Math.min(limit, this.#lines.length);
-    }
-    if (step.pattern.length === 0) {
-      const candidate = maxStartIndex(step);
-      return candidate >= 0 && candidate <= limit ? candidate : -1;
-    }
-    return Math.max(
-      this.latestPatternStart(step.pattern, step.delta, step.scope, limit, fuzzyTailStart),
-      this.latestPatternStart(
-        step.retryPattern,
-        step.retryDelta,
-        step.scope,
-        limit,
-        fuzzyTailStart,
-      ),
-      this.latestPatternStart(step.numericFallbackPattern, 1, step.scope, limit, fuzzyTailStart),
-    );
-  }
-
-  /**
-   * Backward reachability upper bounds across ALL matching rules so sequence disambiguation
-   * never prunes a candidate when an alternative valid assignment exists under a weaker
-   * normalization tier or trailing-empty-line retry in a later suffix.
-   */
-  private computeUpperStartBounds(steps: readonly PlannedStep[]): readonly number[] {
-    const bounds = Array.from<number>({ length: steps.length }).fill(this.#lines.length);
-    const fuzzyTailStart = this.fuzzyTailStart();
-    let limit = this.#lines.length;
-    for (let index = steps.length - 1; index >= 0; index--) {
-      const step = steps[index];
-      if (step === undefined) {
-        continue;
-      }
-      const upper = this.maxValidStartForStep(step, limit, fuzzyTailStart);
-      bounds[index] = upper;
-      limit = upper;
-    }
-    return bounds;
-  }
-
-  private hasAmbiguousContextStep(steps: readonly PlannedStep[]): boolean {
-    return steps.some(
-      (step) => step.kind === "context" && !step.pinnedToPrevious && step.indices.length > 1,
-    );
-  }
-
-  /**
-   * Forward-backward interval feasibility over the ordered anchor/chunk sequence.
-   * Keeps only positions that belong to at least one valid strictly-ordered sequence,
-   * never pruning a candidate that could complete under any normalization tier or retry.
-   */
-  private pruneSequence(initialSteps: readonly PlannedStep[]): PlannedStep[] {
-    let steps = [...initialSteps];
-    if (steps.length <= 1) {
-      return steps;
-    }
-    const upperBounds = this.hasAmbiguousContextStep(steps)
-      ? this.computeUpperStartBounds(steps)
-      : undefined;
-    let changed = true;
-    while (changed) {
-      const backward = this.pruneBackward(steps, upperBounds, false);
-      steps = backward.steps;
-      const forward = this.pruneForward(steps);
-      steps = forward.steps;
-      changed = backward.changed || forward.changed;
-    }
-    return steps;
-  }
-
-  /** Best-effort pruning before reporting errors alongside missing chunks (never throws). */
-  private pruneBestEffort(initialSteps: readonly PlannedStep[]): PlannedStep[] {
-    if (initialSteps.length <= 1 || !this.hasAmbiguousContextStep(initialSteps)) {
-      return [...initialSteps];
-    }
-    const upperBounds = this.computeUpperStartBounds(initialSteps);
-    return this.pruneBackward(initialSteps, upperBounds, true).steps;
-  }
-
-  private pruneBackward(
-    steps: readonly PlannedStep[],
-    upperBounds: readonly number[] | undefined,
-    bestEffort: boolean,
-  ): {
-    readonly steps: PlannedStep[];
-    readonly changed: boolean;
-  } {
-    const next = [...steps];
-    let changed = false;
-    for (let index = next.length - 2; index >= 0; index--) {
-      const step = next[index];
-      const nextStep = next[index + 1];
-      if (step === undefined || nextStep === undefined || step.kind === "anchor") {
-        continue;
-      }
-      const candidateLimit = maxStartIndex(nextStep);
-      const soundLimit = upperBounds?.[index + 1];
-      const limit =
-        soundLimit === undefined ? candidateLimit : Math.max(candidateLimit, soundLimit);
-      const filtered = sliceIndices(step.indices, Number.NEGATIVE_INFINITY, limit - step.delta);
-      if (filtered.length === 0) {
-        if (bestEffort) {
-          continue;
-        }
-        this.throwNarrowedMissing(nextStep, minNextCursor(step));
-      }
-      if (filtered.length < step.indices.length) {
-        next[index] = { ...step, indices: filtered };
-        changed = true;
-      }
-    }
-    return { steps: next, changed };
-  }
-
-  private pruneForward(steps: readonly PlannedStep[]): {
-    readonly steps: PlannedStep[];
-    readonly changed: boolean;
-  } {
-    const next = [...steps];
-    let changed = false;
-    for (let index = 1; index < next.length; index++) {
-      const previous = next[index - 1];
-      const step = next[index];
-      if (previous === undefined || step === undefined) {
-        continue;
-      }
-      if (step.pinnedToPrevious) {
-        const pinned = previous.indices.map((value) => value + previous.delta);
-        if (pinned.length < step.indices.length) {
-          next[index] = { ...step, indices: pinned };
-          changed = true;
-        }
-        continue;
-      }
-      const floor = minNextCursor(previous);
-      const filtered = sliceIndices(step.indices, floor, Number.POSITIVE_INFINITY);
-      if (filtered.length === 0) {
-        // Re-search in the narrowed suffix before failing: an earlier exact hit may have
-        // shadowed a normalized match that exists after `floor`.
-        next[index] = this.researchStepFrom(step, floor);
-        changed = true;
-        continue;
-      }
-      if (filtered.length < step.indices.length) {
-        next[index] = { ...step, indices: filtered };
-        changed = true;
-      }
-    }
-    return { steps: next, changed };
-  }
-
-  private researchStepFrom(step: PlannedStep, start: number): PlannedStep {
-    const narrowed = this.scope(
-      step.scope.kind,
-      step.scope.eof,
-      step.chunkNumber,
-      start,
-      step.scope.numericHeader,
-    );
-    const found =
-      step.pattern.length === 0 ? undefined : this.#matcher.findCandidates(step.pattern, narrowed);
-    if (found === undefined) {
-      throw this.#matcher.missing(step.pattern, narrowed);
-    }
-    return {
-      ...step,
-      scope: narrowed,
-      strategy: found.strategy,
-      includesBomAtZero: found.includesBomAtZero,
-      normalize: found.normalize,
-      indices: found.indices,
-    };
-  }
-
-  private throwNarrowedMissing(step: PlannedStep, start: number): never {
-    const narrowed = this.scope(
-      step.scope.kind,
-      step.scope.eof,
-      step.chunkNumber,
-      start,
-      step.scope.numericHeader,
-    );
-    throw this.#matcher.missing(step.pattern, narrowed);
   }
 
   private collectAmbiguousSteps(steps: readonly PlannedStep[]): {
