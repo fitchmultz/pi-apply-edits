@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.12 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: disambiguate ordered patch chunks, commit valid batch siblings, and report complete diagnostics (#170) ([4842b6c](https://github.com/fitchmultz/pi-apply-edits/commit/4842b6c46bb059ec30309918878f30a77d1eeab3))
+
+### What's Changed
+
+- fix: disambiguate ordered patch chunks, commit valid batch siblings, and report complete diagnostics by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/170
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.11...v1.1.12
+
 ## 1.1.11 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
