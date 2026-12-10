@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.10 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Enable best-effort Windows installation (PAE-207) (#168) ([0d423dc](https://github.com/fitchmultz/pi-apply-edits/commit/0d423dc75917c8eeb425963d349758659b01074f))
+
+### What's Changed
+
+- Enable best-effort Windows installation (PAE-207) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/168
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.9...v1.1.10
+
 ## 1.1.9 - 2026-12-09
 
 <!-- npm-release:unreleased:start -->
