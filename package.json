@@ -32,12 +32,6 @@
     "LICENSE",
     "LICENSE-codex"
   ],
-  "os": [
-    "darwin",
-    "linux",
-    "android",
-    "win32"
-  ],
   "type": "module",
   "publishConfig": {
     "access": "public"
