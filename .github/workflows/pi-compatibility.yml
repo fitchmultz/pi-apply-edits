@@ -142,9 +142,9 @@ jobs:
           PM="$(node -p 'require("./extension/package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
       - name: Install Linux metadata tools
+        timeout-minutes: 5
         run: |
-          sudo apt-get update
-          sudo apt-get install -y attr acl libcap2-bin
+          bash automation/scripts/apt-install.sh attr acl libcap2-bin
           command -v cc
       - name: Build the checked-out fork
         if: steps.fork-cache.outputs.cache-hit != 'true'
