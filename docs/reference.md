@@ -6,6 +6,8 @@ Detailed tool formats, receipt contracts, and filesystem guarantees for `pi-appl
 
 Pi 1.9.0 or later (official Pi or Fitch Pi) and Node 24.22.3 (24.x) or 26.13.1 and later.
 
+Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort and is not tested in CI; file an issue or PR if you hit a Windows issue. Native existing-file replacement is unavailable on Windows.
+
 ## Loading and tool selection
 
 All three tools (`apply_patch`, `replace_text`, `write_files`) register by default, subject to Pi's tool selections and exclusions. When an owned write tool is active and atomic replacement is supported, Pi's built-in `edit` and `write` tools are hidden while custom/remote writers stay active. Keep the built-ins alongside them with `--apply-edits-with-builtins` or `PI_APPLY_EDITS_KEEP_BUILTINS=1`.

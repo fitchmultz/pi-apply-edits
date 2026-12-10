@@ -56,6 +56,7 @@ Paths bind to its selected directory before approval. Without that extension, pa
 
 ## Platform requirements
 
+Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort and is not tested in CI; file an issue or PR if you hit a Windows issue. On Windows, Pi's built-in write tools remain available for existing-file edits that require native replacement support.
 Existing-file replacement requires these native tools:
 
 - Apple Silicon macOS: system `/bin/cp` and the bundled Node-API addon.
