@@ -1,5 +1,7 @@
 # pi-apply-edits
 
+Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort and is not tested in CI; file an issue or PR if you hit a Windows issue.
+
 ## Editing and test invariants
 
 - Exercise mutations through `replaceTextInFiles`, `writeFiles`, or `applyPatchToFiles`; do not recreate a single-file executor or upsert adapter for tests.
