@@ -264,13 +264,13 @@ const preview = await tools.write_files({ files: [{ path: "new.txt", mode: "crea
 const created = await tools.write_files({ files: [{ path: "new.txt", mode: "create", content }] });
 const edited = await tools.replace_text({ files: [{ path: "new.txt", edits: [{ oldText: "NESTED-TAIL", newText: "EDITED" }] }] });
 const failed = await tools.replace_text({ files: [
-  { path: "new.txt", edits: [{ oldText: "EDITED", newText: "UNPUBLISHED" }] },
+  { path: "new.txt", edits: [{ oldText: "EDITED", newText: "PARTIAL" }] },
   { path: "other.txt", edits: [{ oldText: "absent", newText: "unused" }] },
 ] });
 const declaration = await describeTool("write_files");
 const select = ({ previewDiff, error, files, ...receipt }) => ({
   ...receipt,
-  ...(error === undefined ? {} : { error: error.split("\n")[0], errorHasConclusion: error.endsWith("\nNo changes were written.") }),
+  ...(error === undefined ? {} : { error: error.split("\n")[0], errorMentionsFailedFile: error.includes("files[1]: Could not find edits[0].oldText in other.txt.") }),
   ...(previewDiff === undefined ? {} : { previewShowsTail: previewDiff.includes("NESTED-TAIL") }),
   files: files.map(({ diff, ...file }) => ({
     ...file,
@@ -372,25 +372,26 @@ return [...[preview, created, edited, failed].map(select), {
       },
       {
         summary:
-          "Editing failed (0 verified committed paths). Inspect error and per-file outcomes before retrying.",
-        error: "files[1]: Could not find edits[0].oldText in other.txt.",
-        errorHasConclusion: true,
-        modifiedFiles: [],
+          "Editing failed (1 verified committed paths). Inspect error and per-file outcomes before retrying.",
+        error:
+          "Applied 1/2 files (new.txt); 1 file failed and was not modified. Retry only the failed file:",
+        errorMentionsFailedFile: true,
+        modifiedFiles: [file],
         files: [
           {
             ...common,
             path: file,
             operation: "edit",
-            status: "unattempted",
+            status: "applied",
             editsRequested: 1,
-            editsApplied: 0,
+            editsApplied: 1,
             matches: [exact],
             bytesBefore: 15_007,
-            bytesAfter: 15_012,
+            bytesAfter: 15_008,
             addedLines: 1,
             deletedLines: 1,
             addedBodyLines: 0,
-            changed: ["-EDITED", "+UNPUBLISHED"],
+            changed: ["-EDITED", "+PARTIAL"],
           },
           {
             ...common,
@@ -411,7 +412,7 @@ return [...[preview, created, edited, failed].map(select), {
       },
       { hasDiff: true, hasMatches: true, hasError: true },
     ]);
-    assert.equal(await readFile(file, "utf8"), "line\n".repeat(3_000) + "EDITED\n");
+    assert.equal(await readFile(file, "utf8"), "line\n".repeat(3_000) + "PARTIAL\n");
     assert.equal(await readFile(join(cwd, "other.txt"), "utf8"), "other\n");
     const journalPath = manager.getSessionFile();
     assert(journalPath !== undefined);

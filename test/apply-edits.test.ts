@@ -385,7 +385,7 @@ nodeTest(
       const path = join(directory, "large.txt");
       const rows = Array.from({ length: 10 }, (_, index) => `const item_${index} = ${index};`);
       const actual = rows.map((row) => `  ${row}`).join("\n");
-      const padding = ("// filler ".padEnd(100, "x") + "\n").repeat(2100);
+      const padding = ("// filler ".padEnd(100, "x") + "\n").repeat(10_200);
       const content = `${padding}${actual}\n`;
       await writeFile(path, content);
       const result = await replaceTextInFiles(
@@ -394,7 +394,6 @@ nodeTest(
       );
       assert.match(result.details.error ?? "", /corrected matching was skipped.*budget/i);
       assert.match(result.details.error ?? "", /use exact oldText/i);
-      assert.match(result.details.error ?? "", /99% similar/);
       assert.doesNotMatch(result.details.error ?? "", /100% similar/);
       assert.deepEqual(result.details.modifiedFiles, []);
       assert.deepEqual(
@@ -1141,14 +1140,11 @@ const identicalPairRefusals = [
   {
     name: "text that is not in the file",
     preview: false,
-    files: [
-      { path: "b.txt", edits: [{ oldText: "keep", newText: "kept" }] },
-      { path: "a.txt", edits: [{ oldText: "absent", newText: "absent" }] },
-    ],
+    files: [{ path: "a.txt", edits: [{ oldText: "absent", newText: "absent" }] }],
     refusal:
-      /^files\[1\]: edits\[0\] would make no change because oldText and newText are identical/,
+      /^files\[0\]: edits\[0\] would make no change because oldText and newText are identical/,
     expected:
-      "files[1]: edits[0] would make no change because oldText and newText are identical, and its oldText was not found in a.txt. No changes were written.",
+      "files[0]: edits[0] would make no change because oldText and newText are identical, and its oldText was not found in a.txt. No changes were written.",
   },
   {
     name: "text that an earlier edit of the call changed",
@@ -1251,7 +1247,7 @@ nodeTest("request size limits bound files and ordered edits", async () => {
 });
 
 nodeTest(
-  "a failed ordered batch validates only reached edits and leaves the file unchanged",
+  "a batch with invalid edit options rejects upfront before matching and leaves the file unchanged",
   async () => {
     await inTemporaryDirectory(async (directory) => {
       const path = join(directory, "file.txt");
@@ -1273,12 +1269,11 @@ nodeTest(
         },
         directory,
       );
-      assert.match(result.details.error ?? "", /Could not find edits\[1\]\.oldText/);
-      assert.match(result.details.error ?? "", /No changes were written/);
+      assert.match(result.details.error ?? "", /edits\[2\]\.all cannot be combined with endText/);
       assert.deepEqual(result.details.modifiedFiles, []);
       assert.deepEqual(
         result.details.files.map((file) => [file.path, file.status]),
-        [[path, "failed"]],
+        [[path, "unattempted"]],
       );
       assert.deepEqual(await readFile(path), original);
       assert.deepEqual((await readdir(directory)).sort(), ["file.txt"]);
@@ -1341,23 +1336,30 @@ nodeTest("create mode refuses a file that appeared", async () => {
   });
 });
 
-nodeTest("create mode keeps a stale create batch entirely unchanged", async () => {
+nodeTest("create mode commits valid files while leaving an existing target untouched", async () => {
   await inTemporaryDirectory(async (directory) => {
     await writeFile(join(directory, "appeared.txt"), "external\n");
 
-    await assertFailure(
-      writeFiles(
-        {
-          files: [
-            { path: "still-missing.txt", content: "new\n", mode: "create" },
-            { path: "appeared.txt", content: "agent\n", mode: "create" },
-          ],
-        },
-        directory,
-      ),
-      /File now exists.*No changes were written/s,
+    const result = await writeFiles(
+      {
+        files: [
+          { path: "still-missing.txt", content: "new\n", mode: "create" },
+          { path: "appeared.txt", content: "agent\n", mode: "create" },
+        ],
+      },
+      directory,
     );
-    await assert.rejects(readFile(join(directory, "still-missing.txt")), /ENOENT/);
+    assert(result.details.error !== undefined);
+    assert.match(result.details.error, /Applied 1\/2 files.*Retry only the failed file/s);
+    assert.match(result.details.error, /files\[1\]: File now exists/);
+    assert.deepEqual(result.details.modifiedFiles, [
+      await realpath(join(directory, "still-missing.txt")),
+    ]);
+    assert.deepEqual(
+      result.details.files.map((file) => file.status),
+      ["applied", "failed"],
+    );
+    assert.equal(await readFile(join(directory, "still-missing.txt"), "utf8"), "new\n");
     assert.equal(await readFile(join(directory, "appeared.txt"), "utf8"), "external\n");
   });
 });
@@ -4122,37 +4124,44 @@ nodeTest("sibling creates reject alias-spelled missing roots before publication"
   });
 });
 
-nodeTest("multi-file batch writes nothing when a later file cannot be planned", async () => {
-  await inTemporaryDirectory(async (directory) => {
-    await writeFile(join(directory, "a.ts"), "const a = 1;\n");
-    await writeFile(join(directory, "b.ts"), "const b = 1;\n");
+nodeTest(
+  "multi-file batch commits valid files when another file fails content matching",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await writeFile(join(directory, "a.ts"), "const a = 1;\n");
+      await writeFile(join(directory, "b.ts"), "const b = 1;\n");
 
-    await assertFailure(
-      () =>
-        replaceTextInFiles(
-          {
-            files: [
-              { path: "a.ts", edits: [{ oldText: "const a = 1;", newText: "const a = 2;" }] },
-              { path: "b.ts", edits: [{ oldText: "missing", newText: "x" }] },
-            ],
-          },
-          directory,
-        ),
-      /Could not find edits\[0\]\.oldText/,
-    );
+      const result = await replaceTextInFiles(
+        {
+          files: [
+            { path: "a.ts", edits: [{ oldText: "const a = 1;", newText: "const a = 2;" }] },
+            { path: "b.ts", edits: [{ oldText: "missing", newText: "x" }] },
+          ],
+        },
+        directory,
+      );
+      assert(result.details.error !== undefined);
+      assert.match(result.details.error, /Applied 1\/2 files.*Retry only the failed file/s);
+      assert.match(result.details.error, /Could not find edits\[0\]\.oldText/);
+      assert.deepEqual(result.details.modifiedFiles, [await realpath(join(directory, "a.ts"))]);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["applied", "failed"],
+      );
+      assert.equal(await readFile(join(directory, "a.ts"), "utf8"), "const a = 2;\n");
+      assert.equal(await readFile(join(directory, "b.ts"), "utf8"), "const b = 1;\n");
+    });
+  },
+);
 
-    assert.equal(await readFile(join(directory, "a.ts"), "utf8"), "const a = 1;\n");
-    assert.equal(await readFile(join(directory, "b.ts"), "utf8"), "const b = 1;\n");
-  });
-});
+nodeTest(
+  "ambiguous batch anchors commit valid sibling files and identify the failing file and edit",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await writeFile(join(directory, "a.txt"), "first\n");
+      await writeFile(join(directory, "b.txt"), "target\ntarget\n");
 
-nodeTest("ambiguous batch anchors identify the failing file and edit", async () => {
-  await inTemporaryDirectory(async (directory) => {
-    await writeFile(join(directory, "a.txt"), "first\n");
-    await writeFile(join(directory, "b.txt"), "target\ntarget\n");
-
-    await assertFailure(
-      replaceTextInFiles(
+      const result = await replaceTextInFiles(
         {
           files: [
             { path: "a.txt", edits: [{ oldText: "first", newText: "FIRST" }] },
@@ -4160,17 +4169,16 @@ nodeTest("ambiguous batch anchors identify the failing file and edit", async () 
           ],
         },
         directory,
-      ),
-      (error: unknown) => {
-        assert(error instanceof Error);
-        assert.match(error.message, /files\[1\].*matched 2 locations/s);
-        return true;
-      },
-    );
-    assert.equal(await readFile(join(directory, "a.txt"), "utf8"), "first\n");
-    assert.equal(await readFile(join(directory, "b.txt"), "utf8"), "target\ntarget\n");
-  });
-});
+      );
+      assert(result.details.error !== undefined);
+      assert.match(result.details.error, /Applied 1\/2 files.*Retry only the failed file/s);
+      assert.match(result.details.error, /files\[1\].*matched 2 locations/s);
+      assert.deepEqual(result.details.modifiedFiles, [await realpath(join(directory, "a.txt"))]);
+      assert.equal(await readFile(join(directory, "a.txt"), "utf8"), "FIRST\n");
+      assert.equal(await readFile(join(directory, "b.txt"), "utf8"), "target\ntarget\n");
+    });
+  },
+);
 
 nodeTest("multi-file batch rejects duplicate resolved paths", async () => {
   await inTemporaryDirectory(async (directory) => {
@@ -7825,6 +7833,317 @@ nodeTest(
         },
       );
       assert(moved);
+    });
+  },
+);
+
+nodeTest(
+  "multi-file planning failures commit valid files and report every failing file together",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await Promise.all([
+        writeFile(join(directory, "ok.txt"), "before\n"),
+        writeFile(join(directory, "bad-1.txt"), "actual one\n"),
+        writeFile(join(directory, "bad-2.txt"), "actual two\n"),
+      ]);
+      const result = await replaceTextInFiles(
+        {
+          files: [
+            { path: "ok.txt", edits: [{ oldText: "before", newText: "after" }] },
+            { path: "bad-1.txt", edits: [{ oldText: "missing one", newText: "x" }] },
+            { path: "bad-2.txt", edits: [{ oldText: "missing two", newText: "y" }] },
+          ],
+        },
+        directory,
+      );
+      assert(result.details.error !== undefined);
+      assert.match(result.details.error, /Applied 1\/3 files \(ok\.txt\); 2 files failed/);
+      assert.match(result.details.error, /files\[1\]: Could not find edits\[0\]\.oldText/);
+      assert.match(result.details.error, /files\[2\]: Could not find edits\[0\]\.oldText/);
+      assert.deepEqual(result.details.modifiedFiles, [await realpath(join(directory, "ok.txt"))]);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["applied", "failed", "failed"],
+      );
+      assert.equal(await readFile(join(directory, "ok.txt"), "utf8"), "after\n");
+      assert.equal(await readFile(join(directory, "bad-1.txt"), "utf8"), "actual one\n");
+      assert.equal(await readFile(join(directory, "bad-2.txt"), "utf8"), "actual two\n");
+    });
+  },
+);
+
+nodeTest(
+  "indent-normalized matching works on 250 KB files with multi-line blocks without skipping",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const path = join(directory, "medium.ts");
+      const rows = Array.from({ length: 25 }, (_, index) => `const line_${index} = ${index};`);
+      const actual = rows.map((row) => `    ${row}`).join("\n");
+      const padding = ("// filler ".padEnd(100, "x") + "\n").repeat(2_500);
+      await writeFile(path, `${padding}${actual}\n`);
+      const result = await replaceTextInFiles(
+        {
+          files: [
+            { path, edits: [{ oldText: rows.join("\n"), newText: "const replaced = true;" }] },
+          ],
+        },
+        directory,
+      );
+      assert.equal(result.details.error, undefined, result.summary);
+      assert.equal(result.details.files[0]?.matches[0]?.strategy, "indent-normalized");
+      assert.equal(await readFile(path, "utf8"), `${padding}    const replaced = true;\n`);
+    });
+  },
+);
+
+nodeTest("multi-edit replace_text reports multiple failing edits in one file together", () => {
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        "const alpha = 1;\nconst beta = 2;\nconst gamma = 3;\n",
+        [
+          { oldText: "const alpha = 1;", newText: "const alpha = 10;" },
+          { oldText: "const beta = 99;", newText: "const beta = 20;" },
+          { oldText: "const gamma = 99;", newText: "const gamma = 30;" },
+        ],
+        "multi.ts",
+      ),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /edits\[1\]\.oldText/);
+      assert.match(error.message, /edits\[2\]\.oldText/);
+      assert.match(error.message, /Additional edit issues/);
+      return true;
+    },
+  );
+});
+
+nodeTest(
+  "long-block missing oldText (>40 lines) locates deep match and centers on first differing line",
+  () => {
+    const prefix = Array.from({ length: 60 }, (_, i) => `const header_${i} = ${i};`);
+    const target = Array.from(
+      { length: 50 },
+      (_, i) => `const body_line_${i} = "${"x".repeat(40)}_${i}";`,
+    );
+    const source = [...prefix, ...target, "const tail = true;"].join("\n") + "\n";
+    const searched = target
+      .map((line, i) => (i === 42 ? line.replace("body_line_42", "body_typo_42") : line))
+      .join("\n");
+    assert.throws(
+      () => applyTargetedEdits(source, [{ oldText: searched, newText: "replaced" }], "deep.ts"),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Closest block is lines 61-110/);
+        assert.match(error.message, /first difference at line 103/);
+        assert.match(error.message, /const body_line_42 =/);
+        assert.doesNotMatch(error.message, /File starts with:/);
+        return true;
+      },
+    );
+  },
+);
+
+nodeTest(
+  "batch safety and structural errors still reject the whole call even when content also fails",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const sibling = join(directory, "sibling.txt");
+      const hardlinked = join(directory, "linked.txt");
+      const alias = join(directory, "linked-alias.txt");
+      await writeFile(sibling, "before\n");
+      await writeFile(hardlinked, "actual\n");
+      await link(hardlinked, alias);
+      const hardlinkResult = await replaceTextInFiles(
+        {
+          files: [
+            { path: sibling, edits: [{ oldText: "before", newText: "after" }] },
+            { path: hardlinked, edits: [{ oldText: "missing", newText: "after" }] },
+          ],
+        },
+        directory,
+      );
+      assert.match(hardlinkResult.summary, /hard-linked file/);
+      assert.deepEqual(hardlinkResult.details.modifiedFiles, []);
+      assert.equal(await readFile(sibling, "utf8"), "before\n");
+
+      const invalidOptionsResult = await replaceTextInFiles(
+        {
+          files: [
+            { path: sibling, edits: [{ oldText: "before", newText: "after" }] },
+            {
+              path: hardlinked,
+              edits: [{ oldText: "actual", endText: "actual", newText: "after", all: true }],
+            },
+          ],
+        },
+        directory,
+      );
+      assert.match(invalidOptionsResult.summary, /all cannot be combined with endText/);
+      assert.deepEqual(invalidOptionsResult.details.modifiedFiles, []);
+      assert.equal(await readFile(sibling, "utf8"), "before\n");
+    });
+  },
+);
+
+nodeTest("repeated indented lines stay bounded and closest-block diagnostics stay accurate", () => {
+  const repeated = "    const item = value;\n".repeat(49_000);
+  const searchTailDiff = `${"  const item = value;\n".repeat(199)}  const item = other;`;
+  assert.throws(
+    () => applyTargetedEdits(repeated, [{ oldText: searchTailDiff, newText: "x" }], "huge.ts"),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Could not find edits\[0\]\.oldText/);
+      return true;
+    },
+  );
+
+  const sharedPrefix = Array.from({ length: 12 }, (_, i) => `const shared_${i} = ${i};`);
+  const wrongBlock = [
+    ...sharedPrefix,
+    ...Array.from({ length: 8 }, (_, i) => `const wrong_tail_${i} = "alpha_${i}";`),
+  ];
+  const rightBlock = [
+    ...sharedPrefix,
+    ...Array.from({ length: 8 }, (_, i) => `const target_tail_${i} = "omega_${i}";`),
+  ];
+  const searchRightWithOneTypo = rightBlock.map((line, i) =>
+    i === 19 ? line.replace("omega_7", "omega_typo") : line,
+  );
+  const twoBlockSource = `${wrongBlock.join("\n")}\n// gap\n${rightBlock.join("\n")}\n`;
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        twoBlockSource,
+        [{ oldText: searchRightWithOneTypo.join("\n"), newText: "replaced" }],
+        "blocks.ts",
+      ),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Closest block is lines 22-41/);
+      return true;
+    },
+  );
+
+  // Raw whitespace/indentation mismatch on line 6 reports line 6, and a clipped single line stays honest.
+  const longLineSource = [
+    `const head = "${"a".repeat(1_300)}";`,
+    "const line2 = 2;",
+    "const line3 = 3;",
+    "const line4 = 4;",
+    "const line5 = 5;",
+    "const line6 =  6;",
+  ].join("\n");
+  const longLineSearch = longLineSource.replace("const line6 =  6;", "const line6 = 6;");
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        longLineSource,
+        [{ oldText: longLineSearch, newText: "replaced" }],
+        "long.ts",
+      ),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /first difference at line 6/);
+      return true;
+    },
+  );
+  const clippedHeadSearch = longLineSource.replace('const head = "aaa', 'const head = "bbb');
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        longLineSource,
+        [{ oldText: clippedHeadSearch, newText: "replaced" }],
+        "clipped.ts",
+      ),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /showing line 1 \(clipped\)/);
+      return true;
+    },
+  );
+
+  // Literal file contents containing "expand the file" never suppress later edit errors.
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        "const note = 'expand the file safely';\nconst keep = 1;\n",
+        [
+          { oldText: "const note = 'expand the file typoo';", newText: "a" },
+          { oldText: "const missing_second = 2;", newText: "b" },
+        ],
+        "literal.ts",
+      ),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /edits\[0\]\.oldText/);
+      assert.match(error.message, /edits\[1\]\.oldText/);
+      return true;
+    },
+  );
+});
+
+nodeTest(
+  "preview receipts stay order-independent and partial summaries separate applied from unchanged",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const changed = join(directory, "changed.txt");
+      const same = join(directory, "same.txt");
+      const bad = join(directory, "bad.txt");
+      await writeFile(changed, "before\n");
+      await writeFile(same, "steady\n");
+      await writeFile(bad, "alpha\nbeta\n");
+
+      const previewA = await writeFiles(
+        {
+          files: [
+            { path: same, content: "steady\n", mode: "replace" },
+            { path: join(directory, "missing.txt"), content: "x\n", mode: "replace" },
+          ],
+          preview: true,
+        },
+        directory,
+      );
+      const previewB = await writeFiles(
+        {
+          files: [
+            { path: join(directory, "missing.txt"), content: "x\n", mode: "replace" },
+            { path: same, content: "steady\n", mode: "replace" },
+          ],
+          preview: true,
+        },
+        directory,
+      );
+      const firstPreview = previewA.details.files[0];
+      const secondPreview = previewB.details.files[1];
+      assert(firstPreview !== undefined && secondPreview !== undefined);
+      assert.equal(firstPreview.status, "unchanged");
+      assert.equal(firstPreview.operation, "no_change");
+      assert.deepEqual(firstPreview, secondPreview);
+
+      const partial = await replaceTextInFiles(
+        {
+          files: [
+            { path: changed, edits: [{ oldText: "before", newText: "after" }] },
+            { path: same, edits: [{ oldText: "steady", newText: "steady" }] },
+            {
+              path: bad,
+              edits: [
+                { oldText: "missing_one", newText: "1" },
+                { oldText: "missing_two", newText: "2" },
+              ],
+            },
+          ],
+        },
+        directory,
+      );
+      assert.match(
+        partial.summary,
+        /^Applied 1\/3 files \(changed\.txt\), 1 unchanged; 1 file failed/,
+      );
+      assert.doesNotMatch(partial.summary, /No changes were written/);
+      assert.deepEqual(partial.details.modifiedFiles, [await realpath(changed)]);
+      assert.equal(await readFile(changed, "utf8"), "after\n");
     });
   },
 );

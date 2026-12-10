@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -366,14 +366,37 @@ nodeTest(
     assert.equal(failed.details.files[0]?.preview, true);
     const failedFile = failed.details.files[2];
     assert(failedFile !== undefined);
-    assert.equal(Object.hasOwn(failedFile, "preview"), false);
+    assert.equal(failedFile.preview, true);
+    await mkdir(join(directory, "dir-entry"));
+    const halted = await apply.execute(
+      "halted-preview",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: planned\n@@\n-before\n+after\n" +
+          "*** Delete File: dir-entry\n" +
+          "*** Add File: unreached\n+never written\n*** End Patch",
+        preview: true,
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(halted.isError, true);
+    assert(halted.details !== undefined);
+    assert.equal(Object.hasOwn(halted.details.files[2] ?? {}, "preview"), false);
     initTheme("dark", false);
     const theme = fixture.session.extensionRunner.getUIContext().theme;
-    for (const { tool, result, labels } of [
+    const cases: readonly {
+      readonly tool: typeof write | typeof apply;
+      readonly result: typeof mixed;
+      readonly labels: readonly string[];
+      readonly forbidden: readonly string[];
+    }[] = [
       {
         tool: write,
         result: mixed,
         labels: ["same (no_change; unchanged)", "planned (rewrite; planned preview)"],
+        forbidden: [],
       },
       {
         tool: apply,
@@ -381,10 +404,22 @@ nodeTest(
         labels: [
           "planned (patch; planned preview)",
           "same (patch; failed preview)",
+          "unreached (create; planned preview)",
+        ],
+        forbidden: [],
+      },
+      {
+        tool: apply,
+        result: halted,
+        labels: [
+          "planned (patch; planned preview)",
+          "dir-entry (delete; failed preview)",
           "unreached (create; unattempted preview)",
         ],
+        forbidden: ["unreached(create;plannedpreview)"],
       },
-    ]) {
+    ];
+    for (const { tool, result, labels, forbidden } of cases) {
       const details = result.details;
       assert(details !== undefined);
       assert.equal(details.preview, true);
@@ -402,7 +437,9 @@ nodeTest(
           assert(visibleWidth(line) <= width);
         }
         const text = stripTerminalSequences(lines.join("")).replace(/\s+/g, "");
-        assert(!text.includes("unreached(create;plannedpreview)"), lines.join("\n"));
+        for (const disallowed of forbidden) {
+          assert(!text.includes(disallowed), lines.join("\n"));
+        }
         for (const label of labels) {
           assert(text.includes(label.replace(/\s+/g, "")), lines.join("\n"));
         }
@@ -410,7 +447,7 @@ nodeTest(
     }
     assert.equal(await readFile(join(directory, "same"), "utf8"), "before\n");
     assert.equal(await readFile(join(directory, "planned"), "utf8"), "before\n");
-    assert.deepEqual((await readdir(directory)).sort(), ["planned", "same"]);
+    assert.deepEqual((await readdir(directory)).sort(), ["dir-entry", "planned", "same"]);
   },
 );
 

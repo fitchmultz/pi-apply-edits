@@ -4,7 +4,9 @@ import {
   MAX_BATCH_FILES,
   errorMessage,
   type MutationInput,
+  type ReadonlyTargetedEdit,
 } from "./contracts.ts";
+import { validateEdit } from "./targeted.ts";
 
 function optionalBoolean(value: unknown, field: string): void {
   if (value !== undefined && typeof value !== "boolean") {
@@ -17,8 +19,11 @@ function validatePath(path: unknown): void {
   }
   validateText(path, "path");
 }
-function validateEdits(edits: unknown): void {
-  if (!Array.isArray(edits)) {
+function isArrayValue(value: unknown): boolean {
+  return Array.isArray(value);
+}
+function validateEdits(edits: readonly ReadonlyTargetedEdit[]): void {
+  if (!isArrayValue(edits)) {
     throw new Error("edits must be an array");
   }
   if (edits.length === 0) {
@@ -26,6 +31,13 @@ function validateEdits(edits: unknown): void {
   }
   if (edits.length > MAX_EDITS_PER_FILE) {
     throw new Error(`edits cannot contain more than ${MAX_EDITS_PER_FILE} entries`);
+  }
+  for (const [index, edit] of edits.entries()) {
+    const raw: unknown = edit;
+    if (typeof raw !== "object" || raw === null) {
+      throw new Error(`edits[${index}] must be an object`);
+    }
+    validateEdit(edit, index);
   }
 }
 function validateWrite(input: Extract<MutationInput, { readonly kind: "write" }>): void {

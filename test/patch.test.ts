@@ -825,32 +825,38 @@ for (const fixture of [
   });
 }
 
-nodeTest("a refused addition-only numeric hunk leaves the whole patch unpublished", async (t) => {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-recovery-")));
-  t.after(() => rm(cwd, { recursive: true, force: true }));
-  const path = join(cwd, "file.txt");
-  await writeFile(path, "section\nold\n");
-  const result = await applyPatchToFiles(
-    wrap(
-      "*** Add File: before.txt\n+before\n" +
-        "*** Update File: file.txt\n@@ -2,0 +3,1 @@ section\n+added\n" +
-        "*** Add File: after.txt\n+after",
-    ),
-    cwd,
-  );
-  assert.match(result.details.error ?? "", /Could not find anchor.*\nUnified-diff/);
-  assert.deepEqual(result.details.modifiedFiles, []);
-  assert.deepEqual(
-    result.details.files.map((file) => [file.path, file.status]),
-    [
-      [join(cwd, "before.txt"), "unattempted"],
-      [path, "failed"],
-      [join(cwd, "after.txt"), "unattempted"],
-    ],
-  );
-  assert.equal(await readFile(path, "utf8"), "section\nold\n");
-  assert.deepEqual(await readdir(cwd), ["file.txt"]);
-});
+nodeTest(
+  "a refused addition-only numeric hunk leaves its target untouched while valid sibling files apply",
+  async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-recovery-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const path = join(cwd, "file.txt");
+    await writeFile(path, "section\nold\n");
+    const result = await applyPatchToFiles(
+      wrap(
+        "*** Add File: before.txt\n+before\n" +
+          "*** Update File: file.txt\n@@ -2,0 +3,1 @@ section\n+added\n" +
+          "*** Add File: after.txt\n+after",
+      ),
+      cwd,
+    );
+    assert.match(result.details.error ?? "", /Could not find anchor.*\nUnified-diff/);
+    assert.deepEqual(result.details.modifiedFiles, [
+      join(cwd, "before.txt"),
+      join(cwd, "after.txt"),
+    ]);
+    assert.deepEqual(
+      result.details.files.map((file) => [file.path, file.status]),
+      [
+        [join(cwd, "before.txt"), "applied"],
+        [path, "failed"],
+        [join(cwd, "after.txt"), "applied"],
+      ],
+    );
+    assert.equal(await readFile(path, "utf8"), "section\nold\n");
+    assert.deepEqual((await readdir(cwd)).sort(), ["after.txt", "before.txt", "file.txt"]);
+  },
+);
 
 nodeTest("matching prioritizes exact, trailing-whitespace, trimmed, then punctuation", () => {
   assert.deepEqual(apply("  old  \nold\n", "@@\n-old\n+new"), {
@@ -1070,4 +1076,141 @@ nodeTest("long repeated exact context is linear and does not use argument spread
 
 nodeTest("retains the existing net-expansion bound for updates", () => {
   assert.throws(() => apply("old\n", "@@\n+" + "x".repeat(8 * 1024 * 1024 + 1)), /expand the file/);
+});
+
+nodeTest(
+  "ordered chunk sequences disambiguate repeated context when only one assignment fits",
+  () => {
+    // Two identical repeated lines edited by two ordered chunks have only one valid assignment.
+    const repeated = "first\nold\nsecond\nold\n";
+    assert.equal(
+      apply(repeated, "@@\n-old\n+one\n@@\n-old\n+two").text,
+      "first\none\nsecond\ntwo\n",
+    );
+    // A later unique chunk pins an earlier ambiguous chunk to the only preceding occurrence.
+    assert.equal(
+      apply(repeated, "@@\n-old\n+one\n@@\n-second\n+SECOND").text,
+      "first\none\nSECOND\nold\n",
+    );
+    // Interior repeated context bounded on both sides resolves uniquely.
+    const sandwich = "top\n}\nmiddle\n}\nbottom\n";
+    assert.equal(
+      apply(sandwich, "@@\n-top\n+TOP\n@@\n }\n+inserted\n@@\n-middle\n+MIDDLE").text,
+      "TOP\n}\ninserted\nMIDDLE\n}\nbottom\n",
+    );
+    // Still refuses when multiple ordered assignments remain between surrounding chunks.
+    assert.throws(
+      () =>
+        apply(
+          "top\n}\nalpha\n}\nmiddle\n}\n",
+          "@@\n-top\n+TOP\n@@\n }\n+inserted\n@@\n-middle\n+MIDDLE",
+        ),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Ambiguous context in chunk 2: matches at lines 2, 4\./);
+        assert.doesNotMatch(error.message, /matches at lines[^.]*\b6\b/);
+        return true;
+      },
+    );
+  },
+);
+
+nodeTest("reports multiple failing chunks in one file together instead of one per retry", () => {
+  const source = "alpha\ndup\nbeta\ndup\ngamma\nother\ndelta\nother\n";
+  assert.throws(
+    () => apply(source, "@@\n-dup\n+DUP\n@@\n-other\n+OTHER"),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Ambiguous context in chunk 1/);
+      assert.match(error.message, /Ambiguous context in chunk 2/);
+      return true;
+    },
+  );
+  assert.throws(
+    () => apply(source, "@@\n-missing_one\n+x\n@@\n-missing_two\n+y"),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Could not find context in chunk 1/);
+      assert.match(error.message, /Could not find context in chunk 2/);
+      return true;
+    },
+  );
+});
+
+nodeTest("omits overlap/reorder hint when chunk 2+ has a closest match inside scope", () => {
+  const source =
+    [
+      "first",
+      "second",
+      "third_actual_value",
+      "fourth",
+      "fifth",
+      "sixth",
+      "seventh",
+      "eighth",
+      "ninth",
+      "tenth",
+      "eleventh",
+    ].join("\n") + "\n";
+  assert.throws(
+    () => apply(source, "@@\n-first\n+FIRST\n@@\n-third_actual_typo\n+THIRD"),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Last consumed original line: 1\./);
+      assert.match(error.message, /Closest match in scope/);
+      assert.doesNotMatch(error.message, /Merge overlapping chunks or reorder/);
+      return true;
+    },
+  );
+});
+
+nodeTest(
+  "sequence disambiguation refuses non-unique assignments enabled by weaker tiers or newline retries",
+  () => {
+    // Alternative (line 3 exact `a`, line 4 trimmed ` b`) is valid under normalization rules.
+    assert.throws(
+      () => apply("a\nb\na\n b\n", "@@\n-a\n+A\n@@\n-b\n+B"),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Ambiguous context in chunk 1: matches at lines 1, 3\./);
+        return true;
+      },
+    );
+    // Alternative (line 4 `a`, line 5 `b` via trailing-empty-line retry) is also valid.
+    assert.throws(
+      () => apply("a\nb\n\na\nb\n", "@@\n-a\n+A\n@@\n-b\n-"),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Ambiguous context in chunk 1: matches at lines 1, 4\./);
+        return true;
+      },
+    );
+  },
+);
+
+nodeTest("long repeated multi-line pattern stays linear instead of per-hit cursor scans", () => {
+  const source = "repeat\n".repeat(150_000);
+  const pattern = Array.from({ length: 25_000 }, () => " repeat");
+  pattern[0] = "-repeat";
+  const patch = `@@\n${pattern.join("\n")}\n+changed`;
+  assert.throws(
+    () => apply(source, patch),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Ambiguous context in chunk 1: matches at lines 1, 2, 3, 4/);
+      return true;
+    },
+  );
+});
+
+nodeTest("reports ambiguous and missing chunks together in one error", () => {
+  assert.throws(
+    () => apply("a\na\n", "@@\n-a\n+A\n@@\n-missing\n+M"),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Ambiguous context in chunk 1/);
+      assert.match(error.message, /Could not find context in chunk 2/);
+      return true;
+    },
+  );
 });

@@ -89,36 +89,48 @@ for (const operation of ["delete", "move"] as const) {
 }
 
 nodeTest(
-  "missing entry errors identify the failed operation and state that nothing was written",
+  "missing entry errors identify the failed operation and commit valid sibling files only outside preview",
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-missing-")));
-    t.after(() => rm(cwd, { recursive: true, force: true }));
-    await writeFile(join(cwd, "first"), "before\n");
-    async function verifyMissingEntry(preview: boolean, entry: string): Promise<void> {
+    async function runMissingEntry(entry: string, preview: boolean) {
+      const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-missing-")));
+      t.after(() => rm(cwd, { recursive: true, force: true }));
+      const first = join(cwd, "first");
+      await writeFile(first, "before\n");
       const result = await applyPatchToFiles(
         `*** Begin Patch\n*** Update File: first\n@@\n-before\n+after\n${entry}\n*** End Patch`,
         cwd,
         preview,
       );
+      return { first, result };
+    }
+    for (const entry of [
+      "*** Delete File: gone",
+      "*** Update File: missing/gone\n*** Move to: moved",
+    ]) {
+      const previewRun = await runMissingEntry(entry, true);
       assert.match(
-        result.summary,
-        /files\[1\]: File does not exist: (?:missing\/)?gone\. No changes were written/,
+        previewRun.result.summary,
+        /files\[1\]: File does not exist: (?:missing\/)?gone\./,
       );
-      assert.doesNotMatch(result.summary, /ENOENT/);
-      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.doesNotMatch(previewRun.result.summary, /ENOENT/);
+      assert.match(previewRun.result.summary, /No changes were written/);
+      assert.deepEqual(previewRun.result.details.modifiedFiles, []);
       assert.deepEqual(
-        result.details.files.map((file) => file.status),
+        previewRun.result.details.files.map((file) => file.status),
         ["unattempted", "failed"],
       );
-      assert.equal(await readFile(join(cwd, "first"), "utf8"), "before\n");
-    }
-    for (const preview of [false, true]) {
-      for (const entry of [
-        "*** Delete File: gone",
-        "*** Update File: missing/gone\n*** Move to: moved",
-      ]) {
-        await verifyMissingEntry(preview, entry);
-      }
+      assert.equal(await readFile(previewRun.first, "utf8"), "before\n");
+
+      const liveRun = await runMissingEntry(entry, false);
+      assert.match(liveRun.result.summary, /files\[1\]: File does not exist: (?:missing\/)?gone\./);
+      assert.doesNotMatch(liveRun.result.summary, /ENOENT/);
+      assert.match(liveRun.result.summary, /Applied 1\/2 files \(first\); 1 file failed/);
+      assert.deepEqual(liveRun.result.details.modifiedFiles, [liveRun.first]);
+      assert.deepEqual(
+        liveRun.result.details.files.map((file) => file.status),
+        ["applied", "failed"],
+      );
+      assert.equal(await readFile(liveRun.first, "utf8"), "after\n");
     }
   },
 );

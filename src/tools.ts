@@ -252,11 +252,11 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     name: "apply_patch",
     label: "apply patch",
     description:
-      'Apply a Codex-format patch: Add File, Update File, Delete File, and Move to. Plans all files before publishing. Add/move never overwrite an existing destination. Ambiguous context or missing named anchors fail. Each chunk\'s context must match exactly one place in the rest of the file, not just the first; add context lines to short or repeated text. Preserves BOM, local line endings, and unchanged bytes; added indentation is literal. Partial publication is reported, never automatically retried. In codemode, call tools.apply_patch({ input: "..." }).',
+      'Apply a Codex-format patch: Add File, Update File, Delete File, and Move to. Add/move never overwrite an existing destination. Each file\'s chunks are planned completely before writing that file; in multi-file patches, valid files still apply when another file fails content matching (retry only failed or unattempted files). Whole-file ordered chunk sequences disambiguate repeated context when only one assignment fits; remaining ambiguity or missing anchors fail. Preserves BOM, local line endings, and unchanged bytes; added indentation is literal. In codemode, call tools.apply_patch({ input: "..." }).',
     promptSnippet: "Focused multi-file patches, creates, deletes, and moves.",
     promptGuidelines: [
       DEFAULT_EDITING_GUIDELINE,
-      "Inspect the verified, failed, uncertain, and unattempted paths in an error result before retrying. Never replay a whole partially applied batch.",
+      "Inspect applied, failed, uncertain, and unattempted paths in an error result before retrying; retry only failed or unattempted files and never replay already-applied changes.",
       nestedReceiptGuideline,
     ],
     parameters: patchSchema,
@@ -315,7 +315,7 @@ function createReplaceTool(admission: CwdAdmission): ReplaceTool {
     name: "replace_text",
     label: "replace text",
     description:
-      "Apply ordered text replacements, inclusive endText ranges, or zero-separator inserts in files. Unique anchors required unless all:true. Exact matching first, then unambiguous complete-line typography/trailing-space or uniform-indentation correction. All files are planned before publication; failures can leave a partial batch. preview:true is read-only.",
+      "Apply ordered text replacements, inclusive endText ranges, or zero-separator inserts in files. Unique anchors required unless all:true. Exact matching first, then unambiguous complete-line typography/trailing-space or uniform-indentation correction. Each file's edits are all-or-nothing; in multi-file calls, valid files still apply when another file fails content matching (retry only failed or unattempted files). preview:true is read-only.",
     promptSnippet: "Compact repeated replacements, anchored ranges, and inserts.",
     parameters: replaceTextSchema,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
@@ -349,7 +349,7 @@ function createWriteTool(admission: CwdAdmission): WriteTool {
     name: "write_files",
     label: "write files",
     description:
-      "Write complete UTF-8 files in one planned batch. mode:create exclusively creates a missing file; mode:replace requires an existing file. Replacements preserve BOM/dominant line ending unless preserveFormatting:false; creates use exact content. All files are planned before publication; failures can leave a partial batch. preview:true is read-only.",
+      "Write complete UTF-8 files in one batch. mode:create exclusively creates a missing file; mode:replace requires an existing file. Replacements preserve BOM/dominant line ending unless preserveFormatting:false; creates use exact content. In multi-file calls, valid files still apply when another file fails existence checks (retry only failed or unattempted files). preview:true is read-only.",
     promptSnippet: "Complete file writes with explicit create/replace modes.",
     parameters: writeFilesSchema,
     constrainedSampling: { type: "json_schema", strict: "prefer" },

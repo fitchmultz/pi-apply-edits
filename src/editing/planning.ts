@@ -30,6 +30,7 @@ import {
 } from "./text.ts";
 import { editTargetedText } from "./targeted.ts";
 import {
+  errorMessage,
   required,
   type MutationInput,
   type PlannedMutation,
@@ -39,6 +40,25 @@ import {
   type ReadonlyTargetedEdit,
 } from "./contracts.ts";
 
+/**
+ * Marks a per-file content or target-existence planning failure (missing/ambiguous match,
+ * invalid edit options, missing edit target, or existing create target) that can be isolated
+ * from other valid files in a multi-file batch. Filesystem, permission, security, alias, and
+ * path-budget failures stay batch-fatal and write nothing.
+ */
+export class FileContentPlanError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "FileContentPlanError";
+  }
+}
+
+function asContentPlanError(error: unknown): FileContentPlanError {
+  return error instanceof FileContentPlanError
+    ? error
+    : new FileContentPlanError(errorMessage(error), { cause: error });
+}
+
 type EntryMutationInput = Extract<MutationInput, { readonly kind: "delete" | "patch" }>;
 type ContentMutationInput = Exclude<MutationInput, { readonly kind: "delete" }>;
 
@@ -47,16 +67,20 @@ export function isEntryMutation(input: MutationInput): input is EntryMutationInp
 }
 
 function patchResult(original: string, patch: ReadonlyPatchUpdate): TextEditResult {
-  const result = applyPatchUpdate(original, patch);
-  return {
-    text: result.text,
-    matches: result.matches.map((match, index) => ({
-      index,
-      strategy: match.strategy,
-      replacements: 1,
-      lines: [match.line],
-    })),
-  };
+  try {
+    const result = applyPatchUpdate(original, patch);
+    return {
+      text: result.text,
+      matches: result.matches.map((match, index) => ({
+        index,
+        strategy: match.strategy,
+        replacements: 1,
+        lines: [match.line],
+      })),
+    };
+  } catch (error) {
+    throw asContentPlanError(error);
+  }
 }
 async function planEntry(
   input: EntryMutationInput,
@@ -66,7 +90,16 @@ async function planEntry(
   const displayPath = displayPathFor(inputPath, options.cwd);
   const entry = await captureEntrySnapshot(inputPath, !options.preview);
   if (entry === undefined) {
-    throw new Error(`File does not exist: ${displayPath}. No changes were written.`);
+    if (input.kind === "patch" && input.patch.moveTo !== undefined) {
+      const destinationPath = resolveInputPath(input.patch.moveTo, options.cwd);
+      const moveDisplay = displayPathFor(destinationPath, options.cwd);
+      assertPlannedPathBudget(moveDisplay, [destinationPath]);
+      if (!options.preview) {
+        const destinationPlan = await planNewFile(destinationPath, true);
+        assertCreatePathBudget(destinationPlan, moveDisplay);
+      }
+    }
+    throw new FileContentPlanError(`File does not exist: ${displayPath}. No changes were written.`);
   }
   const hasChunks = chunkCount(input) > 0;
   if (hasChunks && entry.symbolicLink) {
@@ -119,10 +152,18 @@ async function entryContent(
     snapshot === undefined
       ? ""
       : decodeText(snapshot.bytes, displayPathFor(path, options.cwd)).text;
-  const result =
-    snapshot === undefined || input.kind !== "patch"
-      ? { text: "", matches: [] }
-      : patchResult(originalText, input.patch);
+  let result: TextEditResult;
+  try {
+    result =
+      snapshot === undefined || input.kind !== "patch"
+        ? { text: "", matches: [] }
+        : patchResult(originalText, input.patch);
+  } catch (error) {
+    if (error instanceof FileContentPlanError && snapshot !== undefined && !options.preview) {
+      await assertSafeToReplace(snapshot, options.signal);
+    }
+    throw error;
+  }
   return {
     snapshot,
     originalText,
@@ -138,19 +179,19 @@ function assertSourceMode(
 ): void {
   if (snapshot !== undefined) {
     if (input.kind === "write" && input.mode === "create") {
-      throw new Error(
+      throw new FileContentPlanError(
         `File now exists: ${displayPath}. Create mode refuses to overwrite an existing target. No changes were written.`,
       );
     }
     return;
   }
   if (input.kind !== "write") {
-    throw new Error(
+    throw new FileContentPlanError(
       `Cannot edit missing file ${displayPath}. Use write_files with mode: "create" to create it.`,
     );
   }
   if (input.mode === "replace") {
-    throw new Error(
+    throw new FileContentPlanError(
       `File does not exist: ${displayPath}. Use write_files with mode: "create" to create it. No changes were written.`,
     );
   }
@@ -178,9 +219,14 @@ function targetedContent(
   original: ReturnType<typeof decodeText>,
   path: string,
 ): ContentUpdate {
-  const result = editTargetedText(original.body, edits, path);
+  let result: TextEditResult;
+  try {
+    result = editTargetedText(original.body, edits, path);
+  } catch (error) {
+    throw asContentPlanError(error);
+  }
   if (countLeadingBomCharacters(result.text) > countLeadingBomCharacters(original.body)) {
-    throw new Error(
+    throw new FileContentPlanError(
       `Targeted edits would move or add U+FEFF to the start of ${path}. Use write_files with preserveFormatting: false for an exact encoding change. No changes were written.`,
     );
   }
@@ -223,6 +269,23 @@ function requestedEditCount(input: ContentMutationInput): number {
       return 1;
   }
 }
+async function computeContentUpdate(
+  input: ContentMutationInput,
+  original: ReturnType<typeof decodeText>,
+  snapshot: ReadonlyFileSnapshot | undefined,
+  displayPath: string,
+  options: ExecutionOptions,
+): Promise<ContentUpdate> {
+  try {
+    return updatedText(input, original, snapshot !== undefined, displayPath);
+  } catch (error) {
+    if (error instanceof FileContentPlanError && snapshot !== undefined && !options.preview) {
+      assertReplacementPathBudget(snapshot.actualPath, displayPath);
+      await assertSafeToReplace(snapshot, options.signal);
+    }
+    throw error;
+  }
+}
 async function planContent(
   input: ContentMutationInput,
   inputPath: string,
@@ -235,11 +298,11 @@ async function planContent(
     snapshot === undefined
       ? { text: "", body: "", hadBom: false }
       : decodeText(snapshot.bytes, displayPath);
-  const update = updatedText(input, original, snapshot !== undefined, displayPath);
+  const update = await computeContentUpdate(input, original, snapshot, displayPath, options);
   const createPlan =
     snapshot === undefined ? await planNewFile(inputPath, !options.preview) : undefined;
   if (createPlan !== undefined && (await targetExists(createPlan.targetPath))) {
-    throw new Error(
+    throw new FileContentPlanError(
       `Create mode refuses to overwrite an existing target: ${displayPath}. No changes were written.`,
     );
   }

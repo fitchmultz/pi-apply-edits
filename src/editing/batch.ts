@@ -26,7 +26,13 @@ import {
   displayPathFor,
   unreachedMutations,
 } from "./receipts.ts";
-import { isEntryMutation, planFile, commitPlannedMutation, plannedCreate } from "./planning.ts";
+import {
+  FileContentPlanError,
+  isEntryMutation,
+  planFile,
+  commitPlannedMutation,
+  plannedCreate,
+} from "./planning.ts";
 import { IDENTICAL_PAIR } from "./targeted.ts";
 import { validateBatch } from "./validation.ts";
 import {
@@ -37,6 +43,8 @@ import {
   type PlannedMutation,
   type EditingExecution,
 } from "./contracts.ts";
+
+const MAX_REPORTED_BATCH_FAILURES = 4;
 
 interface ResolvedMutation extends QueueTarget {
   readonly file: MutationInput;
@@ -54,6 +62,11 @@ interface PreparedGroup {
 interface PlannedEntry {
   readonly plan: PlannedMutation;
   readonly stagedRoot: string | undefined;
+}
+interface PlannedBatch {
+  readonly plans: ReadonlyMap<number, PlannedEntry>;
+  readonly contentFailures: readonly string[];
+  readonly totalContentFailures: number;
 }
 interface CreateGroup {
   readonly root: string;
@@ -97,6 +110,47 @@ async function resolveMoveDestination(
 ): Promise<QueueTarget> {
   const inputPath = resolveInputPath(moveTo, cwd);
   return { inputPath, ...(await mutationQueueKeys(inputPath)), index };
+}
+function formatFailures(failures: readonly string[], total: number): string {
+  const extra = total - failures.length;
+  const suffix =
+    extra > 0 ? `\n\n(${extra} additional failing file${extra === 1 ? "" : "s"} omitted.)` : "";
+  return `${failures.join("\n\n")}${suffix}`;
+}
+function appliedSummaryList(plans: readonly PlannedMutation[]): string {
+  const names = plans.map((plan) => plan.displayPath);
+  const listed = names.slice(0, 8).join(", ");
+  return names.length > 8 ? `${listed}, … ${names.length - 8} more` : listed;
+}
+function stripNoWritesSuffix(message: string): string {
+  return message.replace(/(?:\n| )No changes were written\./g, "");
+}
+function formatPartialPlanningError(
+  plans: ReadonlyMap<number, PlannedEntry>,
+  totalFiles: number,
+  failures: readonly string[],
+  totalFailures: number,
+  warnings: readonly string[],
+): string {
+  const mutating = [...plans.values()]
+    .map(({ plan }) => plan)
+    .filter((plan) => plan.operation !== "no_change");
+  const unchanged = plans.size - mutating.length;
+  const unchangedNote = unchanged > 0 ? `, ${unchanged} unchanged` : "";
+  const failedNoun = totalFailures === 1 ? "file" : "files";
+  const cleaned = failures.map(stripNoWritesSuffix);
+  const warningNote =
+    warnings.length > 0 ? `\n\nWarnings from completed files: ${warnings.join(" ")}` : "";
+  return (
+    `Applied ${mutating.length}/${totalFiles} file${totalFiles === 1 ? "" : "s"} (${appliedSummaryList(mutating)})${unchangedNote}; ` +
+    `${totalFailures} ${failedNoun} failed and ${totalFailures === 1 ? "was" : "were"} not modified. ` +
+    `Retry only the failed ${failedNoun}:\n\n${formatFailures(cleaned, totalFailures)}${warningNote}`
+  );
+}
+function planMutations(
+  plans: ReadonlyMap<number, PlannedEntry>,
+): ReadonlyMap<number, PlannedMutation> {
+  return new Map([...plans].map(([index, entry]) => [index, entry.plan]));
 }
 /** One invocation owns reservations, planning, preparation and receipts until cleanup finishes. */
 class EditingBatch {
@@ -164,32 +218,51 @@ class EditingBatch {
       ),
     };
   }
-  private async planFiles(): Promise<readonly PlannedEntry[]> {
-    const entries: PlannedEntry[] = [];
+  private recordPlannedFile(
+    plans: Map<number, PlannedEntry>,
+    item: ResolvedMutation,
+    plan: PlannedMutation,
+  ): void {
+    plans.set(item.index, {
+      plan,
+      stagedRoot: rootKey(plan, item.destination?.targetKey ?? item.targetKey),
+    });
+    this.receipts.plan(item.index, plan);
+    this.options.onProgress?.(
+      `${this.options.preview ? "Previewed" : "Planned"} ${plans.size}/${this.files.length}: ${plan.displayPath}. ${this.options.preview ? "No files written." : "No targets published."}`,
+    );
+  }
+  private async planFiles(): Promise<PlannedBatch> {
+    const plans = new Map<number, PlannedEntry>();
+    const contentFailures: string[] = [];
+    let totalContentFailures = 0;
     for (const item of this.resolved.resolved) {
       try {
+        throwIfAborted(this.options.signal);
         const plan = await planFile(item.file, item.inputPath, this.options);
-        entries.push({
-          plan,
-          stagedRoot: rootKey(plan, item.destination?.targetKey ?? item.targetKey),
-        });
-        this.receipts.plan(item.index, plan);
-        this.options.onProgress?.(
-          `${this.options.preview ? "Previewed" : "Planned"} ${entries.length}/${this.files.length}: ${plan.displayPath}. ${this.options.preview ? "No files written." : "No targets published."}`,
-        );
+        this.recordPlannedFile(plans, item, plan);
       } catch (error) {
         this.receipts.fail([item.index]);
-        throw this.receipts.failure(`files[${item.index}]: ${errorMessage(error)}`);
+        if (!(error instanceof FileContentPlanError) || this.options.signal?.aborted === true) {
+          throw this.receipts.failure(`files[${item.index}]: ${errorMessage(error)}`);
+        }
+        totalContentFailures++;
+        if (contentFailures.length < MAX_REPORTED_BATCH_FAILURES) {
+          contentFailures.push(`files[${item.index}]: ${errorMessage(error)}`);
+        }
       }
     }
-    return entries;
+    return { plans, contentFailures, totalContentFailures };
   }
   /** Identical pairs are skipped beside an edit that changes a file, never on their own. */
-  private assertSomeEditChanges(plans: readonly PlannedEntry[]): void {
-    if (!plans.every(({ plan }) => plan.operation === "no_change")) {
+  private assertSomeEditChanges(plans: ReadonlyMap<number, PlannedEntry>): void {
+    if (
+      plans.size === 0 ||
+      ![...plans.values()].every(({ plan }) => plan.operation === "no_change")
+    ) {
       return;
     }
-    for (const [fileIndex, { plan }] of plans.entries()) {
+    for (const [fileIndex, { plan }] of plans) {
       const editIndex = plan.matches.findIndex((match) => match.replacements === 0);
       if (editIndex !== -1) {
         this.receipts.fail([fileIndex]);
@@ -199,9 +272,9 @@ class EditingBatch {
       }
     }
   }
-  private async assertLinksRetained(plans: readonly PlannedEntry[]): Promise<void> {
+  private async assertLinksRetained(plans: ReadonlyMap<number, PlannedEntry>): Promise<void> {
     const removedLinks = new Map(
-      plans.flatMap(({ plan }, index) => {
+      [...plans].flatMap(([index, { plan }]) => {
         if (plan.operation !== "delete" && plan.operation !== "move") {
           return [];
         }
@@ -224,12 +297,12 @@ class EditingBatch {
       }
       this.receipts.fail([target.index]);
       throw this.receipts.failure(
-        `files[${target.index}] (${target.inputPath}) traverses symbolic link ${required(plans[sourceIndex]).plan.inputPath} that files[${sourceIndex}] removes. Split these operations into separate calls. No changes were written.`,
+        `files[${target.index}] (${target.inputPath}) traverses symbolic link ${required(plans.get(sourceIndex)).plan.inputPath} that files[${sourceIndex}] removes. Split these operations into separate calls. No changes were written.`,
       );
     }
   }
-  private assertTraversalDisjoint(plans: readonly PlannedEntry[]): void {
-    for (const [index, { plan, stagedRoot }] of plans.entries()) {
+  private assertTraversalDisjoint(plans: ReadonlyMap<number, PlannedEntry>): void {
+    for (const [index, { plan, stagedRoot }] of plans) {
       for (const path of plannedCreate(plan)?.traversalDirectories ?? []) {
         const directory = normalizeLockKey(path);
         const ownRoot = stagedRoot;
@@ -237,7 +310,7 @@ class EditingBatch {
           (target) =>
             directory === target.targetKey || directory.startsWith(`${target.targetKey}${sep}`),
         );
-        const rootConflict = plans.some((other) =>
+        const rootConflict = [...plans.values()].some((other) =>
           overlapsRoot(directory, other.stagedRoot, ownRoot),
         );
         if (targetConflict || rootConflict) {
@@ -249,9 +322,9 @@ class EditingBatch {
       }
     }
   }
-  private groupCreates(plans: readonly PlannedEntry[]): readonly CreateGroup[] {
+  private groupCreates(plans: ReadonlyMap<number, PlannedEntry>): readonly CreateGroup[] {
     const groups = Map.groupBy(
-      plans.flatMap((entry, index) =>
+      [...plans].flatMap(([index, entry]) =>
         entry.stagedRoot === undefined ? [] : [{ root: entry.stagedRoot, index }],
       ),
       (entry) => entry.root,
@@ -260,7 +333,7 @@ class EditingBatch {
       const indices = entries.map((entry) => entry.index);
       const spellings = new Set(
         indices.map(
-          (index) => required(plannedCreate(required(plans[index]).plan)).missingDirectories[0],
+          (index) => required(plannedCreate(required(plans.get(index)).plan)).missingDirectories[0],
         ),
       );
       if (spellings.size > 1) {
@@ -272,11 +345,11 @@ class EditingBatch {
     });
   }
   private async prepareGroup(
-    plans: readonly PlannedEntry[],
+    plans: ReadonlyMap<number, PlannedEntry>,
     indices: readonly number[],
   ): Promise<PreparedGroup> {
     try {
-      const entries = indices.map((index) => preparedEntry(required(plans[index]).plan));
+      const entries = indices.map((index) => preparedEntry(required(plans.get(index)).plan));
       const files = await preparePlannedNestedFiles(entries, this.options.signal);
       return { indices, files };
     } catch (error) {
@@ -287,41 +360,36 @@ class EditingBatch {
     }
   }
   private async publishGroup(
-    plans: readonly PlannedEntry[],
+    plans: ReadonlyMap<number, PlannedEntry>,
     index: number,
     prepared: PreparedGroup | undefined,
   ): Promise<void> {
     const group = prepared?.indices ?? [index];
-    const names = group.map((item) => required(plans[item]).plan.displayPath).join(", ");
+    const names = group.map((item) => required(plans.get(item)).plan.displayPath).join(", ");
     try {
       this.options.onProgress?.(
-        `Publishing ${names} (${this.receipts.completedCount()}/${plans.length} files complete).`,
+        `Publishing ${names} (${this.receipts.completedCount()}/${plans.size} files complete).`,
       );
       const warnings =
         prepared === undefined
-          ? await commitPlannedMutation(required(plans[index]).plan, this.options.signal)
+          ? await commitPlannedMutation(required(plans.get(index)).plan, this.options.signal)
           : await publishPreparedNestedFiles(prepared.files, this.options.signal);
       this.receipts.warnings(required(group[0]), warnings);
       for (const item of group) {
-        this.receipts.complete(item, required(plans[item]).plan);
+        this.receipts.complete(item, required(plans.get(item)).plan);
       }
       this.options.onProgress?.(
-        `Completed ${this.receipts.completedCount()}/${plans.length}: ${names}.`,
+        `Completed ${this.receipts.completedCount()}/${plans.size}: ${names}.`,
       );
     } catch (error) {
-      throw this.receipts.publicationFailure(
-        error,
-        index,
-        group,
-        plans.map((entry) => entry.plan),
-      );
+      throw this.receipts.publicationFailure(error, index, group, planMutations(plans));
     }
   }
   private async publishFiles(
-    plans: readonly PlannedEntry[],
+    plans: ReadonlyMap<number, PlannedEntry>,
     prepared: ReadonlyMap<string, PreparedGroup>,
   ): Promise<void> {
-    for (const [index, entry] of plans.entries()) {
+    for (const [index, entry] of plans) {
       if (this.receipts.hasCompleted(index)) {
         continue;
       }
@@ -341,7 +409,7 @@ class EditingBatch {
     }
     return failures;
   }
-  private async publish(plans: readonly PlannedEntry[]): Promise<void> {
+  private async publish(plans: ReadonlyMap<number, PlannedEntry>): Promise<void> {
     const prepared = new Map<string, PreparedGroup>();
     let failure: BatchPublicationError | undefined;
     try {
@@ -364,10 +432,35 @@ class EditingBatch {
     }
   }
   private async execute(): Promise<EditingExecution> {
-    const plans = await this.planFiles();
-    this.assertSomeEditChanges(plans);
+    const { plans, contentFailures, totalContentFailures } = await this.planFiles();
+    if (totalContentFailures === 0) {
+      this.assertSomeEditChanges(plans);
+    }
     await this.assertLinksRetained(plans);
     this.assertTraversalDisjoint(plans);
+    const hasMutatingPlan = [...plans.values()].some(({ plan }) => plan.operation !== "no_change");
+    if (totalContentFailures > 0) {
+      if (this.options.preview || !hasMutatingPlan) {
+        throw this.receipts.failure(formatFailures(contentFailures, totalContentFailures));
+      }
+      try {
+        await this.publish(plans);
+      } catch (error) {
+        const cleaned = contentFailures.map(stripNoWritesSuffix);
+        throw this.receipts.failure(
+          `${errorMessage(error)}\n\nEarlier planning failures (not attempted):\n\n${formatFailures(cleaned, totalContentFailures)}`,
+        );
+      }
+      throw this.receipts.failure(
+        formatPartialPlanningError(
+          plans,
+          this.files.length,
+          contentFailures,
+          totalContentFailures,
+          this.receipts.completedWarnings(),
+        ),
+      );
+    }
     if (!this.options.preview) {
       await this.publish(plans);
     }

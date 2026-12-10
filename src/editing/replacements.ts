@@ -19,8 +19,15 @@ export function nonOverlapping(replacements: readonly Replacement[]): Replacemen
   }
   return selected;
 }
+export class EditExpansionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EditExpansionError";
+  }
+}
+
 export function throwExpansionError(): never {
-  throw new Error(
+  throw new EditExpansionError(
     `Ordered edits would expand the result by more than ${MAX_EDIT_EXPANSION_CHARS.toLocaleString()} characters. Use write_files or smaller edits. No changes were written.`,
   );
 }

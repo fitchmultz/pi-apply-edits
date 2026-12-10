@@ -1,6 +1,7 @@
 import {
   MAX_EDITS_PER_FILE,
   MAX_EDIT_EXPANSION_CHARS,
+  errorMessage,
   required,
   type ReadonlyTargetedEdit,
   type AppliedEditDetail,
@@ -14,7 +15,12 @@ import { findMatch, toReplacement, type MatchAttempt } from "./matching.ts";
 import { missingEditMessage, orderedEditState } from "./diagnostics.ts";
 import { targetedAmbiguity, type AmbiguityMode } from "./ambiguity.ts";
 import { hasFinalLineEnding, lineNumbersAt } from "./text.ts";
-import { applyReplacements, hasOverlaps, nonOverlapping } from "./replacements.ts";
+import {
+  EditExpansionError,
+  applyReplacements,
+  hasOverlaps,
+  nonOverlapping,
+} from "./replacements.ts";
 
 function validateEditStrings(edit: ReadonlyTargetedEdit, index: number): void {
   if (typeof edit.oldText !== "string" || typeof edit.newText !== "string") {
@@ -37,7 +43,7 @@ function validateEditStrings(edit: ReadonlyTargetedEdit, index: number): void {
     throw new Error(`edits[${index}] must contain valid Unicode text`);
   }
 }
-function validateEdit(edit: ReadonlyTargetedEdit, index: number): void {
+export function validateEdit(edit: ReadonlyTargetedEdit, index: number): void {
   validateEditStrings(edit, index);
   validateEditOptions(edit, index);
 }
@@ -339,10 +345,40 @@ function applyEdit(
     detail: editDetail(location.index, match.strategy, effective),
   };
 }
+const MAX_REPORTED_EDIT_FAILURES = 4;
+
+function formatEditFailures(failures: readonly string[], total: number): string {
+  const first = failures[0];
+  if (total === 1 && first !== undefined) {
+    return first;
+  }
+  const rest = failures.slice(1);
+  const extra = total - failures.length;
+  const suffix =
+    extra > 0 ? `\n\n(${extra} additional edit failure${extra === 1 ? "" : "s"} omitted.)` : "";
+  return (
+    `${first ?? ""}\n\n` +
+    `Additional edit issues (checked without applying earlier failed edits):\n\n` +
+    `${rest.join("\n\n")}${suffix}`
+  );
+}
+
 /**
  * Applies the ordered edits in memory. An identical pair found in the text is reported with
  * zero replacements; when every edit is one, the text is returned as is.
  */
+function runEditStep(
+  current: string,
+  edit: ReadonlyTargetedEdit,
+  location: EditLocation,
+  maxResultLength: number,
+): AppliedEdit {
+  validateEdit(edit, location.index);
+  if (isIdenticalPair(edit)) {
+    return { text: current, detail: identicalPairDetail(current, edit, location) };
+  }
+  return applyEdit(current, edit, location, maxResultLength);
+}
 export function editTargetedText(
   original: string,
   edits: readonly ReadonlyTargetedEdit[],
@@ -360,16 +396,26 @@ export function editTargetedText(
   );
   let current = original;
   const matches: AppliedEditDetail[] = [];
+  const failures: string[] = [];
+  let totalFailures = 0;
   for (const [index, edit] of edits.entries()) {
-    validateEdit(edit, index);
-    const location = { path: displayPath, index };
-    if (isIdenticalPair(edit)) {
-      matches.push(identicalPairDetail(current, edit, location));
-    } else {
-      const applied = applyEdit(current, edit, location, maxResultLength);
+    try {
+      const applied = runEditStep(current, edit, { path: displayPath, index }, maxResultLength);
       current = applied.text;
       matches.push(applied.detail);
+    } catch (error) {
+      const message = errorMessage(error);
+      if (error instanceof EditExpansionError) {
+        throw error;
+      }
+      totalFailures++;
+      if (failures.length < MAX_REPORTED_EDIT_FAILURES) {
+        failures.push(message);
+      }
     }
+  }
+  if (totalFailures > 0) {
+    throw new Error(formatEditFailures(failures, totalFailures));
   }
   if (current === original && matches.some((match) => match.replacements > 0)) {
     throw new Error(

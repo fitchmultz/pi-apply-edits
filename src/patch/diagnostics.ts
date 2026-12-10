@@ -4,7 +4,7 @@ import {
   distinguishingLinesAbove,
   renderExcerpt,
 } from "../editing/ambiguity.ts";
-import { failedMatchPercentage, normalizeForSimilarity } from "../editing/similarity.ts";
+import { failedMatchPercentage } from "../editing/similarity.ts";
 import { closestPatchWindow } from "./similarity.ts";
 
 const NUMERIC_HEADER_HINT =
@@ -51,10 +51,7 @@ function firstDifferingOffset(
   windowLen: number,
 ): number {
   for (let offset = 0; offset < windowLen; offset++) {
-    if (
-      normalizeForSimilarity(source[matchStart + offset] ?? "") !==
-      normalizeForSimilarity(pattern[offset] ?? "")
-    ) {
+    if ((source[matchStart + offset] ?? "") !== (pattern[offset] ?? "")) {
       return offset;
     }
   }
@@ -95,14 +92,13 @@ function currentScope(
   source: readonly string[],
   pattern: readonly string[],
   scope: DiagnosticScope,
-  sizeLimited: boolean,
+  nearest: NearestWindow | undefined,
 ): string {
   const start = scope.eof ? Math.max(scope.start, source.length - pattern.length) : scope.start;
   if (start >= source.length) {
     return "\nThe original-source search scope is empty after the preceding chunk/anchor.";
   }
   const header = `\nSearch scope: original source lines ${start + 1}-${source.length}.`;
-  const nearest = findNearestScopeWindow(source, pattern, scope, sizeLimited);
   if (nearest !== undefined) {
     const excerpt = renderExcerpt(source, nearest.start, nearest.end);
     const partial =
@@ -123,7 +119,12 @@ function currentScope(
   );
 }
 
-function orderingHint(scope: DiagnosticScope, earlier: number | undefined, length: number): string {
+function orderingHint(
+  scope: DiagnosticScope,
+  earlier: number | undefined,
+  length: number,
+  hasClosestInScope: boolean,
+): string {
   if (scope.chunk === 1) {
     return "";
   }
@@ -131,14 +132,19 @@ function orderingHint(scope: DiagnosticScope, earlier: number | undefined, lengt
     scope.start === 0
       ? "No original lines have been consumed."
       : `Last consumed original line: ${scope.start}.`;
-  const order = `\n${consumed} Merge overlapping chunks or reorder them against the original file.`;
-  if (earlier === undefined) {
-    return order;
+  if (earlier !== undefined) {
+    const last = earlier + length;
+    const boundary = last === scope.start ? "through" : "before";
+    const range = length === 1 ? `line ${last}` : `lines ${earlier + 1}-${last}`;
+    return (
+      `\n${consumed} Merge overlapping chunks or reorder them against the original file.` +
+      `\nRequested text matched earlier in the original file at ${range} (${boundary} last consumed line ${scope.start}).`
+    );
   }
-  const last = earlier + length;
-  const boundary = last === scope.start ? "through" : "before";
-  const range = length === 1 ? `line ${last}` : `lines ${earlier + 1}-${last}`;
-  return `${order}\nRequested text matched earlier in the original file at ${range} (${boundary} last consumed line ${scope.start}).`;
+  if (!hasClosestInScope) {
+    return `\n${consumed} Merge overlapping chunks or reorder them against the original file.`;
+  }
+  return `\n${consumed}`;
 }
 
 function sizeHint(sourceLength: number, scope: DiagnosticScope, sizeLimited: boolean): string {
@@ -191,13 +197,17 @@ export function missingPatchMessage(
 ): string {
   const location = scope.eof ? " at end of file" : " after the preceding chunk/anchor";
   const numeric = scope.numericHeader === true ? NUMERIC_HEADER_HINT : "";
+  const nearest =
+    scope.start < source.length
+      ? findNearestScopeWindow(source, pattern, scope, sizeLimited)
+      : undefined;
   return (
     `Could not find ${scopeLabel(scope)}${location}.` +
     numeric +
-    orderingHint(scope, earlierMatch, pattern.length) +
+    orderingHint(scope, earlierMatch, pattern.length, nearest !== undefined) +
     sizeHint(source.length, scope, sizeLimited) +
     `\nRequested text:\n${renderExcerpt(pattern, 0, pattern.length).text}` +
-    currentScope(source, pattern, scope, sizeLimited) +
+    currentScope(source, pattern, scope, nearest) +
     "\nRe-read the scoped source and retry with current, unique context."
   );
 }
