@@ -462,7 +462,7 @@ nodeTest("batch refuses to delete a link before deleting an entry through it", a
 });
 
 nodeTest(
-  "a planning failure publishes no earlier file and identifies unattempted operations",
+  "a per-file content failure commits valid sibling files and identifies only the failed file",
   async (t) => {
     const cwd = await fixture(t);
     await writeFile(join(cwd, "first"), "before\n");
@@ -476,13 +476,16 @@ nodeTest(
       cwd,
     );
     assert(result.details.error !== undefined && result.details.error.length > 0);
-    assert.deepEqual(result.details.modifiedFiles, []);
+    assert.match(result.details.error, /Applied 2\/3 files.*Retry only the failed file/s);
+    assert.deepEqual(result.details.modifiedFiles, [join(cwd, "first"), join(cwd, "third")]);
     assert.deepEqual(
       result.details.files.map((file) => file.status),
-      ["unattempted", "failed", "unattempted"],
+      ["applied", "failed", "applied"],
     );
-    assert.equal(await readFile(join(cwd, "first"), "utf8"), "before\n");
-    assert.deepEqual((await readdir(cwd)).sort(), ["first", "second"]);
+    assert.equal(await readFile(join(cwd, "first"), "utf8"), "after\n");
+    assert.equal(await readFile(join(cwd, "second"), "utf8"), "actual\n");
+    assert.equal(await readFile(join(cwd, "third"), "utf8"), "new\n");
+    assert.deepEqual((await readdir(cwd)).sort(), ["first", "second", "third"]);
   },
 );
 
@@ -582,8 +585,13 @@ nodeTest(
     await writeFile(join(cwd, "file"), "changed\n");
     const applied = await applyPatchToFiles(input, cwd);
     assert(applied.details.error !== undefined && applied.details.error.length > 0);
-    assert.deepEqual(applied.details.modifiedFiles, []);
-    assert.deepEqual(await readdir(cwd), ["file"]);
+    assert.deepEqual(applied.details.modifiedFiles, [join(cwd, "new/child")]);
+    assert.deepEqual(
+      applied.details.files.map((file) => file.status),
+      ["failed", "applied"],
+    );
+    assert.equal(await readFile(join(cwd, "file"), "utf8"), "changed\n");
+    assert.deepEqual((await readdir(cwd)).sort(), ["file", "new"]);
     const deletion = await applyPatchToFiles(patch("*** Delete File: file"), cwd, true);
     assert.equal(deletion.details.error, undefined, deletion.summary);
     assert.equal(await readFile(join(cwd, "file"), "utf8"), "changed\n");

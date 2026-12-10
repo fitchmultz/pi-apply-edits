@@ -340,12 +340,14 @@ export class BatchReceipts {
   private readonly files: FileProgress[];
   /** One evidence owner per committed path; an uncertain report overrides an earlier verified one. */
   private readonly paths = new Map<string, "verified" | "uncertain">();
+  private readonly cwd: string;
   private readonly preview: boolean;
   constructor(inputs: readonly MutationInput[], cwd: string, preview: boolean) {
     this.files = inputs.map((input) => ({
       stage: "unreached",
       evidence: emptyReceipt(unreachedMutation(input), cwd),
     }));
+    this.cwd = cwd;
     this.preview = preview;
   }
   snapshot(): ApplyEditsBatchDetails {
@@ -381,6 +383,13 @@ export class BatchReceipts {
   completedCount(): number {
     return this.files.filter((file) => file.stage === "completed").length;
   }
+  completedWarnings(): readonly string[] {
+    return [
+      ...new Set(
+        this.completedIndices().flatMap((item) => required(this.files[item]).evidence.warnings),
+      ),
+    ];
+  }
   private completedIndices(): number[] {
     return this.files
       .flatMap((file, index) =>
@@ -414,7 +423,7 @@ export class BatchReceipts {
   private recordPublicationFailure(
     error: unknown,
     group: readonly number[],
-    plans: readonly PlannedMutation[],
+    plans: ReadonlyMap<number, PlannedMutation>,
   ): readonly string[] {
     const verified = error instanceof PublicationError ? error.modifiedFiles : [];
     const uncertain = error instanceof PublicationError ? error.uncertainFiles : [];
@@ -423,7 +432,7 @@ export class BatchReceipts {
       if (this.hasCompleted(index)) {
         continue;
       }
-      const paths = committedPaths(required(plans[index]));
+      const paths = committedPaths(required(plans.get(index)));
       if (paths.some((path) => this.paths.get(path) === "uncertain")) {
         this.files[index] = {
           stage: "failed",
@@ -455,24 +464,28 @@ export class BatchReceipts {
     error: unknown,
     index: number,
     group: readonly number[],
-    plans: readonly PlannedMutation[],
+    plans: ReadonlyMap<number, PlannedMutation>,
   ): BatchPublicationError {
     const uncertain = this.recordPublicationFailure(error, group, plans);
     const completed = this.completedIndices();
-    const failed = group.filter((item) => !this.hasCompleted(item));
+    const failed = this.files.flatMap((file, item) => (file.stage === "failed" ? [item] : []));
     const names = (indices: readonly number[]): string =>
       indices.length > 0
-        ? indices.map((item) => required(plans[item]).displayPath).join(", ")
+        ? indices
+            .map(
+              (item) =>
+                plans.get(item)?.displayPath ??
+                displayPathFor(required(this.files[item]).evidence.path, this.cwd),
+            )
+            .join(", ")
         : "none";
     const verified = this.verifiedPaths();
-    const earlierWarnings = [
-      ...new Set(completed.flatMap((item) => required(this.files[item]).evidence.warnings)),
-    ];
-    const unattempted = plans.flatMap((_, item) =>
-      this.hasCompleted(item) || failed.includes(item) ? [] : [item],
+    const earlierWarnings = this.completedWarnings();
+    const unattempted = [...plans.keys()].filter(
+      (item) => !this.hasCompleted(item) && !failed.includes(item),
     );
     return this.failure(
-      `Multi-file batch failed while publishing files[${index}] (${required(plans[index]).displayPath}) after ${verified.length} verified path change${verified.length === 1 ? "" : "s"}. ${errorMessage(error)}\n` +
+      `Multi-file batch failed while publishing files[${index}] (${required(plans.get(index)).displayPath}) after ${verified.length} verified path change${verified.length === 1 ? "" : "s"}. ${errorMessage(error)}\n` +
         `Verified committed paths: ${verified.length > 0 ? verified.join(", ") : "none"}\nUncertain paths: ${uncertain.length > 0 ? uncertain.join(", ") : "none"}\n` +
         `Completed: ${names(completed.toSorted((a, b) => a - b))}\nFailed or uncertain: ${names(failed)}\nUnattempted: ${names(unattempted)}\n` +
         "Inspect failed/uncertain paths and any retained recovery files before retrying; do not replay the whole batch." +

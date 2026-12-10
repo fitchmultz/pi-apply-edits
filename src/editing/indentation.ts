@@ -27,6 +27,23 @@ export function relativeIndentation(lines: readonly string[]): (line: string) =>
     return `${indentationWidth(leading) - common}:${normalizeTypography(body).trimEnd()}`;
   };
 }
+export interface PreparedIndentLine {
+  readonly body: string;
+  /** Non-negative indentation column width, or `-1` for blank/whitespace-only lines. */
+  readonly width: number;
+}
+
+export function prepareIndentLine(line: string): PreparedIndentLine {
+  if (line.trim().length === 0) {
+    return { body: "", width: -1 };
+  }
+  const leading = leadingWhitespace(line);
+  return {
+    body: normalizeTypography(line.slice(leading.length)).trimEnd(),
+    width: indentationWidth(leading),
+  };
+}
+
 export function indentationSignature(lines: readonly string[]): string[] {
   return lines.map(relativeIndentation(lines));
 }

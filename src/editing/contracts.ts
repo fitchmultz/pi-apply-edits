@@ -20,6 +20,13 @@ export const MAX_EDITS_PER_FILE = 100;
 export const MAX_BATCH_FILES = 64;
 export const MAX_EDIT_EXPANSION_CHARS = 8 * 1024 * 1024;
 export const MAX_REPLACEMENTS = 10_000;
+/** Shared cap on distinct failures collected in one batch, multi-edit, or multi-chunk error. */
+export const MAX_REPORTED_FAILURES = 4;
+/** Shared corrected-matching ceilings; exact matching has no size ceiling. */
+export const FUZZY_PATTERN_BYTES = 64 * 1024;
+export const FUZZY_PATTERN_LINES = 200;
+export const FUZZY_CONTENT_CHARS = 1_000_000;
+export const FUZZY_CONTENT_LINES = 50_000;
 
 export interface TargetedEdit {
   oldText: string;

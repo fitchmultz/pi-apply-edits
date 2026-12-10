@@ -1,11 +1,11 @@
+import {
+  FUZZY_CONTENT_CHARS,
+  FUZZY_CONTENT_LINES,
+  FUZZY_PATTERN_BYTES,
+  FUZZY_PATTERN_LINES,
+} from "../editing/contracts.ts";
 import type { MatchStrategy, PatchMatch } from "./source.ts";
 import { ambiguousPatchMessage, missingPatchMessage, type DiagnosticScope } from "./diagnostics.ts";
-
-// Corrected-match ceilings mirror targeted edits; exact matching has no size ceiling.
-const FUZZY_PATTERN_BYTES = 64 * 1024;
-const FUZZY_PATTERN_LINES = 200;
-const FUZZY_CONTENT_CHARS = 1_000_000;
-const FUZZY_CONTENT_LINES = 50_000;
 
 const trimEnd = (text: string): string => text.replace(/\p{White_Space}+$/u, "");
 const trim = (text: string): string => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
@@ -73,19 +73,6 @@ function occurrences(
   return found;
 }
 
-/** Retains only the final match offset so large prefixes never allocate per hit. */
-function latestOccurrence(
-  source: readonly string[],
-  pattern: readonly string[],
-  end: number,
-): number | undefined {
-  let latest: number | undefined;
-  scanOccurrences(source, pattern, { start: 0, end, eof: false }, (index) => {
-    latest = index;
-  });
-  return latest;
-}
-
 export interface MatchScope extends DiagnosticScope {
   readonly precedingChars: number;
 }
@@ -98,6 +85,12 @@ export interface ContextMatch {
   readonly index: number;
   readonly strategy: PatchMatch["strategy"];
   readonly includesBom: boolean;
+}
+export interface MatchCandidates {
+  readonly indices: readonly number[];
+  readonly strategy: PatchMatch["strategy"];
+  readonly includesBomAtZero: boolean;
+  readonly normalize: (text: string) => string;
 }
 const passes: readonly NormalizationPass[] = [
   { normalize: (text) => text, strategy: "exact" },
@@ -125,27 +118,56 @@ export class PatchMatcher {
     this.#bom = bom;
   }
 
-  /** Returns undefined when nothing matches; ambiguity still throws. */
-  search(pattern: readonly string[], scope: MatchScope): ContextMatch | undefined {
+  /** Returns all hits from the highest-precedence matching pass, or undefined when none match. */
+  findCandidates(pattern: readonly string[], scope: MatchScope): MatchCandidates | undefined {
     const normalizationAllowed = this.normalizationAllowed(pattern, scope);
     for (const pass of passes) {
       if (pass.strategy !== "exact" && !normalizationAllowed) {
         break;
       }
-      const candidates = this.candidates(pattern, scope, pass);
-      const includesBom = this.matchesBom(pattern, scope, pass) && !candidates.includes(0);
+      const lines = this.candidates(pattern, scope, pass);
+      const includesBom = this.matchesBom(pattern, scope, pass) && !lines.includes(0);
       if (includesBom) {
-        candidates.unshift(0);
+        lines.unshift(0);
       }
-      if (candidates.length > 1) {
-        throw new Error(ambiguousPatchMessage(this.#source, candidates, scope, pass.normalize));
-      }
-      const line = candidates[0];
-      if (line !== undefined) {
-        return { index: line, strategy: pass.strategy, includesBom };
+      if (lines.length > 0) {
+        return {
+          indices: lines,
+          strategy: pass.strategy,
+          includesBomAtZero: includesBom,
+          normalize: pass.normalize,
+        };
       }
     }
     return undefined;
+  }
+
+  /** Returns undefined when nothing matches; ambiguity still throws. */
+  search(pattern: readonly string[], scope: MatchScope): ContextMatch | undefined {
+    const found = this.findCandidates(pattern, scope);
+    if (found === undefined) {
+      return undefined;
+    }
+    if (found.indices.length > 1) {
+      throw this.ambiguous(found.indices, scope, found.normalize);
+    }
+    const index = found.indices[0];
+    if (index === undefined) {
+      return undefined;
+    }
+    return {
+      index,
+      strategy: found.strategy,
+      includesBom: found.includesBomAtZero && index === 0,
+    };
+  }
+
+  ambiguous(
+    indices: readonly number[],
+    scope: MatchScope,
+    normalize: (text: string) => string,
+  ): Error {
+    return new Error(ambiguousPatchMessage(this.#source, indices, scope, normalize));
   }
 
   missing(pattern: readonly string[], scope: MatchScope): Error {
@@ -189,14 +211,32 @@ export class PatchMatcher {
     end: number,
     pass: NormalizationPass,
   ): number | undefined {
+    return this.latestInRange(pattern, { start: 0, end, eof: false }, pass);
+  }
+
+  private latestInRange(
+    pattern: readonly string[],
+    range: ScanRange,
+    pass: NormalizationPass,
+  ): number | undefined {
     if (pass.strategy === "exact") {
-      return latestOccurrence(this.#source, pattern, end);
+      let latest: number | undefined;
+      scanOccurrences(this.#source, pattern, range, (index) => {
+        latest = index;
+      });
+      return latest;
     }
-    return latestOccurrence(
-      this.#source.slice(0, end).map(pass.normalize),
+    const normalized = this.#source.slice(range.start, range.end).map(pass.normalize);
+    let latest: number | undefined;
+    scanOccurrences(
+      normalized,
       pattern.map(pass.normalize),
-      end,
+      { start: 0, end: normalized.length, eof: range.eof },
+      (index) => {
+        latest = index + range.start;
+      },
     );
+    return latest;
   }
 
   private normalizationAllowed(pattern: readonly string[], scope: MatchScope): boolean {

@@ -268,8 +268,9 @@ nodeTest(
   async (t) => {
     const cwd = await fixture(t);
     const first = { path: "missing/../link/../created", content: "new", mode: "create" as const };
+    // A filesystem-level parent failure (creating beneath a regular file) stays batch-fatal.
     const failed = await writeFiles(
-      { files: [first, { path: "absent", content: "bad", mode: "replace" }] },
+      { files: [first, { path: "actual/target/child", content: "bad", mode: "create" }] },
       cwd,
     );
     assert(failed.details.error !== undefined && failed.details.error.length > 0);
