@@ -1,5 +1,5 @@
 import { lstat, readlink, realpath } from "node:fs/promises";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, dirname, join, sep, win32 } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { isMissingPathError } from "../fs/errors.ts";
 import {
@@ -30,10 +30,14 @@ export function resolveInputPath(input: string, cwd: string): string {
   }
   return operationPath(input, cwd);
 }
+function hostMutationKey(path: string): string {
+  // Pi folds Windows queue keys even when the file does not exist. Use the key only for comparison.
+  return process.platform === "win32" ? win32.resolve(path).toLowerCase() : path;
+}
 export function normalizeLockKey(path: string): string {
   const fullPath = join(path);
   if (process.platform !== "darwin") {
-    return fullPath;
+    return hostMutationKey(fullPath);
   }
   // Fold the whole prospective target so spelling remains stable as ancestors appear.
   return fullPath.split(sep).map(normalizeLockComponent).join(sep);
@@ -188,7 +192,7 @@ export function withMutationLocks<T>(
 ): Promise<T> {
   const paths = targets.flatMap((target) => target.queueKeys);
   const keys: (string | symbol)[] = [
-    ...new Set([...paths, ...targets.map((target) => target.targetKey)]),
+    ...new Set([...paths.map(hostMutationKey), ...targets.map((target) => target.targetKey)]),
   ];
   if (targets.some((target) => target.needsCreateLock)) {
     keys.push(createMutationKey);
@@ -214,7 +218,8 @@ async function withOrderedFileLocks<T>(
   unordered: readonly string[],
   operation: () => Promise<T>,
 ): Promise<T> {
-  const paths = [...new Set(unordered)].sort();
+  const byKey = new Map(unordered.map((path) => [hostMutationKey(path), path]));
+  const paths = [...byKey.keys()].sort().map((key) => required(byKey.get(key)));
   const run = async (index: number): Promise<T> => {
     if (index >= paths.length) {
       return operation();

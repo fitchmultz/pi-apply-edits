@@ -4558,6 +4558,38 @@ nodeTest("exact match wins in mixed-line-ending files", () => {
   assert.equal(result.matches[0]?.strategy, "exact");
 });
 
+nodeTest(
+  "Windows case aliases for a missing file are rejected before acquiring Pi's queue",
+  { timeout: 5000 },
+  async (t) => {
+    await inTemporaryDirectory(async (directory) => {
+      // Exercise Pi's Windows queue comparison with two missing paths on the local filesystem.
+      const platform = t.mock.property(process, "platform", "win32");
+      try {
+        const result = await writeFiles(
+          {
+            files: [
+              { path: "new.txt", content: "first\n", mode: "create" },
+              { path: "NEW.TXT", content: "second\n", mode: "create" },
+            ],
+          },
+          directory,
+        );
+        assert.match(result.details.error ?? "", /same file/);
+        assert.deepEqual(result.details.modifiedFiles, []);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["unattempted", "unattempted"],
+        );
+        await assert.rejects(readFile(join(directory, "new.txt"), "utf8"), { code: "ENOENT" });
+        await assert.rejects(readFile(join(directory, "NEW.TXT"), "utf8"), { code: "ENOENT" });
+      } finally {
+        platform.mock.restore();
+      }
+    });
+  },
+);
+
 nodeTest("multi-file batch rejects case-alias creates of the same missing path", async (t) => {
   await inTemporaryDirectory(async (directory) => {
     // On case-sensitive volumes this creates two different paths; skip if both can coexist.
