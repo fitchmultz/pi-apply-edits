@@ -113,7 +113,6 @@ export const writeFilesSchema = Type.Object(
   { additionalProperties: false },
 );
 
-export type PatchParameters = Static<typeof patchSchema>;
 export type ReplaceTextParameters = Static<typeof replaceTextSchema>;
 export type WriteFilesParameters = Static<typeof writeFilesSchema>;
 type Details = ApplyEditsBatchDetails | undefined;
