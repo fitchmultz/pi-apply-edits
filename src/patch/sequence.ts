@@ -13,10 +13,11 @@ export interface PlannedStep {
   readonly strategy: PatchMatch["strategy"];
   readonly includesBomAtZero: boolean;
   readonly pinnedToPrevious: boolean;
-  readonly retryLines?: readonly ChunkLine[] | undefined;
+  readonly primaryPattern?: readonly string[] | undefined;
+  readonly primaryDelta?: number | undefined;
   readonly retryPattern?: readonly string[] | undefined;
   readonly retryDelta?: number | undefined;
-  readonly retryAllowsEmptyAddition?: boolean | undefined;
+  readonly retryEmptyMode?: "eof" | "pinned" | undefined;
   readonly numericFallbackPattern?: readonly string[] | undefined;
   readonly numericFallbackAllowsEmpty?: boolean | undefined;
   readonly scope: MatchScope;
@@ -33,22 +34,6 @@ interface Interval {
   readonly lo: number;
   readonly hi: number;
 }
-
-type StepSegment =
-  | {
-      readonly kind: "indexed";
-      readonly start: number;
-      readonly end: number;
-      readonly indices: readonly number[];
-      readonly delta: number;
-    }
-  | { readonly kind: "identity"; readonly start: number; readonly end: number }
-  | {
-      readonly kind: "constant";
-      readonly start: number;
-      readonly end: number;
-      readonly value: number;
-    };
 
 export const oldSide = (lines: readonly ChunkLine[]): string[] =>
   lines.filter((line) => line.kind !== "add").map((line) => line.text);
@@ -173,17 +158,13 @@ function coalesceIntervals(intervals: readonly Interval[]): Interval[] {
   return merged;
 }
 
-function pointInIntervals(point: number, intervals: readonly Interval[]): boolean {
-  return intervals.some((interval) => point >= interval.lo && point <= interval.hi);
-}
-
-function intersectIntervals(range: Interval, intervals: readonly Interval[]): Interval[] {
+function intersectIntervals(lo: number, hi: number, feasible: readonly Interval[]): Interval[] {
   const result: Interval[] = [];
-  for (const interval of intervals) {
-    const lo = Math.max(range.lo, interval.lo);
-    const hi = Math.min(range.hi, interval.hi);
-    if (lo <= hi) {
-      result.push({ lo, hi });
+  for (const interval of feasible) {
+    const start = Math.max(lo, interval.lo);
+    const end = Math.min(hi, interval.hi);
+    if (start <= end) {
+      result.push({ lo: start, hi: end });
     }
   }
   return result;
@@ -207,23 +188,6 @@ function maxFeasibleHit(
   return undefined;
 }
 
-function preimageOfSegment(segment: StepSegment, feasible: readonly Interval[]): Interval[] {
-  switch (segment.kind) {
-    case "identity":
-      return intersectIntervals({ lo: segment.start, hi: segment.end }, feasible);
-    case "constant":
-      return pointInIntervals(segment.value, feasible)
-        ? [{ lo: segment.start, hi: segment.end }]
-        : [];
-    case "indexed": {
-      const hit = maxFeasibleHit(segment.indices, segment.delta, feasible);
-      return hit !== undefined && hit >= segment.start
-        ? [{ lo: segment.start, hi: Math.min(hit, segment.end) }]
-        : [];
-    }
-  }
-}
-
 function filterIndicesByFeasible(
   indices: readonly number[],
   delta: number,
@@ -238,7 +202,9 @@ function filterIndicesByFeasible(
   }
   const kept: number[] = [];
   for (const interval of feasible) {
-    kept.push(...sliceIndices(indices, interval.lo - delta, interval.hi - delta));
+    for (const value of sliceIndices(indices, interval.lo - delta, interval.hi - delta)) {
+      kept.push(value);
+    }
   }
   return kept;
 }
@@ -272,10 +238,9 @@ export interface SequenceHost {
 }
 
 /**
- * Exact backward-forward feasibility over the ordered anchor/chunk sequence.
- * Decomposes each step into its exact-first suffix tier segments (at most 4-8 per step),
- * keeping strictly those positions that can complete sequentially under PatchMatcher rules
- * in linear time without candidate-count cutoffs.
+ * Exact single-pass backward feasibility over the ordered anchor/chunk sequence.
+ * Walks each step's exact-first suffix tiers (at most 4-8 per step) to compute exact
+ * feasible incoming-cursor intervals in linear time without candidate-count cutoffs.
  */
 export class SequencePlanner {
   readonly #host: SequenceHost;
@@ -285,19 +250,10 @@ export class SequencePlanner {
   }
 
   prune(initialSteps: readonly PlannedStep[]): PlannedStep[] {
-    let steps = [...initialSteps];
-    if (steps.length <= 1 || !this.hasAmbiguousContextStep(steps)) {
-      return steps;
+    if (initialSteps.length <= 1 || !this.hasAmbiguousContextStep(initialSteps)) {
+      return [...initialSteps];
     }
-    let changed = true;
-    while (changed) {
-      const backward = this.pruneBackward(steps, false);
-      steps = backward.steps;
-      const forward = this.pruneForward(steps);
-      steps = forward.steps;
-      changed = backward.changed || forward.changed;
-    }
-    return steps;
+    return this.pruneBackward(initialSteps, false);
   }
 
   /** Best-effort pruning before reporting errors alongside missing chunks (never throws). */
@@ -305,7 +261,7 @@ export class SequencePlanner {
     if (initialSteps.length <= 1 || !this.hasAmbiguousContextStep(initialSteps)) {
       return [...initialSteps];
     }
-    return this.pruneBackward(initialSteps, true).steps;
+    return this.pruneBackward(initialSteps, true);
   }
 
   private hasAmbiguousContextStep(steps: readonly PlannedStep[]): boolean {
@@ -325,19 +281,20 @@ export class SequencePlanner {
       step.scope.eof,
       step.chunkNumber,
       start,
-      numericHeader || step.scope.numericHeader,
+      numericHeader,
     );
     return this.#host.matcher.findCandidates(pattern, scope);
   }
 
-  private appendPatternSegments(input: {
+  private collectPatternPreimage(input: {
     readonly step: PlannedStep;
     readonly pattern: readonly string[];
     readonly delta: number;
     readonly start: number;
     readonly clampEnd: number;
+    readonly feasible: readonly Interval[];
     readonly numericHeader: boolean;
-    readonly segments: StepSegment[];
+    readonly ranges: Interval[];
   }): number {
     let cursor = input.start;
     while (cursor <= input.clampEnd) {
@@ -346,13 +303,10 @@ export class SequencePlanner {
       if (found === undefined || end === undefined) {
         break;
       }
-      input.segments.push({
-        kind: "indexed",
-        start: cursor,
-        end: Math.min(end, input.clampEnd),
-        indices: found.indices,
-        delta: input.delta,
-      });
+      const hit = maxFeasibleHit(found.indices, input.delta, input.feasible);
+      if (hit !== undefined && hit >= cursor) {
+        input.ranges.push({ lo: cursor, hi: Math.min(hit, input.clampEnd) });
+      }
       if (end >= input.clampEnd) {
         return input.clampEnd + 1;
       }
@@ -361,285 +315,203 @@ export class SequencePlanner {
     return cursor;
   }
 
-  private appendFallbackSegments(
-    step: PlannedStep,
-    start: number,
-    clampEnd: number,
-    segments: StepSegment[],
-  ): void {
+  private collectFallbackPreimage(input: {
+    readonly step: PlannedStep;
+    readonly start: number;
+    readonly clampEnd: number;
+    readonly feasible: readonly Interval[];
+    readonly anchorFallbackFeasible: readonly Interval[];
+    readonly ranges: Interval[];
+  }): void {
+    const { step, start, clampEnd, feasible, anchorFallbackFeasible, ranges } = input;
     if (start > clampEnd) {
       return;
     }
     if (step.kind === "anchor") {
       if (step.numericFallbackAllowsEmpty === true) {
-        segments.push({ kind: "identity", start, end: clampEnd });
+        ranges.push(...intersectIntervals(start, clampEnd, anchorFallbackFeasible));
       } else if (step.numericFallbackPattern !== undefined) {
-        this.appendPatternSegments({
+        this.collectPatternPreimage({
           step,
           pattern: step.numericFallbackPattern,
           delta: 1,
           start,
           clampEnd,
+          feasible: anchorFallbackFeasible,
           numericHeader: true,
-          segments,
+          ranges,
         });
       }
       return;
     }
-    if (step.retryAllowsEmptyAddition === true) {
-      segments.push({ kind: "constant", start, end: clampEnd, value: this.#host.lineCount });
+    if (step.retryEmptyMode === "pinned") {
+      ranges.push(...intersectIntervals(start, clampEnd, feasible));
+    } else if (step.retryEmptyMode === "eof") {
+      if (
+        feasible.some(
+          (interval) => this.#host.lineCount >= interval.lo && this.#host.lineCount <= interval.hi,
+        )
+      ) {
+        ranges.push({ lo: start, hi: clampEnd });
+      }
     } else if (step.retryPattern !== undefined && step.retryDelta !== undefined) {
-      this.appendPatternSegments({
+      this.collectPatternPreimage({
         step,
         pattern: step.retryPattern,
         delta: step.retryDelta,
         start,
         clampEnd,
+        feasible,
         numericHeader: false,
-        segments,
+        ranges,
       });
     }
   }
 
-  private buildSegments(step: PlannedStep): StepSegment[] {
-    if (step.pinnedToPrevious) {
-      return [{ kind: "identity", start: 0, end: this.#host.lineCount }];
-    }
-    if (step.pattern.length === 0) {
-      const candidate = maxStartIndex(step);
-      return candidate >= 0
-        ? [{ kind: "constant", start: 0, end: candidate, value: candidate }]
-        : [];
-    }
-    const segments: StepSegment[] = [];
-    const fuzzyStart = this.#host.fuzzyTailStart();
-    let cursor = step.scope.start;
-    if (cursor < fuzzyStart) {
-      // Exact-only prefix before normalized matching becomes eligible at fuzzyStart.
-      const exact = this.findForStep(step, step.pattern, cursor, false);
-      const end = exact?.indices.at(-1);
-      if (exact !== undefined && end !== undefined) {
-        segments.push({
-          kind: "indexed",
-          start: cursor,
-          end,
-          indices: exact.indices,
-          delta: step.delta,
-        });
-        cursor = end + 1;
-      }
-      if (cursor < fuzzyStart) {
-        this.appendFallbackSegments(step, cursor, fuzzyStart - 1, segments);
-        cursor = fuzzyStart;
-      }
-    }
-    cursor = this.appendPatternSegments({
-      step,
-      pattern: step.pattern,
-      delta: step.delta,
-      start: cursor,
-      clampEnd: this.#host.lineCount,
-      numericHeader: false,
-      segments,
-    });
-    this.appendFallbackSegments(step, cursor, this.#host.lineCount, segments);
-    return segments;
-  }
-
-  private preimageOfStep(step: PlannedStep, feasible: readonly Interval[]): Interval[] {
+  private preimageOfStep(
+    step: PlannedStep,
+    feasible: readonly Interval[],
+    anchorFallbackFeasible: readonly Interval[] = feasible,
+  ): Interval[] {
     if (feasible.length === 0) {
       return [];
     }
-    const ranges: Interval[] = [];
-    for (const segment of this.buildSegments(step)) {
-      ranges.push(...preimageOfSegment(segment, feasible));
+    const primaryPattern = step.primaryPattern ?? step.pattern;
+    const primaryDelta = step.primaryDelta ?? step.delta;
+    if (primaryPattern.length === 0) {
+      if (step.pinnedToPrevious) {
+        return [...feasible];
+      }
+      const candidate = maxStartIndex(step);
+      return candidate >= 0 &&
+        feasible.some((interval) => candidate >= interval.lo && candidate <= interval.hi)
+        ? [{ lo: 0, hi: candidate }]
+        : [];
     }
+    const ranges: Interval[] = [];
+    const fuzzyStart = this.#host.fuzzyTailStart();
+    let cursor = step.scope.start;
+    if (cursor < fuzzyStart) {
+      cursor = this.collectExactPrefixPreimage({
+        step,
+        pattern: primaryPattern,
+        delta: primaryDelta,
+        start: cursor,
+        fuzzyStart,
+        feasible,
+        anchorFallbackFeasible,
+        ranges,
+      });
+    }
+    cursor = this.collectPatternPreimage({
+      step,
+      pattern: primaryPattern,
+      delta: primaryDelta,
+      start: cursor,
+      clampEnd: this.#host.lineCount,
+      feasible,
+      numericHeader: false,
+      ranges,
+    });
+    this.collectFallbackPreimage({
+      step,
+      start: cursor,
+      clampEnd: this.#host.lineCount,
+      feasible,
+      anchorFallbackFeasible,
+      ranges,
+    });
     return coalesceIntervals(ranges);
+  }
+
+  private collectExactPrefixPreimage(input: {
+    readonly step: PlannedStep;
+    readonly pattern: readonly string[];
+    readonly delta: number;
+    readonly start: number;
+    readonly fuzzyStart: number;
+    readonly feasible: readonly Interval[];
+    readonly anchorFallbackFeasible: readonly Interval[];
+    readonly ranges: Interval[];
+  }): number {
+    let cursor = input.start;
+    const exact = this.findForStep(input.step, input.pattern, cursor, false);
+    const end = exact?.indices.at(-1);
+    if (exact !== undefined && end !== undefined) {
+      const hit = maxFeasibleHit(exact.indices, input.delta, input.feasible);
+      if (hit !== undefined && hit >= cursor) {
+        input.ranges.push({ lo: cursor, hi: hit });
+      }
+      cursor = end + 1;
+    }
+    if (cursor < input.fuzzyStart) {
+      this.collectFallbackPreimage({
+        step: input.step,
+        start: cursor,
+        clampEnd: input.fuzzyStart - 1,
+        feasible: input.feasible,
+        anchorFallbackFeasible: input.anchorFallbackFeasible,
+        ranges: input.ranges,
+      });
+      cursor = input.fuzzyStart;
+    }
+    return cursor;
   }
 
   private pruneBackwardStep(
     step: PlannedStep,
     nextStep: PlannedStep | undefined,
     feasible: readonly Interval[],
-    bestEffort: boolean,
   ): PlannedStep | undefined {
     if (step.kind !== "context" || step.pinnedToPrevious || nextStep === undefined) {
       return undefined;
     }
     const filtered = filterIndicesByFeasible(step.indices, step.delta, feasible);
-    if (filtered.length === 0) {
-      if (!bestEffort) {
-        this.throwNarrowedMissing(nextStep, minNextCursor(step));
-      }
+    if (filtered.length === 0 || filtered.length >= step.indices.length) {
       return undefined;
     }
-    return filtered.length < step.indices.length ? { ...step, indices: filtered } : undefined;
+    return { ...step, indices: filtered };
   }
 
-  private pruneBackward(
-    steps: readonly PlannedStep[],
-    bestEffort: boolean,
-  ): { readonly steps: PlannedStep[]; readonly changed: boolean } {
+  private nextRecoveredFeasible(
+    step: PlannedStep,
+    feasible: readonly Interval[],
+    current: readonly Interval[] | undefined,
+  ): readonly Interval[] | undefined {
+    if (step.kind === "context" && step.retryEmptyMode !== undefined) {
+      return this.preimageOfStep({ ...step, retryEmptyMode: undefined }, feasible);
+    }
+    return step.kind === "anchor" && current !== undefined
+      ? this.preimageOfStep(step, current, current)
+      : current;
+  }
+
+  private pruneBackward(steps: readonly PlannedStep[], bestEffort: boolean): PlannedStep[] {
     const next = [...steps];
-    let changed = false;
     let feasible: readonly Interval[] = [{ lo: 0, hi: this.#host.lineCount }];
+    let recoveredChunkNumber: number | undefined;
+    let recoveredFeasible: readonly Interval[] | undefined;
     for (let index = next.length - 1; index >= 0; index--) {
       const step = next[index];
       if (step === undefined) {
         continue;
       }
-      const narrowed = this.pruneBackwardStep(step, next[index + 1], feasible, bestEffort);
+      if (recoveredChunkNumber !== step.chunkNumber) {
+        recoveredChunkNumber = step.chunkNumber;
+        recoveredFeasible = undefined;
+      }
+      const narrowed = this.pruneBackwardStep(step, next[index + 1], feasible);
       if (narrowed !== undefined) {
         next[index] = narrowed;
-        changed = true;
       }
       if (index > 0) {
-        const prior = this.preimageOfStep(step, feasible);
+        const anchorFallback =
+          step.kind === "anchor" && recoveredFeasible !== undefined ? recoveredFeasible : feasible;
+        const prior = this.preimageOfStep(step, feasible, anchorFallback);
+        recoveredFeasible = this.nextRecoveredFeasible(step, feasible, recoveredFeasible);
         feasible = bestEffort && prior.length === 0 ? [{ lo: 0, hi: this.#host.lineCount }] : prior;
       }
     }
-    return { steps: next, changed };
-  }
-
-  private pruneForward(steps: readonly PlannedStep[]): {
-    readonly steps: PlannedStep[];
-    readonly changed: boolean;
-  } {
-    const next = [...steps];
-    let changed = false;
-    for (let index = 1; index < next.length; index++) {
-      const previous = next[index - 1];
-      const step = next[index];
-      if (previous === undefined || step === undefined) {
-        continue;
-      }
-      if (step.pinnedToPrevious) {
-        const pinned = previous.indices.map((value) => value + previous.delta);
-        if (pinned.length < step.indices.length) {
-          next[index] = { ...step, indices: pinned };
-          changed = true;
-        }
-        continue;
-      }
-      const floor = minNextCursor(previous);
-      const filtered = sliceIndices(step.indices, floor, Number.POSITIVE_INFINITY);
-      if (filtered.length === 0) {
-        // Re-search in the narrowed suffix before failing: an earlier exact hit may have
-        // shadowed a normalized or retry match that exists after `floor`.
-        next[index] = this.researchStepFrom(step, floor);
-        changed = true;
-        continue;
-      }
-      if (filtered.length < step.indices.length) {
-        next[index] = {
-          ...step,
-          scope: this.#host.scope(
-            step.scope.kind,
-            step.scope.eof,
-            step.chunkNumber,
-            floor,
-            step.scope.numericHeader,
-          ),
-          indices: filtered,
-        };
-        changed = true;
-      }
-    }
-    return { steps: next, changed };
-  }
-
-  private researchStepFrom(step: PlannedStep, start: number): PlannedStep {
-    const narrowed = this.#host.scope(
-      step.scope.kind,
-      step.scope.eof,
-      step.chunkNumber,
-      start,
-      step.scope.numericHeader,
-    );
-    const found =
-      step.pattern.length === 0
-        ? undefined
-        : this.#host.matcher.findCandidates(step.pattern, narrowed);
-    if (found !== undefined) {
-      return this.withFound(step, narrowed, found);
-    }
-    const fallback = this.researchFallback(step, narrowed);
-    if (fallback !== undefined) {
-      return fallback;
-    }
-    throw this.#host.matcher.missing(step.pattern, narrowed);
-  }
-
-  private researchFallback(step: PlannedStep, narrowed: MatchScope): PlannedStep | undefined {
-    if (step.kind === "anchor") {
-      if (step.numericFallbackPattern !== undefined) {
-        const trailingScope = { ...narrowed, numericHeader: true };
-        const found = this.#host.matcher.findCandidates(step.numericFallbackPattern, trailingScope);
-        return found === undefined
-          ? undefined
-          : {
-              ...this.withFound(step, trailingScope, found),
-              pattern: step.numericFallbackPattern,
-              numericFallbackPattern: undefined,
-              numericFallbackAllowsEmpty: false,
-            };
-      }
-      return undefined;
-    }
-    if (step.retryPattern !== undefined && step.retryDelta !== undefined) {
-      const found = this.#host.matcher.findCandidates(step.retryPattern, narrowed);
-      return found === undefined
-        ? undefined
-        : {
-            ...this.withFound(step, narrowed, found),
-            lines: step.retryLines ?? step.lines,
-            pattern: step.retryPattern,
-            delta: step.retryDelta,
-            retryLines: undefined,
-            retryPattern: undefined,
-            retryDelta: undefined,
-            retryAllowsEmptyAddition: false,
-          };
-    }
-    if (step.retryAllowsEmptyAddition === true) {
-      return {
-        ...step,
-        lines: step.retryLines ?? step.lines,
-        pattern: [],
-        delta: 0,
-        strategy: "exact",
-        includesBomAtZero: false,
-        retryLines: undefined,
-        retryPattern: undefined,
-        retryDelta: undefined,
-        retryAllowsEmptyAddition: false,
-        scope: narrowed,
-        normalize: (text) => text,
-        indices: [this.#host.lineCount],
-      };
-    }
-    return undefined;
-  }
-
-  private withFound(step: PlannedStep, scope: MatchScope, found: MatchCandidates): PlannedStep {
-    return {
-      ...step,
-      scope,
-      strategy: found.strategy,
-      includesBomAtZero: found.includesBomAtZero,
-      normalize: found.normalize,
-      indices: found.indices,
-    };
-  }
-
-  private throwNarrowedMissing(step: PlannedStep, start: number): never {
-    const narrowed = this.#host.scope(
-      step.scope.kind,
-      step.scope.eof,
-      step.chunkNumber,
-      start,
-      step.scope.numericHeader,
-    );
-    throw this.#host.matcher.missing(step.pattern, narrowed);
+    return next;
   }
 }

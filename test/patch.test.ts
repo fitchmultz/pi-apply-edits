@@ -592,14 +592,14 @@ for (const fixture of [
     forbidden: [/Closest match in scope/],
   },
   {
-    name: "ambiguous out-of-order chunk identifies an earlier normalized exact match",
-    original: "prefix\n  earlier\n  block\n  earlier\n  block\ncheckpoint\nremaining\n",
+    name: "out-of-order chunk identifies an earlier normalized exact match",
+    original: "prefix\n  earlier\n  block\ncheckpoint\nremaining\n",
     body: "@@\n-checkpoint\n+changed\n@@\n earlier\n-block\n+new",
     preview: false,
     expected: [
       /Could not find context in chunk 2/,
-      /matched earlier in the original file at lines 4-5 \(before last consumed line 6\)/,
-      /Search scope: original source lines 7-7\./,
+      /matched earlier in the original file at lines 2-3 \(before last consumed line 4\)/,
+      /Search scope: original source lines 5-5\./,
     ],
     forbidden: [/\n  earlier/, /\n  block/],
   },
@@ -1026,17 +1026,16 @@ nodeTest("EOF matches the actual tail and never falls back to an unrelated inter
 
 nodeTest("actual edits and context-only chunks consume original lines in source order", () => {
   for (const patch of [
+    "@@\n-b\n+B\n@@\n-a\n+A", // reversed
     "@@\n a\n-b\n+B\n@@\n b\n-c\n+C", // context overlaps a consumed edit
     "@@\n a\n b\n@@\n-b\n+B", // a context-only chunk still advances
-    "@@\n b\n c\n@@\n-a\n+A", // a context-only chunk scopes forward rather than reordering
+    "@@\n b\n+insert\n c\n@@\n-a\n+A", // cannot edit before a pure insertion
     "@@\n-a\n+A\n@@\n-A\n+again", // cannot match newly produced text
     "@@\n+tail\n@@\n-a\n+A", // cannot return to the interior after append
   ]) {
     assert.throws(() => apply("a\nb\nc\n", patch), /Could not find/);
   }
   assert.equal(apply("a\nb\nc\n", "@@\n-a\n+A\n@@\n-b\n+B").text, "A\nB\nc\n");
-  assert.equal(apply("a\nb\nc\n", "@@\n-b\n+B\n@@\n-a\n+A").text, "A\nB\nc\n");
-  assert.equal(apply("a\nb\nc\n", "@@\n b\n+insert\n c\n@@\n-a\n+A").text, "A\nb\ninsert\nc\n");
 });
 
 nodeTest("bounded corrections do not restrict exact matching on a 150,000-line file", () => {
@@ -1232,47 +1231,84 @@ nodeTest("reports ambiguous and missing chunks together in one error", () => {
   );
 });
 
-nodeTest("disjoint whole-file-unique out-of-order chunks apply in source order", () => {
-  const normalized = apply(
-    "prefix\n  earlier\n  block\ncheckpoint\nremaining\n",
-    "@@\n-checkpoint\n+changed\n@@\n earlier\n-block\n+new",
-  );
-  assert.equal(normalized.text, "prefix\n  earlier\nnew\nchanged\nremaining\n");
+nodeTest(
+  "sequence disambiguation preserves normalization-boundary gaps, numeric bounds, and anchored retries",
+  () => {
+    // Normalization-boundary gap with trailing-empty-line retry (fuzzyTailStart = 5).
+    const retryBoundary = [
+      "marker",
+      "target",
+      "",
+      "marker",
+      "filler",
+      "  target",
+      "",
+      "stop",
+      "target",
+      ...Array.from({ length: 49_996 }, () => "pad"),
+    ].join("\n");
+    const retryUpdated = apply(
+      retryBoundary,
+      "@@\n-marker\n+MARKER\n@@\n-target\n-\n+TARGET\n@@\n-stop\n+STOP",
+    );
+    assert.equal(
+      retryUpdated.text.split("\n").slice(0, 9).join("\n"),
+      "MARKER\nTARGET\nmarker\nfiller\n  target\n\nSTOP\ntarget\npad",
+    );
 
-  const anchored = apply(
-    "fn alpha() {\n  body_alpha();\n}\nfn beta() {\n  body_beta();\n}\n",
-    "@@ fn beta() {\n-  body_beta();\n+  body_beta_v2();\n@@ fn alpha() {\n-  body_alpha();\n+  body_alpha_v2();",
-  );
-  assert.equal(
-    anchored.text,
-    "fn alpha() {\n  body_alpha_v2();\n}\nfn beta() {\n  body_beta_v2();\n}\n",
-  );
+    // Normalization-boundary gap with whitespace-matched successor (fuzzyTailStart = 4).
+    const fuzzyBoundary = `X\nY\nX\nZ\nY \n${"Z\n".repeat(49_999)}`;
+    const fuzzyUpdated = apply(fuzzyBoundary, "@@\n-X\n+A\n@@\n-Y\n+B");
+    assert.equal(fuzzyUpdated.text.slice(0, 10), "A\nB\nX\nZ\nY ");
 
-  const withBom = apply("\uFEFFhead\nmiddle\ntail\n", "@@\n-tail\n+TAIL\n@@\n-head\n+HEAD");
-  assert.equal(withBom.text, "\uFEFFHEAD\nmiddle\nTAIL\n");
-});
+    // Numeric anchor fallback cannot admit cursors before the fallback starts.
+    const numericAnchored = apply(
+      "X\n-1 +1 @@\nX\nC\n-1 +1 @@ \n",
+      "@@\n-X\n+A\n@@ -1 +1 @@\n-C\n+D",
+    );
+    assert.equal(numericAnchored.text, "A\n-1 +1 @@\nX\nD\n-1 +1 @@ \n");
 
-nodeTest("overlapping, ambiguous, or unanchored-addition out-of-order chunks still fail", () => {
-  // Touching another chunk's matched context span is rejected rather than reordered.
-  assert.throws(
-    () => apply("a\nb\nc\n", "@@\n b\n-c\n+C\n@@\n-b\n+B"),
-    /Could not find context in chunk 2[\s\S]*matched earlier in the original file at line 2/,
-  );
-  // Repeated text that is not whole-file unique still refuses to guess.
-  assert.throws(
-    () => apply("dup\nmid\ndup\nend\n", "@@\n-end\n+END\n@@\n-dup\n+DUP"),
-    /Could not find context in chunk 2[\s\S]*matched earlier in the original file at line 3/,
-  );
-  // Unanchored non-EOF pure addition cannot be reordered safely.
-  assert.throws(
-    () => apply("head\ntail\n", "@@\n+appended\n@@\n-head\n+HEAD"),
-    /Could not find context in chunk 2/,
-  );
-  // Replanning after an earlier chunk must not silently switch to a different match when a
-  // narrowed suffix crosses the 50,000-line normalization threshold.
-  const padded = `${"pad\n".repeat(50_000)}checkpoint\ntarget\n  target\n\nend\n`;
-  assert.throws(
-    () => apply(padded, "@@\n-end\n+END\n@@\n-target\n-\n+NEW\n@@\n-checkpoint\n+CHECKPOINT"),
-    /Could not find context in chunk 2/,
-  );
-});
+    // Anchored trailing-empty-line retry pins immediately after the anchor rather than jumping to EOF.
+    assert.throws(
+      () => apply("X\nH\n\nX\n H\nC\n", "@@\n-X\n+Y\n@@ H\n-\n+K\n@@\n-C\n+D"),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Ambiguous context in chunk 1: matches at lines 1, 4\./);
+        return true;
+      },
+    );
+
+    // A shortened exact-prefix retry must still model the full normalized pattern past fuzzyTailStart.
+    const retryToFull = `X\na\nf\nX\n a\n\nstop\na\n${"z\n".repeat(49_996)}`;
+    assert.throws(
+      () => apply(retryToFull, "@@\n-X\n+A\n@@\n-a\n-\n+B\n@@\n-stop\n+STOP"),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Ambiguous context in chunk 1: matches at lines 1, 4\./);
+        return true;
+      },
+    );
+
+    // Recovering a numeric header forbids a pinned empty retry on the following context step.
+    assert.equal(
+      apply("X\n-1 +1 @@\n\nX\nend\n", "@@\n-X\n+A\n@@ -1 +1 @@\n-\n+B\n@@\n-end\n+END").text,
+      "A\n-1 +1 @@\nB\nX\nEND\n",
+    );
+    assert.equal(
+      apply("X\n-1 +1 @@\nX\nend\n", "@@\n-X\n+A\n@@ -1 +1 @@\n-\n+B\n*** End of File").text,
+      "A\n-1 +1 @@\nX\nend\nB\n",
+    );
+
+    // Best-effort diagnostics over large disjoint feasible intervals never spread onto the call stack.
+    const largeDisjoint = `${"X\n".repeat(150_000)}Y\nX\nX\nX\nX\n Y\n${"Z\n".repeat(49_999)}`;
+    assert.throws(
+      () => apply(largeDisjoint, "@@\n-X\n+A\n@@\n-Y\n+B\n@@\n-missing\n+M"),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Could not find context in chunk 3/);
+        assert.match(error.message, /Ambiguous context in chunk 1/);
+        return true;
+      },
+    );
+  },
+);

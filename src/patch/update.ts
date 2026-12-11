@@ -45,13 +45,6 @@ interface ReplacementRun {
   readonly added: readonly string[];
   readonly includesBom: boolean;
 }
-interface IndependentChunk {
-  readonly originalIndex: number;
-  readonly chunk: ReadonlyPatchChunk;
-  readonly spanStart: number;
-  readonly spanEnd: number;
-  readonly steps: readonly PlannedStep[];
-}
 /** Each call allocates a fresh result; ownership transfers to the caller. */
 export interface PatchUpdateResult {
   text: string;
@@ -98,11 +91,6 @@ class PatchUpdater {
       totalErrors: totalMissing,
     } = this.planSteps(operation.chunks);
     if (totalMissing > 0) {
-      const reordered = this.tryReorderDisjointUniqueChunks(operation.chunks);
-      if (reordered !== undefined) {
-        this.commitSteps(reordered);
-        return { text: this.reconstruct(), matches: this.#matches };
-      }
       const narrowed = this.#sequence.pruneBestEffort(planned);
       const ambiguity = this.collectAmbiguousSteps(narrowed);
       const combined = [...missingErrors, ...ambiguity.errors];
@@ -236,9 +224,10 @@ class PatchUpdater {
       step: this.buildAnchorStep({
         chunkNumber: input.chunkNumber,
         pattern: [input.trailing],
+        primaryPattern: [input.anchor],
         scope: trailingScope,
         found: match,
-        numericFallbackPattern: undefined,
+        numericFallbackPattern: [input.trailing],
         numericFallbackAllowsEmpty: false,
       }),
       recoveredNumericHeader: true,
@@ -248,6 +237,7 @@ class PatchUpdater {
   private buildAnchorStep(input: {
     readonly chunkNumber: number;
     readonly pattern: readonly string[];
+    readonly primaryPattern?: readonly string[] | undefined;
     readonly scope: MatchScope;
     readonly found: MatchCandidates;
     readonly numericFallbackPattern: readonly string[] | undefined;
@@ -257,6 +247,7 @@ class PatchUpdater {
       kind: "anchor",
       chunkNumber: input.chunkNumber,
       pattern: input.pattern,
+      primaryPattern: input.primaryPattern,
       delta: 1,
       strategy: input.found.strategy,
       includesBomAtZero: input.found.includesBomAtZero,
@@ -296,6 +287,20 @@ class PatchUpdater {
     };
   }
 
+  private retryEmptyMode(
+    chunk: ReadonlyPatchChunk,
+    retryContext: readonly string[] | undefined,
+    recoveredAnchor: boolean,
+    previousAnchor: PlannedStep | undefined,
+  ): "eof" | "pinned" | undefined {
+    if (retryContext?.length !== 0 || recoveredAnchor) {
+      return undefined;
+    }
+    return chunk.anchors.length > 0 && !chunk.endOfFile && previousAnchor !== undefined
+      ? "pinned"
+      : "eof";
+  }
+
   private planContextStep(request: {
     readonly chunk: ReadonlyPatchChunk;
     readonly context: readonly string[];
@@ -322,11 +327,10 @@ class PatchUpdater {
           pattern: context,
           scope,
           found,
-          retryLines,
           retryPattern:
             retryContext !== undefined && retryContext.length > 0 ? retryContext : undefined,
           retryDelta: retryLines === undefined ? undefined : chunkCursorDelta(retryLines),
-          retryAllowsEmptyAddition: retryContext?.length === 0 && !recoveredAnchor,
+          retryEmptyMode: this.retryEmptyMode(chunk, retryContext, recoveredAnchor, previousAnchor),
         }),
       };
     }
@@ -363,14 +367,20 @@ class PatchUpdater {
       return { error: this.#matcher.missing(input.context, scope).message };
     }
     if (retryContext.length === 0) {
+      const addition = this.planAdditionStep(
+        input.chunk,
+        retryLines,
+        input.chunkNumber,
+        input.minStart,
+        input.previousAnchor,
+      );
       return {
-        step: this.planAdditionStep(
-          input.chunk,
-          retryLines,
-          input.chunkNumber,
-          input.minStart,
-          input.previousAnchor,
-        ),
+        step: {
+          ...addition,
+          primaryPattern: input.context,
+          primaryDelta: chunkCursorDelta(input.chunk.lines),
+          retryEmptyMode: addition.pinnedToPrevious ? "pinned" : "eof",
+        },
       };
     }
     const retryFound = this.#matcher.findCandidates(retryContext, scope);
@@ -382,6 +392,10 @@ class PatchUpdater {
         chunkNumber: input.chunkNumber,
         lines: retryLines,
         pattern: retryContext,
+        primaryPattern: input.context,
+        primaryDelta: chunkCursorDelta(input.chunk.lines),
+        retryPattern: retryContext,
+        retryDelta: chunkCursorDelta(retryLines),
         scope,
         found: retryFound,
       }),
@@ -392,26 +406,28 @@ class PatchUpdater {
     readonly chunkNumber: number;
     readonly lines: readonly ChunkLine[];
     readonly pattern: readonly string[];
+    readonly primaryPattern?: readonly string[] | undefined;
+    readonly primaryDelta?: number | undefined;
     readonly scope: MatchScope;
     readonly found: MatchCandidates;
-    readonly retryLines?: readonly ChunkLine[] | undefined;
     readonly retryPattern?: readonly string[] | undefined;
     readonly retryDelta?: number | undefined;
-    readonly retryAllowsEmptyAddition?: boolean | undefined;
+    readonly retryEmptyMode?: "eof" | "pinned" | undefined;
   }): PlannedStep {
     return {
       kind: "context",
       chunkNumber: input.chunkNumber,
       lines: input.lines,
       pattern: input.pattern,
+      primaryPattern: input.primaryPattern,
+      primaryDelta: input.primaryDelta,
       delta: chunkCursorDelta(input.lines),
       strategy: input.found.strategy,
       includesBomAtZero: input.found.includesBomAtZero,
       pinnedToPrevious: false,
-      retryLines: input.retryLines,
       retryPattern: input.retryPattern,
       retryDelta: input.retryDelta,
-      retryAllowsEmptyAddition: input.retryAllowsEmptyAddition,
+      retryEmptyMode: input.retryEmptyMode,
       scope: input.scope,
       normalize: input.found.normalize,
       indices: input.found.indices,
@@ -474,186 +490,6 @@ class PatchUpdater {
       }
     }
     return { steps, errors, totalErrors };
-  }
-
-  private resolveIndependentAnchors(
-    chunk: ReadonlyPatchChunk,
-    chunkNumber: number,
-    hasContext: boolean,
-  ):
-    | {
-        readonly minStart: number;
-        readonly recoveredAnchor: boolean;
-        readonly firstAnchorStart: number | undefined;
-        readonly previousAnchor: PlannedStep | undefined;
-        readonly anchorSteps: readonly PlannedStep[];
-      }
-    | undefined {
-    let minStart = 0;
-    let recoveredAnchor = false;
-    let firstAnchorStart: number | undefined;
-    let previousAnchor: PlannedStep | undefined;
-    const anchorSteps: PlannedStep[] = [];
-    for (const anchor of chunk.anchors) {
-      const planned = this.planAnchorStep(anchor, chunkNumber, hasContext, minStart);
-      recoveredAnchor ||= planned.recoveredNumericHeader;
-      if (planned.error !== undefined) {
-        return undefined;
-      }
-      if (planned.step === undefined) {
-        continue;
-      }
-      const anchorIndex = planned.step.indices[0];
-      if (planned.step.indices.length !== 1 || anchorIndex === undefined) {
-        return undefined;
-      }
-      firstAnchorStart ??= anchorIndex;
-      previousAnchor = planned.step;
-      anchorSteps.push(planned.step);
-      minStart = minNextCursor(planned.step);
-    }
-    return { minStart, recoveredAnchor, firstAnchorStart, previousAnchor, anchorSteps };
-  }
-
-  private uniqueStart(step: PlannedStep | undefined): number | undefined {
-    return step !== undefined && step.indices.length === 1 ? step.indices[0] : undefined;
-  }
-
-  private isReorderableChunk(chunk: ReadonlyPatchChunk, context: readonly string[]): boolean {
-    return (
-      chunk.lines.some((line) => line.kind !== "context") &&
-      (context.length > 0 || chunk.anchors.length > 0 || chunk.endOfFile)
-    );
-  }
-
-  private resolveIndependentChunk(
-    chunk: ReadonlyPatchChunk,
-    originalIndex: number,
-  ): IndependentChunk | undefined {
-    const context = oldSide(chunk.lines);
-    if (!this.isReorderableChunk(chunk, context)) {
-      return undefined;
-    }
-    const chunkNumber = originalIndex + 1;
-    const anchors = this.resolveIndependentAnchors(chunk, chunkNumber, context.length > 0);
-    if (anchors === undefined) {
-      return undefined;
-    }
-    const plannedContext = this.planContextStep({
-      chunk,
-      context,
-      chunkNumber,
-      ...anchors,
-    });
-    const contextStep = plannedContext.step;
-    const contextStart =
-      plannedContext.error === undefined ? this.uniqueStart(contextStep) : undefined;
-    if (contextStep === undefined || contextStart === undefined) {
-      return undefined;
-    }
-    const spanStart = anchors.firstAnchorStart ?? contextStart;
-    const unanchoredEmpty =
-      contextStep.pattern.length === 0 &&
-      anchors.firstAnchorStart === undefined &&
-      !chunk.endOfFile;
-    if (unanchoredEmpty) {
-      return undefined;
-    }
-    return {
-      originalIndex,
-      chunk,
-      spanStart,
-      spanEnd: contextStart + contextStep.pattern.length,
-      steps: [...anchors.anchorSteps, contextStep],
-    };
-  }
-
-  private stepIdentity(step: PlannedStep): string | undefined {
-    const start = this.uniqueStart(step);
-    if (start === undefined) {
-      return undefined;
-    }
-    const lineKey = (step.lines ?? []).map((line) => `${line.kind}:${line.text}`).join("\0");
-    return `${step.kind}|${start}|${step.pattern.length}|${step.delta}|${step.strategy}|${String(step.includesBomAtZero)}|${lineKey}`;
-  }
-
-  private matchesExpectedSteps(
-    sorted: readonly IndependentChunk[],
-    actualSteps: readonly PlannedStep[],
-  ): boolean {
-    const expectedSteps = sorted.flatMap((item) => item.steps);
-    if (expectedSteps.length !== actualSteps.length) {
-      return false;
-    }
-    return expectedSteps.every((expected, index) => {
-      const actual = actualSteps[index];
-      const expectedId = this.stepIdentity(expected);
-      return (
-        actual !== undefined && expectedId !== undefined && expectedId === this.stepIdentity(actual)
-      );
-    });
-  }
-
-  private tryReorderDisjointUniqueChunks(
-    chunks: readonly ReadonlyPatchChunk[],
-  ): readonly PlannedStep[] | undefined {
-    if (chunks.length < 2) {
-      return undefined;
-    }
-    const resolved: IndependentChunk[] = [];
-    for (const [originalIndex, chunk] of chunks.entries()) {
-      const located = this.resolveIndependentChunk(chunk, originalIndex);
-      if (located === undefined) {
-        return undefined;
-      }
-      resolved.push(located);
-    }
-    const sorted = resolved.toSorted((left, right) => {
-      if (left.spanStart !== right.spanStart) {
-        return left.spanStart - right.spanStart;
-      }
-      if (left.spanEnd !== right.spanEnd) {
-        return left.spanEnd - right.spanEnd;
-      }
-      return left.originalIndex - right.originalIndex;
-    });
-    if (sorted.every((item, index) => item.originalIndex === index)) {
-      return undefined;
-    }
-    if (!this.areDisjointSpans(sorted)) {
-      return undefined;
-    }
-    const replanned = this.planSteps(sorted.map((item) => item.chunk));
-    if (replanned.totalErrors > 0) {
-      return undefined;
-    }
-    try {
-      const finalized = this.#sequence.prune(replanned.steps);
-      return this.matchesExpectedSteps(sorted, finalized) ? finalized : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private areDisjointSpans(sorted: readonly IndependentChunk[]): boolean {
-    for (let index = 1; index < sorted.length; index++) {
-      const previous = sorted[index - 1];
-      const current = sorted[index];
-      if (previous === undefined || current === undefined) {
-        continue;
-      }
-      if (previous.spanEnd > current.spanStart) {
-        return false;
-      }
-      if (
-        previous.spanEnd === current.spanStart &&
-        previous.spanStart === previous.spanEnd &&
-        current.spanStart === current.spanEnd
-      ) {
-        return false;
-      }
-    }
-    return true;
   }
 
   private collectAmbiguousSteps(steps: readonly PlannedStep[]): {
