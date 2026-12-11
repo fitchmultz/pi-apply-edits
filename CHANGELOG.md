@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 1.1.16 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: upgrade Pi devDependencies to 1.9.1 (PEA-244) (#175) ([b045af2](https://github.com/fitchmultz/pi-apply-edits/commit/b045af20a06f40c377b2b83f54b55e5c0ef9766c))
+
+### What's Changed
+
+- chore: upgrade Pi devDependencies to 1.9.1 by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/175
+- fix: sample interior lines in closest-block diagnostics and scope missing endText hints after oldText by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/176
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.15...v1.1.16
+
 ## 1.1.15 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
