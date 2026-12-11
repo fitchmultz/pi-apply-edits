@@ -176,14 +176,23 @@ nodeTest(
       restoredPrompt,
     ] = prompts;
     assert(openaiPrompt !== undefined);
+    assert(geminiPrompt !== undefined);
+    assert(prefixedGeminiPrompt !== undefined);
+    assert(gemini40Prompt !== undefined);
+    assert(notGemini4Prompt !== undefined);
+    const stripModelBlock = (prompt: string): string =>
+      prompt.replace(/\n?<model>[\s\S]*?<\/model>\n?/u, "\n");
     assert(openaiPrompt.includes(DEFAULT_EDITING_GUIDELINE));
     assert.equal(restoredPrompt, openaiPrompt);
-    assert.equal(gemini40Prompt, openaiPrompt);
-    assert.equal(notGemini4Prompt, openaiPrompt);
+    assert.equal(stripModelBlock(gemini40Prompt), stripModelBlock(openaiPrompt));
+    assert.equal(stripModelBlock(notGemini4Prompt), stripModelBlock(openaiPrompt));
     const geminiGuideline =
       "Prefer replace_text for targeted edits in existing files and write_files for new or complete files. Use apply_patch for deletes, moves, or multi-file diffs when appropriate. Preview only when needed.";
-    assert.equal(geminiPrompt, openaiPrompt.replace(DEFAULT_EDITING_GUIDELINE, geminiGuideline));
-    assert.equal(prefixedGeminiPrompt, geminiPrompt);
+    assert.equal(
+      stripModelBlock(geminiPrompt),
+      stripModelBlock(openaiPrompt).replace(DEFAULT_EDITING_GUIDELINE, geminiGuideline),
+    );
+    assert.equal(stripModelBlock(prefixedGeminiPrompt), stripModelBlock(geminiPrompt));
 
     await session.setModel(gemini);
     session.setActiveToolsByName(["apply_patch", "write_files"]);

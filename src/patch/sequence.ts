@@ -478,7 +478,7 @@ export class SequencePlanner {
     feasible: readonly Interval[],
     current: readonly Interval[] | undefined,
   ): readonly Interval[] | undefined {
-    if (step.kind === "context" && step.retryEmptyMode === "pinned") {
+    if (step.kind === "context" && step.retryEmptyMode !== undefined) {
       return this.preimageOfStep({ ...step, retryEmptyMode: undefined }, feasible);
     }
     return step.kind === "anchor" && current !== undefined

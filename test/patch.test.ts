@@ -1294,6 +1294,10 @@ nodeTest(
       apply("X\n-1 +1 @@\n\nX\nend\n", "@@\n-X\n+A\n@@ -1 +1 @@\n-\n+B\n@@\n-end\n+END").text,
       "A\n-1 +1 @@\nB\nX\nEND\n",
     );
+    assert.equal(
+      apply("X\n-1 +1 @@\nX\nend\n", "@@\n-X\n+A\n@@ -1 +1 @@\n-\n+B\n*** End of File").text,
+      "A\n-1 +1 @@\nX\nend\nB\n",
+    );
 
     // Best-effort diagnostics over large disjoint feasible intervals never spread onto the call stack.
     const largeDisjoint = `${"X\n".repeat(150_000)}Y\nX\nX\nX\nX\n Y\n${"Z\n".repeat(49_999)}`;
