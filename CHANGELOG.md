@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.14 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor(patch): remove out-of-order chunk fallback and simplify sequence planner (#173) ([6ceb217](https://github.com/fitchmultz/pi-apply-edits/commit/6ceb217083b5f702c452813d781bdbc850526471))
+
+### What's Changed
+
+- refactor(patch): remove out-of-order chunk fallback and simplify sequence planner by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/173
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.13...v1.1.14
+
 ## 1.1.13 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
