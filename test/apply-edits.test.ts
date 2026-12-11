@@ -8258,6 +8258,14 @@ nodeTest(
       assert.doesNotMatch(result.details.error, /endMarkerCandidate/);
       assert.match(result.details.error, /lines 5-5/);
       assert.match(result.details.error, /endMarkerActual/);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["failed"],
+      );
+      assert.equal(result.details.files.filter((file) => file.status === "applied").length, 0);
+      assert.equal(result.details.files.filter((file) => file.status === "unattempted").length, 0);
+      assert.equal(result.details.files.filter((file) => file.status === "uncertain").length, 0);
     });
   },
 );
