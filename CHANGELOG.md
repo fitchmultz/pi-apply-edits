@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject batch entries that name the same missing Windows file with different casing, so the batch returns a duplicate-file error instead of hanging on Pi's file queue.
+
 ## 1.1.17 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
