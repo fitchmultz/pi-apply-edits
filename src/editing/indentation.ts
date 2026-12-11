@@ -11,10 +11,17 @@ function indentationWidth(value: string): number {
   return width;
 }
 function minimumIndentWidth(lines: readonly string[]): number {
-  const widths = lines
-    .filter((line) => line.trim().length > 0)
-    .map((line) => indentationWidth(leadingWhitespace(line)));
-  return widths.length > 0 ? Math.min(...widths) : 0;
+  let minimum = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.trim().length === 0) {
+      continue;
+    }
+    const width = indentationWidth(leadingWhitespace(line));
+    if (width < minimum) {
+      minimum = width;
+    }
+  }
+  return Number.isFinite(minimum) ? minimum : 0;
 }
 export function relativeIndentation(lines: readonly string[]): (line: string) => string {
   const common = minimumIndentWidth(lines);

@@ -466,18 +466,19 @@ class ReplacementMove {
         this.replacement.bytes,
         this.signal,
       );
-      this.warnings.push(
-        ...(await publishMoveDestination(
-          this.plan,
-          {
-            path: this.candidate,
-            stats: candidateStats,
-            replacement: this.replacement,
-            hooks: this.hooks,
-          },
-          this.signal,
-        )),
+      const publishWarnings = await publishMoveDestination(
+        this.plan,
+        {
+          path: this.candidate,
+          stats: candidateStats,
+          replacement: this.replacement,
+          hooks: this.hooks,
+        },
+        this.signal,
       );
+      for (const warning of publishWarnings) {
+        this.warnings.push(warning);
+      }
     } catch (error) {
       await this.cleanup(error);
       throw error;

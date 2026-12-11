@@ -38,7 +38,13 @@ function shapedCleanupEntry(path: string): string {
 
 export function assertPlannedPathBudget(displayPath: string, candidates: readonly string[]): void {
   const budget = pathBudget();
-  const longest = Math.max(...candidates.map((path) => Buffer.byteLength(path)));
+  let longest = 0;
+  for (const path of candidates) {
+    const length = Buffer.byteLength(path);
+    if (length > longest) {
+      longest = length;
+    }
+  }
   const supportedMaximum = budget.limit - budget.margin - 1;
   if (longest <= supportedMaximum) {
     return;

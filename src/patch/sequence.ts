@@ -1,29 +1,65 @@
 import { MAX_REPORTED_FAILURES } from "../editing/contracts.ts";
-import type { MatchCandidates, MatchScope, PatchMatcher } from "./matching.ts";
+import {
+  isNonEmptyIndices,
+  type MatchCandidates,
+  type MatchScope,
+  type NonEmptyIndices,
+  type PatchMatcher,
+} from "./matching.ts";
 import type { PatchMatch, ReadonlyPatchChunk } from "./source.ts";
 
 export type ChunkLine = ReadonlyPatchChunk["lines"][number];
+export type NonEmptyPattern = readonly [string, ...string[]];
+export type AdditionPlacement = "pinned" | "eof";
 
-export interface PlannedStep {
-  readonly kind: "anchor" | "context";
+export function isNonEmptyPattern(values: readonly string[]): values is NonEmptyPattern {
+  return values.length > 0;
+}
+
+export interface PatternSpec {
+  readonly pattern: NonEmptyPattern;
+  readonly delta: number;
+}
+
+export type AnchorFallback =
+  | { readonly kind: "none" }
+  | { readonly kind: "discard-numeric" }
+  | { readonly kind: "trailing-numeric"; readonly pattern: readonly [string] };
+
+export type ContextRetry =
+  | { readonly kind: "none" }
+  | { readonly kind: "pattern"; readonly spec: PatternSpec }
+  | { readonly kind: "empty-addition"; readonly placement: AdditionPlacement };
+
+export type ContextTransition =
+  | { readonly kind: "addition"; readonly placement: AdditionPlacement }
+  | { readonly kind: "match"; readonly primary: PatternSpec; readonly retry: ContextRetry };
+
+interface PlannedStepBase {
   readonly chunkNumber: number;
-  readonly lines?: readonly ChunkLine[] | undefined;
-  readonly pattern: readonly string[];
   readonly delta: number;
   readonly strategy: PatchMatch["strategy"];
   readonly includesBomAtZero: boolean;
-  readonly pinnedToPrevious: boolean;
-  readonly primaryPattern?: readonly string[] | undefined;
-  readonly primaryDelta?: number | undefined;
-  readonly retryPattern?: readonly string[] | undefined;
-  readonly retryDelta?: number | undefined;
-  readonly retryEmptyMode?: "eof" | "pinned" | undefined;
-  readonly numericFallbackPattern?: readonly string[] | undefined;
-  readonly numericFallbackAllowsEmpty?: boolean | undefined;
   readonly scope: MatchScope;
   readonly normalize: (text: string) => string;
-  readonly indices: readonly number[];
+  readonly indices: NonEmptyIndices;
 }
+
+export interface PlannedAnchorStep extends PlannedStepBase {
+  readonly kind: "anchor";
+  readonly delta: 1;
+  readonly primaryPattern: readonly [string];
+  readonly fallback: AnchorFallback;
+}
+
+export interface PlannedContextStep extends PlannedStepBase {
+  readonly kind: "context";
+  readonly lines: readonly ChunkLine[];
+  readonly pinnedToAnchor: boolean;
+  readonly transition: ContextTransition;
+}
+
+export type PlannedStep = PlannedAnchorStep | PlannedContextStep;
 
 export interface ChunkError {
   readonly chunkNumber: number;
@@ -84,12 +120,11 @@ export function chunkCursorDelta(lines: readonly ChunkLine[]): number {
 }
 
 export function minNextCursor(step: PlannedStep): number {
-  const first = step.indices[0];
-  return first === undefined ? Number.POSITIVE_INFINITY : first + step.delta;
+  return step.indices[0] + step.delta;
 }
 
-export function maxStartIndex(step: PlannedStep): number {
-  return step.indices.at(-1) ?? -1;
+function maxStartIndex(step: PlannedStep): number {
+  return step.indices.at(-1) ?? step.indices[0];
 }
 
 export function sliceIndices(
@@ -158,16 +193,23 @@ function coalesceIntervals(intervals: readonly Interval[]): Interval[] {
   return merged;
 }
 
-function intersectIntervals(lo: number, hi: number, feasible: readonly Interval[]): Interval[] {
-  const result: Interval[] = [];
+function appendIntersection(
+  lo: number,
+  hi: number,
+  feasible: readonly Interval[],
+  out: Interval[],
+): void {
   for (const interval of feasible) {
     const start = Math.max(lo, interval.lo);
     const end = Math.min(hi, interval.hi);
     if (start <= end) {
-      result.push({ lo: start, hi: end });
+      out.push({ lo: start, hi: end });
     }
   }
-  return result;
+}
+
+function containsPoint(feasible: readonly Interval[], point: number): boolean {
+  return feasible.some((interval) => point >= interval.lo && point <= interval.hi);
 }
 
 function maxFeasibleHit(
@@ -189,11 +231,11 @@ function maxFeasibleHit(
 }
 
 function filterIndicesByFeasible(
-  indices: readonly number[],
+  indices: NonEmptyIndices,
   delta: number,
   feasible: readonly Interval[],
 ): readonly number[] {
-  if (indices.length === 0 || feasible.length === 0) {
+  if (feasible.length === 0) {
     return [];
   }
   const only = feasible[0];
@@ -266,13 +308,13 @@ export class SequencePlanner {
 
   private hasAmbiguousContextStep(steps: readonly PlannedStep[]): boolean {
     return steps.some(
-      (step) => step.kind === "context" && !step.pinnedToPrevious && step.indices.length > 1,
+      (step) => step.kind === "context" && !step.pinnedToAnchor && step.indices.length > 1,
     );
   }
 
   private findForStep(
     step: PlannedStep,
-    pattern: readonly string[],
+    pattern: NonEmptyPattern,
     start: number,
     numericHeader: boolean,
   ): MatchCandidates | undefined {
@@ -288,8 +330,7 @@ export class SequencePlanner {
 
   private collectPatternPreimage(input: {
     readonly step: PlannedStep;
-    readonly pattern: readonly string[];
-    readonly delta: number;
+    readonly spec: PatternSpec;
     readonly start: number;
     readonly clampEnd: number;
     readonly feasible: readonly Interval[];
@@ -298,12 +339,12 @@ export class SequencePlanner {
   }): number {
     let cursor = input.start;
     while (cursor <= input.clampEnd) {
-      const found = this.findForStep(input.step, input.pattern, cursor, input.numericHeader);
-      const end = found?.indices.at(-1);
-      if (found === undefined || end === undefined) {
+      const found = this.findForStep(input.step, input.spec.pattern, cursor, input.numericHeader);
+      if (found === undefined) {
         break;
       }
-      const hit = maxFeasibleHit(found.indices, input.delta, input.feasible);
+      const end = found.indices.at(-1) ?? found.indices[0];
+      const hit = maxFeasibleHit(found.indices, input.spec.delta, input.feasible);
       if (hit !== undefined && hit >= cursor) {
         input.ranges.push({ lo: cursor, hi: Math.min(hit, input.clampEnd) });
       }
@@ -315,57 +356,134 @@ export class SequencePlanner {
     return cursor;
   }
 
-  private collectFallbackPreimage(input: {
-    readonly step: PlannedStep;
+  private collectAnchorFallback(input: {
+    readonly step: PlannedAnchorStep;
     readonly start: number;
     readonly clampEnd: number;
     readonly feasible: readonly Interval[];
-    readonly anchorFallbackFeasible: readonly Interval[];
     readonly ranges: Interval[];
   }): void {
-    const { step, start, clampEnd, feasible, anchorFallbackFeasible, ranges } = input;
+    const { step, start, clampEnd, feasible, ranges } = input;
     if (start > clampEnd) {
       return;
     }
-    if (step.kind === "anchor") {
-      if (step.numericFallbackAllowsEmpty === true) {
-        ranges.push(...intersectIntervals(start, clampEnd, anchorFallbackFeasible));
-      } else if (step.numericFallbackPattern !== undefined) {
+    switch (step.fallback.kind) {
+      case "none":
+        return;
+      case "discard-numeric":
+        appendIntersection(start, clampEnd, feasible, ranges);
+        return;
+      case "trailing-numeric":
         this.collectPatternPreimage({
           step,
-          pattern: step.numericFallbackPattern,
-          delta: 1,
+          spec: { pattern: step.fallback.pattern, delta: 1 },
           start,
           clampEnd,
-          feasible: anchorFallbackFeasible,
+          feasible,
           numericHeader: true,
           ranges,
         });
-      }
+        return;
+    }
+  }
+
+  private collectContextRetry(input: {
+    readonly step: PlannedContextStep;
+    readonly retry: ContextRetry;
+    readonly start: number;
+    readonly clampEnd: number;
+    readonly feasible: readonly Interval[];
+    readonly ranges: Interval[];
+  }): void {
+    const { step, retry, start, clampEnd, feasible, ranges } = input;
+    if (start > clampEnd) {
       return;
     }
-    if (step.retryEmptyMode === "pinned") {
-      ranges.push(...intersectIntervals(start, clampEnd, feasible));
-    } else if (step.retryEmptyMode === "eof") {
-      if (
-        feasible.some(
-          (interval) => this.#host.lineCount >= interval.lo && this.#host.lineCount <= interval.hi,
-        )
-      ) {
-        ranges.push({ lo: start, hi: clampEnd });
-      }
-    } else if (step.retryPattern !== undefined && step.retryDelta !== undefined) {
-      this.collectPatternPreimage({
-        step,
-        pattern: step.retryPattern,
-        delta: step.retryDelta,
-        start,
-        clampEnd,
-        feasible,
-        numericHeader: false,
+    switch (retry.kind) {
+      case "none":
+        return;
+      case "empty-addition":
+        switch (retry.placement) {
+          case "pinned":
+            appendIntersection(start, clampEnd, feasible, ranges);
+            return;
+          case "eof":
+            if (containsPoint(feasible, this.#host.lineCount)) {
+              ranges.push({ lo: start, hi: clampEnd });
+            }
+            return;
+        }
+      case "pattern":
+        this.collectPatternPreimage({
+          step,
+          spec: retry.spec,
+          start,
+          clampEnd,
+          feasible,
+          numericHeader: false,
+          ranges,
+        });
+        return;
+    }
+  }
+
+  private collectTieredPreimage(input: {
+    readonly step: PlannedStep;
+    readonly primary: PatternSpec;
+    readonly feasible: readonly Interval[];
+    readonly collectFallback: (start: number, clampEnd: number, ranges: Interval[]) => void;
+  }): Interval[] {
+    const ranges: Interval[] = [];
+    const fuzzyStart = this.#host.fuzzyTailStart();
+    let cursor = input.step.scope.start;
+    if (cursor < fuzzyStart) {
+      cursor = this.collectExactPrefixPreimage({
+        step: input.step,
+        primary: input.primary,
+        start: cursor,
+        fuzzyStart,
+        feasible: input.feasible,
+        collectFallback: input.collectFallback,
         ranges,
       });
     }
+    cursor = this.collectPatternPreimage({
+      step: input.step,
+      spec: input.primary,
+      start: cursor,
+      clampEnd: this.#host.lineCount,
+      feasible: input.feasible,
+      numericHeader: false,
+      ranges,
+    });
+    input.collectFallback(cursor, this.#host.lineCount, ranges);
+    return coalesceIntervals(ranges);
+  }
+
+  private collectExactPrefixPreimage(input: {
+    readonly step: PlannedStep;
+    readonly primary: PatternSpec;
+    readonly start: number;
+    readonly fuzzyStart: number;
+    readonly feasible: readonly Interval[];
+    readonly collectFallback: (start: number, clampEnd: number, ranges: Interval[]) => void;
+    readonly ranges: Interval[];
+  }): number {
+    let cursor = input.start;
+    const exact = this.findForStep(input.step, input.primary.pattern, cursor, false);
+    if (exact !== undefined) {
+      const end = exact.indices.at(-1) ?? exact.indices[0];
+      const hit = maxFeasibleHit(exact.indices, input.primary.delta, input.feasible);
+      if (hit !== undefined && hit >= cursor) {
+        input.ranges.push({ lo: cursor, hi: hit });
+      }
+      cursor = end + 1;
+    }
+    if (cursor < input.fuzzyStart) {
+      input.collectFallback(cursor, input.fuzzyStart - 1, input.ranges);
+      cursor = input.fuzzyStart;
+    }
+    return cursor;
   }
 
   private preimageOfStep(
@@ -376,86 +494,50 @@ export class SequencePlanner {
     if (feasible.length === 0) {
       return [];
     }
-    const primaryPattern = step.primaryPattern ?? step.pattern;
-    const primaryDelta = step.primaryDelta ?? step.delta;
-    if (primaryPattern.length === 0) {
-      if (step.pinnedToPrevious) {
-        return [...feasible];
-      }
-      const candidate = maxStartIndex(step);
-      return candidate >= 0 &&
-        feasible.some((interval) => candidate >= interval.lo && candidate <= interval.hi)
-        ? [{ lo: 0, hi: candidate }]
-        : [];
+    switch (step.kind) {
+      case "anchor":
+        return this.collectTieredPreimage({
+          step,
+          primary: { pattern: step.primaryPattern, delta: step.delta },
+          feasible,
+          collectFallback: (start, clampEnd, ranges) => {
+            this.collectAnchorFallback({
+              step,
+              start,
+              clampEnd,
+              feasible: anchorFallbackFeasible,
+              ranges,
+            });
+          },
+        });
+      case "context":
+        return this.preimageOfContext(step, feasible);
     }
-    const ranges: Interval[] = [];
-    const fuzzyStart = this.#host.fuzzyTailStart();
-    let cursor = step.scope.start;
-    if (cursor < fuzzyStart) {
-      cursor = this.collectExactPrefixPreimage({
-        step,
-        pattern: primaryPattern,
-        delta: primaryDelta,
-        start: cursor,
-        fuzzyStart,
-        feasible,
-        anchorFallbackFeasible,
-        ranges,
-      });
-    }
-    cursor = this.collectPatternPreimage({
-      step,
-      pattern: primaryPattern,
-      delta: primaryDelta,
-      start: cursor,
-      clampEnd: this.#host.lineCount,
-      feasible,
-      numericHeader: false,
-      ranges,
-    });
-    this.collectFallbackPreimage({
-      step,
-      start: cursor,
-      clampEnd: this.#host.lineCount,
-      feasible,
-      anchorFallbackFeasible,
-      ranges,
-    });
-    return coalesceIntervals(ranges);
   }
 
-  private collectExactPrefixPreimage(input: {
-    readonly step: PlannedStep;
-    readonly pattern: readonly string[];
-    readonly delta: number;
-    readonly start: number;
-    readonly fuzzyStart: number;
-    readonly feasible: readonly Interval[];
-    readonly anchorFallbackFeasible: readonly Interval[];
-    readonly ranges: Interval[];
-  }): number {
-    let cursor = input.start;
-    const exact = this.findForStep(input.step, input.pattern, cursor, false);
-    const end = exact?.indices.at(-1);
-    if (exact !== undefined && end !== undefined) {
-      const hit = maxFeasibleHit(exact.indices, input.delta, input.feasible);
-      if (hit !== undefined && hit >= cursor) {
-        input.ranges.push({ lo: cursor, hi: hit });
+  private preimageOfContext(step: PlannedContextStep, feasible: readonly Interval[]): Interval[] {
+    switch (step.transition.kind) {
+      case "addition":
+        switch (step.transition.placement) {
+          case "pinned":
+            return [...feasible];
+          case "eof": {
+            const candidate = maxStartIndex(step);
+            return containsPoint(feasible, candidate) ? [{ lo: 0, hi: candidate }] : [];
+          }
+        }
+      case "match": {
+        const { primary, retry } = step.transition;
+        return this.collectTieredPreimage({
+          step,
+          primary,
+          feasible,
+          collectFallback: (start, clampEnd, ranges) => {
+            this.collectContextRetry({ step, retry, start, clampEnd, feasible, ranges });
+          },
+        });
       }
-      cursor = end + 1;
     }
-    if (cursor < input.fuzzyStart) {
-      this.collectFallbackPreimage({
-        step: input.step,
-        start: cursor,
-        clampEnd: input.fuzzyStart - 1,
-        feasible: input.feasible,
-        anchorFallbackFeasible: input.anchorFallbackFeasible,
-        ranges: input.ranges,
-      });
-      cursor = input.fuzzyStart;
-    }
-    return cursor;
   }
 
   private pruneBackwardStep(
@@ -463,11 +545,11 @@ export class SequencePlanner {
     nextStep: PlannedStep | undefined,
     feasible: readonly Interval[],
   ): PlannedStep | undefined {
-    if (step.kind !== "context" || step.pinnedToPrevious || nextStep === undefined) {
+    if (step.kind !== "context" || step.pinnedToAnchor || nextStep === undefined) {
       return undefined;
     }
     const filtered = filterIndicesByFeasible(step.indices, step.delta, feasible);
-    if (filtered.length === 0 || filtered.length >= step.indices.length) {
+    if (!isNonEmptyIndices(filtered) || filtered.length >= step.indices.length) {
       return undefined;
     }
     return { ...step, indices: filtered };
@@ -478,8 +560,15 @@ export class SequencePlanner {
     feasible: readonly Interval[],
     current: readonly Interval[] | undefined,
   ): readonly Interval[] | undefined {
-    if (step.kind === "context" && step.retryEmptyMode !== undefined) {
-      return this.preimageOfStep({ ...step, retryEmptyMode: undefined }, feasible);
+    if (
+      step.kind === "context" &&
+      step.transition.kind === "match" &&
+      step.transition.retry.kind === "empty-addition"
+    ) {
+      return this.preimageOfContext(
+        { ...step, transition: { ...step.transition, retry: { kind: "none" } } },
+        feasible,
+      );
     }
     return step.kind === "anchor" && current !== undefined
       ? this.preimageOfStep(step, current, current)
