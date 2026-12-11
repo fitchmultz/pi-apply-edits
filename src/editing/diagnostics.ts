@@ -1,5 +1,5 @@
 import { EXCERPT_BYTES, EXCERPT_LINES } from "./ambiguity.ts";
-import { FUZZY_PATTERN_BYTES, FUZZY_PATTERN_LINES } from "./contracts.ts";
+import { FUZZY_PATTERN_BYTES, FUZZY_PATTERN_LINES, required } from "./contracts.ts";
 import {
   EDIT_DIAGNOSTIC_WORK,
   MIN_SIMILARITY,
@@ -24,6 +24,8 @@ interface MissingEdit {
   readonly index: number;
   readonly field?: "oldText" | "endText";
   readonly correctionSkipped?: boolean;
+  /** Zero-based offset into content where the search scope begins (used for endText after oldText). */
+  readonly searchFromOffset?: number;
 }
 export function orderedEditState(index: number): string {
   return index > 0
@@ -38,7 +40,7 @@ export function missingEditMessage(content: string, edit: MissingEdit): string {
     offsets.length > 0
       ? ` The replacement text already appears at line${offsets.length === 1 ? "" : "s"} ${lines.join(", ")}${suffix}; the edit may already be applied.`
       : "";
-  const closest = findClosestBlock(content, edit.oldText);
+  const closest = findClosestBlock(content, edit.oldText, edit.searchFromOffset ?? 0);
   const field = edit.field ?? "oldText";
   const state = orderedEditState(edit.index);
   const budget =
@@ -48,10 +50,10 @@ export function missingEditMessage(content: string, edit: MissingEdit): string {
   const hint = closest === undefined ? fileHeadHint(content) : closestBlockHint(closest, field);
   return `Could not find edits[${edit.index}].${field} in ${edit.path}.${state}${budget}${alreadyPresent}${hint}\nNo changes were written.`;
 }
-// Under EDIT_DIAGNOSTIC_WORK (400k), probing a full 200-line (~8 KB) search block can only
-// sample ~50 windows and misses deep blocks. Probing EXCERPT_LINES (4 head + 4 tail lines)
-// scans every window on ~1,200-line files, then full-block Dice re-scores the top 16 hits.
-const PROBE_HALF_LINES = EXCERPT_LINES / 2;
+// Bound the probe independently of excerpt rendering. Include the interior so shared
+// headers and footers cannot by themselves fill the full-score shortlist.
+const PROBE_EDGE_LINES = 4;
+const PROBE_INTERIOR_LINES = 4;
 const MAX_FULL_SCORE_CANDIDATES = 16;
 
 function formatLineRange(start: number, end: number): string {
@@ -165,23 +167,27 @@ interface ScoredWindow {
   readonly start: number;
   readonly score: number;
 }
-function probeWindowText(
-  contentLines: readonly TextLine[],
-  start: number,
-  windowLength: number,
-  useHeadTail: boolean,
-): string {
-  if (!useHeadTail) {
-    return contentLines
-      .slice(start, start + windowLength)
-      .map((line) => line.body)
-      .join("\n");
+function probeLineOffsets(length: number): readonly number[] {
+  const interior = length - 2 * PROBE_EDGE_LINES;
+  if (interior <= PROBE_INTERIOR_LINES) {
+    return Array.from({ length }, (_, offset) => offset);
   }
-  const head = contentLines.slice(start, start + PROBE_HALF_LINES).map((line) => line.body);
-  const tail = contentLines
-    .slice(start + windowLength - PROBE_HALF_LINES, start + windowLength)
-    .map((line) => line.body);
-  return `${head.join("\n")}\n${tail.join("\n")}`;
+  const edge = Array.from({ length: PROBE_EDGE_LINES }, (_, offset) => offset);
+  return [
+    ...edge,
+    ...Array.from(
+      sampleWindowStarts(interior, PROBE_INTERIOR_LINES),
+      (offset) => offset + PROBE_EDGE_LINES,
+    ),
+    ...edge.map((offset) => offset + length - PROBE_EDGE_LINES),
+  ];
+}
+function probeWindowText(
+  lines: readonly TextLine[],
+  start: number,
+  offsets: readonly number[],
+): string {
+  return offsets.map((offset) => lines[start + offset]?.body ?? "").join("\n");
 }
 function keepTopCandidates(
   existing: readonly ScoredWindow[],
@@ -201,43 +207,57 @@ function keepTopCandidates(
 function bestProbeWindows(
   contentLines: readonly TextLine[],
   searchLines: readonly TextLine[],
-): { readonly candidates: readonly ScoredWindow[]; readonly sampled: boolean } | undefined {
-  const useHeadTail = searchLines.length > EXCERPT_LINES;
-  const probeText = useHeadTail
-    ? [
-        ...searchLines.slice(0, PROBE_HALF_LINES),
-        ...searchLines.slice(searchLines.length - PROBE_HALF_LINES),
-      ]
-        .map((line) => line.body)
-        .join("\n")
-    : searchLines.map((line) => line.body).join("\n");
-  const wanted = normalizeForSimilarity(probeText);
+):
+  | {
+      readonly candidates: readonly ScoredWindow[];
+      readonly partialProbe: boolean;
+      readonly sampled: boolean;
+    }
+  | undefined {
+  const windowLength = searchLines.length;
+  const offsets = probeLineOffsets(windowLength);
+  const partialProbe = offsets.length < windowLength;
+  const wanted = normalizeForSimilarity(probeWindowText(searchLines, 0, offsets));
   if (wanted.length === 0) {
     return;
   }
   const similarity = diceSimilarityTo(wanted);
-  const windowLength = searchLines.length;
   const totalWindows = contentLines.length - windowLength + 1;
   const windows = Math.min(
     totalWindows,
     Math.max(1, Math.floor(EDIT_DIAGNOSTIC_WORK / wanted.length)),
   );
-  const limit = useHeadTail ? MAX_FULL_SCORE_CANDIDATES : 1;
+  const limit = partialProbe ? MAX_FULL_SCORE_CANDIDATES : 1;
   let top: ScoredWindow[] = [];
   for (const start of sampleWindowStarts(totalWindows, windows)) {
-    const score = similarity(
-      normalizeForSimilarity(probeWindowText(contentLines, start, windowLength, useHeadTail)),
-    );
+    const score = similarity(normalizeForSimilarity(probeWindowText(contentLines, start, offsets)));
     top = keepTopCandidates(top, { start, score }, limit);
   }
   const best = top[0];
   if (best === undefined || best.score < MIN_SIMILARITY) {
     return;
   }
-  return { candidates: top, sampled: windows < totalWindows };
+  return { candidates: top, partialProbe, sampled: windows < totalWindows };
 }
-function findClosestBlock(content: string, search: string): SimilarBlock | undefined {
-  const lines = diagnosticLines(content, search);
+function scopeDiagnosticContent(
+  content: string,
+  searchFromOffset: number,
+): { readonly scoped: string; readonly lineOffset: number } {
+  if (searchFromOffset <= 0) {
+    return { scoped: content, lineOffset: 0 };
+  }
+  return {
+    scoped: content.slice(searchFromOffset),
+    lineOffset: required(lineNumbersAt(content, [searchFromOffset])[0]) - 1,
+  };
+}
+function findClosestBlock(
+  content: string,
+  search: string,
+  searchFromOffset = 0,
+): SimilarBlock | undefined {
+  const { scoped, lineOffset } = scopeDiagnosticContent(content, searchFromOffset);
+  const lines = diagnosticLines(scoped, search);
   if (lines === undefined) {
     return;
   }
@@ -245,9 +265,8 @@ function findClosestBlock(content: string, search: string): SimilarBlock | undef
   if (probed === undefined) {
     return;
   }
-  const useHeadTail = lines.search.length > EXCERPT_LINES;
   let winner: ScoredWindow | undefined;
-  if (!useHeadTail) {
+  if (!probed.partialProbe) {
     winner = probed.candidates[0];
   } else {
     const fullSimilarity = diceSimilarityTo(
@@ -267,10 +286,10 @@ function findClosestBlock(content: string, search: string): SimilarBlock | undef
     return;
   }
   const matched = lines.content.slice(winner.start, winner.start + lines.search.length);
-  const startLine = winner.start + 1;
+  const startLine = winner.start + 1 + lineOffset;
   return {
     startLine,
-    endLine: winner.start + lines.search.length,
+    endLine: startLine + lines.search.length - 1,
     score: winner.score,
     ...renderClosestExcerpt(matched, lines.search, startLine),
     sampled: probed.sampled,
