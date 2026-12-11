@@ -86,8 +86,28 @@ export interface ContextMatch {
   readonly strategy: PatchMatch["strategy"];
   readonly includesBom: boolean;
 }
+export type NonEmptyIndices = readonly [number, ...number[]];
+
+export function isNonEmptyIndices(values: readonly number[]): values is NonEmptyIndices {
+  return values.length > 0;
+}
+
+export function mapNonEmptyIndices(
+  values: NonEmptyIndices,
+  transform: (value: number) => number,
+): NonEmptyIndices {
+  const result: [number, ...number[]] = [transform(values[0])];
+  for (let index = 1; index < values.length; index++) {
+    const value = values[index];
+    if (value !== undefined) {
+      result.push(transform(value));
+    }
+  }
+  return result;
+}
+
 export interface MatchCandidates {
-  readonly indices: readonly number[];
+  readonly indices: NonEmptyIndices;
   readonly strategy: PatchMatch["strategy"];
   readonly includesBomAtZero: boolean;
   readonly normalize: (text: string) => string;
@@ -130,7 +150,7 @@ export class PatchMatcher {
       if (includesBom) {
         lines.unshift(0);
       }
-      if (lines.length > 0) {
+      if (isNonEmptyIndices(lines)) {
         return {
           indices: lines,
           strategy: pass.strategy,
@@ -140,26 +160,6 @@ export class PatchMatcher {
       }
     }
     return undefined;
-  }
-
-  /** Returns undefined when nothing matches; ambiguity still throws. */
-  search(pattern: readonly string[], scope: MatchScope): ContextMatch | undefined {
-    const found = this.findCandidates(pattern, scope);
-    if (found === undefined) {
-      return undefined;
-    }
-    if (found.indices.length > 1) {
-      throw this.ambiguous(found.indices, scope, found.normalize);
-    }
-    const index = found.indices[0];
-    if (index === undefined) {
-      return undefined;
-    }
-    return {
-      index,
-      strategy: found.strategy,
-      includesBom: found.includesBomAtZero && index === 0,
-    };
   }
 
   ambiguous(

@@ -144,6 +144,28 @@ for (const source of imports) {
   });
 }
 
+for (const source of [
+  "export function f(a: number[], b: number[]) { a.push(...b); }",
+  'export function f(a: number[], b: number[]) { a["push"](...b); }',
+  "export function f(a: number[], b: number[]) { a.unshift(...b); }",
+  "export function f(a: number[]) { return Math.min(...a); }",
+  "export function f(a: number[]) { return Math.max(...a); }",
+  'export function f(a: number[]) { return Math["max"](...a); }',
+]) {
+  nodeTest(`runtime source forbids call-stack argument spreads: ${source}`, () => {
+    assert.deepEqual(checkSourceProfiles("test/probe.ts", source), []);
+    assert.deepEqual(checkSourceProfiles("scripts/probe.ts", source), []);
+    assert.match(
+      checkSourceProfiles("src/probe.ts", source)[0]?.message ?? "",
+      /Runtime source cannot spread arguments/u,
+    );
+    assert.match(
+      checkSourceProfiles("extensions/probe.ts", source)[0]?.message ?? "",
+      /Runtime source cannot spread arguments/u,
+    );
+  });
+}
+
 const assertionCases = [
   {
     body: 'nodeTest("empty", () => { console.log(assert); });',

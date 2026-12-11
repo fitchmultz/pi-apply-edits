@@ -330,11 +330,13 @@ class NestedPublication {
       replacement,
       hooks: move.hooks,
     };
-    this.stagingOwner.warnings.push(
-      ...(replacement && process.platform === "android"
+    const publishWarnings =
+      replacement && process.platform === "android"
         ? await this.publishPrivateCopy(plan, candidate)
-        : await publishMoveDestination(plan, candidate, this.signal)),
-    );
+        : await publishMoveDestination(plan, candidate, this.signal);
+    for (const warning of publishWarnings) {
+      this.stagingOwner.warnings.push(warning);
+    }
     const target = join(this.prepared.publishRoot, relative);
     this.evidence.recordPublished(target, [target, move.entry.actualPath]);
     if (move.snapshot) {
