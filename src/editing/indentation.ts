@@ -51,9 +51,6 @@ export function prepareIndentLine(line: string): PreparedIndentLine {
   };
 }
 
-export function indentationSignature(lines: readonly string[]): string[] {
-  return lines.map(relativeIndentation(lines));
-}
 function targetIndentation(lines: readonly string[]): ReadonlyMap<number, string | null> {
   const indents = new Map<number, string | null>();
   for (const line of lines) {

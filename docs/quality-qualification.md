@@ -3,7 +3,7 @@
 ## Adoption record
 
 - **Repository & standard:** `fitchmultz/pi-apply-edits` — [Strict Oxlint and Oxfmt Engineering Standard v5.8](https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md).
-- **Runtime & toolchain:** [Supported Pi hosts](reference.md#requirements), Node `>=24.22.3 <25 || >=26.13.1`, `npm@12.2.0`; `oxlint 1.96.0`, `@oxlint/plugins 1.96.0`, `oxc-parser 0.156.0`, `tsrs 7.1.0-beta.tsrs8`, `oxfmt 0.81.0`, `typescript 7.0.2` ([`package.json`](../package.json)).
+- **Runtime & toolchain:** [Supported Pi hosts](reference.md#requirements), Node `>=24.22.3 <25 || >=26.13.1`, `npm@12.2.0`; `oxlint 1.97.0`, `@oxlint/plugins 1.97.0`, `oxc-parser 0.162.0`, `tsrs 7.1.0-beta.tsrs8`, `oxfmt 0.82.0`, `typescript 7.0.2` ([`package.json`](../package.json)).
 - **Configs, profiles & gates:** [`.oxlintrc.json`](../.oxlintrc.json), [`.oxfmtrc.json`](../.oxfmtrc.json), and [`tsconfig.json`](../tsconfig.json). Production profile: `src/`, `extensions/`, `scripts/`; test profile: `test/*.test.ts` and test support; type-test profile: `test/*.test-d.ts` (no handwritten `.d.ts`). Canonical acceptance: `npm run check` / `npm run check:compat`.
 - **Ownership & verification:** `oxfmt` owns supported tracked files, `npm` owns `package-lock.json`, and `npm run build:macos` (`scripts/build-macos-addon.mjs`) owns `native/darwin-arm64.node` (verified by `test/macos-acl.test.ts`). Verified in [#152](https://github.com/fitchmultz/pi-apply-edits/pull/152) (`ce35fa0`) via `npm ci`, `oxlint --print-config`, `oxlint --debug=files .`, `npm run check`, `npm run check:compat`, and passing hosted Official/Fitch Pi CI.
 
