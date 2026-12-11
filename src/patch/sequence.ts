@@ -13,6 +13,8 @@ export interface PlannedStep {
   readonly strategy: PatchMatch["strategy"];
   readonly includesBomAtZero: boolean;
   readonly pinnedToPrevious: boolean;
+  readonly primaryPattern?: readonly string[] | undefined;
+  readonly primaryDelta?: number | undefined;
   readonly retryPattern?: readonly string[] | undefined;
   readonly retryDelta?: number | undefined;
   readonly retryEmptyMode?: "eof" | "pinned" | undefined;
@@ -200,7 +202,9 @@ function filterIndicesByFeasible(
   }
   const kept: number[] = [];
   for (const interval of feasible) {
-    kept.push(...sliceIndices(indices, interval.lo - delta, interval.hi - delta));
+    for (const value of sliceIndices(indices, interval.lo - delta, interval.hi - delta)) {
+      kept.push(value);
+    }
   }
   return kept;
 }
@@ -277,7 +281,7 @@ export class SequencePlanner {
       step.scope.eof,
       step.chunkNumber,
       start,
-      numericHeader || step.scope.numericHeader,
+      numericHeader,
     );
     return this.#host.matcher.findCandidates(pattern, scope);
   }
@@ -316,15 +320,16 @@ export class SequencePlanner {
     readonly start: number;
     readonly clampEnd: number;
     readonly feasible: readonly Interval[];
+    readonly anchorFallbackFeasible: readonly Interval[];
     readonly ranges: Interval[];
   }): void {
-    const { step, start, clampEnd, feasible, ranges } = input;
+    const { step, start, clampEnd, feasible, anchorFallbackFeasible, ranges } = input;
     if (start > clampEnd) {
       return;
     }
     if (step.kind === "anchor") {
       if (step.numericFallbackAllowsEmpty === true) {
-        ranges.push(...intersectIntervals(start, clampEnd, feasible));
+        ranges.push(...intersectIntervals(start, clampEnd, anchorFallbackFeasible));
       } else if (step.numericFallbackPattern !== undefined) {
         this.collectPatternPreimage({
           step,
@@ -332,7 +337,7 @@ export class SequencePlanner {
           delta: 1,
           start,
           clampEnd,
-          feasible,
+          feasible: anchorFallbackFeasible,
           numericHeader: true,
           ranges,
         });
@@ -363,14 +368,20 @@ export class SequencePlanner {
     }
   }
 
-  private preimageOfStep(step: PlannedStep, feasible: readonly Interval[]): Interval[] {
+  private preimageOfStep(
+    step: PlannedStep,
+    feasible: readonly Interval[],
+    anchorFallbackFeasible: readonly Interval[] = feasible,
+  ): Interval[] {
     if (feasible.length === 0) {
       return [];
     }
-    if (step.pinnedToPrevious) {
-      return [...feasible];
-    }
-    if (step.pattern.length === 0) {
+    const primaryPattern = step.primaryPattern ?? step.pattern;
+    const primaryDelta = step.primaryDelta ?? step.delta;
+    if (primaryPattern.length === 0) {
+      if (step.pinnedToPrevious) {
+        return [...feasible];
+      }
       const candidate = maxStartIndex(step);
       return candidate >= 0 &&
         feasible.some((interval) => candidate >= interval.lo && candidate <= interval.hi)
@@ -381,12 +392,21 @@ export class SequencePlanner {
     const fuzzyStart = this.#host.fuzzyTailStart();
     let cursor = step.scope.start;
     if (cursor < fuzzyStart) {
-      cursor = this.collectExactPrefixPreimage(step, cursor, fuzzyStart, feasible, ranges);
+      cursor = this.collectExactPrefixPreimage({
+        step,
+        pattern: primaryPattern,
+        delta: primaryDelta,
+        start: cursor,
+        fuzzyStart,
+        feasible,
+        anchorFallbackFeasible,
+        ranges,
+      });
     }
     cursor = this.collectPatternPreimage({
       step,
-      pattern: step.pattern,
-      delta: step.delta,
+      pattern: primaryPattern,
+      delta: primaryDelta,
       start: cursor,
       clampEnd: this.#host.lineCount,
       feasible,
@@ -398,37 +418,42 @@ export class SequencePlanner {
       start: cursor,
       clampEnd: this.#host.lineCount,
       feasible,
+      anchorFallbackFeasible,
       ranges,
     });
     return coalesceIntervals(ranges);
   }
 
-  private collectExactPrefixPreimage(
-    step: PlannedStep,
-    start: number,
-    fuzzyStart: number,
-    feasible: readonly Interval[],
-    ranges: Interval[],
-  ): number {
-    let cursor = start;
-    const exact = this.findForStep(step, step.pattern, cursor, false);
+  private collectExactPrefixPreimage(input: {
+    readonly step: PlannedStep;
+    readonly pattern: readonly string[];
+    readonly delta: number;
+    readonly start: number;
+    readonly fuzzyStart: number;
+    readonly feasible: readonly Interval[];
+    readonly anchorFallbackFeasible: readonly Interval[];
+    readonly ranges: Interval[];
+  }): number {
+    let cursor = input.start;
+    const exact = this.findForStep(input.step, input.pattern, cursor, false);
     const end = exact?.indices.at(-1);
     if (exact !== undefined && end !== undefined) {
-      const hit = maxFeasibleHit(exact.indices, step.delta, feasible);
+      const hit = maxFeasibleHit(exact.indices, input.delta, input.feasible);
       if (hit !== undefined && hit >= cursor) {
-        ranges.push({ lo: cursor, hi: hit });
+        input.ranges.push({ lo: cursor, hi: hit });
       }
       cursor = end + 1;
     }
-    if (cursor < fuzzyStart) {
+    if (cursor < input.fuzzyStart) {
       this.collectFallbackPreimage({
-        step,
+        step: input.step,
         start: cursor,
-        clampEnd: fuzzyStart - 1,
-        feasible,
-        ranges,
+        clampEnd: input.fuzzyStart - 1,
+        feasible: input.feasible,
+        anchorFallbackFeasible: input.anchorFallbackFeasible,
+        ranges: input.ranges,
       });
-      cursor = fuzzyStart;
+      cursor = input.fuzzyStart;
     }
     return cursor;
   }
@@ -448,20 +473,42 @@ export class SequencePlanner {
     return { ...step, indices: filtered };
   }
 
+  private nextRecoveredFeasible(
+    step: PlannedStep,
+    feasible: readonly Interval[],
+    current: readonly Interval[] | undefined,
+  ): readonly Interval[] | undefined {
+    if (step.kind === "context" && step.retryEmptyMode === "pinned") {
+      return this.preimageOfStep({ ...step, retryEmptyMode: undefined }, feasible);
+    }
+    return step.kind === "anchor" && current !== undefined
+      ? this.preimageOfStep(step, current, current)
+      : current;
+  }
+
   private pruneBackward(steps: readonly PlannedStep[], bestEffort: boolean): PlannedStep[] {
     const next = [...steps];
     let feasible: readonly Interval[] = [{ lo: 0, hi: this.#host.lineCount }];
+    let recoveredChunkNumber: number | undefined;
+    let recoveredFeasible: readonly Interval[] | undefined;
     for (let index = next.length - 1; index >= 0; index--) {
       const step = next[index];
       if (step === undefined) {
         continue;
+      }
+      if (recoveredChunkNumber !== step.chunkNumber) {
+        recoveredChunkNumber = step.chunkNumber;
+        recoveredFeasible = undefined;
       }
       const narrowed = this.pruneBackwardStep(step, next[index + 1], feasible);
       if (narrowed !== undefined) {
         next[index] = narrowed;
       }
       if (index > 0) {
-        const prior = this.preimageOfStep(step, feasible);
+        const anchorFallback =
+          step.kind === "anchor" && recoveredFeasible !== undefined ? recoveredFeasible : feasible;
+        const prior = this.preimageOfStep(step, feasible, anchorFallback);
+        recoveredFeasible = this.nextRecoveredFeasible(step, feasible, recoveredFeasible);
         feasible = bestEffort && prior.length === 0 ? [{ lo: 0, hi: this.#host.lineCount }] : prior;
       }
     }

@@ -1277,5 +1277,34 @@ nodeTest(
         return true;
       },
     );
+
+    // A shortened exact-prefix retry must still model the full normalized pattern past fuzzyTailStart.
+    const retryToFull = `X\na\nf\nX\n a\n\nstop\na\n${"z\n".repeat(49_996)}`;
+    assert.throws(
+      () => apply(retryToFull, "@@\n-X\n+A\n@@\n-a\n-\n+B\n@@\n-stop\n+STOP"),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Ambiguous context in chunk 1: matches at lines 1, 4\./);
+        return true;
+      },
+    );
+
+    // Recovering a numeric header forbids a pinned empty retry on the following context step.
+    assert.equal(
+      apply("X\n-1 +1 @@\n\nX\nend\n", "@@\n-X\n+A\n@@ -1 +1 @@\n-\n+B\n@@\n-end\n+END").text,
+      "A\n-1 +1 @@\nB\nX\nEND\n",
+    );
+
+    // Best-effort diagnostics over large disjoint feasible intervals never spread onto the call stack.
+    const largeDisjoint = `${"X\n".repeat(150_000)}Y\nX\nX\nX\nX\n Y\n${"Z\n".repeat(49_999)}`;
+    assert.throws(
+      () => apply(largeDisjoint, "@@\n-X\n+A\n@@\n-Y\n+B\n@@\n-missing\n+M"),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Could not find context in chunk 3/);
+        assert.match(error.message, /Ambiguous context in chunk 1/);
+        return true;
+      },
+    );
   },
 );

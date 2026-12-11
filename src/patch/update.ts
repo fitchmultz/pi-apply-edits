@@ -224,9 +224,10 @@ class PatchUpdater {
       step: this.buildAnchorStep({
         chunkNumber: input.chunkNumber,
         pattern: [input.trailing],
+        primaryPattern: [input.anchor],
         scope: trailingScope,
         found: match,
-        numericFallbackPattern: undefined,
+        numericFallbackPattern: [input.trailing],
         numericFallbackAllowsEmpty: false,
       }),
       recoveredNumericHeader: true,
@@ -236,6 +237,7 @@ class PatchUpdater {
   private buildAnchorStep(input: {
     readonly chunkNumber: number;
     readonly pattern: readonly string[];
+    readonly primaryPattern?: readonly string[] | undefined;
     readonly scope: MatchScope;
     readonly found: MatchCandidates;
     readonly numericFallbackPattern: readonly string[] | undefined;
@@ -245,6 +247,7 @@ class PatchUpdater {
       kind: "anchor",
       chunkNumber: input.chunkNumber,
       pattern: input.pattern,
+      primaryPattern: input.primaryPattern,
       delta: 1,
       strategy: input.found.strategy,
       includesBomAtZero: input.found.includesBomAtZero,
@@ -364,14 +367,20 @@ class PatchUpdater {
       return { error: this.#matcher.missing(input.context, scope).message };
     }
     if (retryContext.length === 0) {
+      const addition = this.planAdditionStep(
+        input.chunk,
+        retryLines,
+        input.chunkNumber,
+        input.minStart,
+        input.previousAnchor,
+      );
       return {
-        step: this.planAdditionStep(
-          input.chunk,
-          retryLines,
-          input.chunkNumber,
-          input.minStart,
-          input.previousAnchor,
-        ),
+        step: {
+          ...addition,
+          primaryPattern: input.context,
+          primaryDelta: chunkCursorDelta(input.chunk.lines),
+          retryEmptyMode: addition.pinnedToPrevious ? "pinned" : "eof",
+        },
       };
     }
     const retryFound = this.#matcher.findCandidates(retryContext, scope);
@@ -383,6 +392,10 @@ class PatchUpdater {
         chunkNumber: input.chunkNumber,
         lines: retryLines,
         pattern: retryContext,
+        primaryPattern: input.context,
+        primaryDelta: chunkCursorDelta(input.chunk.lines),
+        retryPattern: retryContext,
+        retryDelta: chunkCursorDelta(retryLines),
         scope,
         found: retryFound,
       }),
@@ -393,6 +406,8 @@ class PatchUpdater {
     readonly chunkNumber: number;
     readonly lines: readonly ChunkLine[];
     readonly pattern: readonly string[];
+    readonly primaryPattern?: readonly string[] | undefined;
+    readonly primaryDelta?: number | undefined;
     readonly scope: MatchScope;
     readonly found: MatchCandidates;
     readonly retryPattern?: readonly string[] | undefined;
@@ -404,6 +419,8 @@ class PatchUpdater {
       chunkNumber: input.chunkNumber,
       lines: input.lines,
       pattern: input.pattern,
+      primaryPattern: input.primaryPattern,
+      primaryDelta: input.primaryDelta,
       delta: chunkCursorDelta(input.lines),
       strategy: input.found.strategy,
       includesBomAtZero: input.found.includesBomAtZero,
