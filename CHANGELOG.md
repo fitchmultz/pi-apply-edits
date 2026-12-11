@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.17 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: upgrade dependencies to latest and remove unused exports (#177) ([8fea697](https://github.com/fitchmultz/pi-apply-edits/commit/8fea6976d71f86c771786290ff1d3911c54f0eba))
+
+### What's Changed
+
+- chore: upgrade dependencies and remove dead exports by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/177
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.16...v1.1.17
+
 ## 1.1.16 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
