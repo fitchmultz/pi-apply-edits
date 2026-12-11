@@ -1230,3 +1230,52 @@ nodeTest("reports ambiguous and missing chunks together in one error", () => {
     },
   );
 });
+
+nodeTest(
+  "sequence disambiguation preserves normalization-boundary gaps, numeric bounds, and anchored retries",
+  () => {
+    // Normalization-boundary gap with trailing-empty-line retry (fuzzyTailStart = 5).
+    const retryBoundary = [
+      "marker",
+      "target",
+      "",
+      "marker",
+      "filler",
+      "  target",
+      "",
+      "stop",
+      "target",
+      ...Array.from({ length: 49_996 }, () => "pad"),
+    ].join("\n");
+    const retryUpdated = apply(
+      retryBoundary,
+      "@@\n-marker\n+MARKER\n@@\n-target\n-\n+TARGET\n@@\n-stop\n+STOP",
+    );
+    assert.equal(
+      retryUpdated.text.split("\n").slice(0, 9).join("\n"),
+      "MARKER\nTARGET\nmarker\nfiller\n  target\n\nSTOP\ntarget\npad",
+    );
+
+    // Normalization-boundary gap with whitespace-matched successor (fuzzyTailStart = 4).
+    const fuzzyBoundary = `X\nY\nX\nZ\nY \n${"Z\n".repeat(49_999)}`;
+    const fuzzyUpdated = apply(fuzzyBoundary, "@@\n-X\n+A\n@@\n-Y\n+B");
+    assert.equal(fuzzyUpdated.text.slice(0, 10), "A\nB\nX\nZ\nY ");
+
+    // Numeric anchor fallback cannot admit cursors before the fallback starts.
+    const numericAnchored = apply(
+      "X\n-1 +1 @@\nX\nC\n-1 +1 @@ \n",
+      "@@\n-X\n+A\n@@ -1 +1 @@\n-C\n+D",
+    );
+    assert.equal(numericAnchored.text, "A\n-1 +1 @@\nX\nD\n-1 +1 @@ \n");
+
+    // Anchored trailing-empty-line retry pins immediately after the anchor rather than jumping to EOF.
+    assert.throws(
+      () => apply("X\nH\n\nX\n H\nC\n", "@@\n-X\n+Y\n@@ H\n-\n+K\n@@\n-C\n+D"),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Ambiguous context in chunk 1: matches at lines 1, 4\./);
+        return true;
+      },
+    );
+  },
+);

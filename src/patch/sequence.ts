@@ -15,18 +15,22 @@ export interface PlannedStep {
   readonly pinnedToPrevious: boolean;
   readonly retryPattern?: readonly string[] | undefined;
   readonly retryDelta?: number | undefined;
-  readonly retryAllowsEmptyAddition?: boolean | undefined;
+  readonly retryEmptyMode?: "eof" | "pinned" | undefined;
   readonly numericFallbackPattern?: readonly string[] | undefined;
   readonly numericFallbackAllowsEmpty?: boolean | undefined;
   readonly scope: MatchScope;
   readonly normalize: (text: string) => string;
   readonly indices: readonly number[];
-  readonly replan?: ((start: number) => PlannedStep) | undefined;
 }
 
 export interface ChunkError {
   readonly chunkNumber: number;
   readonly message: string;
+}
+
+interface Interval {
+  readonly lo: number;
+  readonly hi: number;
 }
 
 export const oldSide = (lines: readonly ChunkLine[]): string[] =>
@@ -135,6 +139,72 @@ function largestAtMost(indices: readonly number[], limit: number): number | unde
   return low === 0 ? undefined : indices[low - 1];
 }
 
+function coalesceIntervals(intervals: readonly Interval[]): Interval[] {
+  if (intervals.length <= 1) {
+    return [...intervals];
+  }
+  const sorted = intervals.toSorted((left, right) => left.lo - right.lo);
+  const merged: Interval[] = [];
+  for (const interval of sorted) {
+    const previous = merged.at(-1);
+    if (previous !== undefined && interval.lo <= previous.hi + 1) {
+      merged[merged.length - 1] = { lo: previous.lo, hi: Math.max(previous.hi, interval.hi) };
+    } else {
+      merged.push(interval);
+    }
+  }
+  return merged;
+}
+
+function intersectIntervals(lo: number, hi: number, feasible: readonly Interval[]): Interval[] {
+  const result: Interval[] = [];
+  for (const interval of feasible) {
+    const start = Math.max(lo, interval.lo);
+    const end = Math.min(hi, interval.hi);
+    if (start <= end) {
+      result.push({ lo: start, hi: end });
+    }
+  }
+  return result;
+}
+
+function maxFeasibleHit(
+  indices: readonly number[],
+  delta: number,
+  feasible: readonly Interval[],
+): number | undefined {
+  for (let index = feasible.length - 1; index >= 0; index--) {
+    const interval = feasible[index];
+    if (interval === undefined) {
+      continue;
+    }
+    const hit = largestAtMost(indices, interval.hi - delta);
+    if (hit !== undefined && hit + delta >= interval.lo) {
+      return hit;
+    }
+  }
+  return undefined;
+}
+
+function filterIndicesByFeasible(
+  indices: readonly number[],
+  delta: number,
+  feasible: readonly Interval[],
+): readonly number[] {
+  if (indices.length === 0 || feasible.length === 0) {
+    return [];
+  }
+  const only = feasible[0];
+  if (feasible.length === 1 && only !== undefined) {
+    return sliceIndices(indices, only.lo - delta, only.hi - delta);
+  }
+  const kept: number[] = [];
+  for (const interval of feasible) {
+    kept.push(...sliceIndices(indices, interval.lo - delta, interval.hi - delta));
+  }
+  return kept;
+}
+
 export function formatChunkErrors(errors: readonly ChunkError[], total: number): string {
   const ordered = errors.toSorted((left, right) => left.chunkNumber - right.chunkNumber);
   const limited = ordered.slice(0, MAX_REPORTED_FAILURES);
@@ -164,9 +234,9 @@ export interface SequenceHost {
 }
 
 /**
- * Backward-forward feasibility narrowing over the ordered anchor/chunk sequence.
- * Walks each step's exact-first suffix tiers (at most 4-8 per step) to compute the sound
- * upper incoming-cursor bound in linear time without candidate-count cutoffs.
+ * Exact single-pass backward feasibility over the ordered anchor/chunk sequence.
+ * Walks each step's exact-first suffix tiers (at most 4-8 per step) to compute exact
+ * feasible incoming-cursor intervals in linear time without candidate-count cutoffs.
  */
 export class SequencePlanner {
   readonly #host: SequenceHost;
@@ -176,19 +246,10 @@ export class SequencePlanner {
   }
 
   prune(initialSteps: readonly PlannedStep[]): PlannedStep[] {
-    let steps = [...initialSteps];
-    if (steps.length <= 1 || !this.hasAmbiguousContextStep(steps)) {
-      return steps;
+    if (initialSteps.length <= 1 || !this.hasAmbiguousContextStep(initialSteps)) {
+      return [...initialSteps];
     }
-    let changed = true;
-    while (changed) {
-      const backward = this.pruneBackward(steps, false);
-      steps = backward.steps;
-      const forward = this.pruneForward(steps);
-      steps = forward.steps;
-      changed = backward.changed || forward.changed;
-    }
-    return steps;
+    return this.pruneBackward(initialSteps, false);
   }
 
   /** Best-effort pruning before reporting errors alongside missing chunks (never throws). */
@@ -196,7 +257,7 @@ export class SequencePlanner {
     if (initialSteps.length <= 1 || !this.hasAmbiguousContextStep(initialSteps)) {
       return [...initialSteps];
     }
-    return this.pruneBackward(initialSteps, true).steps;
+    return this.pruneBackward(initialSteps, true);
   }
 
   private hasAmbiguousContextStep(steps: readonly PlannedStep[]): boolean {
@@ -221,236 +282,189 @@ export class SequencePlanner {
     return this.#host.matcher.findCandidates(pattern, scope);
   }
 
-  private maxPatternStart(input: {
+  private collectPatternPreimage(input: {
     readonly step: PlannedStep;
     readonly pattern: readonly string[];
     readonly delta: number;
     readonly start: number;
     readonly clampEnd: number;
-    readonly limit: number;
+    readonly feasible: readonly Interval[];
     readonly numericHeader: boolean;
-  }): { readonly best: number; readonly nextCursor: number } {
+    readonly ranges: Interval[];
+  }): number {
     let cursor = input.start;
-    let best = -1;
     while (cursor <= input.clampEnd) {
       const found = this.findForStep(input.step, input.pattern, cursor, input.numericHeader);
       const end = found?.indices.at(-1);
       if (found === undefined || end === undefined) {
         break;
       }
-      const hit = largestAtMost(found.indices, input.limit - input.delta);
+      const hit = maxFeasibleHit(found.indices, input.delta, input.feasible);
       if (hit !== undefined && hit >= cursor) {
-        best = Math.max(best, Math.min(hit, input.clampEnd));
+        input.ranges.push({ lo: cursor, hi: Math.min(hit, input.clampEnd) });
       }
       if (end >= input.clampEnd) {
-        return { best, nextCursor: input.clampEnd + 1 };
+        return input.clampEnd + 1;
       }
       cursor = end + 1;
     }
-    return { best, nextCursor: cursor };
+    return cursor;
   }
 
-  private maxFallbackStart(
-    step: PlannedStep,
-    start: number,
-    clampEnd: number,
-    limit: number,
-  ): number {
+  private collectFallbackPreimage(input: {
+    readonly step: PlannedStep;
+    readonly start: number;
+    readonly clampEnd: number;
+    readonly feasible: readonly Interval[];
+    readonly ranges: Interval[];
+  }): void {
+    const { step, start, clampEnd, feasible, ranges } = input;
     if (start > clampEnd) {
-      return -1;
+      return;
     }
     if (step.kind === "anchor") {
       if (step.numericFallbackAllowsEmpty === true) {
-        return Math.min(limit, clampEnd);
-      }
-      if (step.numericFallbackPattern !== undefined) {
-        return this.maxPatternStart({
+        ranges.push(...intersectIntervals(start, clampEnd, feasible));
+      } else if (step.numericFallbackPattern !== undefined) {
+        this.collectPatternPreimage({
           step,
           pattern: step.numericFallbackPattern,
           delta: 1,
           start,
           clampEnd,
-          limit,
+          feasible,
           numericHeader: true,
-        }).best;
+          ranges,
+        });
       }
-      return -1;
+      return;
     }
-    if (step.retryAllowsEmptyAddition === true) {
-      return this.#host.lineCount <= limit ? clampEnd : -1;
-    }
-    if (step.retryPattern !== undefined && step.retryDelta !== undefined) {
-      return this.maxPatternStart({
+    if (step.retryEmptyMode === "pinned") {
+      ranges.push(...intersectIntervals(start, clampEnd, feasible));
+    } else if (step.retryEmptyMode === "eof") {
+      if (
+        feasible.some(
+          (interval) => this.#host.lineCount >= interval.lo && this.#host.lineCount <= interval.hi,
+        )
+      ) {
+        ranges.push({ lo: start, hi: clampEnd });
+      }
+    } else if (step.retryPattern !== undefined && step.retryDelta !== undefined) {
+      this.collectPatternPreimage({
         step,
         pattern: step.retryPattern,
         delta: step.retryDelta,
         start,
         clampEnd,
-        limit,
+        feasible,
         numericHeader: false,
-      }).best;
+        ranges,
+      });
     }
-    return -1;
   }
 
-  private maxFeasibleStart(step: PlannedStep, limit: number): number {
-    if (
-      limit < 0 ||
-      step.pinnedToPrevious ||
-      (step.kind === "anchor" && step.pattern.length === 0)
-    ) {
-      return limit < 0 ? -1 : limit;
+  private preimageOfStep(step: PlannedStep, feasible: readonly Interval[]): Interval[] {
+    if (feasible.length === 0) {
+      return [];
+    }
+    if (step.pinnedToPrevious) {
+      return [...feasible];
     }
     if (step.pattern.length === 0) {
       const candidate = maxStartIndex(step);
-      return candidate >= 0 && candidate <= limit ? candidate : -1;
+      return candidate >= 0 &&
+        feasible.some((interval) => candidate >= interval.lo && candidate <= interval.hi)
+        ? [{ lo: 0, hi: candidate }]
+        : [];
     }
+    const ranges: Interval[] = [];
     const fuzzyStart = this.#host.fuzzyTailStart();
     let cursor = step.scope.start;
-    let best = -1;
     if (cursor < fuzzyStart) {
-      const prefix = this.maxExactPrefixStart(step, cursor, fuzzyStart, limit);
-      best = prefix.best;
-      cursor = prefix.cursor;
+      cursor = this.collectExactPrefixPreimage(step, cursor, fuzzyStart, feasible, ranges);
     }
-    const primary = this.maxPatternStart({
+    cursor = this.collectPatternPreimage({
       step,
       pattern: step.pattern,
       delta: step.delta,
       start: cursor,
       clampEnd: this.#host.lineCount,
-      limit,
+      feasible,
       numericHeader: false,
+      ranges,
     });
-    best = Math.max(best, primary.best);
-    return Math.max(
-      best,
-      this.maxFallbackStart(step, primary.nextCursor, this.#host.lineCount, limit),
-    );
+    this.collectFallbackPreimage({
+      step,
+      start: cursor,
+      clampEnd: this.#host.lineCount,
+      feasible,
+      ranges,
+    });
+    return coalesceIntervals(ranges);
   }
 
-  private maxExactPrefixStart(
+  private collectExactPrefixPreimage(
     step: PlannedStep,
     start: number,
     fuzzyStart: number,
-    limit: number,
-  ): { readonly best: number; readonly cursor: number } {
+    feasible: readonly Interval[],
+    ranges: Interval[],
+  ): number {
     let cursor = start;
-    let best = -1;
     const exact = this.findForStep(step, step.pattern, cursor, false);
     const end = exact?.indices.at(-1);
     if (exact !== undefined && end !== undefined) {
-      const hit = largestAtMost(exact.indices, limit - step.delta);
+      const hit = maxFeasibleHit(exact.indices, step.delta, feasible);
       if (hit !== undefined && hit >= cursor) {
-        best = hit;
+        ranges.push({ lo: cursor, hi: hit });
       }
       cursor = end + 1;
     }
     if (cursor < fuzzyStart) {
-      best = Math.max(best, this.maxFallbackStart(step, cursor, fuzzyStart - 1, limit));
+      this.collectFallbackPreimage({
+        step,
+        start: cursor,
+        clampEnd: fuzzyStart - 1,
+        feasible,
+        ranges,
+      });
       cursor = fuzzyStart;
     }
-    return { best, cursor };
+    return cursor;
   }
 
   private pruneBackwardStep(
     step: PlannedStep,
     nextStep: PlannedStep | undefined,
-    limit: number,
-    bestEffort: boolean,
+    feasible: readonly Interval[],
   ): PlannedStep | undefined {
     if (step.kind !== "context" || step.pinnedToPrevious || nextStep === undefined) {
       return undefined;
     }
-    const filtered = sliceIndices(step.indices, Number.NEGATIVE_INFINITY, limit - step.delta);
-    if (filtered.length === 0) {
-      if (!bestEffort) {
-        this.throwNarrowedMissing(nextStep, minNextCursor(step));
-      }
+    const filtered = filterIndicesByFeasible(step.indices, step.delta, feasible);
+    if (filtered.length === 0 || filtered.length >= step.indices.length) {
       return undefined;
     }
-    return filtered.length < step.indices.length ? { ...step, indices: filtered } : undefined;
+    return { ...step, indices: filtered };
   }
 
-  private pruneBackward(
-    steps: readonly PlannedStep[],
-    bestEffort: boolean,
-  ): { readonly steps: PlannedStep[]; readonly changed: boolean } {
+  private pruneBackward(steps: readonly PlannedStep[], bestEffort: boolean): PlannedStep[] {
     const next = [...steps];
-    let changed = false;
-    let limit = this.#host.lineCount;
+    let feasible: readonly Interval[] = [{ lo: 0, hi: this.#host.lineCount }];
     for (let index = next.length - 1; index >= 0; index--) {
       const step = next[index];
       if (step === undefined) {
         continue;
       }
-      const narrowed = this.pruneBackwardStep(step, next[index + 1], limit, bestEffort);
+      const narrowed = this.pruneBackwardStep(step, next[index + 1], feasible);
       if (narrowed !== undefined) {
         next[index] = narrowed;
-        changed = true;
       }
       if (index > 0) {
-        const prior = this.maxFeasibleStart(step, limit);
-        limit = bestEffort && prior < 0 ? this.#host.lineCount : prior;
+        const prior = this.preimageOfStep(step, feasible);
+        feasible = bestEffort && prior.length === 0 ? [{ lo: 0, hi: this.#host.lineCount }] : prior;
       }
     }
-    return { steps: next, changed };
-  }
-
-  private pruneForward(steps: readonly PlannedStep[]): {
-    readonly steps: PlannedStep[];
-    readonly changed: boolean;
-  } {
-    const next = [...steps];
-    let changed = false;
-    for (let index = 1; index < next.length; index++) {
-      const previous = next[index - 1];
-      const step = next[index];
-      if (previous === undefined || step === undefined) {
-        continue;
-      }
-      if (step.pinnedToPrevious) {
-        const pinned = previous.indices.map((value) => value + previous.delta);
-        if (pinned.length < step.indices.length) {
-          next[index] = { ...step, indices: pinned };
-          changed = true;
-        }
-        continue;
-      }
-      const floor = minNextCursor(previous);
-      const filtered = sliceIndices(step.indices, floor, Number.POSITIVE_INFINITY);
-      if (filtered.length === 0) {
-        next[index] =
-          step.replan === undefined ? this.throwNarrowedMissing(step, floor) : step.replan(floor);
-        changed = true;
-        continue;
-      }
-      if (filtered.length < step.indices.length) {
-        next[index] = {
-          ...step,
-          scope: this.#host.scope(
-            step.scope.kind,
-            step.scope.eof,
-            step.chunkNumber,
-            floor,
-            step.scope.numericHeader,
-          ),
-          indices: filtered,
-        };
-        changed = true;
-      }
-    }
-    return { steps: next, changed };
-  }
-
-  private throwNarrowedMissing(step: PlannedStep, start: number): never {
-    const narrowed = this.#host.scope(
-      step.scope.kind,
-      step.scope.eof,
-      step.chunkNumber,
-      start,
-      step.scope.numericHeader,
-    );
-    throw this.#host.matcher.missing(step.pattern, narrowed);
+    return next;
   }
 }
