@@ -162,6 +162,7 @@ function endMatchAfter(
         newText: "",
         field: "endText",
         correctionSkipped: endMatch.correctionSkipped || earlier.correctionSkipped,
+        searchFromOffset: offset,
       }),
     );
   }

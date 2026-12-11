@@ -650,6 +650,38 @@ const longDiagnosticBlock = Array.from(
   { length: 15 },
   (_, index) => `const label_${index} = "${"abcdefgh".repeat(12)}";`,
 ).join("\n");
+function boilerplateRecovery(body: readonly string[], decoys: number, label: string) {
+  const head = [
+    "fn start {",
+    "  shared boilerplate A",
+    "  shared boilerplate B",
+    "  shared boilerplate C",
+  ];
+  const tail = ["  shared boilerplate D", "  shared boilerplate E", "  shared boilerplate F", "}"];
+  const block = (lines: readonly string[]) => [...head, ...lines, ...tail].join("\n");
+  const oldText = block(body);
+  const actual = oldText.replace("blue", "cyan");
+  const decoy = block(body.map(() => "  empty"));
+  const blockLines = head.length + body.length + tail.length;
+  return {
+    name: `${label} recovery distinguishes blocks with identical boilerplate`,
+    original: `${`${decoy}\n`.repeat(decoys)}${actual}`,
+    edits: [{ oldText, newText: "updated" }],
+    expected: [
+      new RegExp(`${label} is lines ${decoys * blockLines + 1}-${(decoys + 1) * blockLines}`),
+      /configure cyan channel/,
+      /Use the actual block above as oldText/,
+    ],
+    forbidden: [],
+  };
+}
+
+const diagnosticChannels = [
+  "  configure blue channel",
+  "  configure green channel",
+  "  configure red channel",
+  "  configure alpha channel",
+];
 for (const fixture of [
   {
     name: "complete nearby block and possible idempotence",
@@ -683,6 +715,12 @@ for (const fixture of [
     expected: [/Closest block is lines 1-15/, /excerpt truncated/i, /read.*lines 1-15/i],
     forbidden: [/Use the actual block above/],
   },
+  boilerplateRecovery(diagnosticChannels, 17, "Closest block"),
+  boilerplateRecovery(
+    [...Array<string>(12).fill("  empty"), ...diagnosticChannels],
+    800,
+    "Similar sampled block",
+  ),
   {
     name: "preceding edits are identified as unpublished intermediate state",
     original: "const value = 1;\nreturn value;\n",
@@ -8180,6 +8218,46 @@ nodeTest(
       );
       assert.deepEqual(partial.details.modifiedFiles, [await realpath(changed)]);
       assert.equal(await readFile(changed, "utf8"), "after\n");
+    });
+  },
+);
+
+nodeTest(
+  "missing endText diagnostic searches only after oldText and reports accurate file line numbers",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const target = join(directory, "scoped-end.ts");
+      const content = [
+        "// before marker: very close decoy",
+        "const endMarkerCandidate = 1;",
+        "const startAnchor = true;",
+        "const middleWork = 2;",
+        "const endMarkerActual = 3;",
+        "",
+      ].join("\n");
+      await writeFile(target, content);
+      const result = await replaceTextInFiles(
+        {
+          files: [
+            {
+              path: target,
+              edits: [
+                {
+                  oldText: "const startAnchor = true;",
+                  endText: "const endMarkerCandidat = 1;",
+                  newText: "const replaced = true;",
+                },
+              ],
+            },
+          ],
+        },
+        directory,
+      );
+      assert(result.details.error !== undefined);
+      assert.match(result.details.error, /Could not find edits\[0\]\.endText/);
+      assert.doesNotMatch(result.details.error, /endMarkerCandidate/);
+      assert.match(result.details.error, /lines 5-5/);
+      assert.match(result.details.error, /endMarkerActual/);
     });
   },
 );

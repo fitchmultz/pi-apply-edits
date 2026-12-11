@@ -357,6 +357,26 @@ const correctedContext = correctionContext
   .join("\n");
 const correctionPadding = "// unchanged filler\n".repeat(1_000);
 const correctionBody = `@@\n${correctionContext.map((line) => ` ${line}`).join("\n")}\n-old\n+new`;
+const boilerplatePatchHead = [
+  "fn start {",
+  "  shared boilerplate A",
+  "  shared boilerplate B",
+  "  shared boilerplate C",
+];
+const boilerplatePatchTail = [
+  "  shared boilerplate D",
+  "  shared boilerplate E",
+  "  shared boilerplate F",
+  "}",
+];
+const boilerplatePatchBlock = [
+  ...boilerplatePatchHead,
+  "  configure blue channel",
+  "  configure green channel",
+  "  configure red channel",
+  "  configure alpha channel",
+  ...boilerplatePatchTail,
+];
 
 for (const fixture of [
   {
@@ -570,6 +590,21 @@ for (const fixture of [
       /\nmissing\n\[Showing lines 1114-1121 of matched lines 1001-1121\.\]/,
     ],
     forbidden: [/was skipped/, /Current scoped context/],
+  },
+  {
+    name: "large in-limit scope votes with distinctive interior lines past boilerplate decoys",
+    original:
+      `${[...boilerplatePatchHead, ...Array<string>(4).fill("  empty"), ...boilerplatePatchTail].join("\n")}\n`.repeat(
+        1_400,
+      ) + `${boilerplatePatchBlock.join("\n").replace("blue", "cyan")}\n`,
+    body: ["@@", ...boilerplatePatchBlock.map((line) => `-${line}`), "+updated"].join("\n"),
+    preview: false,
+    expected: [
+      /Closest match in scope \(lines 16803-16810, \d+% similar\):/,
+      /configure cyan channel/,
+      /of matched lines 16801-16812/,
+    ],
+    forbidden: [/  empty/],
   },
   {
     name: "large in-limit scope samples for a closest match when no anchor lines match",
