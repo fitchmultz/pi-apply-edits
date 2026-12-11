@@ -146,9 +146,11 @@ for (const source of imports) {
 
 for (const source of [
   "export function f(a: number[], b: number[]) { a.push(...b); }",
+  'export function f(a: number[], b: number[]) { a["push"](...b); }',
   "export function f(a: number[], b: number[]) { a.unshift(...b); }",
   "export function f(a: number[]) { return Math.min(...a); }",
   "export function f(a: number[]) { return Math.max(...a); }",
+  'export function f(a: number[]) { return Math["max"](...a); }',
 ]) {
   nodeTest(`runtime source forbids call-stack argument spreads: ${source}`, () => {
     assert.deepEqual(checkSourceProfiles("test/probe.ts", source), []);

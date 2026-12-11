@@ -40,19 +40,32 @@ function runtimeSource(path: string): boolean {
 const SPREAD_ARRAY_METHODS = new Set(["push", "unshift"]);
 const SPREAD_MATH_METHODS = new Set(["min", "max"]);
 
+function staticMemberName(callee: Expression): string | undefined {
+  if (callee.type !== "MemberExpression") {
+    return undefined;
+  }
+  if (!callee.computed) {
+    return callee.property.type === "Identifier" ? callee.property.name : undefined;
+  }
+  if (callee.property.type === "Literal" && typeof callee.property.value === "string") {
+    return callee.property.value;
+  }
+  if (callee.property.type === "TemplateLiteral" && callee.property.expressions.length === 0) {
+    return callee.property.quasis[0]?.value.cooked ?? undefined;
+  }
+  return undefined;
+}
+
 function isUnboundedSpreadTarget(callee: Expression): boolean {
-  if (
-    callee.type !== "MemberExpression" ||
-    callee.computed ||
-    callee.property.type !== "Identifier"
-  ) {
+  const name = staticMemberName(callee);
+  if (callee.type !== "MemberExpression" || name === undefined) {
     return false;
   }
-  if (SPREAD_ARRAY_METHODS.has(callee.property.name)) {
+  if (SPREAD_ARRAY_METHODS.has(name)) {
     return true;
   }
   return (
-    SPREAD_MATH_METHODS.has(callee.property.name) &&
+    SPREAD_MATH_METHODS.has(name) &&
     callee.object.type === "Identifier" &&
     callee.object.name === "Math"
   );
