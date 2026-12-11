@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.15 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor(patch,policy): make invalid planner states and runtime spread overflows unrepresentable (#174) ([8574699](https://github.com/fitchmultz/pi-apply-edits/commit/857469957ca24b36b3643123883c8681136d6dad))
+
+### What's Changed
+
+- refactor(patch,policy): make invalid planner states and runtime spread overflows unrepresentable by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/174
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.14...v1.1.15
+
 ## 1.1.14 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
