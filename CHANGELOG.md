@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 1.1.18 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+
 - Reject batch entries that name the same missing Windows file with different casing, so the batch returns a duplicate-file error instead of hanging on Pi's file queue.
+
+<!-- npm-release:unreleased:end -->
+
+- Sync Pi development dependencies to 1.10.0 (PEA-246) (#178) ([956ac1c](https://github.com/fitchmultz/pi-apply-edits/commit/956ac1c2b58bc8762c37e59118f8264f694f0656))
+
+### What's Changed
+
+- Sync Pi development dependencies to 1.10.0 (PEA-246) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/178
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.17...v1.1.18
 
 ## 1.1.17 - 2026-12-11
 
