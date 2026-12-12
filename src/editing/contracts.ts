@@ -201,6 +201,7 @@ export interface EditSearch {
   readonly applyAll: boolean;
   readonly maxResultLength: number;
   readonly field?: "oldText" | "endText" | undefined;
+  readonly partialFirstLine?: boolean;
 }
 export interface ExecutionOptions {
   readonly cwd: string;

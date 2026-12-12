@@ -15,7 +15,7 @@ import {
 import { findMatch, toReplacement, type MatchAttempt } from "./matching.ts";
 import { missingEditMessage, orderedEditState } from "./diagnostics.ts";
 import { targetedAmbiguity, type AmbiguityMode } from "./ambiguity.ts";
-import { hasFinalLineEnding, lineNumbersAt } from "./text.ts";
+import { hasFinalLineEnding, lineNumbersAt, lineStartAt } from "./text.ts";
 import {
   EditExpansionError,
   applyReplacements,
@@ -147,7 +147,11 @@ function endMatchAfter(
     field: "endText" as const,
   };
   const offset = start.matchEnd;
-  const endMatch = findMatch(content.slice(offset), search);
+  const endMatch = findMatch(content.slice(offset), {
+    ...search,
+    // Exact matches may start mid-line, but correction is only for whole source lines.
+    partialFirstLine: lineStartAt(content, offset, offset) === undefined,
+  });
   if (endMatch.strategy === "missing") {
     const earlier = findMatch(content, search);
     if (earlier.strategy !== "missing") {
