@@ -211,6 +211,48 @@ nodeTest("range ends are searched and made unique only after oldText", () => {
   );
 });
 
+nodeTest("range end correction ignores the partial line after an inline start", async () => {
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        "START\n  “STOP”\n",
+        [{ oldText: "START\n  ", endText: '"STOP"', newText: "" }],
+        "file.txt",
+      ),
+    /Could not find edits\[0\]\.endText/,
+  );
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "file.txt");
+    const original = "prefix START“STOP”\nkeep this\n";
+    await writeFile(path, original);
+    const preview = (endText: string) =>
+      replaceTextInFiles(
+        {
+          preview: true,
+          files: [{ path, edits: [{ oldText: "START", endText, newText: "replacement" }] }],
+        },
+        directory,
+      );
+
+    const rejected = await preview('"STOP"');
+    assert.match(rejected.details.error ?? "", /Could not find edits\[0\]\.endText/);
+    assert.deepEqual(rejected.details.modifiedFiles, []);
+    assert.equal(rejected.details.files[0]?.status, "failed");
+
+    const exact = await preview("“STOP”");
+    assert.equal(singleDetails(exact.details).matches[0]?.strategy, "exact");
+    assert.match(exact.details.files[0]?.diff ?? "", /^\+prefix replacement$/m);
+    assert.equal(await readFile(path, "utf8"), original);
+
+    const withCompleteLine = "prefix START“STOP”\ninside range\n“STOP”\nkeep this\n";
+    await writeFile(path, withCompleteLine);
+    const corrected = await preview('"STOP"');
+    assert.equal(singleDetails(corrected.details).matches[0]?.strategy, "normalized");
+    assert.match(corrected.details.files[0]?.diff ?? "", /^-inside range$/m);
+    assert.equal(await readFile(path, "utf8"), withCompleteLine);
+  });
+});
+
 nodeTest("range edits reject ambiguous, missing, reversed, and incompatible anchors", () => {
   assert.throws(
     () =>

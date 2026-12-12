@@ -112,7 +112,7 @@ export function findMatch(content: string, search: EditSearch): MatchAttempt {
   if (exact.length > 0) {
     return { strategy: "exact", replacements: exact };
   }
-  const lines = searchableLines(content, search.oldText);
+  const lines = searchableLines(content, search);
   if ("strategy" in lines) {
     return lines;
   }
@@ -132,11 +132,11 @@ export function findMatch(content: string, search: EditSearch): MatchAttempt {
   }
   return NO_MATCH;
 }
-function searchableLines(content: string, search: string): SearchLines | MatchFailure {
-  if (Buffer.byteLength(search) > FUZZY_PATTERN_BYTES) {
+function searchableLines(content: string, search: EditSearch): SearchLines | MatchFailure {
+  if (Buffer.byteLength(search.oldText) > FUZZY_PATTERN_BYTES) {
     return CORRECTION_LIMIT;
   }
-  const searchLines = splitLines(search);
+  const searchLines = splitLines(search.oldText);
   if (searchLines.length > FUZZY_PATTERN_LINES) {
     return CORRECTION_LIMIT;
   }
@@ -146,7 +146,8 @@ function searchableLines(content: string, search: string): SearchLines | MatchFa
   if (content.length > FUZZY_CONTENT_CHARS || countTextLines(content) > FUZZY_CONTENT_LINES) {
     return CORRECTION_LIMIT;
   }
-  const contentLines = splitLines(content);
+  const lines = splitLines(content);
+  const contentLines = search.partialFirstLine === true ? lines.slice(1) : lines;
   if (contentLines.length >= searchLines.length) {
     return { content: contentLines, search: searchLines };
   }
