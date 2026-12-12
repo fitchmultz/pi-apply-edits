@@ -154,7 +154,7 @@ function endMatchAfter(
   });
   if (endMatch.strategy === "missing") {
     const earlier = findMatch(content, search);
-    if (earlier.strategy !== "missing") {
+    if (earlier.strategy !== "missing" && required(earlier.replacements[0]).matchEnd <= offset) {
       throw new Error(
         `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${required(earlier.replacements[0]).line}). No changes were written.`,
       );
@@ -165,7 +165,9 @@ function endMatchAfter(
         oldText: endText,
         newText: "",
         field: "endText",
-        correctionSkipped: endMatch.correctionSkipped || earlier.correctionSkipped,
+        correctionSkipped:
+          endMatch.correctionSkipped ||
+          (earlier.strategy === "missing" && earlier.correctionSkipped),
         searchFromOffset: offset,
       }),
     );

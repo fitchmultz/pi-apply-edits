@@ -212,6 +212,15 @@ nodeTest("range ends are searched and made unique only after oldText", () => {
 });
 
 nodeTest("range end correction ignores the partial line after an inline start", async () => {
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        "START\n  “STOP”\n",
+        [{ oldText: "START\n  ", endText: '"STOP"', newText: "" }],
+        "file.txt",
+      ),
+    /Could not find edits\[0\]\.endText/,
+  );
   await inTemporaryDirectory(async (directory) => {
     const path = join(directory, "file.txt");
     const original = "prefix START“STOP”\nkeep this\n";
