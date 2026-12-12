@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.19 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Limit fuzzy range endings to complete source lines (#179) ([3683617](https://github.com/fitchmultz/pi-apply-edits/commit/3683617a634dd1b392b2d92f99dd67f49c4fe9ee))
+
+### What's Changed
+
+- Limit fuzzy range endings to complete source lines by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/179
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.18...v1.1.19
+
 ## 1.1.18 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
