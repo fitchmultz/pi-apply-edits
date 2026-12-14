@@ -3971,6 +3971,37 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "combined planning and publication failures report only committed corrections once",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const edits = [{ oldText: "    old", newText: "    new" }];
+      await writeFile(join(directory, "first"), "  old\n");
+      await writeFile(join(directory, "last"), "  old\n");
+      const controller = new AbortController();
+      const result = await replaceTextInFiles(
+        { files: ["first", "missing", "last"].map((path) => ({ path, edits })) },
+        directory,
+        controller.signal,
+        (progress) => {
+          if (progress.startsWith("Completed")) {
+            controller.abort();
+          }
+        },
+      );
+      assert.equal(result.details.error, result.summary);
+      assert.match(result.summary, /Earlier planning failures/);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["applied", "failed", "failed"],
+      );
+      assert.match(result.summary, /first: edits\[0\] used indent-normalized matching/);
+      assert.equal(result.summary.match(/used indent-normalized matching/g)?.length, 1);
+      assert.equal(await readFile(join(directory, "last"), "utf8"), "  old\n");
+    });
+  },
+);
+
 nodeTest("progress callback failures still report files already committed", async () => {
   await inTemporaryDirectory(async (directory) => {
     await assertFailure(

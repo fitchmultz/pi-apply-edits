@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show which edits used corrected matching in files that were written even when another file in the same `replace_text` or `apply_patch` call failed.
+
 ## 1.1.19 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->

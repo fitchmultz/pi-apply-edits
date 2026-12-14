@@ -22,6 +22,8 @@ In Pi's default system prompt, when both `apply_patch` and `replace_text` are ac
 
 Each file in a call (up to 64 files per call) is planned completely before writing that file (no partial edits inside a file). Pre-flight structural errors (invalid arguments or edit option combinations), duplicate/alias targets, move-destination conflicts, permission, path-budget, and filesystem-safety errors reject the whole call before any write. In multi-file calls, when one or more files fail content matching, missing-target checks, or `create`-on-existing-file checks while other files plan cleanly, the valid files commit and the error reports every failed file so retries stay targeted (previews write nothing). A mid-batch publication error can still leave earlier files committed; inspect the receipt before retrying.
 
+If a batch fails after writing some files, the error reports corrected matches in those files, including the path, matching strategy, and starting line. It excludes matches that were only planned.
+
 ### `apply_patch`
 
 Accepts `input` (patch string) and optional `preview: true` (models using native grammar sampling send patch text directly and always apply; codemode calls `tools.apply_patch({ input })`).
