@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.25 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: lazy-load native addon/probes on first edit and replace macOS /bin/cp spawns with copyfile(3) (#185) ([ef28dd6](https://github.com/fitchmultz/pi-apply-edits/commit/ef28dd6a453a4b452a1ab79df6ad793468a032b1))
+
+### What's Changed
+
+- perf: lazy-load native addon/probes on first edit and replace macOS /bin/cp spawns with copyfile(3) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/185
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.24...v1.1.25
+
 ## 1.1.24 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
