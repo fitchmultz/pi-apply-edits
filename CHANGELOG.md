@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 1.1.22 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - Let Fitch Pi check directory instructions before edits, including moves and calls from codemode. Previews stay read-only.
+
+<!-- npm-release:unreleased:end -->
+
+- Let Fitch Pi check directory instructions before editing files (#182) ([18b3a4d](https://github.com/fitchmultz/pi-apply-edits/commit/18b3a4d6ce572da1cc37876b720cf34f58f5ade6))
+
+### What's Changed
+
+- Let Fitch Pi check directory instructions before editing files by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/182
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.21...v1.1.22
 
 ## 1.1.21 - 2026-12-14
 
