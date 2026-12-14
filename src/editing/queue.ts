@@ -1,6 +1,6 @@
 import { lstat, readlink, realpath } from "node:fs/promises";
 import { basename, dirname, join, sep, win32 } from "node:path";
-import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import * as pi from "@earendil-works/pi-coding-agent";
 import { isMissingPathError } from "../fs/errors.ts";
 import {
   assertNotDanglingSymbolicLink,
@@ -11,6 +11,15 @@ import {
   relativePath,
 } from "../native-path.ts";
 import { required } from "./contracts.ts";
+
+interface MutationQueues {
+  readonly withFileMutationQueue: typeof pi.withFileMutationQueue;
+  readonly withFileMutationQueues?: <T>(
+    filePaths: readonly string[],
+    fn: () => Promise<T>,
+  ) => Promise<T>;
+}
+const queues: MutationQueues = pi;
 
 export interface QueueTarget {
   readonly inputPath: string;
@@ -94,8 +103,7 @@ export async function mutationQueueKeys(filePath: string): Promise<QueueKeys> {
       throw error;
     }
   }
-  // Reject dangling aliases before nested Pi acquisition can collapse two keys onto one.
-  // External processes can still race discovery; closing that needs Pi atomic multi-key locks.
+  // Reject dangling aliases before single-key Pi hosts can collapse two locks onto one.
   await assertNotDanglingSymbolicLink(resolvedPath);
   return contentQueueKeys(await prospectiveTarget(resolvedPath), true);
 }
@@ -220,11 +228,16 @@ async function withOrderedFileLocks<T>(
 ): Promise<T> {
   const byKey = new Map(unordered.map((path) => [hostMutationKey(path), path]));
   const paths = [...byKey.keys()].sort().map((key) => required(byKey.get(key)));
+  // Pi's edit can reserve several spellings at once. Nesting single-key requests
+  // could leave that edit waiting on our first key while we wait on its second.
+  if (typeof queues.withFileMutationQueues === "function") {
+    return queues.withFileMutationQueues(paths, operation);
+  }
   const run = async (index: number): Promise<T> => {
     if (index >= paths.length) {
       return operation();
     }
-    return withFileMutationQueue(required(paths[index]), () => run(index + 1));
+    return queues.withFileMutationQueue(required(paths[index]), () => run(index + 1));
   };
   return run(0);
 }
