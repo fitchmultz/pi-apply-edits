@@ -126,6 +126,12 @@ nodeTest(
     await writeFile(target, "keep existing\n");
     assert.equal(await native.copyFile(source, target), constants.errno.EEXIST);
     assert.equal(await readFile(target, "utf8"), "keep existing\n");
+    // A source-side failure such as ENOENT must never unlink an existing unowned destination.
+    assert.equal(
+      await native.copyFile(join(directory, "absent.txt"), target),
+      constants.errno.ENOENT,
+    );
+    assert.equal(await readFile(target, "utf8"), "keep existing\n");
 
     // Copying a plain file into a directory with an inheritable ACL must clear the inherited ACL.
     const plain = join(directory, "plain.txt");

@@ -1204,3 +1204,118 @@ nodeTest(
     );
   },
 );
+
+nodeTest(
+  "failed lazy probe during planning restores suppressed built-in writers on initial and cached reads",
+  { skip: !new Set(["darwin", "linux"]).has(process.platform) },
+  async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-lazy-restore-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await writeFile(join(cwd, "sample.txt"), "before\n");
+    const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
+    const script = `
+      import nodeFs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      if (process.platform === "darwin") {
+        process.dlopen = function failingDlopen() {
+          throw new Error("simulated native addon load failure");
+        };
+      } else {
+        const originalAccess = nodeFs.promises.access;
+        nodeFs.promises.access = async function failingAccess(path, ...rest) {
+          if (path === "/bin/cp") {
+            throw Object.assign(new Error("missing"), { code: "ENOENT" });
+          }
+          return originalAccess.call(this, path, ...rest);
+        };
+        syncBuiltinESMExports();
+      }
+
+      const { default: editingExtension } = await import(${JSON.stringify(extensionUrl)});
+      function attachSession() {
+        const tools = new Map();
+        const handlers = new Map();
+        let active = ["read", "edit", "write"];
+        const builtinSource = { path: "builtin", source: "builtin", scope: "builtin", origin: "top-level" };
+        const allTools = () => [
+          { name: "read", sourceInfo: builtinSource, parameters: {} },
+          { name: "edit", sourceInfo: builtinSource, parameters: {} },
+          { name: "write", sourceInfo: builtinSource, parameters: {} },
+          ...[...tools.values()].map((tool) => ({
+            name: tool.name,
+            sourceInfo: { path: "ext", source: "ext", scope: "user", origin: "top-level" },
+            parameters: tool.parameters,
+          })),
+        ];
+        editingExtension({
+          registerFlag() {},
+          getFlag() { return false; },
+          registerTool(tool) {
+            tools.set(tool.name, tool);
+            active.push(tool.name);
+          },
+          getAllTools: allTools,
+          getActiveTools: () => [...active],
+          setActiveTools(next) { active = [...next]; },
+          getCommands: () => [],
+          events: { emit() {} },
+          on(event, handler) {
+            const list = handlers.get(event) ?? [];
+            list.push(handler);
+            handlers.set(event, list);
+          },
+        });
+        return { tools, handlers, getActive: () => [...active] };
+      }
+
+      const ctx = { cwd: ${JSON.stringify(cwd)}, sessionManager: {} };
+      const first = attachSession();
+      for (const handler of first.handlers.get("session_start") ?? []) {
+        await handler({ type: "session_start", reason: "new" }, ctx);
+      }
+      const firstAfterStart = first.getActive();
+      const firstResult = await first.tools.get("replace_text").execute(
+        "fail-1",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const firstAfterFail = first.getActive();
+
+      // A second session hits the cached unsupported probe result and must also restore writers.
+      const second = attachSession();
+      for (const handler of second.handlers.get("session_start") ?? []) {
+        await handler({ type: "session_start", reason: "new" }, ctx);
+      }
+      const secondAfterStart = second.getActive();
+      const secondResult = await second.tools.get("replace_text").execute(
+        "fail-2",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const secondAfterFail = second.getActive();
+      process.stdout.write(JSON.stringify({
+        firstAfterStart,
+        firstIsError: firstResult.isError === true,
+        firstAfterFail,
+        secondAfterStart,
+        secondIsError: secondResult.isError === true,
+        secondAfterFail,
+      }));
+    `;
+    const { stdout } = await execFile(process.execPath, ["--input-type=module", "-e", script]);
+    const observed: unknown = JSON.parse(stdout);
+    assert.partialDeepStrictEqual(observed, {
+      firstAfterStart: ["read", ...EDITING_TOOL_NAMES],
+      firstIsError: true,
+      firstAfterFail: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
+      secondAfterStart: ["read", ...EDITING_TOOL_NAMES],
+      secondIsError: true,
+      secondAfterFail: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
+    });
+    assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "before\n");
+  },
+);

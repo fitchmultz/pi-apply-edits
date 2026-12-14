@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/acl.h>
+#include <sys/clonefile.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -60,35 +61,60 @@ static int inherit_acl(const char *source, const char *target) {
   return error;
 }
 
-static int copy_file(const char *source, const char *target) {
-  int rc = copyfile(source, target, NULL, COPYFILE_ALL | COPYFILE_CLONE);
-  if (rc != 0 && (errno == EXDEV || errno == ENOTSUP || errno == ENOSYS)) {
-    rc = copyfile(source, target, NULL,
-                  COPYFILE_ALL | COPYFILE_EXCL | COPYFILE_NOFOLLOW_SRC);
+static void unlink_if_same_inode(const char *path, const struct stat *owned) {
+  struct stat current;
+  if (lstat(path, &current) == 0 && current.st_dev == owned->st_dev &&
+      current.st_ino == owned->st_ino) {
+    (void)unlink(path);
   }
-  if (rc != 0) {
+}
+
+static int fallback_copy_file(const char *source, const char *target) {
+  int src_fd = open(source, O_RDONLY | O_NOFOLLOW);
+  if (src_fd < 0)
+    return errno;
+  int dst_fd = open(target, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 0600);
+  if (dst_fd < 0) {
     int err = errno;
-    if (err != EEXIST) {
-      (void)unlink(target);
+    close(src_fd);
+    return err;
+  }
+  struct stat created;
+  int has_stat = fstat(dst_fd, &created) == 0;
+  int err = fcopyfile(src_fd, dst_fd, NULL, COPYFILE_ALL) == 0 ? 0 : errno;
+  if (err == 0) {
+    err = copy_acl(source, dst_fd);
+  }
+  close(src_fd);
+  close(dst_fd);
+  if (err != 0 && has_stat) {
+    unlink_if_same_inode(target, &created);
+  }
+  return err;
+}
+
+static int copy_file(const char *source, const char *target) {
+  // clonefile(2) is atomic and never creates or modifies target on failure.
+  if (clonefile(source, target, CLONE_NOFOLLOW | CLONE_ACL) != 0) {
+    int err = errno;
+    if (err == EXDEV || err == ENOTSUP || err == ENOSYS) {
+      return fallback_copy_file(source, target);
     }
     return err;
   }
-  // Reconcile the target ACL exactly to source: when source has no extended
-  // ACL, a fallback copy inside a directory with inheritable ACLs can leave
-  // an inherited ACL on target unless we explicitly clear it.
+  // clonefile(2) still applies target-directory inherited ACLs, so reconcile
+  // the target ACL exactly to source using an identity-checked descriptor.
   int fd = open(target, O_EVTONLY | O_NOFOLLOW);
-  if (fd < 0) {
-    int err = errno;
-    (void)unlink(target);
-    return err;
-  }
+  if (fd < 0)
+    return errno;
+  struct stat created;
+  int has_stat = fstat(fd, &created) == 0;
   int acl_err = copy_acl(source, fd);
   close(fd);
-  if (acl_err != 0) {
-    (void)unlink(target);
-    return acl_err;
+  if (acl_err != 0 && has_stat) {
+    unlink_if_same_inode(target, &created);
   }
-  return 0;
+  return acl_err;
 }
 
 enum operation { COPY, INHERIT, LINK, COPY_FILE };

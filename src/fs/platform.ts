@@ -65,9 +65,13 @@ export async function supportsExistingFileReplacement(): Promise<boolean> {
   return (await replacementSupportInfo()).supported;
 }
 
-export function replacementSupportInfo(): Promise<ReplacementSupport> {
+export async function replacementSupportInfo(): Promise<ReplacementSupport> {
   cachedReplacementSupport ??= detectReplacementSupport();
-  return cachedReplacementSupport;
+  const support = await cachedReplacementSupport;
+  if (!support.supported) {
+    notifyUnsupportedFilesystem("");
+  }
+  return support;
 }
 
 async function executableAvailable(path: string): Promise<boolean> {
@@ -274,7 +278,6 @@ export async function readPreservableAndroidMetadata(
 async function supportedReplacement(): Promise<SupportedReplacement> {
   const support = await replacementSupportInfo();
   if (!support.supported) {
-    notifyUnsupportedFilesystem("");
     throw new Error(support.reason);
   }
   return support;
