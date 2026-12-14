@@ -22,6 +22,12 @@ export function onUnsupportedFilesystem(listener: (directory: string) => void): 
   };
 }
 
+export function notifyUnsupportedFilesystem(directory: string): void {
+  for (const listener of listeners) {
+    listener(directory);
+  }
+}
+
 /**
  * Hard-link publication verifies inode identity and link counts. Filesystems such as FAT,
  * exFAT, and Docker Desktop's VirtioFS do not keep them, so their files are refused before
@@ -43,9 +49,7 @@ export async function assertPublicationFilesystem(
   if (limitation === undefined) {
     return;
   }
-  for (const listener of listeners) {
-    listener(directory);
-  }
+  notifyUnsupportedFilesystem(directory);
   throw new Error(
     `Cannot publish ${label}: the filesystem at ${directory} ${limitation}, which verified publication requires. No changes were written. Pi's built-in edit and write tools write in place and can change files on this filesystem.`,
   );

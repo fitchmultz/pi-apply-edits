@@ -6,7 +6,7 @@ import type {
   SourceInfo,
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
-import { onUnsupportedFilesystem, supportsExistingFileReplacement } from "../src/file-system.ts";
+import { maySupportExistingFileReplacement, onUnsupportedFilesystem } from "../src/file-system.ts";
 import { isRecord } from "../src/editing/contracts.ts";
 import {
   createEditingCallTracker,
@@ -46,17 +46,17 @@ export default function editingExtension(pi: ExtensionAPI): void {
   registerCallTracking(pi, ownsTool, tracker);
 
   const replaceBuiltins = builtinWriterReplacement(pi, ownsTool);
-  const start = async (ctx: ExtensionContext) => {
+  const start = (ctx: ExtensionContext) => {
     nativeContext = ctx;
-    await replaceBuiltins();
+    replaceBuiltins();
   };
-  pi.on("session_start", async (_event, ctx) => {
-    await start(ctx);
+  pi.on("session_start", (_event, ctx) => {
+    start(ctx);
   });
-  pi.on("before_agent_start", async (event, ctx) => {
+  pi.on("before_agent_start", (event, ctx) => {
     // Bare SDK prompts do not emit session_start.
     if (nativeContext === undefined) {
-      await start(ctx);
+      start(ctx);
     } else {
       nativeContext = ctx;
     }
@@ -126,7 +126,7 @@ type WriterSuppression =
 function builtinWriterReplacement(
   pi: ExtensionAPI,
   ownsTool: (name: string) => boolean,
-): () => Promise<void> {
+): () => void {
   let suppression: WriterSuppression = { kind: "none" };
   let stopWatching: (() => void) | undefined;
   const restore = () => {
@@ -153,13 +153,13 @@ function builtinWriterReplacement(
     stopWatching = undefined;
     suppression = { kind: "none" };
   });
-  return async () => {
+  return () => {
     stopWatching ??= onUnsupportedFilesystem(restore);
     const active = pi.getActiveTools();
     if (!active.some((name) => ownsTool(name)) || keepBuiltins(pi)) {
       return;
     }
-    if (!(await supportsExistingFileReplacement())) {
+    if (!maySupportExistingFileReplacement()) {
       return;
     }
     const replaceable = new Set(

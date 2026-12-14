@@ -1,4 +1,5 @@
 #define NAPI_VERSION 8
+#include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -59,7 +60,38 @@ static int inherit_acl(const char *source, const char *target) {
   return error;
 }
 
-enum operation { COPY, INHERIT, LINK };
+static int copy_file(const char *source, const char *target) {
+  int rc = copyfile(source, target, NULL, COPYFILE_ALL | COPYFILE_CLONE);
+  if (rc != 0 && (errno == EXDEV || errno == ENOTSUP || errno == ENOSYS)) {
+    rc = copyfile(source, target, NULL,
+                  COPYFILE_ALL | COPYFILE_EXCL | COPYFILE_NOFOLLOW_SRC);
+  }
+  if (rc != 0) {
+    int err = errno;
+    if (err != EEXIST) {
+      (void)unlink(target);
+    }
+    return err;
+  }
+  // Reconcile the target ACL exactly to source: when source has no extended
+  // ACL, a fallback copy inside a directory with inheritable ACLs can leave
+  // an inherited ACL on target unless we explicitly clear it.
+  int fd = open(target, O_EVTONLY | O_NOFOLLOW);
+  if (fd < 0) {
+    int err = errno;
+    (void)unlink(target);
+    return err;
+  }
+  int acl_err = copy_acl(source, fd);
+  close(fd);
+  if (acl_err != 0) {
+    (void)unlink(target);
+    return acl_err;
+  }
+  return 0;
+}
+
+enum operation { COPY, INHERIT, LINK, COPY_FILE };
 struct job {
   napi_async_work work;
   napi_deferred result;
@@ -83,6 +115,9 @@ static void execute(napi_env env, void *data) {
     job->error = linkat(AT_FDCWD, job->source, AT_FDCWD, job->target, 0) == 0
                      ? 0
                      : errno;
+    break;
+  case COPY_FILE:
+    job->error = copy_file(job->source, job->target);
     break;
   }
 }
@@ -160,8 +195,8 @@ NAPI_MODULE_INIT() {
     napi_throw_error(env, NULL, "Could not export macOS addon source digest");
     return NULL;
   }
-  static enum operation ops[] = {COPY, INHERIT, LINK};
-  const char *names[] = {"copyAcl", "inheritAcl", "linkEntry"};
+  static enum operation ops[] = {COPY, INHERIT, LINK, COPY_FILE};
+  const char *names[] = {"copyAcl", "inheritAcl", "linkEntry", "copyFile"};
   for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
     napi_value function;
     if (napi_create_function(env, names[i], NAPI_AUTO_LENGTH, submit, &ops[i],

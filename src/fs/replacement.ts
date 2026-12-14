@@ -42,6 +42,7 @@ import {
   assertSafeToReplace,
   assertSnapshotCurrent,
 } from "./snapshot.ts";
+import { notifyUnsupportedFilesystem } from "./volume-support.ts";
 
 export async function publishReplacement(
   snapshot: ReadonlyFileSnapshot,
@@ -96,6 +97,7 @@ class ReplacementPublication {
     await assertSafeToReplace(this.snapshot, this.signal);
     const support = await replacementSupportInfo();
     if (!support.supported) {
+      notifyUnsupportedFilesystem(this.directory);
       throw new Error(`${support.reason}. No changes were written.`);
     }
     let failure: unknown;

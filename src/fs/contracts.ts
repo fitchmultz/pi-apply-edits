@@ -171,12 +171,19 @@ export type ReplacementSupport =
   | {
       readonly supported: true;
       readonly strategy: "hard-link";
+      readonly copy: "macos-copyfile";
+    }
+  | {
+      readonly supported: true;
+      readonly strategy: "hard-link";
+      readonly copy: "cp";
       readonly cp: string;
-      readonly getcap?: string | undefined;
+      readonly getcap: string;
     }
   | {
       readonly supported: true;
       readonly strategy: "exchange";
+      readonly copy: "cp";
       readonly cp: string;
       readonly mv: string;
       readonly getfacl: string;

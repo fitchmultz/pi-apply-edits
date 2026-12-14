@@ -39,7 +39,10 @@ export { publishEntryDelete } from "./fs/entry-delete.ts";
 export { publishReplacement } from "./fs/replacement.ts";
 export { preparePlannedNestedFiles, discardPreparedNestedFiles } from "./fs/nested-staging.ts";
 export { publishPreparedNestedFiles } from "./fs/nested-publication.ts";
-export { supportsExistingFileReplacement } from "./fs/platform.ts";
+export {
+  maySupportExistingFileReplacement,
+  supportsExistingFileReplacement,
+} from "./fs/platform.ts";
 export { onUnsupportedFilesystem } from "./fs/volume-support.ts";
 
 /** Keep the existing filesystem API; owners in fs/ implement each publication lifecycle. */
