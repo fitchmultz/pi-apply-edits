@@ -118,9 +118,10 @@ export type ReplaceTextParameters = Static<typeof replaceTextSchema>;
 export type WriteFilesParameters = Static<typeof writeFilesSchema>;
 type Details = ApplyEditsBatchDetails | undefined;
 
-// Structural so official Pi and earlier hosts can load the same definitions.
+// Older hosts ignore the hook. Use the host's parameter type even when it supplies
+// a different TypeBox release than this extension's development dependencies.
 interface EditingTool<T extends TSchema> extends ToolDefinition<T, Details, unknown> {
-  readonly getLocalEditTargets: (params: Static<T>) => {
+  readonly getLocalEditTargets: (params: Parameters<ToolDefinition<T>["execute"]>[1]) => {
     paths: readonly string[];
     preview: boolean;
   };
