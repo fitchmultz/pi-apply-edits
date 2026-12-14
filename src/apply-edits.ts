@@ -161,29 +161,15 @@ function patchMutation(operation: ReadonlyPatchOperation): MutationInput {
   }
 }
 
-export class PreflightPatch {
-  readonly input: string;
-  readonly paths: readonly string[];
-  readonly operations: readonly ReadonlyPatchOperation[];
-
-  constructor(input: string) {
-    const { operations, paths } = parsePatch(input);
-    this.input = input;
-    this.operations = operations;
-    this.paths = paths.map(({ path }) => path);
-  }
-}
-
 export async function applyPatchToFiles(
-  input: string | PreflightPatch,
+  input: string,
   cwd: string,
   preview = false,
   signal?: AbortSignal,
   onProgress?: (summary: string) => void,
 ): Promise<EditingExecution> {
   try {
-    const patch = input instanceof PreflightPatch ? input : parsePatch(input);
-    return await executeFileBatch(patch.operations.map(patchMutation), {
+    return await executeFileBatch(parsePatch(input).operations.map(patchMutation), {
       cwd,
       preview,
       signal,

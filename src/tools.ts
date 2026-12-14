@@ -4,7 +4,6 @@ import { replaceControlCharacters, Text } from "@earendil-works/pi-tui";
 import { Type, type Static, type TSchema } from "typebox";
 import {
   applyPatchToFiles,
-  PreflightPatch,
   replaceTextInFiles,
   writeFiles,
   resolveInputPath,
@@ -255,9 +254,6 @@ export function createEditingTools(
  * provider sends JSON arguments.
  */
 function createPatchTool(admission: CwdAdmission): PatchTool {
-  // Pi clones arguments for validation and lets tool_call hooks rewrite them. Share
-  // only the post-hook parse with execution; blocked calls need no explicit cleanup.
-  const preflight = new WeakMap<Static<typeof patchSchema>, PreflightPatch>();
   return {
     ...shared,
     name: "apply_patch",
@@ -284,16 +280,15 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
       });
     },
     getLocalEditTargets(params) {
-      const patch = new PreflightPatch(params.input);
-      preflight.set(params, patch);
-      return { paths: patch.paths, preview: params.preview === true };
+      return {
+        paths: parsePatch(params.input).paths.map(({ path }) => path),
+        preview: params.preview === true,
+      };
     },
     async execute(id, params, signal, onUpdate, ctx) {
       const cwd = admission.resolve(id, params, ctx);
-      const patch = preflight.get(params);
-      const input = patch?.input === params.input ? patch : params.input;
       return toolResult(
-        await applyPatchToFiles(input, cwd, params.preview === true, signal, (summary) => {
+        await applyPatchToFiles(params.input, cwd, params.preview === true, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
         }),
       );
