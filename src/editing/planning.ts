@@ -130,7 +130,7 @@ async function planEntry(
           options.preview,
         )
       : undefined;
-  const content = await entryContent(input, inputPath, options);
+  const content = await entryContent(input, inputPath, options, recordSize);
   const planned = {
     inputPath,
     displayPath,
@@ -150,6 +150,7 @@ async function entryContent(
   input: EntryMutationInput,
   path: string,
   options: ExecutionOptions,
+  recordSize: (bytes: number) => void,
 ): Promise<{
   readonly snapshot: ReadonlyFileSnapshot | undefined;
   readonly originalText: string;
@@ -158,21 +159,17 @@ async function entryContent(
   readonly matches: TextEditResult["matches"];
 }> {
   const snapshot =
-    input.kind === "patch" && input.patch.chunks.length > 0
-      ? await captureSnapshot(path, !options.preview)
-      : undefined;
-  const originalText =
-    snapshot === undefined
-      ? ""
-      : decodeText(snapshot.bytes, displayPathFor(path, options.cwd)).text;
+    chunkCount(input) > 0 ? await captureSnapshot(path, !options.preview) : undefined;
+  if (snapshot === undefined || input.kind !== "patch") {
+    return { snapshot, originalText: "", nextText: "", nextBytes: Buffer.alloc(0), matches: [] };
+  }
+  recordSize(snapshot.bytes.length);
+  const originalText = decodeText(snapshot.bytes, displayPathFor(path, options.cwd)).text;
   let result: TextEditResult;
   try {
-    result =
-      snapshot === undefined || input.kind !== "patch"
-        ? { text: "", matches: [] }
-        : patchResult(originalText, input.patch);
+    result = patchResult(originalText, input.patch);
   } catch (error) {
-    if (error instanceof FileContentPlanError && snapshot !== undefined && !options.preview) {
+    if (error instanceof FileContentPlanError && !options.preview) {
       await assertSafeToReplace(snapshot, options.signal);
     }
     throw error;

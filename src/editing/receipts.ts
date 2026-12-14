@@ -151,7 +151,8 @@ function receiptForPlan(
   return {
     path: plan.inputPath,
     operation: plan.operation,
-    editsRequested,
+    // Each targeted edit produces one match record, including zero-replacement pairs.
+    editsRequested: plan.operation === "edit" ? plan.matches.length : editsRequested,
     matches: plan.matches,
     ...receiptContent(plan, {
       addedLines: patch?.addedLines,
