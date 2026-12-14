@@ -233,7 +233,15 @@ export function failedExecution(
           ...(preview ? { preview: true } : {}),
           error: message,
         };
-  return { summary: message, details: mutableDetails(details) };
+  // Planning and publication failures can wrap one another. Report corrections only once,
+  // when the final receipt distinguishes committed files from plans that never ran.
+  const corrections = correctionSummary(
+    details.files.filter((file) => file.status === "applied"),
+    cwd,
+  );
+  const summary =
+    corrections === "" ? message : `${message}\n\nApplied corrections: ${corrections}.`;
+  return { summary, details: mutableDetails({ ...details, error: summary }) };
 }
 function committedPaths(plan: PlannedMutation): string[] {
   switch (plan.operation) {
@@ -250,21 +258,18 @@ function committedPaths(plan: PlannedMutation): string[] {
       return [plan.snapshot.actualPath];
   }
 }
-function correctionSummary(files: readonly ApplyEditsDetails[]): string {
+function correctionSummary(files: readonly ApplyEditsDetails[], pathBase?: string): string {
   const notes = files.flatMap((file) =>
     file.matches
       .filter((match) => match.strategy !== "exact" && match.replacements > 0)
       .map((match) => {
-        const prefix = files.length > 1 ? `${file.path}: ` : "";
+        const prefix = pathBase === undefined ? "" : `${displayPathFor(file.path, pathBase)}: `;
         const noun = file.operation === "patch" || file.operation === "move" ? "matches" : "edits";
         const more = match.lines.length > 8 || match.linesTruncated === true ? ", …" : "";
         return `${prefix}${noun}[${match.index}] used ${match.strategy} matching (start line${match.lines.length === 1 ? "" : "s"} ${match.lines.slice(0, 8).join(", ")}${more})`;
       }),
   );
-  if (notes.length === 0) {
-    return "";
-  }
-  return `; ${notes.slice(0, 4).join("; ")}${notes.length > 4 ? `; ${notes.length - 4} more corrected edits in details` : ""}`;
+  return `${notes.slice(0, 4).join("; ")}${notes.length > 4 ? `; ${notes.length - 4} more corrected edits in details` : ""}`;
 }
 const verbs = {
   create: "create",
@@ -329,8 +334,9 @@ export function describeBatch(details: ApplyEditsBatchDetails, cwd: string): Edi
       details: mutableDetails(details),
     };
   }
+  const corrections = correctionSummary(details.files, details.files.length > 1 ? cwd : undefined);
   return {
-    summary: `${changedDescription(changed, preview)}${correctionSummary(displayFiles)}.${preview ? " No files written." : ""}${warningSummary(details.files)}`,
+    summary: `${changedDescription(changed, preview)}${corrections === "" ? "" : `; ${corrections}`}.${preview ? " No files written." : ""}${warningSummary(details.files)}`,
     details: mutableDetails(details),
   };
 }

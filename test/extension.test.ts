@@ -451,6 +451,70 @@ nodeTest(
   },
 );
 
+for (const name of ["replace_text", "apply_patch"]) {
+  nodeTest(
+    `${name} reports a committed correction once even when another file fails`,
+    async (t) => {
+      const { session } = await harness(t);
+      const ctx = session.extensionRunner.createToolContext(
+        "partial",
+        session.extensionRunner.createContext().signal,
+      );
+      const [apply, replace] = createEditingTools();
+      const changed = join(ctx.cwd, "changed.txt");
+      const failed = join(ctx.cwd, "failed.txt");
+      await writeFile(changed, "  old\n");
+      await writeFile(failed, "other\n");
+      const result =
+        name === "replace_text"
+          ? await replace.execute(
+              "partial",
+              {
+                files: [
+                  { path: "changed.txt", edits: [{ oldText: "      old", newText: "      new" }] },
+                  { path: "failed.txt", edits: [{ oldText: "absent", newText: "new" }] },
+                ],
+              },
+              undefined,
+              undefined,
+              ctx,
+            )
+          : await apply.execute(
+              "partial",
+              {
+                input:
+                  "*** Begin Patch\n*** Update File: changed.txt\n@@\n-      old\n+      new\n" +
+                  "*** Update File: failed.txt\n@@\n-absent\n+new\n*** End Patch",
+              },
+              undefined,
+              undefined,
+              ctx,
+            );
+      assert.equal(result.isError, true);
+      const error = result.details?.error;
+      assert(error !== undefined);
+      assert.match(error, /^Applied 1\/2 files \(changed\.txt\).*Retry only the failed file:/);
+      assert.deepEqual(result.content, [{ type: "text", text: error }]);
+      assert.partialDeepStrictEqual(result.structuredContent, {
+        summary:
+          "Editing failed (1 verified committed paths). Inspect error and per-file outcomes before retrying.",
+        error,
+        modifiedFiles: [changed],
+        files: [{ status: "applied" }, { status: "failed" }],
+      });
+      assert.equal(
+        await readFile(changed, "utf8"),
+        name === "replace_text" ? "  new\n" : "      new\n",
+      );
+      assert.equal(await readFile(failed, "utf8"), "other\n");
+      const correction =
+        name === "replace_text" ? "edits[0] used indent-normalized" : "matches[0] used whitespace";
+      assert(error.includes(`changed.txt: ${correction} matching (start line 1)`), error);
+      assert.equal(error.match(/used \S+ matching/g)?.length, 1);
+    },
+  );
+}
+
 function firstStructuredFile(receipt: unknown): object {
   assert(receipt !== null && typeof receipt === "object");
   assert("files" in receipt);
