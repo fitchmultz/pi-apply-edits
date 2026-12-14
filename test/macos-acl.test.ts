@@ -6,9 +6,11 @@ import {
   mkdir,
   mkdtemp,
   open,
+  readFile,
   readlink,
   rename,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -94,5 +96,51 @@ nodeTest(
     assert.equal(entry.nlink, 2n);
     assert.equal(await native.linkEntry(source, target), constants.errno.EEXIST);
     assert.equal(await native.linkEntry(join(directory, "absent"), target), constants.errno.ENOENT);
+  },
+);
+
+nodeTest(
+  "native copyFile preserves content, mode, xattrs, and exact ACLs without clobbering existing targets",
+  { skip },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "pi-edit-copyfile-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const native = macosAddon();
+    const source = join(directory, "source.txt");
+    const target = join(directory, "target.txt");
+    const attribute = "user.pi-apply-edits.copyfile";
+    await writeFile(source, "cloned body\n");
+    await chmod(source, 0o751);
+    await execFile("/usr/bin/xattr", ["-w", attribute, "preserved", source]);
+    await execFile("/bin/chmod", ["+a", "user:_www allow read", source]);
+
+    assert.equal(await native.copyFile(source, target), 0);
+    assert.equal(await readFile(target, "utf8"), "cloned body\n");
+    assert.equal((await stat(target)).mode & 0o777, 0o751);
+    assert.equal(
+      (await execFile("/usr/bin/xattr", ["-p", attribute, target])).stdout.trim(),
+      "preserved",
+    );
+    assert.equal(await acl(target), await acl(source));
+
+    await writeFile(target, "keep existing\n");
+    assert.equal(await native.copyFile(source, target), constants.errno.EEXIST);
+    assert.equal(await readFile(target, "utf8"), "keep existing\n");
+    // A source-side failure such as ENOENT must never unlink an existing unowned destination.
+    assert.equal(
+      await native.copyFile(join(directory, "absent.txt"), target),
+      constants.errno.ENOENT,
+    );
+    assert.equal(await readFile(target, "utf8"), "keep existing\n");
+
+    // Copying a plain file into a directory with an inheritable ACL must clear the inherited ACL.
+    const plain = join(directory, "plain.txt");
+    const inheritedDir = join(directory, "inherited");
+    const plainTarget = join(inheritedDir, "plain-copy.txt");
+    await writeFile(plain, "plain\n");
+    await mkdir(inheritedDir);
+    await execFile("/bin/chmod", ["+a", "user:_www allow read,file_inherit", inheritedDir]);
+    assert.equal(await native.copyFile(plain, plainTarget), 0);
+    assert.equal(await acl(plainTarget), "");
   },
 );

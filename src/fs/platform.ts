@@ -4,9 +4,15 @@ import { access, mkdtemp, open, readFile, rm, unlink, writeFile, link } from "no
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve as resolvePath } from "node:path";
 import type { AndroidReplacementSupport, ReplacementSupport } from "./contracts.ts";
-import { AtomicMoveUncertainError, errorMessage, PrivateEntryChangedError } from "./errors.ts";
-import { macosAddon, macosSystemError, transferMacosAcl } from "./macos-acl.ts";
+import {
+  AtomicMoveUncertainError,
+  errorMessage,
+  PrivateEntryChangedError,
+  throwIfAborted,
+} from "./errors.ts";
+import { copyMacosFile, macosAddon, macosSystemError, transferMacosAcl } from "./macos-acl.ts";
 import { lstatIfExists, sameIdentity, sameSnapshotStats } from "./observation.ts";
+import { notifyUnsupportedFilesystem } from "./volume-support.ts";
 
 type SupportedReplacement = Exclude<ReplacementSupport, { readonly supported: false }>;
 
@@ -43,13 +49,29 @@ export function execText(
 
 let cachedReplacementSupport: Promise<ReplacementSupport> | undefined;
 
+/**
+ * Fast, side-effect-free platform gate for session startup. Avoids loading the macOS native
+ * addon or spawning Linux/Android probe subprocesses until an edit actually runs.
+ */
+export function maySupportExistingFileReplacement(): boolean {
+  return (
+    (process.platform === "darwin" && process.arch === "arm64") ||
+    process.platform === "linux" ||
+    process.platform === "android"
+  );
+}
+
 export async function supportsExistingFileReplacement(): Promise<boolean> {
   return (await replacementSupportInfo()).supported;
 }
 
-export function replacementSupportInfo(): Promise<ReplacementSupport> {
+export async function replacementSupportInfo(): Promise<ReplacementSupport> {
   cachedReplacementSupport ??= detectReplacementSupport();
-  return cachedReplacementSupport;
+  const support = await cachedReplacementSupport;
+  if (!support.supported) {
+    notifyUnsupportedFilesystem("");
+  }
+  return support;
 }
 
 async function executableAvailable(path: string): Promise<boolean> {
@@ -74,7 +96,15 @@ async function detectReplacementSupport(): Promise<ReplacementSupport> {
   if (process.platform === "android") {
     return detectAndroidReplacementSupport();
   }
-  if (process.platform !== "darwin" && process.platform !== "linux") {
+  if (process.platform === "darwin") {
+    try {
+      macosAddon();
+    } catch (error) {
+      return { supported: false, reason: errorMessage(error) };
+    }
+    return { supported: true, strategy: "hard-link", copy: "macos-copyfile" };
+  }
+  if (process.platform !== "linux") {
     return {
       supported: false,
       reason: `Atomic metadata-preserving replacement is not supported on ${process.platform}`,
@@ -82,14 +112,6 @@ async function detectReplacementSupport(): Promise<ReplacementSupport> {
   }
   if (!(await executableAvailable("/bin/cp"))) {
     return { supported: false, reason: "Atomic replacement requires executable /bin/cp" };
-  }
-  if (process.platform === "darwin") {
-    try {
-      macosAddon();
-    } catch (error) {
-      return { supported: false, reason: errorMessage(error) };
-    }
-    return { supported: true, strategy: "hard-link", cp: "/bin/cp" };
   }
   return detectLinuxReplacementSupport();
 }
@@ -115,7 +137,7 @@ async function detectLinuxReplacementSupport(): Promise<ReplacementSupport> {
   } catch {
     return { supported: false, reason: "Atomic replacement on Linux requires GNU cp" };
   }
-  return { supported: true, strategy: "hard-link", cp: "/bin/cp", getcap };
+  return { supported: true, strategy: "hard-link", copy: "cp", cp: "/bin/cp", getcap };
 }
 
 function androidToolDirectories(): readonly string[] {
@@ -148,6 +170,7 @@ async function detectAndroidReplacementSupport(): Promise<ReplacementSupport> {
     return await qualifyAndroidTools({
       supported: true,
       strategy: "exchange",
+      copy: "cp",
       cp,
       mv,
       getfacl,
@@ -262,16 +285,31 @@ async function supportedReplacement(): Promise<SupportedReplacement> {
 
 function nativeCopyArguments(source: string, target: string): string[] {
   // Explicit xattr routes Linux labels through strict native copying, unlike best-effort `all`.
-  return process.platform === "darwin"
-    ? ["-p", source, target]
-    : [
-        process.platform === "linux"
-          ? "--preserve=mode,ownership,timestamps,links,xattr"
-          : "--preserve=all",
-        "--",
-        source,
-        target,
-      ];
+  return [
+    process.platform === "linux"
+      ? "--preserve=mode,ownership,timestamps,links,xattr"
+      : "--preserve=all",
+    "--",
+    source,
+    target,
+  ];
+}
+
+async function cloneMacosPrivateFile(
+  source: string,
+  target: PrivateCopyTarget,
+  signal?: AbortSignal,
+): Promise<BigIntStats> {
+  await copyMacosFile(source, target.path, signal);
+  const created = await lstatIfExists(target.path);
+  if (!created) {
+    throw new PrivateEntryChangedError(`Private copy vanished during native copy: ${target.path}`);
+  }
+  if ("own" in target) {
+    target.own(created);
+  }
+  throwIfAborted(signal);
+  return created;
 }
 
 interface CopiedFile {
@@ -318,6 +356,9 @@ export async function clonePrivateFile(
   expectedAndroidMetadata?: string,
 ): Promise<BigIntStats> {
   const support = await supportedReplacement();
+  if (support.copy === "macos-copyfile") {
+    return cloneMacosPrivateFile(source, target, signal);
+  }
   const handle = await open(
     target.path,
     constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
@@ -351,7 +392,7 @@ export async function clonePrivateFile(
 
 export async function assertNoLinuxCapabilities(path: string, signal?: AbortSignal): Promise<void> {
   const support = await replacementSupportInfo();
-  if (!support.supported || support.strategy !== "hard-link" || support.getcap === undefined) {
+  if (!support.supported || support.strategy !== "hard-link" || support.copy !== "cp") {
     throw new Error("Cannot verify Linux file capabilities because getcap is unavailable");
   }
   const output = await execText(support.getcap, ["-n", path], signal);

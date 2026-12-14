@@ -1,4 +1,5 @@
 #define NAPI_VERSION 8
+#include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -6,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/acl.h>
+#include <sys/clonefile.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -59,7 +61,63 @@ static int inherit_acl(const char *source, const char *target) {
   return error;
 }
 
-enum operation { COPY, INHERIT, LINK };
+static void unlink_if_same_inode(const char *path, const struct stat *owned) {
+  struct stat current;
+  if (lstat(path, &current) == 0 && current.st_dev == owned->st_dev &&
+      current.st_ino == owned->st_ino) {
+    (void)unlink(path);
+  }
+}
+
+static int fallback_copy_file(const char *source, const char *target) {
+  int src_fd = open(source, O_RDONLY | O_NOFOLLOW);
+  if (src_fd < 0)
+    return errno;
+  int dst_fd = open(target, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 0600);
+  if (dst_fd < 0) {
+    int err = errno;
+    close(src_fd);
+    return err;
+  }
+  struct stat created;
+  int has_stat = fstat(dst_fd, &created) == 0;
+  int err = fcopyfile(src_fd, dst_fd, NULL, COPYFILE_ALL) == 0 ? 0 : errno;
+  if (err == 0) {
+    err = copy_acl(source, dst_fd);
+  }
+  close(src_fd);
+  close(dst_fd);
+  if (err != 0 && has_stat) {
+    unlink_if_same_inode(target, &created);
+  }
+  return err;
+}
+
+static int copy_file(const char *source, const char *target) {
+  // clonefile(2) is atomic and never creates or modifies target on failure.
+  if (clonefile(source, target, CLONE_NOFOLLOW | CLONE_ACL) != 0) {
+    int err = errno;
+    if (err == EXDEV || err == ENOTSUP || err == ENOSYS) {
+      return fallback_copy_file(source, target);
+    }
+    return err;
+  }
+  // clonefile(2) still applies target-directory inherited ACLs, so reconcile
+  // the target ACL exactly to source using an identity-checked descriptor.
+  int fd = open(target, O_EVTONLY | O_NOFOLLOW);
+  if (fd < 0)
+    return errno;
+  struct stat created;
+  int has_stat = fstat(fd, &created) == 0;
+  int acl_err = copy_acl(source, fd);
+  close(fd);
+  if (acl_err != 0 && has_stat) {
+    unlink_if_same_inode(target, &created);
+  }
+  return acl_err;
+}
+
+enum operation { COPY, INHERIT, LINK, COPY_FILE };
 struct job {
   napi_async_work work;
   napi_deferred result;
@@ -83,6 +141,9 @@ static void execute(napi_env env, void *data) {
     job->error = linkat(AT_FDCWD, job->source, AT_FDCWD, job->target, 0) == 0
                      ? 0
                      : errno;
+    break;
+  case COPY_FILE:
+    job->error = copy_file(job->source, job->target);
     break;
   }
 }
@@ -160,8 +221,8 @@ NAPI_MODULE_INIT() {
     napi_throw_error(env, NULL, "Could not export macOS addon source digest");
     return NULL;
   }
-  static enum operation ops[] = {COPY, INHERIT, LINK};
-  const char *names[] = {"copyAcl", "inheritAcl", "linkEntry"};
+  static enum operation ops[] = {COPY, INHERIT, LINK, COPY_FILE};
+  const char *names[] = {"copyAcl", "inheritAcl", "linkEntry", "copyFile"};
   for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
     napi_value function;
     if (napi_create_function(env, names[i], NAPI_AUTO_LENGTH, submit, &ops[i],

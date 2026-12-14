@@ -2159,28 +2159,66 @@ nodeTest(
 );
 
 nodeTest(
-  "macOS replacement support requires /bin/cp",
+  "macOS replacement uses native copyfile without requiring or spawning /bin/cp",
   { skip: process.platform !== "darwin" },
   async () => {
-    await withRacingFileSystem(
-      (mock) => {
-        const originalAccess = nodeFs.promises.access;
-        mock.method(
-          nodeFs.promises,
-          "access",
-          async (...args: Readonly<Parameters<typeof originalAccess>>) => {
-            const [path] = args;
-            if (path === "/bin/cp") {
-              throw Object.assign(new Error("missing"), { code: "ENOENT" });
-            }
-            return originalAccess(...args);
-          },
-        );
-      },
-      async (module) => {
-        assert.equal(await module.supportsExistingFileReplacement(), false);
-      },
-    );
+    await inTemporaryDirectory(async (directory) => {
+      const path = join(directory, "native-copy.txt");
+      const attribute = "user.pi-apply-edits.no-cp";
+      const aclEntry = `user:${userInfo().username} allow read`;
+      await writeFile(path, "before\n");
+      await chmod(path, 0o751);
+      await execFile("/usr/bin/xattr", ["-w", attribute, "retained", path]);
+      await execFile("/bin/chmod", ["+a", aclEntry, path]);
+      const spawned: string[] = [];
+
+      await withRacingEditing(
+        (mock) => {
+          const originalAccess = nodeFs.promises.access;
+          const originalExecFile = nodeChildProcess.execFile;
+          mock.method(
+            nodeFs.promises,
+            "access",
+            async (...args: Readonly<Parameters<typeof originalAccess>>) => {
+              const [target] = args;
+              if (target === "/bin/cp") {
+                throw Object.assign(new Error("missing"), { code: "ENOENT" });
+              }
+              return originalAccess(...args);
+            },
+          );
+          mock.method(
+            nodeChildProcess,
+            "execFile",
+            (...args: Readonly<Parameters<typeof originalExecFile>>) => {
+              spawned.push(args[0]);
+              return originalExecFile(...args);
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.replaceTextInFiles(
+            { files: [{ path, edits: [{ oldText: "before", newText: "after" }] }] },
+            directory,
+          );
+          assert.equal(result.details.error, undefined, result.summary);
+          assert.deepEqual(
+            result.details.files.map(({ status }) => status),
+            ["applied"],
+          );
+        },
+      );
+
+      assert.deepEqual(spawned, []);
+      assert.equal(await readFile(path, "utf8"), "after\n");
+      assert.equal((await stat(path)).mode & 0o777, 0o751);
+      assert.equal(
+        (await execFile("/usr/bin/xattr", ["-p", attribute, path])).stdout.trim(),
+        "retained",
+      );
+      const { stdout: listing } = await execFile("/bin/ls", ["-le", path]);
+      assert.match(listing, new RegExp(`user:${userInfo().username} allow read`));
+    });
   },
 );
 
@@ -2638,7 +2676,7 @@ async function verifyPrivateCopy(
 
 nodeTest(
   "native copy cleanup removes cancelled private copies after the copy process exits",
-  { skip: !new Set(["darwin", "linux", "android"]).has(process.platform) },
+  { skip: !new Set(["linux", "android"]).has(process.platform) },
   async (t) => {
     for (const [flow, scenario] of [
       ["replacement", "cancel-during-copy"],
@@ -2650,6 +2688,114 @@ nodeTest(
     ] as const) {
       await t.test(`${flow}: ${scenario}`, async () => {
         await verifyPrivateCopy(flow, scenario);
+      });
+    }
+  },
+);
+
+nodeTest(
+  "macOS native copyFile cancellation waits for native completion before private cleanup",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    for (const flow of ["replacement", "content-move", "nested-staging"] as const) {
+      await t.test(flow, async () => {
+        await inTemporaryDirectory(async (directory) => {
+          const originalUnlink = nodeFs.promises.unlink;
+          const originalRmdir = nodeFs.promises.rmdir;
+          const originalRm = nodeFs.promises.rm;
+          const controller = new AbortController();
+          const destination = flow === "content-move" ? "moved.txt" : "missing/moved.txt";
+          const events: string[] = [];
+          const recordCleanup = (operation: string, path: unknown): void => {
+            if (events.length > 0 && filePath(path).includes(".pi-apply-edits-")) {
+              events.push(`cleanup ${operation}`);
+            }
+          };
+          await writeFile(join(directory, "f.txt"), "old\n");
+
+          let nativeCopyId: number | undefined;
+          const hook = createHook({
+            init(id, type) {
+              if (type === "pi-apply-edits:macos-fs" && nativeCopyId === undefined) {
+                nativeCopyId = id;
+                queueMicrotask(() => {
+                  events.push("abort");
+                  controller.abort();
+                });
+              }
+            },
+            before(id) {
+              if (id === nativeCopyId) {
+                events.push("native completion");
+              }
+            },
+          }).enable();
+          try {
+            await withRacingEditing(
+              (mock) => {
+                mock.method(
+                  nodeFs.promises,
+                  "unlink",
+                  async (...args: Readonly<Parameters<typeof originalUnlink>>) => {
+                    recordCleanup("unlink", args[0]);
+                    await originalUnlink(...args);
+                  },
+                );
+                mock.method(
+                  nodeFs.promises,
+                  "rmdir",
+                  async (...args: Readonly<Parameters<typeof originalRmdir>>) => {
+                    recordCleanup("rmdir", args[0]);
+                    await originalRmdir(...args);
+                  },
+                );
+                mock.method(
+                  nodeFs.promises,
+                  "rm",
+                  async (...args: Readonly<Parameters<typeof originalRm>>) => {
+                    recordCleanup("rm", args[0]);
+                    await originalRm(...args);
+                  },
+                );
+              },
+              async (module) => {
+                const result =
+                  flow === "replacement"
+                    ? await module.replaceTextInFiles(
+                        { files: [{ path: "f.txt", edits: [{ oldText: "old", newText: "new" }] }] },
+                        directory,
+                        controller.signal,
+                      )
+                    : await module.applyPatchToFiles(
+                        `*** Begin Patch\n*** Update File: f.txt\n*** Move to: ${destination}\n@@\n-old\n+new\n*** End Patch\n`,
+                        directory,
+                        false,
+                        controller.signal,
+                      );
+                assert.match(result.details.error ?? "", /aborted/);
+                assert.deepEqual(result.details.modifiedFiles, []);
+                assert.deepEqual(
+                  result.details.files.map(({ status }) => status),
+                  ["failed"],
+                );
+              },
+            );
+          } finally {
+            hook.disable();
+          }
+
+          assert.deepEqual(events.slice(0, 2), ["abort", "native completion"], events.join(", "));
+          assert.ok(events.length > 2, events.join(", "));
+          assert.ok(
+            events.slice(2).every((event) => event.startsWith("cleanup ")),
+            events.join(", "),
+          );
+          assert.equal(await readFile(join(directory, "f.txt"), "utf8"), "old\n");
+          assert.deepEqual(
+            (await readdir(directory)).filter((name) => name.startsWith(".pi-apply-edits-")),
+            [],
+          );
+        });
       });
     }
   },

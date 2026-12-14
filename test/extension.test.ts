@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile as execFileCallback } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
+import { promisify } from "node:util";
 import {
   initTheme,
   type AgentToolResult,
@@ -1070,5 +1072,250 @@ nodeTest(
     assert(warningRendered.includes("+ [31mtext"), warningRendered);
     assert(!warningRendered.includes("\x1b"), warningRendered);
     assert(!warningRendered.includes("\x07"), warningRendered);
+  },
+);
+
+const execFile = promisify(execFileCallback);
+
+nodeTest(
+  "session_start defers native addon loading and probe subprocesses until first edit",
+  async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-lazy-start-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await writeFile(join(cwd, "sample.txt"), "before\n");
+    const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
+    const script = `
+      import childProcess from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      const dlopened = [];
+      const originalDlopen = process.dlopen;
+      process.dlopen = function patchedDlopen(moduleRef, filename, ...rest) {
+        dlopened.push(String(filename));
+        return originalDlopen.call(this, moduleRef, filename, ...rest);
+      };
+      const spawned = [];
+      const originalExecFile = childProcess.execFile;
+      childProcess.execFile = function patchedExecFile(file, ...rest) {
+        spawned.push(String(file));
+        return originalExecFile.call(this, file, ...rest);
+      };
+      syncBuiltinESMExports();
+
+      const { default: editingExtension } = await import(${JSON.stringify(extensionUrl)});
+      const tools = new Map();
+      const handlers = new Map();
+      let active = ["read", "edit", "write"];
+      const builtinSource = { path: "builtin", source: "builtin", scope: "builtin", origin: "top-level" };
+      const allTools = () => [
+        { name: "read", sourceInfo: builtinSource, parameters: {} },
+        { name: "edit", sourceInfo: builtinSource, parameters: {} },
+        { name: "write", sourceInfo: builtinSource, parameters: {} },
+        ...[...tools.values()].map((tool) => ({
+          name: tool.name,
+          sourceInfo: { path: "ext", source: "ext", scope: "user", origin: "top-level" },
+          parameters: tool.parameters,
+        })),
+      ];
+      editingExtension({
+        registerFlag() {},
+        getFlag() { return false; },
+        registerTool(tool) {
+          tools.set(tool.name, tool);
+          active.push(tool.name);
+        },
+        getAllTools: allTools,
+        getActiveTools: () => [...active],
+        setActiveTools(next) { active = [...next]; },
+        getCommands: () => [],
+        events: { emit() {} },
+        on(event, handler) {
+          const list = handlers.get(event) ?? [];
+          list.push(handler);
+          handlers.set(event, list);
+        },
+      });
+      const ctx = { cwd: ${JSON.stringify(cwd)}, sessionManager: {} };
+      for (const handler of handlers.get("session_start") ?? []) {
+        await handler({ type: "session_start", reason: "new" }, ctx);
+      }
+      const afterStart = {
+        active: [...active],
+        dlopened: [...dlopened],
+        spawned: [...spawned],
+      };
+      const replaceTool = tools.get("replace_text");
+      const firstEdit = await replaceTool.execute(
+        "edit-1",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const afterFirstEdit = {
+        isError: firstEdit.isError === true,
+        dlopened: [...dlopened],
+        spawned: [...spawned],
+      };
+      const secondEdit = await replaceTool.execute(
+        "edit-2",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "after", newText: "final" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const afterSecondEdit = {
+        isError: secondEdit.isError === true,
+        dlopened: [...dlopened],
+        spawned: [...spawned],
+      };
+      process.stdout.write(JSON.stringify({ afterStart, afterFirstEdit, afterSecondEdit }));
+    `;
+    const { stdout } = await execFile(process.execPath, ["--input-type=module", "-e", script]);
+    const observed: unknown = JSON.parse(stdout);
+    assert.partialDeepStrictEqual(observed, {
+      afterStart: { dlopened: [], spawned: [] },
+    });
+    await t.test(
+      "macOS arm64 loads native addon lazily once and spawns zero subprocesses across edits",
+      { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+      async () => {
+        assert.partialDeepStrictEqual(observed, {
+          afterStart: { active: ["read", ...EDITING_TOOL_NAMES], dlopened: [], spawned: [] },
+          afterFirstEdit: { isError: false, spawned: [] },
+          afterSecondEdit: { isError: false, spawned: [] },
+        });
+        assert(typeof observed === "object" && observed !== null && "afterFirstEdit" in observed);
+        const first: unknown = Reflect.get(observed, "afterFirstEdit");
+        const second: unknown = Reflect.get(observed, "afterSecondEdit");
+        assert(
+          typeof first === "object" &&
+            first !== null &&
+            typeof second === "object" &&
+            second !== null,
+        );
+        const firstDlopen: unknown = Reflect.get(first, "dlopened");
+        const secondDlopen: unknown = Reflect.get(second, "dlopened");
+        assert(Array.isArray(firstDlopen) && Array.isArray(secondDlopen));
+        assert.equal(firstDlopen.length, 1);
+        assert.match(String(firstDlopen[0] ?? ""), /darwin-arm64\.node$/);
+        assert.equal(secondDlopen.length, 1);
+        assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "final\n");
+      },
+    );
+  },
+);
+
+nodeTest(
+  "failed lazy probe during planning restores suppressed built-in writers on initial and cached reads",
+  { skip: !new Set(["darwin", "linux"]).has(process.platform) },
+  async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-lazy-restore-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await writeFile(join(cwd, "sample.txt"), "before\n");
+    const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
+    const script = `
+      import nodeFs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      if (process.platform === "darwin") {
+        process.dlopen = function failingDlopen() {
+          throw new Error("simulated native addon load failure");
+        };
+      } else {
+        const originalAccess = nodeFs.promises.access;
+        nodeFs.promises.access = async function failingAccess(path, ...rest) {
+          if (path === "/bin/cp") {
+            throw Object.assign(new Error("missing"), { code: "ENOENT" });
+          }
+          return originalAccess.call(this, path, ...rest);
+        };
+        syncBuiltinESMExports();
+      }
+
+      const { default: editingExtension } = await import(${JSON.stringify(extensionUrl)});
+      function attachSession() {
+        const tools = new Map();
+        const handlers = new Map();
+        let active = ["read", "edit", "write"];
+        const builtinSource = { path: "builtin", source: "builtin", scope: "builtin", origin: "top-level" };
+        const allTools = () => [
+          { name: "read", sourceInfo: builtinSource, parameters: {} },
+          { name: "edit", sourceInfo: builtinSource, parameters: {} },
+          { name: "write", sourceInfo: builtinSource, parameters: {} },
+          ...[...tools.values()].map((tool) => ({
+            name: tool.name,
+            sourceInfo: { path: "ext", source: "ext", scope: "user", origin: "top-level" },
+            parameters: tool.parameters,
+          })),
+        ];
+        editingExtension({
+          registerFlag() {},
+          getFlag() { return false; },
+          registerTool(tool) {
+            tools.set(tool.name, tool);
+            active.push(tool.name);
+          },
+          getAllTools: allTools,
+          getActiveTools: () => [...active],
+          setActiveTools(next) { active = [...next]; },
+          getCommands: () => [],
+          events: { emit() {} },
+          on(event, handler) {
+            const list = handlers.get(event) ?? [];
+            list.push(handler);
+            handlers.set(event, list);
+          },
+        });
+        return { tools, handlers, getActive: () => [...active] };
+      }
+
+      const ctx = { cwd: ${JSON.stringify(cwd)}, sessionManager: {} };
+      const first = attachSession();
+      for (const handler of first.handlers.get("session_start") ?? []) {
+        await handler({ type: "session_start", reason: "new" }, ctx);
+      }
+      const firstAfterStart = first.getActive();
+      const firstResult = await first.tools.get("replace_text").execute(
+        "fail-1",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const firstAfterFail = first.getActive();
+
+      // A second session hits the cached unsupported probe result and must also restore writers.
+      const second = attachSession();
+      for (const handler of second.handlers.get("session_start") ?? []) {
+        await handler({ type: "session_start", reason: "new" }, ctx);
+      }
+      const secondAfterStart = second.getActive();
+      const secondResult = await second.tools.get("replace_text").execute(
+        "fail-2",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const secondAfterFail = second.getActive();
+      process.stdout.write(JSON.stringify({
+        firstAfterStart,
+        firstIsError: firstResult.isError === true,
+        firstAfterFail,
+        secondAfterStart,
+        secondIsError: secondResult.isError === true,
+        secondAfterFail,
+      }));
+    `;
+    const { stdout } = await execFile(process.execPath, ["--input-type=module", "-e", script]);
+    const observed: unknown = JSON.parse(stdout);
+    assert.partialDeepStrictEqual(observed, {
+      firstAfterStart: ["read", ...EDITING_TOOL_NAMES],
+      firstIsError: true,
+      firstAfterFail: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
+      secondAfterStart: ["read", ...EDITING_TOOL_NAMES],
+      secondIsError: true,
+      secondAfterFail: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
+    });
+    assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "before\n");
   },
 );

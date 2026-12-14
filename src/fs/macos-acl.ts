@@ -7,6 +7,7 @@ interface MacosAddon {
   readonly copyAcl: (source: string, targetFd: number) => Promise<number>;
   readonly inheritAcl: (source: string, target: string) => Promise<number>;
   readonly linkEntry: (source: string, target: string) => Promise<number>;
+  readonly copyFile: (source: string, target: string) => Promise<number>;
 }
 
 let addon: MacosAddon | undefined;
@@ -24,18 +25,15 @@ export function macosAddon(): MacosAddon {
   return addon;
 }
 
+const MACOS_ADDON_METHODS = ["copyAcl", "inheritAcl", "linkEntry", "copyFile"] as const;
+
 function isMacosAddon(value: unknown): value is MacosAddon {
   return (
     typeof value === "object" &&
     value !== null &&
     "sourceDigest" in value &&
     typeof value.sourceDigest === "string" &&
-    "copyAcl" in value &&
-    typeof value.copyAcl === "function" &&
-    "inheritAcl" in value &&
-    typeof value.inheritAcl === "function" &&
-    "linkEntry" in value &&
-    typeof value.linkEntry === "function"
+    MACOS_ADDON_METHODS.every((name) => typeof Reflect.get(value, name) === "function")
   );
 }
 
@@ -65,5 +63,19 @@ export async function transferMacosAcl(
   throwIfAborted(signal);
   if (errno !== 0) {
     throw macosSystemError(errno, `Transfer ACL from ${source} to ${target}`);
+  }
+}
+
+export async function copyMacosFile(
+  source: string,
+  target: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  throwIfAborted(signal);
+  const native = macosAddon();
+  // Always await native completion before inspecting or cleaning up the target path.
+  const errno = await native.copyFile(source, target);
+  if (errno !== 0) {
+    throw macosSystemError(errno, `Copy ${source} to ${target}`);
   }
 }
