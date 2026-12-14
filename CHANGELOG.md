@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 1.1.20 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - Show which edits used corrected matching in files that were written even when another file in the same `replace_text` or `apply_patch` call failed.
+
+<!-- npm-release:unreleased:end -->
+
+- Show corrected matches in files written before an edit batch fails (#180) ([654b184](https://github.com/fitchmultz/pi-apply-edits/commit/654b184bc01e10d48964e33e5f6983b084d09199))
+
+### What's Changed
+
+- Show corrected matches when an edit batch partially succeeds by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/180
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.19...v1.1.20
 
 ## 1.1.19 - 2026-12-12
 
