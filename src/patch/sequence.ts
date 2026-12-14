@@ -1,5 +1,3 @@
-import { MAX_REPORTED_FAILURES } from "../editing/contracts.ts";
-import { AmbiguousContextError } from "./diagnostics.ts";
 import {
   isNonEmptyIndices,
   type MatchCandidates,
@@ -61,12 +59,6 @@ export interface PlannedContextStep extends PlannedStepBase {
 }
 
 export type PlannedStep = PlannedAnchorStep | PlannedContextStep;
-
-export interface ChunkError {
-  readonly chunkNumber: number;
-  readonly message: string;
-  readonly ambiguousContext?: boolean;
-}
 
 interface Interval {
   readonly lo: number;
@@ -251,20 +243,6 @@ function filterIndicesByFeasible(
     }
   }
   return kept;
-}
-
-export function chunkFailure(errors: readonly ChunkError[], total: number): Error {
-  const ordered = errors.toSorted((left, right) => left.chunkNumber - right.chunkNumber);
-  const limited = ordered.slice(0, MAX_REPORTED_FAILURES);
-  const omitted = total - limited.length;
-  const suffix =
-    omitted > 0
-      ? `\n\n(${omitted} additional chunk failure${omitted === 1 ? "" : "s"} omitted.)`
-      : "";
-  const message = `${limited.map((item) => item.message).join("\n\n")}${suffix}`;
-  return limited.some((item) => item.ambiguousContext === true)
-    ? new AmbiguousContextError(message)
-    : new Error(message);
 }
 
 export interface SequenceHost {

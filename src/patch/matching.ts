@@ -5,7 +5,12 @@ import {
   FUZZY_PATTERN_LINES,
 } from "../editing/contracts.ts";
 import type { MatchStrategy, PatchMatch } from "./source.ts";
-import { ambiguousPatchMessage, missingPatchMessage, type DiagnosticScope } from "./diagnostics.ts";
+import {
+  ambiguousPatchChunk,
+  missingPatchMessage,
+  type ChunkError,
+  type DiagnosticScope,
+} from "./diagnostics.ts";
 
 const trimEnd = (text: string): string => text.replace(/\p{White_Space}+$/u, "");
 const trim = (text: string): string => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
@@ -166,8 +171,8 @@ export class PatchMatcher {
     indices: readonly number[],
     scope: MatchScope,
     normalize: (text: string) => string,
-  ): Error {
-    return new Error(ambiguousPatchMessage(this.#source, indices, scope, normalize));
+  ): ChunkError {
+    return ambiguousPatchChunk(this.#source, indices, scope, normalize);
   }
 
   missing(pattern: readonly string[], scope: MatchScope): Error {

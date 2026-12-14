@@ -1,5 +1,5 @@
 import { dirname, sep } from "node:path";
-import { AmbiguousContextError } from "../patch/diagnostics.ts";
+import { AmbiguousPatchError } from "../patch/diagnostics.ts";
 import {
   discardPreparedNestedFiles,
   preparePlannedNestedFiles,
@@ -121,7 +121,7 @@ function formatFailures(
   noWrites: boolean,
 ): string {
   const messages = failures.map(({ index, error }) => {
-    if (error.cause instanceof AmbiguousContextError) {
+    if (error.cause instanceof AmbiguousPatchError) {
       return `files[${index}]: ${error.cause.evidence}`;
     }
     return `files[${index}]: ${noWrites ? error.message : stripNoWritesSuffix(error.message)}`;
@@ -129,8 +129,8 @@ function formatFailures(
   const extra = total - failures.length;
   const suffix =
     extra > 0 ? `\n\n(${extra} additional failing file${extra === 1 ? "" : "s"} omitted.)` : "";
-  const hint = failures.some(({ error }) => error.cause instanceof AmbiguousContextError)
-    ? `\n${AmbiguousContextError.advice}${noWrites ? " No changes were written." : ""}`
+  const hint = failures.some(({ error }) => error.cause instanceof AmbiguousPatchError)
+    ? `\n${AmbiguousPatchError.advice}${noWrites ? " No changes were written." : ""}`
     : "";
   return `${messages.join("\n\n")}${suffix}${hint}`;
 }

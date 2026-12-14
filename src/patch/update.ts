@@ -23,17 +23,16 @@ import {
   type SourceLine,
 } from "./source.ts";
 
+import { chunkFailure, type ChunkError } from "./diagnostics.ts";
 import {
   SequencePlanner,
   chunkCursorDelta,
-  chunkFailure,
   isNonEmptyPattern,
   minNextCursor,
   oldSide,
   withoutFinalNewline,
   type AdditionPlacement,
   type AnchorFallback,
-  type ChunkError,
   type ChunkLine,
   type ContextRetry,
   type NonEmptyPattern,
@@ -562,11 +561,7 @@ class PatchUpdater {
           start,
           step.scope.numericHeader,
         );
-        errors.push({
-          chunkNumber: step.chunkNumber,
-          ambiguousContext: step.kind === "context",
-          message: this.#matcher.ambiguous(step.indices, narrowed, step.normalize).message,
-        });
+        errors.push(this.#matcher.ambiguous(step.indices, narrowed, step.normalize));
       }
     }
     return { errors, total };

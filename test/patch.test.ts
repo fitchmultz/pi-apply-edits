@@ -445,7 +445,7 @@ for (const fixture of [
     body: "@@ -4 +4 @@   section   \n-old\n+new",
     preview: false,
     expected: [/Ambiguous anchor in chunk 1: matches at lines 1, 3/, /unified-diff.*bare @@/i],
-    forbidden: [],
+    forbidden: [/Add unique context above or below/],
   },
   {
     name: "EOF context is limited to the actual tail",
@@ -764,8 +764,10 @@ nodeTest("grouped ambiguities keep every location and give retry guidance once",
   const source = "a\nx\nb\nx\nc\ny\nd\ny\n";
   await writeFile(join(cwd, "first"), source);
   await writeFile(join(cwd, "second"), source);
+  await writeFile(join(cwd, "anchored"), source);
   const patch =
-    "*** Update File: first\n@@\n-x\n+X\n@@\n-y\n+Y\n*** Update File: second\n@@\n-x\n+X";
+    "*** Update File: first\n@@\n-x\n+X\n@@\n-y\n+Y\n*** Update File: second\n@@\n-x\n+X\n" +
+    "*** Update File: anchored\n@@ x\n+Z";
   for (const preview of [true, false]) {
     const result = await applyPatchToFiles(
       wrap(`${patch}\n*** Add File: good\n+created`),
@@ -775,6 +777,8 @@ nodeTest("grouped ambiguities keep every location and give retry guidance once",
     const error = result.details.error ?? "";
     assert.equal(error.match(/Ambiguous context in chunk 1: matches at lines 2, 4/g)?.length, 2);
     assert.match(error, /Ambiguous context in chunk 2: matches at lines 6, 8/);
+    assert.match(error, /Ambiguous anchor in chunk 1: matches at lines 2, 4/);
+    assert.doesNotMatch(error, /Add unique anchors or surrounding context/);
     assert.equal(error.match(/Add unique context above or below/g)?.length, 1);
     assert.equal((error.match(/No changes were written/g) ?? []).length, preview ? 1 : 0);
     assert.deepEqual(result.details.modifiedFiles, preview ? [] : [join(cwd, "good")]);
