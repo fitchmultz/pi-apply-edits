@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 1.1.24 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - Prevent a batch from hanging when Pi's built-in edit queues overlapping file name spellings at the same time.
+
+<!-- npm-release:unreleased:end -->
+
+- Prevent batches from deadlocking with Pi’s built-in edit (#184) ([d33155d](https://github.com/fitchmultz/pi-apply-edits/commit/d33155d61c78d468a7abb2d7b67c8e17d2b383ce))
+
+### What's Changed
+
+- fix: reserve multi-file mutation queues atomically when host supports withFileMutationQueues by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/184
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.23...v1.1.24
 
 ## 1.1.23 - 2026-12-14
 
