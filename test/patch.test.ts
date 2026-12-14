@@ -787,8 +787,8 @@ nodeTest("grouped ambiguities keep every location and give retry guidance once",
       editsRequested: 2,
       editsApplied: 0,
       bytesBefore: source.length,
-      bytesAfter: -1,
     });
+    assert.equal(Object.hasOwn(result.details.files[0] ?? {}, "bytesAfter"), false);
   }
 });
 

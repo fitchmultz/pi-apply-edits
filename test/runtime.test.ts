@@ -411,7 +411,6 @@ return [...[preview, created, edited, failed].map(select), {
             editsApplied: 0,
             matches: [],
             bytesBefore: 6,
-            bytesAfter: -1,
             addedLines: 0,
             deletedLines: 0,
             addedBodyLines: 0,

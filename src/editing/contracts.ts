@@ -59,8 +59,8 @@ export interface ApplyEditsDetails {
   editsRequested: number;
   editsApplied: number;
   matches: AppliedEditDetail[];
-  bytesBefore: number;
-  bytesAfter: number;
+  bytesBefore?: number;
+  bytesAfter?: number;
   addedLines?: number | undefined;
   deletedLines?: number | undefined;
   diff: string;

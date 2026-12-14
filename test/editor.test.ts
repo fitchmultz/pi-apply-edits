@@ -396,8 +396,8 @@ nodeTest("a failed move reports the source size used to match its chunks", async
         operation: "move",
         editsRequested: 1,
         bytesBefore: 4,
-        bytesAfter: -1,
       });
+      assert.equal(Object.hasOwn(result.details.files[0] ?? {}, "bytesAfter"), false);
       assert.deepEqual(result.details.modifiedFiles, []);
       assert.deepEqual(await readdir(cwd), ["source"]);
     },

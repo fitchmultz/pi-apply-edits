@@ -75,7 +75,7 @@ Every executed call returns top-level `isError: true` when failed and shares the
 
 `editsRequested` counts the submitted replacements or patch chunks, even for failed and unattempted files. A whole-file write, delete, or move without chunks counts as one. `editsApplied` is zero unless the file was applied.
 
-`bytesBefore` is the source size from the snapshot (zero for an empty or absent source). `bytesAfter` is the planned size, even for previews and unpublished plans. A size of `-1` means no measurement or completed plan was available. Use `status` and `modifiedFiles` to determine what was written.
+Completed plans include both byte counts, even for previews and unpublished plans. `bytesBefore` is the source size (zero for an empty file or a planned create). `bytesAfter` is the planned size. If planning failed or never ran, `bytesAfter` is absent and `bytesBefore` appears only if the source was measured. Use `status` and `modifiedFiles` to determine what was written.
 
 `structuredContent` adds `summary` (plus `previewDiff` and `previewDiffTruncated` on text-diff previews); `details` omits `summary`, and neither receipt contains `isError`. In codemode, nested tool errors resolve to `structuredContent` rather than throwing (check `error`, whereas pre-execution schema/policy rejections throw with no receipt). Consumers and extensions listening for file writes must inspect `modifiedFiles` on `apply_patch`, `replace_text`, and `write_files` rather than assuming `edit`/`write` or inferring writes from input arguments.
 

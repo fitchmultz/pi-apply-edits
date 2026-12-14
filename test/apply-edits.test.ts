@@ -8196,8 +8196,8 @@ nodeTest(
           file.bytesAfter,
         ]),
         [
-          ["unattempted", 1, 0, -1, -1],
-          ["unattempted", 1, 0, -1, -1],
+          ["unattempted", 1, 0, undefined, undefined],
+          ["unattempted", 1, 0, undefined, undefined],
         ],
       );
       assert.deepEqual(invalidOptionsResult.details.modifiedFiles, []);

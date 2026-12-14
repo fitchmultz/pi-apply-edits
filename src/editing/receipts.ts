@@ -125,7 +125,8 @@ function boundedPatch(path: string, oldText: string, newText: string): BoundedPa
 function receiptContent(
   plan: PlannedMutation,
   counts: { readonly addedLines: number | undefined; readonly deletedLines: number | undefined },
-): Pick<ApplyEditsDetails, "bytesBefore" | "bytesAfter" | "addedLines" | "deletedLines"> {
+): Required<Pick<ApplyEditsDetails, "bytesBefore" | "bytesAfter">> &
+  Pick<ApplyEditsDetails, "addedLines" | "deletedLines"> {
   if (plan.operation === "delete" || (plan.operation === "move" && plan.snapshot === undefined)) {
     const entry = plan.operation === "delete" ? plan.entry : plan.movePlan.entry;
     const bytesBefore = Number(entry.stats.size);
@@ -205,9 +206,6 @@ function emptyReceipt(input: UnreachedFile, cwd: string): ReceiptEvidence {
     operation: input.operation,
     editsRequested: input.editsRequested,
     matches: [],
-    // Required numeric fields: zero is a known empty file, not a missing measurement.
-    bytesBefore: -1,
-    bytesAfter: -1,
     addedLines: 0,
     deletedLines: 0,
     diff: "",

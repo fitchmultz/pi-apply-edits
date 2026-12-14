@@ -108,7 +108,6 @@ async function planEntry(
   const displayPath = displayPathFor(inputPath, options.cwd);
   const entry = await captureEntrySnapshot(inputPath, !options.preview);
   if (entry === undefined) {
-    recordSize(0);
     if (input.kind === "patch" && input.patch.moveTo !== undefined) {
       await assertMissingMoveDestination(input.patch.moveTo, options);
     }
@@ -294,7 +293,9 @@ async function planContent(
 ): Promise<PlannedMutation> {
   const displayPath = displayPathFor(inputPath, options.cwd);
   const snapshot = await captureSnapshot(inputPath, !options.preview);
-  recordSize(snapshot?.bytes.length ?? 0);
+  if (snapshot !== undefined) {
+    recordSize(snapshot.bytes.length);
+  }
   assertSourceMode(input, snapshot, displayPath);
   const original =
     snapshot === undefined
