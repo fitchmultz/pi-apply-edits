@@ -4,6 +4,7 @@ import { replaceControlCharacters, Text } from "@earendil-works/pi-tui";
 import { Type, type Static, type TSchema } from "typebox";
 import {
   applyPatchToFiles,
+  PreflightPatch,
   replaceTextInFiles,
   writeFiles,
   resolveInputPath,
@@ -117,9 +118,17 @@ export type ReplaceTextParameters = Static<typeof replaceTextSchema>;
 export type WriteFilesParameters = Static<typeof writeFilesSchema>;
 type Details = ApplyEditsBatchDetails | undefined;
 
-type PatchTool = ToolDefinition<typeof patchSchema, Details, unknown>;
-type ReplaceTool = ToolDefinition<typeof replaceTextSchema, Details, unknown>;
-type WriteTool = ToolDefinition<typeof writeFilesSchema, Details, unknown>;
+// Older hosts ignore the hook. Use the host's parameter type even when it supplies
+// a different TypeBox release than this extension's development dependencies.
+interface EditingTool<T extends TSchema> extends ToolDefinition<T, Details, unknown> {
+  readonly getLocalEditTargets: (params: Parameters<ToolDefinition<T>["execute"]>[1]) => {
+    paths: readonly string[];
+    preview: boolean;
+  };
+}
+type PatchTool = EditingTool<typeof patchSchema>;
+type ReplaceTool = EditingTool<typeof replaceTextSchema>;
+type WriteTool = EditingTool<typeof writeFilesSchema>;
 export type EditingTools = [PatchTool, ReplaceTool, WriteTool];
 export type EditingCwdResolver = (ctx?: ExtensionContext) => string;
 
@@ -246,6 +255,9 @@ export function createEditingTools(
  * provider sends JSON arguments.
  */
 function createPatchTool(admission: CwdAdmission): PatchTool {
+  // Pi clones arguments for validation and lets tool_call hooks rewrite them. Share
+  // only the post-hook parse with execution; blocked calls need no explicit cleanup.
+  const preflight = new WeakMap<Static<typeof patchSchema>, PreflightPatch>();
   return {
     ...shared,
     name: "apply_patch",
@@ -271,10 +283,17 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
         return { ...raw, input };
       });
     },
+    getLocalEditTargets(params) {
+      const patch = new PreflightPatch(params.input);
+      preflight.set(params, patch);
+      return { paths: patch.paths, preview: params.preview === true };
+    },
     async execute(id, params, signal, onUpdate, ctx) {
       const cwd = admission.resolve(id, params, ctx);
+      const patch = preflight.get(params);
+      const input = patch?.input === params.input ? patch : params.input;
       return toolResult(
-        await applyPatchToFiles(params.input, cwd, params.preview === true, signal, (summary) => {
+        await applyPatchToFiles(input, cwd, params.preview === true, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
         }),
       );
@@ -308,6 +327,10 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
   };
 }
 
+function structuredEditTargets(params: ReplaceTextParameters | WriteFilesParameters) {
+  return { paths: params.files.map(({ path }) => path), preview: params.preview === true };
+}
+
 function createReplaceTool(admission: CwdAdmission): ReplaceTool {
   return {
     ...shared,
@@ -317,6 +340,7 @@ function createReplaceTool(admission: CwdAdmission): ReplaceTool {
       "Apply ordered text replacements, inclusive endText ranges, or zero-separator inserts in files. Unique anchors required unless all:true. Exact matching first, then unambiguous complete-line typography/trailing-space or uniform-indentation correction. Each file's edits are all-or-nothing; in multi-file calls, valid files still apply when another file fails content matching (retry only failed or unattempted files). preview:true is read-only.",
     promptSnippet: "Compact repeated replacements, anchored ranges, and inserts.",
     parameters: replaceTextSchema,
+    getLocalEditTargets: structuredEditTargets,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     prepareArguments(raw) {
       return admission.prepare(raw, (resolveCwd) => {
@@ -351,6 +375,7 @@ function createWriteTool(admission: CwdAdmission): WriteTool {
       "Write complete UTF-8 files in one batch. mode:create exclusively creates a missing file; mode:replace requires an existing file. Replacements preserve BOM/dominant line ending unless preserveFormatting:false; creates use exact content. In multi-file calls, valid files still apply when another file fails existence checks (retry only failed or unattempted files). preview:true is read-only.",
     promptSnippet: "Complete file writes with explicit create/replace modes.",
     parameters: writeFilesSchema,
+    getLocalEditTargets: structuredEditTargets,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     prepareArguments(raw) {
       return admission.prepare(raw, (resolveCwd) => {

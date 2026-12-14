@@ -16,6 +16,8 @@ On macOS and Linux, the first write on each filesystem probes a private file in 
 
 With `pi-change-working-dir` `>=0.5.0`, paths bind to the selected directory before approval hooks run so concurrent directory changes cannot redirect an admitted call. Older identifiable versions return upgrade guidance rather than falling back silently.
 
+On Fitch Pi hosts that support scoped instructions, all three tools report their local targets before execution, including both ends of a move and calls made from codemode. When a directory has new instructions, Pi can stop the whole edit before any file changes. Read the instructions and retry the edit if it still fits. Previews report the same paths as read-only. Official Pi and earlier hosts continue to run the tools without this check.
+
 In Pi's default system prompt, when both `apply_patch` and `replace_text` are active on Gemini 4, prompt guidance steers targeted edits to `replace_text` (and complete files to `write_files`) while keeping `apply_patch` for deletes, moves, and multi-file diffs. `replace_text` and `write_files` request `strict: "prefer"` JSON-schema sampling.
 
 ## Tool formats

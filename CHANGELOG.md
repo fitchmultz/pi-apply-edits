@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let Fitch Pi check directory instructions before edits, including moves and calls from codemode. Previews stay read-only.
+
 ## 1.1.21 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
