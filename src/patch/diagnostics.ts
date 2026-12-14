@@ -157,6 +157,17 @@ function sizeHint(sourceLength: number, scope: DiagnosticScope, sizeLimited: boo
   return `\nCorrected matching was skipped because its size limits were exceeded for the requested text.${scan} Use exact context or narrow the search.`;
 }
 
+/** Keep excerpts separate from advice shared by all ambiguous chunks and files. */
+export class AmbiguousContextError extends Error {
+  static readonly advice =
+    "Add unique context above or below the intended match, or use a unique @@ anchor.";
+  readonly evidence: string;
+  constructor(evidence: string) {
+    super(`${evidence}\n${AmbiguousContextError.advice}`);
+    this.evidence = evidence;
+  }
+}
+
 /** Failure evidence only: names the matches and never selects one. */
 export function ambiguousPatchMessage(
   source: readonly string[],
@@ -180,12 +191,7 @@ export function ambiguousPatchMessage(
     scopeDescription: `original source lines ${scope.start + 1}-${source.length}`,
     normalize,
   });
-  return (
-    `${header} It must match exactly one place in the rest of the file. ` +
-    `${above}\n` +
-    "Add the lines shown for the place you mean as context at the start of the chunk, " +
-    "or add context below it. No changes were written."
-  );
+  return `${header} Context above:\n${above}`;
 }
 
 /** Failure evidence only: never selects a replacement or widens the original-source scope. */

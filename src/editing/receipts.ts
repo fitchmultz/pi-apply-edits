@@ -142,12 +142,16 @@ function receiptContent(
     ...counts,
   };
 }
-function receiptForPlan(plan: PlannedMutation, preview: boolean): ReceiptEvidence {
+function receiptForPlan(
+  plan: PlannedMutation,
+  preview: boolean,
+  editsRequested: number,
+): ReceiptEvidence {
   const patch = boundedPatch(plan.displayPath, plan.originalText, plan.nextText);
   return {
     path: plan.inputPath,
     operation: plan.operation,
-    editsRequested: plan.editsRequested,
+    editsRequested,
     matches: plan.matches,
     ...receiptContent(plan, {
       addedLines: patch?.addedLines,
@@ -160,20 +164,32 @@ function receiptForPlan(plan: PlannedMutation, preview: boolean): ReceiptEvidenc
     ...(plan.operation === "move" ? { moveTo: plan.movePlan.destination.inputPath } : {}),
   };
 }
-export function unreachedMutation(input: MutationInput): UnreachedFile {
+/** Validation failures can include a malformed edits field. */
+export function targetedEditCount(edits: unknown): number {
+  return Array.isArray(edits) ? edits.length : 0;
+}
+function unreachedMutation(input: MutationInput): UnreachedFile {
   switch (input.kind) {
     case "delete":
-      return { path: input.path, operation: "delete" };
+      return { path: input.path, operation: "delete", editsRequested: 1 };
     case "edit":
-      return { path: input.path, operation: "edit" };
+      return {
+        path: input.path,
+        operation: "edit",
+        editsRequested: targetedEditCount(input.edits),
+      };
     case "patch":
-      return input.patch.moveTo === undefined
-        ? { path: input.path, operation: "patch" }
-        : { path: input.path, operation: "move", moveTo: input.patch.moveTo };
+      return {
+        path: input.path,
+        operation: input.patch.moveTo === undefined ? "patch" : "move",
+        moveTo: input.patch.moveTo,
+        editsRequested: Math.max(1, input.patch.chunks.length),
+      };
     case "write":
       return {
         path: input.path,
         operation: input.mode === "replace" ? "rewrite" : "create",
+        editsRequested: 1,
       };
   }
 }
@@ -186,10 +202,11 @@ function emptyReceipt(input: UnreachedFile, cwd: string): ReceiptEvidence {
   return {
     path: resolveInputPath(input.path, cwd),
     operation: input.operation,
-    editsRequested: 0,
+    editsRequested: input.editsRequested,
     matches: [],
-    bytesBefore: 0,
-    bytesAfter: 0,
+    // Required numeric fields: zero is a known empty file, not a missing measurement.
+    bytesBefore: -1,
+    bytesAfter: -1,
     addedLines: 0,
     deletedLines: 0,
     diff: "",
@@ -380,8 +397,16 @@ export class BatchReceipts {
       };
     }
   }
+  sourceSize(index: number, bytesBefore: number): void {
+    const file = required(this.files[index]);
+    this.files[index] = { ...file, evidence: { ...file.evidence, bytesBefore } };
+  }
   plan(index: number, plan: PlannedMutation): void {
-    this.files[index] = { stage: "planned", evidence: receiptForPlan(plan, this.preview) };
+    const { editsRequested } = required(this.files[index]).evidence;
+    this.files[index] = {
+      stage: "planned",
+      evidence: receiptForPlan(plan, this.preview, editsRequested),
+    };
   }
   hasCompleted(index: number): boolean {
     return this.files[index]?.stage === "completed";

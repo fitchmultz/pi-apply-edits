@@ -1,7 +1,7 @@
 import { parsePatch } from "./patch.ts";
 import type { ReadonlyPatchOperation } from "./patch/source.ts";
 import { executeFileBatch } from "./editing/batch.ts";
-import { failedExecution } from "./editing/receipts.ts";
+import { failedExecution, targetedEditCount } from "./editing/receipts.ts";
 import {
   isRecord,
   type ReadonlyWriteFilesRequest,
@@ -42,6 +42,7 @@ function unreachedInputs(files: unknown, fallback: "edit" | "rewrite"): Unreache
     evidence.push({
       path: file.path,
       operation: fallback === "rewrite" && file.mode === "create" ? "create" : fallback,
+      editsRequested: fallback === "edit" ? targetedEditCount(file.edits) : 1,
     });
   }
   return evidence;

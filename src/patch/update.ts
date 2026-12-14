@@ -26,7 +26,7 @@ import {
 import {
   SequencePlanner,
   chunkCursorDelta,
-  formatChunkErrors,
+  chunkFailure,
   isNonEmptyPattern,
   minNextCursor,
   oldSide,
@@ -152,7 +152,7 @@ class PatchUpdater {
       const narrowed = this.#sequence.pruneBestEffort(planned);
       const ambiguity = this.collectAmbiguousSteps(narrowed);
       const combined = [...missingErrors, ...ambiguity.errors];
-      throw new Error(formatChunkErrors(combined, totalMissing + ambiguity.total));
+      throw chunkFailure(combined, totalMissing + ambiguity.total);
     }
     const steps = this.#sequence.prune(planned);
     this.assertUniqueSteps(steps);
@@ -564,6 +564,7 @@ class PatchUpdater {
         );
         errors.push({
           chunkNumber: step.chunkNumber,
+          ambiguousContext: step.kind === "context",
           message: this.#matcher.ambiguous(step.indices, narrowed, step.normalize).message,
         });
       }
@@ -574,7 +575,7 @@ class PatchUpdater {
   private assertUniqueSteps(steps: readonly PlannedStep[]): void {
     const ambiguity = this.collectAmbiguousSteps(steps);
     if (ambiguity.total > 0) {
-      throw new Error(formatChunkErrors(ambiguity.errors, ambiguity.total));
+      throw chunkFailure(ambiguity.errors, ambiguity.total);
     }
   }
 

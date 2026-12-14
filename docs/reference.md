@@ -44,6 +44,7 @@ Accepts `input` (patch string) and optional `preview: true` (models using native
 - **Single mention per file:** Each path (including Move destinations) may appear once per patch. Rewrite an existing file with one `Update File` section or `write_files` (`mode: "replace"`), not `Delete File` + `Add File`.
 - **Anchors and matching:** Preserves BOM, mixed line endings, final-newline state, and untouched bytes; added indentation is literal. Exact matching runs before bounded whitespace/typography correction. Use bare `@@` or `@@ <unique literal line>` (stacked anchors supported; unified-diff headers like `@@ -1 +1 @@` fall back by ignoring line numbers when old lines exist). `*** End of File` pins the final chunk to the tail. Additions-only chunks append when unanchored or insert after a named anchor. Chunks advance in original-file order, and whole-file sequence feasibility resolves repeated chunk context whenever only one strictly-ordered assignment fits across the file; in `Add File`, every line starts with `+` and `@@` is omitted. A trailing empty context/deletion line retries once as the file's terminating newline.
 - **Diagnostics:** Planning checks all files in a batch and all chunks/edits within a file, reporting up to four failures per level in one pass without modifying failed files. Missing-match errors report consumed line bounds, ordering hints when context matched earlier or no close match exists in scope, and bounded `Closest match in scope (lines X-Y, N% similar):` excerpts. Ambiguous-context errors narrow candidates to sequence-feasible matches and list up to four match lines with up to eight distinguishing context lines above each.
+- **Ambiguous chunks:** The batch gives retry guidance once. If no lines above a match distinguish it within the search scope and excerpt limit, add unique context below the match or use a unique `@@` anchor.
 
 ### `replace_text`
 
@@ -71,6 +72,10 @@ Every executed call returns top-level `isError: true` when failed and shares the
 - `modifiedFiles`: verified committed absolute paths (including both paths of a completed move; excludes `uncertain`, `unchanged`, and `preview` entries). Direct calls feed `modifiedFiles` into Pi compaction tracking.
 - `files`: per-file `path`, `operation`, optional `moveTo`, `warnings`, `status` (`applied`, `unchanged`, `failed`, `unattempted`, `uncertain`), `editsRequested`, `editsApplied`, `matches`, `bytesBefore`, `bytesAfter`, `addedLines`/`deletedLines`, `diff`, and `diffTruncated`.
 - Optional `preview: true` (read-only calls) and optional `error` (failed calls).
+
+`editsRequested` counts the submitted replacements or patch chunks, even for failed and unattempted files. A whole-file write, delete, or move without chunks counts as one. `editsApplied` is zero unless the file was applied.
+
+`bytesBefore` is the source size from the snapshot (zero for an empty or absent source). `bytesAfter` is the planned size, even for previews and unpublished plans. A size of `-1` means no measurement or completed plan was available. Use `status` and `modifiedFiles` to determine what was written.
 
 `structuredContent` adds `summary` (plus `previewDiff` and `previewDiffTruncated` on text-diff previews); `details` omits `summary`, and neither receipt contains `isError`. In codemode, nested tool errors resolve to `structuredContent` rather than throwing (check `error`, whereas pre-execution schema/policy rejections throw with no receipt). Consumers and extensions listening for file writes must inspect `modifiedFiles` on `apply_patch`, `replace_text`, and `write_files` rather than assuming `edit`/`write` or inferring writes from input arguments.
 

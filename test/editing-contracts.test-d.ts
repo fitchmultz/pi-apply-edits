@@ -13,13 +13,7 @@ import type { ReadonlyPatchUpdate } from "../src/patch/source.ts";
 
 declare const content: Pick<
   PlannedMutation,
-  | "inputPath"
-  | "displayPath"
-  | "nextBytes"
-  | "originalText"
-  | "nextText"
-  | "matches"
-  | "editsRequested"
+  "inputPath" | "displayPath" | "nextBytes" | "originalText" | "nextText" | "matches"
 >;
 declare const snapshot: ReadonlyFileSnapshot;
 declare const entry: ReadonlyEntrySnapshot;

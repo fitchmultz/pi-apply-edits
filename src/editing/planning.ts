@@ -103,15 +103,18 @@ async function planEntry(
   input: EntryMutationInput,
   inputPath: string,
   options: ExecutionOptions,
+  recordSize: (bytes: number) => void,
 ): Promise<PlannedMutation> {
   const displayPath = displayPathFor(inputPath, options.cwd);
   const entry = await captureEntrySnapshot(inputPath, !options.preview);
   if (entry === undefined) {
+    recordSize(0);
     if (input.kind === "patch" && input.patch.moveTo !== undefined) {
       await assertMissingMoveDestination(input.patch.moveTo, options);
     }
     throw new FileContentPlanError(`File does not exist: ${displayPath}. No changes were written.`);
   }
+  recordSize(Number(entry.stats.size));
   const hasChunks = chunkCount(input) > 0;
   if (hasChunks && entry.symbolicLink) {
     throw new Error(
@@ -135,7 +138,6 @@ async function planEntry(
     originalText: content.originalText,
     nextText: content.nextText,
     matches: content.matches,
-    editsRequested: Math.max(1, chunkCount(input)),
   };
   return movePlan === undefined
     ? { ...planned, operation: "delete", entry }
@@ -270,16 +272,6 @@ async function targetExists(path: string): Promise<boolean> {
     throw error;
   }
 }
-function requestedEditCount(input: ContentMutationInput): number {
-  switch (input.kind) {
-    case "patch":
-      return input.patch.chunks.length;
-    case "edit":
-      return input.edits.length;
-    case "write":
-      return 1;
-  }
-}
 async function computeContentUpdate(
   input: ContentMutationInput,
   original: ReturnType<typeof decodeText>,
@@ -301,9 +293,11 @@ async function planContent(
   input: ContentMutationInput,
   inputPath: string,
   options: ExecutionOptions,
+  recordSize: (bytes: number) => void,
 ): Promise<PlannedMutation> {
   const displayPath = displayPathFor(inputPath, options.cwd);
   const snapshot = await captureSnapshot(inputPath, !options.preview);
+  recordSize(snapshot?.bytes.length ?? 0);
   assertSourceMode(input, snapshot, displayPath);
   const original =
     snapshot === undefined
@@ -326,7 +320,6 @@ async function planContent(
     originalText: original.text,
     nextText: update.text,
     matches: update.matches,
-    editsRequested: requestedEditCount(input),
   };
   return snapshot === undefined
     ? { ...planned, operation: "create", createPlan: required(createPlan) }
@@ -369,12 +362,13 @@ export async function planFile(
   input: MutationInput,
   inputPath: string,
   options: ExecutionOptions,
+  recordSize: (bytes: number) => void,
 ): Promise<PlannedMutation> {
   throwIfAborted(options.signal);
   assertPlannedPathBudget(displayPathFor(inputPath, options.cwd), [inputPath]);
   const plan = isEntryMutation(input)
-    ? await planEntry(input, inputPath, options)
-    : await planContent(input, inputPath, options);
+    ? await planEntry(input, inputPath, options, recordSize)
+    : await planContent(input, inputPath, options, recordSize);
   // Previews avoid platform-support probes, which may create private files.
   if (!options.preview) {
     await assertPublicationSupported(plan, options.signal);

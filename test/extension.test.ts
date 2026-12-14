@@ -364,6 +364,13 @@ nodeTest(
       ["unattempted", "failed", "unattempted"],
     );
     assert.equal(failed.details.files[0]?.preview, true);
+    assert.partialDeepStrictEqual(failed.structuredContent, {
+      files: [
+        { editsRequested: 1, bytesBefore: 7, bytesAfter: 6 },
+        { editsRequested: 1, editsApplied: 0, bytesBefore: 7, bytesAfter: -1 },
+        { editsRequested: 1, bytesBefore: 0, bytesAfter: 14 },
+      ],
+    });
     const failedFile = failed.details.files[2];
     assert(failedFile !== undefined);
     assert.equal(failedFile.preview, true);
@@ -384,6 +391,11 @@ nodeTest(
     assert.equal(halted.isError, true);
     assert(halted.details !== undefined);
     assert.equal(Object.hasOwn(halted.details.files[2] ?? {}, "preview"), false);
+    assert.partialDeepStrictEqual(halted.details.files[2], {
+      editsRequested: 1,
+      bytesBefore: -1,
+      bytesAfter: -1,
+    });
     initTheme("dark", false);
     const theme = fixture.session.extensionRunner.getUIContext().theme;
     const cases: readonly {
@@ -451,6 +463,67 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "failed receipts keep requested counts and distinguish empty from unmeasured files",
+  async (t) => {
+    const { session } = await harness(t);
+    const ctx = session.extensionRunner.createToolContext(
+      "failed",
+      session.extensionRunner.createContext().signal,
+    );
+    const [, replace, write] = createEditingTools();
+    const source = "\uFEFFfirst\n雪\n雪\n";
+    const path = "source.txt";
+    await writeFile(join(ctx.cwd, path), source);
+    await writeFile(join(ctx.cwd, "empty"), "");
+    const result = await replace.execute(
+      "failed",
+      {
+        files: [
+          {
+            path,
+            edits: [
+              { oldText: "first", newText: "longer" },
+              { oldText: "雪", newText: "changed" },
+            ],
+          },
+        ],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.match(result.details?.error ?? "", /edits\[1\].oldText matched 2 locations/);
+    const expected = {
+      status: "failed",
+      editsRequested: 2,
+      editsApplied: 0,
+      bytesBefore: Buffer.byteLength(source),
+      bytesAfter: -1,
+    };
+    assert.partialDeepStrictEqual(result.details?.files[0], expected);
+    assert.partialDeepStrictEqual(firstStructuredFile(result.structuredContent), expected);
+    const refused = await write.execute(
+      "refused",
+      {
+        files: [{ path: "empty", mode: "create", content: "not written" }],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.partialDeepStrictEqual(refused.details?.files[0], {
+      status: "failed",
+      editsRequested: 1,
+      editsApplied: 0,
+      bytesBefore: 0,
+      bytesAfter: -1,
+    });
+    assert.equal(await readFile(join(ctx.cwd, path), "utf8"), source);
+    assert.equal(await readFile(join(ctx.cwd, "empty"), "utf8"), "");
+  },
+);
+
 for (const name of ["replace_text", "apply_patch"]) {
   nodeTest(
     `${name} reports a committed correction once even when another file fails`,
@@ -500,7 +573,10 @@ for (const name of ["replace_text", "apply_patch"]) {
           "Editing failed (1 verified committed paths). Inspect error and per-file outcomes before retrying.",
         error,
         modifiedFiles: [changed],
-        files: [{ status: "applied" }, { status: "failed" }],
+        files: [
+          { status: "applied", editsRequested: 1, editsApplied: 1 },
+          { status: "failed", editsRequested: 1, editsApplied: 0, bytesBefore: 6, bytesAfter: -1 },
+        ],
       });
       assert.equal(
         await readFile(changed, "utf8"),

@@ -8131,8 +8131,17 @@ nodeTest(
       assert.match(invalidOptionsResult.summary, /all cannot be combined with endText/);
       assert.match(invalidOptionsResult.details.error ?? "", /all cannot be combined with endText/);
       assert.deepEqual(
-        invalidOptionsResult.details.files.map((file) => file.status),
-        ["unattempted", "unattempted"],
+        invalidOptionsResult.details.files.map((file) => [
+          file.status,
+          file.editsRequested,
+          file.editsApplied,
+          file.bytesBefore,
+          file.bytesAfter,
+        ]),
+        [
+          ["unattempted", 1, 0, -1, -1],
+          ["unattempted", 1, 0, -1, -1],
+        ],
       );
       assert.deepEqual(invalidOptionsResult.details.modifiedFiles, []);
       assert.equal(await readFile(sibling, "utf8"), "before\n");
