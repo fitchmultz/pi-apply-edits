@@ -247,6 +247,80 @@ nodeTest(
   },
 );
 
+nodeTest("local edit targets follow prepared paths and preview flags after approval hooks", () => {
+  let cwd = "/work";
+  const [apply, replace, write] = createEditingTools(() => cwd);
+  assert(apply.prepareArguments && replace.prepareArguments && write.prepareArguments);
+  const move = apply.prepareArguments({
+    input: [
+      "*** Begin Patch",
+      "*** Add File: new/file",
+      "+*** Delete File: body",
+      "*** Update File: link/../from",
+      "*** Move to: destination/to",
+      "*** Delete File: /outside/old",
+      "*** End Patch",
+    ].join("\r\n"),
+    preview: true,
+  });
+  const edits = replace.prepareArguments({
+    files: ["one", "two"].map((path) => ({ path, edits: [{ oldText: "a", newText: "b" }] })),
+  });
+  const writes = write.prepareArguments({
+    files: [
+      { path: "~/note", mode: "create", content: "" },
+      { path: "literal name ", mode: "replace", content: "" },
+    ],
+    preview: true,
+  });
+  cwd = "/elsewhere";
+  const redirected = structuredClone(edits);
+  assert(redirected.files[1]);
+  redirected.files[1].path = "/approved/two";
+  assert.deepEqual(apply.getLocalEditTargets(move), {
+    paths: ["/work/new/file", "/work/link/../from", "/work/destination/to", "/outside/old"],
+    preview: true,
+  });
+  assert.deepEqual(replace.getLocalEditTargets(redirected), {
+    paths: ["/work/one", "/approved/two"],
+    preview: false,
+  });
+  assert.deepEqual(write.getLocalEditTargets(writes), {
+    paths: [join(homedir(), "note"), "/work/literal name "],
+    preview: true,
+  });
+  assert.throws(() => apply.getLocalEditTargets({ input: "malformed" }), /patch/i);
+});
+
+nodeTest(
+  "preflight and execution agree on a redirected move after the directory changes",
+  async (t) => {
+    const { session } = await harness(t);
+    const ctx = session.extensionRunner.createToolContext("move", undefined);
+    const source = join(ctx.cwd, "source");
+    const destination = join(ctx.cwd, "approved", "destination");
+    await writeFile(source, "original\n");
+    let cwd = ctx.cwd;
+    const [apply] = createEditingTools(() => cwd);
+    assert(apply.prepareArguments);
+    const prepared = apply.prepareArguments({
+      input: "*** Begin Patch\n*** Update File: source\n*** Move to: proposed\n*** End Patch",
+    });
+    cwd = join(ctx.cwd, "elsewhere");
+    const args = { input: prepared.input.replace(join(ctx.cwd, "proposed"), destination) };
+    assert.deepEqual(apply.getLocalEditTargets(args), {
+      paths: [source, destination],
+      preview: false,
+    });
+    const result = await apply.execute("move", args, undefined, undefined, ctx);
+    assert.equal(result.isError, false);
+    assert.equal(result.details?.error, undefined);
+    assert.deepEqual(result.details?.modifiedFiles, [source, destination]);
+    assert.equal(await readFile(destination, "utf8"), "original\n");
+    await assert.rejects(readFile(source), /ENOENT/);
+  },
+);
+
 nodeTest(
   "compaction includes partial commits while ignoring previews and uncertain paths",
   async (t) => {
