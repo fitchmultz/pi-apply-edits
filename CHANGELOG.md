@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prevent a batch from hanging when Pi's built-in edit queues overlapping file name spellings at the same time.
+
 ## 1.1.23 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->

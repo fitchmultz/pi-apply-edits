@@ -3129,6 +3129,46 @@ nodeTest("a blocked batch reserves its later keys without blocking unrelated fil
   });
 });
 
+nodeTest(
+  "a reversed batch shares both of Pi's single-file queues in sorted order",
+  { timeout: 5000 },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const a = join(directory, "a.txt");
+      const b = join(directory, "b.txt");
+      await Promise.all([writeFile(a, "one"), writeFile(b, "one")]);
+      const { batch, later } = await withFileMutationQueue(b, async () => {
+        const editing = replaceTextInFiles(
+          {
+            files: [
+              { path: b, edits: [{ oldText: "native", newText: "two" }] },
+              { path: a, edits: [{ oldText: "one", newText: "two" }] },
+            ],
+          },
+          directory,
+        );
+        // This independent preview completes after the batch requests its first queue.
+        const preview = await writeFiles(
+          { files: [{ path: "other", mode: "create", content: "other" }], preview: true },
+          directory,
+        );
+        assert.equal(preview.details.error, undefined, preview.summary);
+        const observation = withFileMutationQueue(a, () => readFile(a, "utf8"));
+        await writeFile(b, "native");
+        return { batch: editing, later: observation };
+      });
+      const result = await batch;
+      assert.equal(result.details.error, undefined, result.summary);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["applied", "applied"],
+      );
+      assert.equal(await later, "two");
+      assert.equal(await readFile(b, "utf8"), "two");
+    });
+  },
+);
+
 nodeTest("real and symbolic paths share Pi's mutation queue", async () => {
   await inTemporaryDirectory(async (directory) => {
     const target = join(directory, "target.txt");
