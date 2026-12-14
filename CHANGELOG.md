@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.23 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Simplify patch preflight by removing the parsed patch cache (PAE-209) (#183) ([48342c5](https://github.com/fitchmultz/pi-apply-edits/commit/48342c52c902cfec1fc5967866aef42a50369d06))
+
+### What's Changed
+
+- Simplify patch preflight by removing the parsed patch cache by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/183
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.22...v1.1.23
+
 ## 1.1.22 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
