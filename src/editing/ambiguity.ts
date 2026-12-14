@@ -88,10 +88,7 @@ function uniqueLinesAbove(matches: AmbiguousMatches, candidate: number, index: n
 
 export function distinguishingLinesAbove(matches: AmbiguousMatches): string {
   const listed = matches.candidates.slice(0, LISTED_MATCHES);
-  return (
-    "Lines above each match that make it unique:\n" +
-    listed.map((candidate, index) => uniqueLinesAbove(matches, candidate, index)).join("\n")
-  );
+  return listed.map((candidate, index) => uniqueLinesAbove(matches, candidate, index)).join("\n");
 }
 
 export type AmbiguityMode = "replace" | "endText" | "insert-before" | "insert-after";

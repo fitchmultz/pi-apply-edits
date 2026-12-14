@@ -1,4 +1,3 @@
-import { MAX_REPORTED_FAILURES } from "../editing/contracts.ts";
 import {
   isNonEmptyIndices,
   type MatchCandidates,
@@ -60,11 +59,6 @@ export interface PlannedContextStep extends PlannedStepBase {
 }
 
 export type PlannedStep = PlannedAnchorStep | PlannedContextStep;
-
-export interface ChunkError {
-  readonly chunkNumber: number;
-  readonly message: string;
-}
 
 interface Interval {
   readonly lo: number;
@@ -249,21 +243,6 @@ function filterIndicesByFeasible(
     }
   }
   return kept;
-}
-
-export function formatChunkErrors(errors: readonly ChunkError[], total: number): string {
-  const ordered = errors.toSorted((left, right) => left.chunkNumber - right.chunkNumber);
-  const limited = ordered.slice(0, MAX_REPORTED_FAILURES);
-  const first = limited[0];
-  if (total === 1 && first !== undefined) {
-    return first.message;
-  }
-  const omitted = total - limited.length;
-  const suffix =
-    omitted > 0
-      ? `\n\n(${omitted} additional chunk failure${omitted === 1 ? "" : "s"} omitted.)`
-      : "";
-  return `${limited.map((item) => item.message).join("\n\n")}${suffix}`;
 }
 
 export interface SequenceHost {

@@ -1,7 +1,8 @@
 import { parsePatch } from "./patch.ts";
 import type { ReadonlyPatchOperation } from "./patch/source.ts";
 import { executeFileBatch } from "./editing/batch.ts";
-import { failedExecution } from "./editing/receipts.ts";
+import { snapshotEdits } from "./editing/validation.ts";
+import { failedExecution, targetedEditCount } from "./editing/receipts.ts";
 import {
   isRecord,
   type ReadonlyWriteFilesRequest,
@@ -42,6 +43,11 @@ function unreachedInputs(files: unknown, fallback: "edit" | "rewrite"): Unreache
     evidence.push({
       path: file.path,
       operation: fallback === "rewrite" && file.mode === "create" ? "create" : fallback,
+      // The accessor itself may have caused this failure. Only inspect stored values.
+      editsRequested:
+        fallback === "edit"
+          ? targetedEditCount(Object.getOwnPropertyDescriptor(file, "edits")?.value)
+          : 1,
     });
   }
   return evidence;
@@ -54,7 +60,7 @@ function replaceMutation(
   if (!isRecord(file)) {
     throw new Error(`files[${index}]: File mutation input must be an object`);
   }
-  return { kind: "edit", path: file.path, edits: file.edits };
+  return { kind: "edit", path: file.path, edits: snapshotEdits(file.edits) };
 }
 
 function parseBatchFiles<File>(

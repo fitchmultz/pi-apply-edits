@@ -23,17 +23,16 @@ import {
   type SourceLine,
 } from "./source.ts";
 
+import { chunkFailure, type ChunkError } from "./diagnostics.ts";
 import {
   SequencePlanner,
   chunkCursorDelta,
-  formatChunkErrors,
   isNonEmptyPattern,
   minNextCursor,
   oldSide,
   withoutFinalNewline,
   type AdditionPlacement,
   type AnchorFallback,
-  type ChunkError,
   type ChunkLine,
   type ContextRetry,
   type NonEmptyPattern,
@@ -152,7 +151,7 @@ class PatchUpdater {
       const narrowed = this.#sequence.pruneBestEffort(planned);
       const ambiguity = this.collectAmbiguousSteps(narrowed);
       const combined = [...missingErrors, ...ambiguity.errors];
-      throw new Error(formatChunkErrors(combined, totalMissing + ambiguity.total));
+      throw chunkFailure(combined, totalMissing + ambiguity.total);
     }
     const steps = this.#sequence.prune(planned);
     this.assertUniqueSteps(steps);
@@ -562,10 +561,7 @@ class PatchUpdater {
           start,
           step.scope.numericHeader,
         );
-        errors.push({
-          chunkNumber: step.chunkNumber,
-          message: this.#matcher.ambiguous(step.indices, narrowed, step.normalize).message,
-        });
+        errors.push(this.#matcher.ambiguous(step.indices, narrowed, step.normalize));
       }
     }
     return { errors, total };
@@ -574,7 +570,7 @@ class PatchUpdater {
   private assertUniqueSteps(steps: readonly PlannedStep[]): void {
     const ambiguity = this.collectAmbiguousSteps(steps);
     if (ambiguity.total > 0) {
-      throw new Error(formatChunkErrors(ambiguity.errors, ambiguity.total));
+      throw chunkFailure(ambiguity.errors, ambiguity.total);
     }
   }
 

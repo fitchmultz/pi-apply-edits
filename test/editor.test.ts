@@ -367,6 +367,43 @@ nodeTest("patch BOM rejection leaves update and move sources untouched", async (
   }
 });
 
+nodeTest("a failed move reports the source size used to match its chunks", async (t) => {
+  const cwd = await fixture(t);
+  const source = join(cwd, "source");
+  await writeFile(source, "x\n");
+  const open = nodeFs.promises.open;
+  await withRacingEditing(
+    (mock) => {
+      mock.method(nodeFs.promises, "open", async (...args: Readonly<Parameters<typeof open>>) => {
+        if (args[0] === source) {
+          await writeFile(source, "x\nx\n");
+        }
+        return open(...args);
+      });
+    },
+    async (editing) => {
+      const result = await editing.applyPatchToFiles(
+        patch("*** Update File: source\n*** Move to: moved\n@@\n-x\n+y"),
+        cwd,
+        true,
+      );
+      assert.match(
+        result.details.error ?? "",
+        /Ambiguous context in chunk 1: matches at lines 1, 2/,
+      );
+      assert.partialDeepStrictEqual(result.details.files[0], {
+        status: "failed",
+        operation: "move",
+        editsRequested: 1,
+        bytesBefore: 4,
+      });
+      assert.equal(Object.hasOwn(result.details.files[0] ?? {}, "bytesAfter"), false);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(await readdir(cwd), ["source"]);
+    },
+  );
+});
+
 nodeTest("pure moves and deletes operate on link entries, including dangling links", async (t) => {
   const cwd = await fixture(t);
   await writeFile(join(cwd, "target"), "untouched\n");

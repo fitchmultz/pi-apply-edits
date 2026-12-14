@@ -4,6 +4,7 @@ import {
   distinguishingLinesAbove,
   renderExcerpt,
 } from "../editing/ambiguity.ts";
+import { MAX_REPORTED_FAILURES } from "../editing/contracts.ts";
 import { failedMatchPercentage } from "../editing/similarity.ts";
 import { closestPatchWindow } from "./similarity.ts";
 
@@ -157,21 +158,53 @@ function sizeHint(sourceLength: number, scope: DiagnosticScope, sizeLimited: boo
   return `\nCorrected matching was skipped because its size limits were exceeded for the requested text.${scan} Use exact context or narrow the search.`;
 }
 
+export interface ChunkError {
+  readonly chunkNumber: number;
+  readonly message: string;
+  readonly needsAmbiguityHint?: true;
+}
+
+/** Keep excerpts separate from advice shared by all ambiguous chunks and files. */
+export class AmbiguousPatchError extends Error {
+  static readonly advice =
+    "Add unique context above or below the intended match, or use a unique @@ anchor.";
+  readonly evidence: string;
+  constructor(evidence: string) {
+    super(`${evidence}\n${AmbiguousPatchError.advice}`);
+    this.evidence = evidence;
+  }
+}
+
+export function chunkFailure(errors: readonly ChunkError[], total: number): Error {
+  const ordered = errors.toSorted((left, right) => left.chunkNumber - right.chunkNumber);
+  const limited = ordered.slice(0, MAX_REPORTED_FAILURES);
+  const omitted = total - limited.length;
+  const suffix =
+    omitted > 0
+      ? `\n\n(${omitted} additional chunk failure${omitted === 1 ? "" : "s"} omitted.)`
+      : "";
+  const message = `${limited.map((item) => item.message).join("\n\n")}${suffix}`;
+  return limited.some((item) => item.needsAmbiguityHint === true)
+    ? new AmbiguousPatchError(message)
+    : new Error(message);
+}
+
 /** Failure evidence only: names the matches and never selects one. */
-export function ambiguousPatchMessage(
+export function ambiguousPatchChunk(
   source: readonly string[],
   candidates: readonly number[],
   scope: DiagnosticScope,
   normalize: (line: string) => string,
-): string {
+): ChunkError {
   const listed = candidates.slice(0, LISTED_MATCHES);
   const more = candidates.length - listed.length;
+  const chunkNumber = scope.chunk;
   const header = `Ambiguous ${scopeLabel(scope)}: matches at lines ${listed.map((line) => line + 1).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
   if (scope.kind === "anchor") {
     if (scope.numericHeader === true) {
-      return header + NUMERIC_HEADER_HINT;
+      return { chunkNumber, message: header + NUMERIC_HEADER_HINT };
     }
-    return `${header} Add unique anchors or surrounding context.`;
+    return { chunkNumber, message: header, needsAmbiguityHint: true };
   }
   const above = distinguishingLinesAbove({
     source,
@@ -180,12 +213,7 @@ export function ambiguousPatchMessage(
     scopeDescription: `original source lines ${scope.start + 1}-${source.length}`,
     normalize,
   });
-  return (
-    `${header} It must match exactly one place in the rest of the file. ` +
-    `${above}\n` +
-    "Add the lines shown for the place you mean as context at the start of the chunk, " +
-    "or add context below it. No changes were written."
-  );
+  return { chunkNumber, message: `${header} Context above:\n${above}`, needsAmbiguityHint: true };
 }
 
 /** Failure evidence only: never selects a replacement or widens the original-source scope. */

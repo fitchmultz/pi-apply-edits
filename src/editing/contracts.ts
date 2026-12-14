@@ -59,8 +59,8 @@ export interface ApplyEditsDetails {
   editsRequested: number;
   editsApplied: number;
   matches: AppliedEditDetail[];
-  bytesBefore: number;
-  bytesAfter: number;
+  bytesBefore?: number;
+  bytesAfter?: number;
   addedLines?: number | undefined;
   deletedLines?: number | undefined;
   diff: string;
@@ -154,6 +154,7 @@ export interface UnreachedFile {
   readonly path: string;
   readonly operation: ApplyEditsDetails["operation"];
   readonly moveTo?: string | undefined;
+  readonly editsRequested: number;
 }
 interface PlannedContent {
   readonly inputPath: string;
@@ -162,7 +163,6 @@ interface PlannedContent {
   readonly originalText: string;
   readonly nextText: string;
   readonly matches: readonly ReadonlyAppliedEditDetail[];
-  readonly editsRequested: number;
 }
 export type PlannedMutation = PlannedContent &
   (

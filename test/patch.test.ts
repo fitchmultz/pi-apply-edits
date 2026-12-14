@@ -445,7 +445,7 @@ for (const fixture of [
     body: "@@ -4 +4 @@   section   \n-old\n+new",
     preview: false,
     expected: [/Ambiguous anchor in chunk 1: matches at lines 1, 3/, /unified-diff.*bare @@/i],
-    forbidden: [],
+    forbidden: [/Add unique context above or below/],
   },
   {
     name: "EOF context is limited to the actual tail",
@@ -479,7 +479,7 @@ for (const fixture of [
       /\nAbove line 5 \(lines 3-4\):\nb\nc\n/,
       /\nAbove line 8 \(lines 6-7\):\nd\nc\n/,
       /\nAbove line 12 \(lines 7-11\):\nc\nx\np\nq\nr\n/,
-      /\nAdd the lines shown/,
+      /\nAdd unique context above or below/,
     ],
     forbidden: [/line 16/i, /line 18/i],
   },
@@ -492,8 +492,9 @@ for (const fixture of [
     expected: [
       /^files\[0\]: Ambiguous context in chunk 1: matches at lines 10, 20\. /,
       /\nLine 10: nothing unique within 8 lines above it\.\nLine 20: nothing unique within 8 lines above it\.\n/,
+      /Add unique context above or below the intended match, or use a unique @@ anchor\./,
     ],
-    forbidden: [/Above line/, /line 3/, /line 13/],
+    forbidden: [/Above line/, /line 3/, /line 13/, /lines shown|each match that make it unique/i],
   },
   {
     name: "ambiguous context after an earlier chunk offers no consumed line",
@@ -504,7 +505,7 @@ for (const fixture of [
       /Ambiguous context in chunk 2: matches at lines 2, 4\. /,
       /\nLine 2: nothing unique above it inside the search scope \(original source lines 2-4\)\.\nAbove line 4 \(line 3\):\nmid\n/,
     ],
-    forbidden: [/head/],
+    forbidden: [/head/, /lines shown|each match that make it unique/i],
   },
   {
     // Lines 1 and 3 differ only in spacing, which the matching pass ignores.
@@ -757,6 +758,40 @@ for (const fixture of [
   });
 }
 
+nodeTest("grouped ambiguities keep every location and give retry guidance once", async (t) => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-group-")));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const source = "a\nx\nb\nx\nc\ny\nd\ny\n";
+  await writeFile(join(cwd, "first"), source);
+  await writeFile(join(cwd, "second"), source);
+  await writeFile(join(cwd, "anchored"), source);
+  const patch =
+    "*** Update File: first\n@@\n-x\n+X\n@@\n-y\n+Y\n*** Update File: second\n@@\n-x\n+X\n" +
+    "*** Update File: anchored\n@@ x\n+Z";
+  for (const preview of [true, false]) {
+    const result = await applyPatchToFiles(
+      wrap(`${patch}\n*** Add File: good\n+created`),
+      cwd,
+      preview,
+    );
+    const error = result.details.error ?? "";
+    assert.equal(error.match(/Ambiguous context in chunk 1: matches at lines 2, 4/g)?.length, 2);
+    assert.match(error, /Ambiguous context in chunk 2: matches at lines 6, 8/);
+    assert.match(error, /Ambiguous anchor in chunk 1: matches at lines 2, 4/);
+    assert.doesNotMatch(error, /Add unique anchors or surrounding context/);
+    assert.equal(error.match(/Add unique context above or below/g)?.length, 1);
+    assert.equal((error.match(/No changes were written/g) ?? []).length, preview ? 1 : 0);
+    assert.deepEqual(result.details.modifiedFiles, preview ? [] : [join(cwd, "good")]);
+    assert.partialDeepStrictEqual(result.details.files[0], {
+      status: "failed",
+      editsRequested: 2,
+      editsApplied: 0,
+      bytesBefore: source.length,
+    });
+    assert.equal(Object.hasOwn(result.details.files[0] ?? {}, "bytesAfter"), false);
+  }
+});
+
 nodeTest("an ambiguity error names lines that select each match when added", async (t) => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-recovery-")));
   t.after(() => rm(cwd, { recursive: true, force: true }));
@@ -770,12 +805,10 @@ nodeTest("an ambiguity error names lines that select each match when added", asy
   assert.equal(
     refused.details.error,
     "files[0]: Ambiguous context in chunk 1: matches at lines 2, 5. " +
-      "It must match exactly one place in the rest of the file. " +
-      "Lines above each match that make it unique:\n" +
+      "Context above:\n" +
       "Above line 2 (line 1):\nfunction load() {\n" +
       "Above line 5 (line 4):\nfunction save() {\n" +
-      "Add the lines shown for the place you mean as context at the start of the chunk, " +
-      "or add context below it. No changes were written.",
+      "Add unique context above or below the intended match, or use a unique @@ anchor. No changes were written.",
   );
   assert.deepEqual(refused.details.modifiedFiles, []);
   assert.equal(await readFile(path, "utf8"), original);

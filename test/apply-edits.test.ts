@@ -4002,6 +4002,63 @@ nodeTest(
   },
 );
 
+nodeTest("progress cannot change a later file's requested edit list", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const edits = [{ oldText: "before", newText: "after" }];
+    const files = ["first", "last"].map((path) => ({ path, edits }));
+    for (const { path } of files) {
+      await writeFile(join(directory, path), "before\n");
+    }
+    const result = await replaceTextInFiles({ files }, directory, undefined, (progress) => {
+      if (progress.startsWith("Planned 1/")) {
+        const noop = { oldText: "after", newText: "after" };
+        edits.push(noop, noop);
+      }
+    });
+    assert.equal(edits.length, 3);
+    assert.equal(result.details.error, undefined);
+    assert.deepEqual(
+      result.details.files.map((file) => [
+        file.editsRequested,
+        file.editsApplied,
+        file.matches.length,
+      ]),
+      [
+        [1, 1, 1],
+        [1, 1, 1],
+      ],
+    );
+    assert.equal(await readFile(join(directory, "last"), "utf8"), "after\n");
+  });
+});
+
+nodeTest("malformed batch recovery does not read a throwing edits accessor twice", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    let reads = 0;
+    const inaccessible = {
+      path: "broken",
+      get edits(): TargetedEdit[] {
+        reads++;
+        throw new Error("inaccessible edits");
+      },
+    };
+    const result = await replaceTextInFiles(
+      { files: [{ path: "other", edits: [{ oldText: "a", newText: "b" }] }, inaccessible] },
+      directory,
+    );
+    assert.match(result.details.error ?? "", /inaccessible edits/);
+    assert.equal(reads, 1);
+    assert.deepEqual(
+      result.details.files.map((file) => [file.status, file.editsRequested]),
+      [
+        ["unattempted", 1],
+        ["unattempted", 0],
+      ],
+    );
+    assert.deepEqual(result.details.modifiedFiles, []);
+  });
+});
+
 nodeTest("progress callback failures still report files already committed", async () => {
   await inTemporaryDirectory(async (directory) => {
     await assertFailure(
@@ -8131,8 +8188,17 @@ nodeTest(
       assert.match(invalidOptionsResult.summary, /all cannot be combined with endText/);
       assert.match(invalidOptionsResult.details.error ?? "", /all cannot be combined with endText/);
       assert.deepEqual(
-        invalidOptionsResult.details.files.map((file) => file.status),
-        ["unattempted", "unattempted"],
+        invalidOptionsResult.details.files.map((file) => [
+          file.status,
+          file.editsRequested,
+          file.editsApplied,
+          file.bytesBefore,
+          file.bytesAfter,
+        ]),
+        [
+          ["unattempted", 1, 0, undefined, undefined],
+          ["unattempted", 1, 0, undefined, undefined],
+        ],
       );
       assert.deepEqual(invalidOptionsResult.details.modifiedFiles, []);
       assert.equal(await readFile(sibling, "utf8"), "before\n");

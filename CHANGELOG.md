@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep requested edit counts and measured source sizes in failed receipts. Omit unavailable byte counts instead of reporting empty files.
+- Show patch retry guidance once per batch, even when several chunks are ambiguous. It no longer asks for lines the tool could not show.
+
 ## 1.1.20 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
