@@ -2,8 +2,22 @@
 
 ## Unreleased
 
+## 1.1.21 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - Keep requested edit counts and measured source sizes in failed receipts. Omit unavailable byte counts instead of reporting empty files.
 - Show patch retry guidance once per batch, even when several chunks are ambiguous. It no longer asks for lines the tool could not show.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep edit counts and source sizes on failure and give patch retry advice once (#181) ([7ff2044](https://github.com/fitchmultz/pi-apply-edits/commit/7ff2044568c1f20ae0666735e4762058009c34f8))
+
+### What's Changed
+
+- Keep edit counts and source sizes on failure and give patch retry advice once by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/181
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.20...v1.1.21
 
 ## 1.1.20 - 2026-12-14
 
