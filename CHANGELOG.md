@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.26 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs: explain editing tools and partial results (#186) ([6166d94](https://github.com/fitchmultz/pi-apply-edits/commit/6166d94f2d0b697fc22c19c5f755eb84abb63c7a))
+
+### What's Changed
+
+- docs: clarify editing tools and partial batch results in README and map architecture in AGENTS.md by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/186
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.25...v1.1.26
+
 ## 1.1.25 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
