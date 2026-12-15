@@ -8,13 +8,21 @@ Pi 1.9.0 or later (official Pi or Fitch Pi) and Node 24.22.3 (24.x) or 26.13.1 a
 
 Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort and is not tested in CI; file an issue or PR if you hit a Windows issue. Native existing-file replacement is unavailable on Windows.
 
+Existing-file replacement requires these native tools:
+
+- Apple Silicon macOS: system `/bin/cp` and the bundled Node-API addon.
+- Linux: GNU `/bin/cp` and `getcap`.
+- Android/Termux: `pkg install coreutils attr libacl`. GNU `mv` must support `--exchange` and `--no-clobber`.
+
+Android/Termux rejects extended ACLs and non-SELinux extended attributes.
+
 ## Loading and tool selection
 
 All three tools (`apply_patch`, `replace_text`, `write_files`) register by default, subject to Pi's tool selections and exclusions. When an owned write tool is active and atomic replacement is supported, Pi's built-in `edit` and `write` tools are hidden while custom/remote writers stay active. Keep the built-ins alongside them with `--apply-edits-with-builtins` or `PI_APPLY_EDITS_KEEP_BUILTINS=1`.
 
 On macOS and Linux, the first write on each filesystem probes a private file in the target directory (write, hard-link, rename). Filesystems with unstable inode identity or inconsistent link counts (such as macOS FAT/exFAT or Docker Desktop VirtioFS) refuse edits, creates, and moves before staging; filesystems without hard links (such as Linux `vfat`) refuse edits and moves while allowing exclusive-write creates; deletes work on all of them. After a filesystem refusal, hidden built-in writers are reactivated because they write in place.
 
-With `pi-change-working-dir` `>=0.5.0`, paths bind to the selected directory before approval hooks run so concurrent directory changes cannot redirect an admitted call. Older identifiable versions return upgrade guidance rather than falling back silently.
+Fitch Pi includes `change_dir`; official Pi can use the [archived standalone companion](https://github.com/fitchmultz/pi-change-working-dir). With `pi-change-working-dir` `>=0.5.0`, paths bind to the selected directory before approval hooks run so concurrent directory changes cannot redirect an admitted call. Older identifiable versions return upgrade guidance rather than falling back silently.
 
 On Fitch Pi hosts that support scoped instructions, all three tools report their local targets before execution, including both ends of a move and calls made from codemode. When a directory has new instructions, Pi can stop the whole edit before any file changes. Read the instructions and retry the edit if it still fits. Previews report the same paths as read-only. Official Pi and earlier hosts continue to run the tools without this check.
 
