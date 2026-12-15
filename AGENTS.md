@@ -1,12 +1,32 @@
 # pi-apply-edits
 
+## Overview
+
+Install `@fitchmultz/pi-apply-edits` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Pi handles tool dispatch and mutation queues; the extension plans, writes, and reports changes. Android/Termux needs the utilities in `docs/reference.md`.
+
 Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort and is not tested in CI; file an issue or PR if you hit a Windows issue.
 
-## Editing and test invariants
+## Architecture and code map
+
+- `extensions/apply-edits.ts` registers tools, resolves execution directories, and manages built-in selection. `src/tools.ts` adapts Pi calls to `src/apply-edits.ts` and `src/patch.ts`.
+- `src/patch/` parses and matches patch hunks. `src/editing/` owns text matching, per-file planning, batch execution, queues, and receipts.
+- `src/file-system.ts` and `src/fs/` handle observation, staging, replacement, and cleanup. `src/tool-results.ts` and `src/tool-rendering.ts` present outcomes.
+
+## Documentation map
+
+- Human: [README.md](README.md) for installation and first use. `docs/reference.md` covers tools, platforms, preview semantics, and filesystem guarantees.
+- Agent (contributor/explorer): `docs/development.md` and `docs/quality-qualification.md` cover checks and policy.
+- Agent (runtime): `src/tools.ts` defines the tool contracts. No skills or prompt templates.
+
+## Invariants and gotchas
 
 - Exercise mutations through `replaceTextInFiles`, `writeFiles`, or `applyPatchToFiles`; do not recreate a single-file executor or upsert adapter for tests.
 - Keep text-matching tables in `test/apply-edits.test.ts` and patch grammar/context tables in `test/patch.test.ts`. Filesystem race tests may intercept syscalls to reach nondeterministic publication, metadata, and cleanup boundaries.
 - Editing functions return error receipts rather than rejecting. Assert `details.error` plus the `applied`, `failed`, `unattempted`, and `uncertain` file outcomes; a fulfilled promise alone never proves publication.
 - Preserve native filesystem, queue, metadata, work-budget, lifecycle, and transport guards. Platform skips are not platform qualification.
 - Do not edit source or tests while `npm run check:compat` is running in the same checkout.
+
+## Verification
+
+- Docs: `npm run format:check`. Full gate: `PI_OFFLINE=1 npm run check:compat`.
 - Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (Appendix B adoption and `QX-003` exception record in [`docs/quality-qualification.md`](docs/quality-qualification.md), bound in `scripts/quality-exceptions.json`). `npm run check:compat` enforces policy, lint, formatting, compiler, tests, and `npm pack --dry-run`.

@@ -1,84 +1,50 @@
 # pi-apply-edits
 
-pi-apply-edits is a [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) extension for changes to one or more text files.
-The tools preserve existing text formats by default and report which changes complete.
+Ask [Pi](https://pi.dev) to change several text files in one request. Pi can show you a preview, preserve existing formatting such as line endings, and tell you which files changed.
 
-![Pi selects a file tool, checks all requested files, then previews changes or writes files and returns file results.](.github/readme/editing-flow.png)
+![Pi previews or writes changes and reports a result for each file.](https://raw.githubusercontent.com/fitchmultz/pi-apply-edits/main/.github/readme/editing-flow.png)
 
-## Install and start
+## Install and try it
 
-See [host requirements](https://github.com/fitchmultz/pi-apply-edits/blob/main/docs/reference.md#requirements) and [platform requirements](#platform-requirements).
+Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later with Node.js 24.22.3+ within 24.x or 26.13.1+. Check the [platform requirements](https://github.com/fitchmultz/pi-apply-edits/blob/main/docs/reference.md#requirements) for replacing existing files.
 
 ```sh
-pi install git:github.com/fitchmultz/pi-apply-edits
+pi install npm:@fitchmultz/pi-apply-edits
 pi
 ```
 
-Enter a request in Pi. For example:
+To install from Git instead, use `pi install git:github.com/fitchmultz/pi-apply-edits`.
 
-> Rename `oldName` to `newName` in `src/a.ts` and `src/b.ts`.
+In Pi, try:
 
-Use `/reload` to refresh extension code in an existing session.
-Restart Pi after you change dependencies.
+> Preview replacing oldName with newName in src/a.ts and src/b.ts using replace_text. Show me the diff without writing the files.
 
-## Use the tools
+After reviewing the diff, ask Pi to apply the changes.
 
-| Task                                                    | Tool           |
-| ------------------------------------------------------- | -------------- |
-| Patch, create, delete, or move files                    | `apply_patch`  |
-| Replace text, replace an anchored range, or insert text | `replace_text` |
-| Create a file or replace its complete contents          | `write_files`  |
+## What Pi can do
 
-Pi selects a tool from your request. Previews are optional.
-Add `"preview": true` to a call to preview its changes. Models that send patches through
-native grammar sampling pass only the patch text, so their `apply_patch` calls always apply.
+- **`apply_patch`** edits, creates, moves, or deletes files.
+- **`replace_text`** replaces matching text or inserts text at a specific location.
+- **`write_files`** creates files or replaces their entire contents.
 
-`create` refuses an existing path. `replace` requires an existing file.
-Creates and moves do not overwrite existing destinations.
-Set `preserveFormatting: false` for a file in `write_files` to write its supplied content exactly.
+Pi chooses the tool. All three support previews, except when a model sends raw patch text directly to `apply_patch`, which always applies it. Creating or moving a file won’t overwrite another file.
 
-Write failures can leave a partial batch. External file changes can require file recovery.
-Check each file result and reported recovery path before you retry.
-A collapsed tool result names the key that expands it. Expand the result to see diffs and file results.
+Pi plans all edits to each file before writing it. **A batch can partly succeed.** If a file fails, check the results and any recovery paths before retrying.
 
-## Configuration
+## Compatibility and limits
 
-The extension hides Pi's default `edit` and `write` tools when a write tool is active and file replacement is supported.
-Keep the default tools with `pi --apply-edits-with-builtins`.
-You can also set `PI_APPLY_EDITS_KEEP_BUILTINS=1`.
-Custom and remote tools retain their existing selections.
+The extension normally hides Pi’s built-in `edit` and `write` when its own tools can replace files. Start Pi with `--apply-edits-with-builtins` to keep both sets. Unsupported filesystems can bring the built-ins back.
 
-Some filesystems do not keep the file identity and hard links that verified writes need, such as FAT, exFAT, and Docker Desktop's VirtioFS mounts.
-The tools refuse those writes before anything is written, and Pi's default `edit` and `write` tools become active again for the session.
+Apple Silicon macOS and Linux are tested. Android/Termux needs additional utilities. Windows support is best-effort; please report issues or send a PR. On Windows, use Pi’s built-ins to replace existing files.
 
-Use [pi-change-working-dir](https://github.com/fitchmultz/pi-change-working-dir) version 0.5.0 or later if you need directory changes.
-Paths bind to its selected directory before approval. Without that extension, paths use Pi's session directory.
+Fitch Pi includes `change_dir`. On official Pi, the [archived standalone companion](https://github.com/fitchmultz/pi-change-working-dir) version 0.5.0 or later provides directory changes. Paths can reach outside the working directory, so check them before approving edits.
 
-## Platform requirements
+## More docs
 
-Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort and is not tested in CI; file an issue or PR if you hit a Windows issue. On Windows, Pi's built-in write tools remain available for existing-file edits that require native replacement support.
-Existing-file replacement requires these native tools:
-
-- Apple Silicon macOS: system `/bin/cp` and the bundled Node-API addon.
-- Linux: GNU `/bin/cp` and `getcap`.
-- Android/Termux: `pkg install coreutils attr libacl`. GNU `mv` must support `--exchange` and `--no-clobber`.
-
-Android/Termux rejects extended ACLs and non-SELinux extended attributes.
-Pi's default write tools stay active when file replacement is unavailable.
-
-Leading `~` and `~/` expand to the home directory. Other path characters stay literal, including `file://`.
-Absolute paths, `~/...`, and `..` can access files outside the working directory.
-Check the target paths before you approve changes.
-
-Text writes reject non-UTF-8, NUL-containing, hard-linked, and non-regular targets.
-A call supports up to 64 files. `replace_text` supports up to 100 edits per file.
-
-## Reference and development
-
-[Editing reference](docs/reference.md): tool examples, matching rules, previews, file results, migration notes, and filesystem guarantees.
-
-[Development](docs/development.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/fitchmultz/pi-apply-edits/issues)
+- [Examples, previews, file results, and filesystem guarantees](https://github.com/fitchmultz/pi-apply-edits/blob/main/docs/reference.md)
+- [Development](https://github.com/fitchmultz/pi-apply-edits/blob/main/docs/development.md) · [Changelog](https://github.com/fitchmultz/pi-apply-edits/blob/main/CHANGELOG.md)
+- **For AI agents:** see [AGENTS.md](https://github.com/fitchmultz/pi-apply-edits/blob/main/AGENTS.md) for the architecture map, invariants, and verification commands.
 
 ## License
 
-[MIT](LICENSE). Parser portions are also covered by [Apache-2.0](LICENSE-codex).
+[MIT](https://github.com/fitchmultz/pi-apply-edits/blob/main/LICENSE). Parser portions are also covered by [Apache-2.0](https://github.com/fitchmultz/pi-apply-edits/blob/main/LICENSE-codex).
