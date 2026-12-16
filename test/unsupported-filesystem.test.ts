@@ -303,5 +303,17 @@ nodeTest(
     );
     assert.equal(result.isError, true);
     assert.deepEqual(api.getActiveTools(), ["read", ...EDITING_TOOL_NAMES]);
+    // After the refusal, manually enabling a built-in writer must stay active on later turns.
+    api.setActiveTools(["read", ...EDITING_TOOL_NAMES, "write"]);
+    const nextTurn = await runner.emitBeforeAgentStart(
+      { messageType: "user", prompt: "turn after refusal with manually enabled write" },
+      { cwd, selectedTools: api.getActiveTools() },
+    );
+    assert.deepEqual(api.getActiveTools(), ["read", ...EDITING_TOOL_NAMES, "write"]);
+    assert.deepEqual(nextTurn.systemPromptOptions.selectedTools, [
+      "read",
+      ...EDITING_TOOL_NAMES,
+      "write",
+    ]);
   },
 );

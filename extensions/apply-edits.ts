@@ -134,17 +134,16 @@ function builtinWriterReplacement(
   let suppression: WriterSuppression = { kind: "none" };
   let stopWatching: (() => void) | undefined;
   const restore = () => {
-    if (suppression.kind !== "suppressed") {
-      return;
+    if (suppression.kind === "suppressed") {
+      const { names } = suppression;
+      const active = pi.getActiveTools();
+      const eligible = replaceableWriterNames(pi);
+      const restored = names.filter((name) => !active.includes(name) && eligible.has(name));
+      if (restored.length > 0) {
+        pi.setActiveTools([...active, ...restored]);
+      }
     }
-    const { names } = suppression;
-    const active = pi.getActiveTools();
-    const eligible = replaceableWriterNames(pi);
-    const restored = names.filter((name) => !active.includes(name) && eligible.has(name));
-    if (restored.length > 0) {
-      pi.setActiveTools([...active, ...restored]);
-    }
-    // Forget the names only after the restore is published; a rejected restore stays retryable.
+    // Remember the refusal even when no built-ins needed restoring; a rejected restore stays retryable.
     suppression = { kind: "restored" };
   };
   pi.on("session_shutdown", () => {
