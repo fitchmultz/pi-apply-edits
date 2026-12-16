@@ -17,6 +17,7 @@ import { publishSingleNewFile } from "./fs/single-create.ts";
 
 export type {
   FileSnapshot,
+  PreparedReplacement,
   ReplacementPublishHooks,
   NewFilePlan,
   NewFilePublishHooks,
@@ -36,7 +37,13 @@ export {
 export { planNewFile } from "./fs/planning.ts";
 export { planEntryMove } from "./fs/entry-move.ts";
 export { publishEntryDelete } from "./fs/entry-delete.ts";
-export { publishReplacement } from "./fs/replacement.ts";
+export {
+  prepareReplacement,
+  publishPreparedReplacement,
+  discardPreparedReplacement,
+  publishReplacement,
+} from "./fs/replacement.ts";
+export { DirtyParentSyncTracker } from "./fs/observation.ts";
 export { preparePlannedNestedFiles, discardPreparedNestedFiles } from "./fs/nested-staging.ts";
 export { publishPreparedNestedFiles } from "./fs/nested-publication.ts";
 export {

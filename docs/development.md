@@ -15,7 +15,7 @@ PI_OFFLINE=1 npm run check:compat
 
 ## Platform and host prerequisites
 
-- **Apple Silicon macOS:** Uses system `/bin/cp` and shipped `native/darwin-arm64.node` (`test/macos-acl.test.ts` verifies its embedded SHA-256 against `native/macos-acl.c` and `scripts/build-macos-addon.mjs`). Rebuild after C or build-script edits with `npm run build:macos`. Temp directories inherited from `/tmp` may need the user's primary group for permission-bit tests.
+- **Apple Silicon macOS:** Uses shipped `native/darwin-arm64.node` (`clonefile(2)` with a `copyfile(3)` fallback; `test/macos-acl.test.ts` verifies its embedded SHA-256 against `native/macos-acl.c` and `scripts/build-macos-addon.mjs`). Rebuild after C or build-script edits with `npm run build:macos`. Temp directories inherited from `/tmp` may need the user's primary group for permission-bit tests.
 - **Linux:** Metadata tests require GNU `cp`, `attr`, `acl`, `libcap` (`getcap`), and a C compiler for `test/fixtures/reject-xattr.c`.
 - **Android/Termux:** Requires `coreutils` (GNU `mv --exchange` and `--no-clobber`), `attr`, and `libacl`.
 

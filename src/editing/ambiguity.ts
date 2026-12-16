@@ -9,14 +9,89 @@ export const LISTED_MATCHES = 4;
 export const EXCERPT_LINES = 8;
 export const EXCERPT_BYTES = 1_200;
 
+export interface MatchExcerpt {
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+  readonly diff: number;
+  readonly clipped: boolean;
+  readonly complete: boolean;
+}
+
+/** Offsets are relative to the matched block. Prioritize the drift over a long shared prefix. */
+export function matchExcerpt(
+  actual: readonly string[],
+  requested: readonly string[],
+  score: number,
+  sampled = false,
+): MatchExcerpt {
+  const diff = Math.max(
+    0,
+    actual.findIndex((line, index) => line !== requested[index]),
+  );
+  const text = actual.join("\n");
+  const bytes = Buffer.byteLength(text);
+  const expanded = score >= 0.9 && actual.length <= 2 * EXCERPT_LINES && bytes <= 2 * EXCERPT_BYTES;
+  // Keep compact sampled suggestions intact so the caller can validate the heuristic.
+  if (expanded || ((sampled || actual.length <= EXCERPT_LINES) && bytes <= EXCERPT_BYTES)) {
+    return { text, start: 0, end: actual.length, diff, clipped: false, complete: true };
+  }
+  return focusedExcerpt(actual, requested, diff, score >= 0.85 ? 2 * EXCERPT_BYTES : EXCERPT_BYTES);
+}
+
+export function focusedExcerpt(
+  actual: readonly string[],
+  requested: readonly string[],
+  diff: number,
+  bytes: number,
+): MatchExcerpt {
+  let start = Math.max(0, Math.min(diff - 2, actual.length - EXCERPT_LINES));
+  const limit = Math.min(actual.length, start + EXCERPT_LINES);
+  while (start < diff && Buffer.byteLength(actual.slice(start, diff + 3).join("\n")) > bytes) {
+    start++;
+  }
+  const line = actual[diff] ?? "";
+  const longLine = Buffer.byteLength(line) > bytes;
+  const excerpt = longLine
+    ? driftSlice(line, requested[diff] ?? "", bytes)
+    : truncateUtf8(actual.slice(start, limit).join("\n"), bytes);
+  const end = start + excerpt.text.split("\n").length;
+  return {
+    text: excerpt.text,
+    start,
+    end,
+    diff,
+    clipped: excerpt.truncated || longLine,
+    complete: !longLine && !excerpt.truncated && start === 0 && end === actual.length,
+  };
+}
+
+export function driftSlice(
+  line: string,
+  requested: string,
+  bytes: number,
+): { readonly text: string; readonly truncated: boolean } {
+  let index = 0;
+  while (index < line.length && line[index] === requested[index]) {
+    index++;
+  }
+  // Leave room for even four-byte characters on each side of the differing character.
+  let start = Math.max(0, index - Math.floor(bytes / 8));
+  if (start > 0 && /[\uDC00-\uDFFF]/u.test(line[start] ?? "")) {
+    start--;
+  }
+  return truncateUtf8(start === 0 ? line : `…${line.slice(start)}`, bytes);
+}
+
 export function renderExcerpt(
   lines: readonly string[],
   start: number,
   end: number,
+  bytes = EXCERPT_BYTES,
 ): { readonly text: string; readonly truncated: boolean } {
   const selected = lines.slice(start, Math.min(end, start + EXCERPT_LINES));
-  const pieces = selected.map((line) => truncateUtf8(line, EXCERPT_BYTES));
-  const excerpt = truncateUtf8(pieces.map((piece) => piece.text).join("\n"), EXCERPT_BYTES);
+  const pieces = selected.map((line) => truncateUtf8(line, bytes));
+  const excerpt = truncateUtf8(pieces.map((piece) => piece.text).join("\n"), bytes);
   const truncated =
     end - start > selected.length || pieces.some((piece) => piece.truncated) || excerpt.truncated;
   return {
@@ -38,19 +113,21 @@ function patchLinesAgree(
   matches: AmbiguousMatches,
   first: number,
   second: number,
-  depth: number,
+  delta: number,
 ): boolean {
   const { source, start, normalize, candidates } = matches;
-  const above = (candidates[first] ?? start) - depth - 1;
-  const otherAbove = (candidates[second] ?? start) - depth - 1;
+  const line = (candidates[first] ?? start) + delta;
+  const other = (candidates[second] ?? start) + delta;
   return (
-    above >= start &&
-    otherAbove >= start &&
-    normalize(source[above] ?? "", first) === normalize(source[otherAbove] ?? "", second)
+    line >= start &&
+    other >= start &&
+    line < source.length &&
+    other < source.length &&
+    normalize(source[line] ?? "", first) === normalize(source[other] ?? "", second)
   );
 }
 
-/** Longest shared run of lines directly above this match and any other. */
+/** Longest shared run of adjacent lines between this match and any other. */
 function sharedDepth(
   count: number,
   index: number,
@@ -70,11 +147,7 @@ function sharedDepth(
   return shared;
 }
 
-/** The fewest lines above a match that, added to the context, leave it as the only match. */
-function uniqueLinesAbove(matches: AmbiguousMatches, candidate: number, index: number): string {
-  const shared = sharedDepth(matches.candidates.length, index, (other, depth) =>
-    patchLinesAgree(matches, index, other, depth),
-  );
+function uniqueLinesAbove(matches: AmbiguousMatches, candidate: number, shared: number): string {
   const first = candidate - shared - 1;
   if (first < matches.start) {
     return `Line ${candidate + 1}: nothing unique above it inside the search scope (${matches.scopeDescription}).`;
@@ -86,9 +159,39 @@ function uniqueLinesAbove(matches: AmbiguousMatches, candidate: number, index: n
   return `Above line ${candidate + 1} (${range}):\n${renderExcerpt(matches.source, first, candidate).text}`;
 }
 
-export function distinguishingLinesAbove(matches: AmbiguousMatches): string {
+function uniqueLinesBelow(
+  matches: AmbiguousMatches,
+  candidate: number,
+  index: number,
+): string | undefined {
+  const shared = sharedDepth(matches.candidates.length, index, (other, depth) =>
+    patchLinesAgree(matches, index, other, depth + 1),
+  );
+  const last = candidate + shared + 1;
+  if (shared === EXCERPT_LINES || last >= matches.source.length) {
+    return;
+  }
+  const range = shared === 0 ? `line ${last + 1}` : `lines ${candidate + 2}-${last + 1}`;
+  return `Below line ${candidate + 1} (${range}):\n${renderExcerpt(matches.source, candidate + 1, last + 1).text}`;
+}
+
+export function distinguishingLines(matches: AmbiguousMatches): string {
   const listed = matches.candidates.slice(0, LISTED_MATCHES);
-  return listed.map((candidate, index) => uniqueLinesAbove(matches, candidate, index)).join("\n");
+  const above: string[] = [];
+  const below: string[] = [];
+  for (const [index, candidate] of listed.entries()) {
+    const shared = sharedDepth(matches.candidates.length, index, (other, depth) =>
+      patchLinesAgree(matches, index, other, -depth - 1),
+    );
+    above.push(uniqueLinesAbove(matches, candidate, shared));
+    if (shared === EXCERPT_LINES || candidate - shared <= matches.start) {
+      const hint = uniqueLinesBelow(matches, candidate, index);
+      if (hint !== undefined) {
+        below.push(hint);
+      }
+    }
+  }
+  return [...above, ...below].join("\n");
 }
 
 export type AmbiguityMode = "replace" | "endText" | "insert-before" | "insert-after";
@@ -135,17 +238,18 @@ function normalizedContext(
   return above.reverse().map((line) => normalize(line.body));
 }
 
-function uniqueExactPrefix(
+function uniqueExactContext(
   scope: TargetedScope,
   match: MatchResult,
   item: Replacement,
-  prefix: string,
+  extra: string,
+  trailing: boolean,
 ): boolean {
-  // Every occurrence of the extended anchor ends in the original exact anchor. The
+  // Every occurrence of the extended anchor contains the original exact anchor. The
   // matcher already found all its offsets, including overlapping and line-ending retries.
   return !match.replacements.some((other) => {
-    const start = other.matchStart - prefix.length;
-    return other !== item && start >= scope.offset && scope.content.startsWith(prefix, start);
+    const start = trailing ? other.matchEnd : other.matchStart - extra.length;
+    return other !== item && start >= scope.offset && scope.content.startsWith(extra, start);
   });
 }
 
@@ -154,23 +258,48 @@ function verifiedAnchor(
   match: MatchResult,
   item: Replacement,
   start: number,
+  end = item.matchEnd,
 ): string | undefined {
-  if (start === item.matchStart || item.matchEnd - start > EXCERPT_BYTES) {
+  if ((start === item.matchStart && end === item.matchEnd) || end - start > EXCERPT_BYTES) {
     return undefined;
   }
-  const anchor = scope.content.slice(start, item.matchEnd);
-  const prefix = scope.content.slice(start, item.matchStart);
+  const anchor = scope.content.slice(start, end);
+  const trailing = end > item.matchEnd;
+  const extra = trailing
+    ? scope.content.slice(item.matchEnd, end)
+    : scope.content.slice(start, item.matchStart);
   // Corrected hits don't enumerate substring matches. Verify the exact retry
   // in the original scope, which is already size-limited for correction.
   const unique =
     match.strategy === "exact"
-      ? uniqueExactPrefix(scope, match, item, prefix)
+      ? uniqueExactContext(scope, match, item, extra, trailing)
       : findOccurrences(scope.content.slice(scope.offset), anchor, 2).length === 1;
   const encoded = JSON.stringify(anchor);
   return unique && Buffer.byteLength(encoded) <= EXCERPT_BYTES ? encoded : undefined;
 }
 
-function targetedHint(
+function suffixAnchor(
+  scope: TargetedScope,
+  match: MatchResult,
+  item: Replacement,
+): string | undefined {
+  const limit = Math.min(item.matchEnd + scope.prefixLimit, scope.content.length);
+  const lines = splitLines(scope.content.slice(item.matchEnd, limit));
+  const inline = lineStartAt(scope.content, item.matchEnd, item.matchEnd) === undefined;
+  for (const line of lines.slice(0, EXCERPT_LINES + Number(inline))) {
+    const end = item.matchEnd + line.bodyEnd;
+    if (line.bodyEnd === 0 || (end === limit && limit < scope.content.length)) {
+      continue;
+    }
+    const anchor = verifiedAnchor(scope, match, item, item.matchStart, end);
+    if (anchor !== undefined) {
+      return anchor;
+    }
+  }
+  return;
+}
+
+function prefixHint(
   scope: TargetedScope,
   match: MatchResult,
   item: Replacement,
@@ -184,31 +313,66 @@ function targetedHint(
     const anchor = verifiedAnchor(scope, match, item, start);
     if (anchor !== undefined) {
       const prefix = scope.content.slice(start, item.matchStart).replace(/(?:\r\n|\n|\r)$/, "");
-      const heading =
-        depth === 0
-          ? `Before the match on line ${item.line}`
-          : `Above line ${item.line} (${depth === 1 ? `line ${item.line - 1}` : `lines ${item.line - depth}-${item.line - 1}`})`;
-      if (scope.mode === "insert-before") {
-        return `${heading}:\n${prefix}`;
-      }
-      return `${heading}:\n${prefix}\nRetry for line ${item.line}: ${anchor}`;
+      return formatPrefix(scope.mode, item.line, depth, prefix, anchor);
     }
   }
-  return starts.length <= EXCERPT_LINES
-    ? `Line ${item.line}: nothing unique above it inside the search scope within the excerpt budget.`
-    : `Line ${item.line}: nothing unique within ${EXCERPT_LINES} lines above it.`;
+  return missingPrefix(scope, match, item, starts.length);
+}
+
+function formatPrefix(
+  mode: AmbiguityMode,
+  line: number,
+  depth: number,
+  prefix: string,
+  anchor: string,
+): string {
+  const heading =
+    depth === 0
+      ? `Before the match on line ${line}`
+      : `Above line ${line} (${depth === 1 ? `line ${line - 1}` : `lines ${line - depth}-${line - 1}`})`;
+  if (mode === "insert-before") {
+    return `${heading}:\n${prefix}`;
+  }
+  const retry = `Retry for line ${line}: ${anchor}`;
+  return depth === 0 || Buffer.byteLength(prefix) + Buffer.byteLength(anchor) > EXCERPT_BYTES
+    ? retry
+    : `${heading}:\n${prefix}\n${retry}`;
+}
+
+function missingPrefix(
+  scope: TargetedScope,
+  match: MatchResult,
+  item: Replacement,
+  count: number,
+): string {
+  const missing =
+    count <= EXCERPT_LINES
+      ? `Line ${item.line}: nothing unique above it inside the search scope within the excerpt budget.`
+      : `Line ${item.line}: nothing unique within ${EXCERPT_LINES} lines above it.`;
+  if (scope.mode === "insert-before") {
+    return missing;
+  }
+  const anchor = suffixAnchor(scope, match, item);
+  if (anchor === undefined) {
+    return missing;
+  }
+  if (scope.mode === "replace") {
+    return `${missing}\nSuffix retry for line ${item.line} (preserve suffix in plain replacements): ${anchor}`;
+  }
+  // A suffix would shift a range end or an insert-after position.
+  return `${missing}\nContext for line ${item.line} (not a retry string): ${anchor}`;
 }
 
 function ambiguityGuidance(mode: AmbiguityMode): string {
   switch (mode) {
     case "endText":
-      return "Distinguishing context. Use a retry string as endText without changing newText:";
+      return "Use a retry string as endText without changing newText:";
     case "insert-after":
-      return 'Distinguishing context. Use a retry string as oldText with insert: "after" without changing newText:';
+      return 'Use a retry string as oldText with insert: "after" without changing newText:';
     case "insert-before":
-      return 'Distinguishing context. Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:';
+      return 'Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:';
     case "replace":
-      return "Distinguishing context. Use a retry string as oldText and keep the added prefix in newText:";
+      return "Use a retry string as oldText and keep the added prefix in newText:";
   }
 }
 
@@ -221,14 +385,21 @@ export function targetedAmbiguity(
   const listed = match.replacements.slice(0, LISTED_MATCHES);
   const more = match.replacements.length - listed.length;
   // Bound prefix comparisons and line scanning even when the matcher reports thousands of hits.
-  const comparisons = listed.length * (EXCERPT_LINES + 1) * match.replacements.length;
+  const comparisons = listed.length * (EXCERPT_LINES + 1) * match.replacements.length * 2;
   const prefixLimit = Math.min(EXCERPT_BYTES, Math.floor(EDIT_DIAGNOSTIC_WORK / comparisons));
   const scope = { content, offset, prefixLimit, mode };
   const context =
     match.strategy === "exact"
       ? []
       : match.replacements.map((item) => normalizedContext(scope, item, match.strategy));
+  const suffixes =
+    mode === "insert-before" ? listed.map((item) => suffixAnchor(scope, match, item)) : [];
+  const suffixOnly = suffixes.length > 0 && suffixes.every((anchor) => anchor !== undefined);
   const hints = listed.map((item, index) => {
+    const suffix = suffixes[index];
+    if (suffixOnly && suffix !== undefined) {
+      return `Retry for line ${item.line}: ${suffix}`;
+    }
     const lines = context[index];
     const minimumDepth =
       lines === undefined
@@ -238,10 +409,13 @@ export function targetedAmbiguity(
             index,
             (other, depth) => depth < lines.length && lines[depth] === context[other]?.[depth],
           ) + 1;
-    return targetedHint(scope, match, item, minimumDepth);
+    const hint = prefixHint(scope, match, item, minimumDepth);
+    return suffix === undefined ? hint : `${hint}\nSuffix for line ${item.line}: ${suffix}`;
   });
+  const guidance = suffixOnly
+    ? 'Use a suffix retry string as oldText with insert: "before" without changing newText:'
+    : ambiguityGuidance(mode);
   return (
-    `\n${ambiguityGuidance(mode)}\n${hints.join("\n")}` +
-    (more > 0 ? `\n${more} more matches not shown.` : "")
+    `\n${guidance}\n${hints.join("\n")}` + (more > 0 ? `\n${more} more matches not shown.` : "")
   );
 }

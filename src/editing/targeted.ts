@@ -99,6 +99,13 @@ function combinedStrategy(start: MatchStrategy, end: MatchStrategy): MatchStrate
 interface EditLocation {
   readonly path: string;
   readonly index: number;
+  readonly report: boolean;
+}
+/** The ordered loop still counts this failure, but will never display its evidence. */
+function requireDiagnostic(location: EditLocation): void {
+  if (!location.report) {
+    throw new Error("Additional edit failure omitted");
+  }
 }
 function ambiguityHeader(
   match: MatchResult,
@@ -119,6 +126,7 @@ function assertUniqueRange(
   if (match.replacements.length <= 1) {
     return;
   }
+  requireDiagnostic(location);
   const direction = field === "oldText" ? "start" : "end";
   const allNote = field === "oldText" ? "endText ranges do not support all: true. " : "";
   throw new Error(
@@ -153,6 +161,7 @@ function endMatchAfter(
     partialFirstLine: lineStartAt(content, offset, offset) === undefined,
   });
   if (endMatch.strategy === "missing") {
+    requireDiagnostic(location);
     const earlier = findMatch(content, search);
     if (earlier.strategy !== "missing" && required(earlier.replacements[0]).matchEnd <= offset) {
       throw new Error(
@@ -232,6 +241,7 @@ function assertUnique(
   if (mode.applyAll || match.replacements.length <= 1) {
     return;
   }
+  requireDiagnostic(location);
   throw new Error(
     `${ambiguityHeader(match, location, "oldText")} Add enough surrounding text to make it unique, or set all: true only when every match should change. No changes were written.` +
       orderedEditState(location.index) +
@@ -338,6 +348,7 @@ function applyEdit(
           maxResultLength,
         });
   if (match.strategy === "missing") {
+    requireDiagnostic(location);
     throw new Error(
       missingEditMessage(current, {
         ...location,
@@ -385,6 +396,151 @@ function runEditStep(
   }
   return applyEdit(current, edit, location, maxResultLength);
 }
+interface ExactSpan {
+  readonly index: number;
+  readonly start: number;
+  readonly end: number;
+}
+
+function plainReplacement(edit: ReadonlyTargetedEdit, index: number): boolean {
+  try {
+    validateEdit(edit, index);
+  } catch {
+    // The ordered path owns validation errors and their precedence.
+    return false;
+  }
+  return (
+    edit.all === undefined &&
+    edit.insert === undefined &&
+    edit.endText === undefined &&
+    edit.oldText !== edit.newText &&
+    !/[\r\n]/.test(edit.oldText) &&
+    !/[\r\n]/.test(edit.newText)
+  );
+}
+
+function exactSpans(
+  original: string,
+  edits: readonly ReadonlyTargetedEdit[],
+  maxLength: number,
+): ExactSpan[] | undefined {
+  const spans: ExactSpan[] = [];
+  let length = original.length;
+  for (const [index, edit] of edits.entries()) {
+    if (!plainReplacement(edit, index)) {
+      return;
+    }
+    length += edit.newText.length - edit.oldText.length;
+    if (length > maxLength) {
+      return;
+    }
+    const start = original.indexOf(edit.oldText);
+    if (start < 0 || original.indexOf(edit.oldText, start + 1) !== -1) {
+      return;
+    }
+    spans.push({ index, start, end: start + edit.oldText.length });
+  }
+  spans.sort((a, b) => a.start - b.start);
+  if (spans.some((span, i) => span.start < (spans[i - 1]?.end ?? 0))) {
+    return;
+  }
+  return spans;
+}
+
+/** Read through earlier replacements, including adjacent deletions, without joining the file. */
+function adjacentText(
+  parts: readonly string[],
+  slot: number,
+  direction: -1 | 1,
+  radius: number,
+): string {
+  let text = "";
+  for (let i = slot + direction; text.length < radius; i += direction) {
+    const part = parts[i];
+    if (part === undefined) {
+      break;
+    }
+    const remaining = radius - text.length;
+    text = direction === 1 ? text + part.slice(0, remaining) : part.slice(-remaining) + text;
+  }
+  return text;
+}
+
+function createsLaterMatch(
+  parts: readonly string[],
+  slot: number,
+  edits: readonly ReadonlyTargetedEdit[],
+  index: number,
+): boolean {
+  let radius = 0;
+  for (let j = index + 1; j < edits.length; j++) {
+    radius = Math.max(radius, required(edits[j]).oldText.length - 1);
+  }
+  const left = adjacentText(parts, slot, -1, radius);
+  const middle = required(parts[slot]);
+  const window = left + middle + adjacentText(parts, slot, 1, radius);
+  // A new occurrence must intersect the inserted text or straddle the deletion seam.
+  for (let j = index + 1; j < edits.length; j++) {
+    const needle = required(edits[j]).oldText;
+    const hit = window.indexOf(needle, left.length - needle.length + 1);
+    if (hit !== -1 && hit < left.length + middle.length) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function independentReplacements(
+  original: string,
+  edits: readonly ReadonlyTargetedEdit[],
+  maxLength: number,
+): TextEditResult | undefined {
+  if (edits.length < 2 || original.includes("\r")) {
+    return;
+  }
+  const spans = exactSpans(original, edits, maxLength);
+  if (spans === undefined) {
+    return;
+  }
+  const parts: string[] = [];
+  const slots: number[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    parts.push(original.slice(cursor, span.start));
+    slots[span.index] = parts.length;
+    parts.push(required(edits[span.index]).oldText);
+    cursor = span.end;
+  }
+  parts.push(original.slice(cursor));
+  for (const [index, edit] of edits.entries()) {
+    const slot = required(slots[index]);
+    parts[slot] = edit.newText;
+    if (createsLaterMatch(parts, slot, edits, index)) {
+      return;
+    }
+  }
+  const text = parts.join("");
+  if (text === original) {
+    return;
+  }
+  // No edit changes a line ending, so original line numbers hold at every step.
+  const lines = lineNumbersAt(
+    original,
+    spans.map((span) => span.start),
+  );
+  const matches: AppliedEditDetail[] = [];
+  for (const [i, { index }] of spans.entries()) {
+    matches[index] = {
+      index,
+      strategy: "exact",
+      replacements: 1,
+      lines: [required(lines[i])],
+      linesTruncated: undefined,
+    };
+  }
+  return { text, matches };
+}
+
 export function editTargetedText(
   original: string,
   edits: readonly ReadonlyTargetedEdit[],
@@ -400,23 +556,40 @@ export function editTargetedText(
     Number.MAX_SAFE_INTEGER,
     original.length + MAX_EDIT_EXPANSION_CHARS,
   );
+  const independent = independentReplacements(original, edits, maxResultLength);
+  if (independent !== undefined) {
+    return independent;
+  }
+  return sequentialReplacements(original, edits, displayPath, maxResultLength);
+}
+
+function sequentialReplacements(
+  original: string,
+  edits: readonly ReadonlyTargetedEdit[],
+  displayPath: string,
+  maxResultLength: number,
+): TextEditResult {
   let current = original;
   const matches: AppliedEditDetail[] = [];
   const failures: string[] = [];
   let totalFailures = 0;
   for (const [index, edit] of edits.entries()) {
     try {
-      const applied = runEditStep(current, edit, { path: displayPath, index }, maxResultLength);
+      const location = {
+        path: displayPath,
+        index,
+        report: failures.length < MAX_REPORTED_FAILURES,
+      };
+      const applied = runEditStep(current, edit, location, maxResultLength);
       current = applied.text;
       matches.push(applied.detail);
     } catch (error) {
-      const message = errorMessage(error);
       if (error instanceof EditExpansionError) {
         throw error;
       }
       totalFailures++;
       if (failures.length < MAX_REPORTED_FAILURES) {
-        failures.push(message);
+        failures.push(errorMessage(error));
       }
     }
   }

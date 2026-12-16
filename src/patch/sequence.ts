@@ -265,6 +265,7 @@ export interface SequenceHost {
  */
 export class SequencePlanner {
   readonly #host: SequenceHost;
+  #fuzzyStart: number | undefined;
 
   constructor(host: SequenceHost) {
     this.#host = host;
@@ -413,7 +414,8 @@ export class SequencePlanner {
     readonly collectFallback: (start: number, clampEnd: number, ranges: Interval[]) => void;
   }): Interval[] {
     const ranges: Interval[] = [];
-    const fuzzyStart = this.#host.fuzzyTailStart();
+    this.#fuzzyStart ??= this.#host.fuzzyTailStart();
+    const fuzzyStart = this.#fuzzyStart;
     let cursor = input.step.scope.start;
     if (cursor < fuzzyStart) {
       cursor = this.collectExactPrefixPreimage({

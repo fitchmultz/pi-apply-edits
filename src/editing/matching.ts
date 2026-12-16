@@ -67,7 +67,7 @@ function assertMatchCount(count: number, field: string, corrected = false): void
 function exactMatches(content: string, search: EditSearch): Replacement[] {
   let matched = search.oldText;
   let offsets = findOccurrences(content, matched, MAX_REPLACEMENTS + 1);
-  if (offsets.length === 0) {
+  if (offsets.length === 0 && /[\r\n]/.test(matched)) {
     const ending = uniformLineEnding(content);
     const converted = ending === undefined ? matched : convertLineEndings(matched, ending);
     if (converted !== matched) {

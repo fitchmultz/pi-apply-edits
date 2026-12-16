@@ -1,5 +1,15 @@
 import type { BigIntStats } from "node:fs";
 
+export const FILE_IO_CONCURRENCY = 4;
+
+export type DeferParentSync = (directory: string) => Promise<void>;
+
+/** Staging transfers ownership to exactly one publisher or discard operation. */
+export interface PreparedReplacement {
+  readonly publish: () => Promise<string[]>;
+  readonly discard: () => Promise<void>;
+}
+
 export interface FileSnapshot {
   inputPath: string;
   actualPath: string;
@@ -10,6 +20,7 @@ export interface FileSnapshot {
 }
 
 export interface ReplacementPublishHooks {
+  deferParentSync?: DeferParentSync | undefined;
   beforeRename?:
     | ((paths: { readonly target: string; readonly temporary: string }) => void | Promise<void>)
     | undefined;
@@ -36,6 +47,7 @@ export interface NewFilePlan {
 }
 
 export interface NewFilePublishHooks {
+  deferParentSync?: DeferParentSync | undefined;
   beforeDirectoryPublish?:
     | ((paths: { readonly staging: string; readonly target: string }) => void | Promise<void>)
     | undefined;

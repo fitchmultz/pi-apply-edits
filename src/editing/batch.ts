@@ -1,13 +1,24 @@
 import { dirname, sep } from "node:path";
 import { AmbiguousPatchError } from "../patch/diagnostics.ts";
 import {
+  DirtyParentSyncTracker,
   discardPreparedNestedFiles,
+  discardPreparedReplacement,
   preparePlannedNestedFiles,
+  prepareReplacement,
+  publishNewFile,
   publishPreparedNestedFiles,
+  publishPreparedReplacement,
   throwIfAborted,
+  type PreparedReplacement,
 } from "../file-system.ts";
-import type { ReadonlyPlannedNewFile, ReadonlyPreparedNestedFiles } from "../fs/contracts.ts";
+import {
+  FILE_IO_CONCURRENCY,
+  type ReadonlyPlannedNewFile,
+  type ReadonlyPreparedNestedFiles,
+} from "../fs/contracts.ts";
 import { isMissingPathError } from "../fs/errors.ts";
+import { ReplacementPublicationError } from "../fs/replacement.ts";
 import {
   registerMutation,
   withMutationLocks,
@@ -58,6 +69,11 @@ interface PreparedGroup {
   readonly indices: readonly number[];
   readonly files: ReadonlyPreparedNestedFiles;
 }
+interface FailedPublication {
+  readonly error: unknown;
+  readonly index: number;
+  readonly group: readonly number[];
+}
 /** One planned file plus the staged-create root it belongs to, if any. */
 interface PlannedEntry {
   readonly plan: PlannedMutation;
@@ -66,6 +82,15 @@ interface PlannedEntry {
 interface ContentFailure {
   readonly index: number;
   readonly error: FileContentPlanError;
+}
+type PlanningOutcome = {
+  readonly item: ResolvedMutation;
+  readonly bytesBefore: number | undefined;
+} & ({ readonly plan: PlannedMutation } | { readonly error: Error });
+type PreparationOutcome = { readonly prepared: PreparedReplacement } | { readonly error: Error };
+
+function outcomeError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(errorMessage(error), { cause: error });
 }
 interface PlannedBatch {
   readonly plans: ReadonlyMap<number, PlannedEntry>;
@@ -173,6 +198,8 @@ class EditingBatch {
   private readonly files: readonly MutationInput[];
   private readonly options: ExecutionOptions;
   private readonly receipts: BatchReceipts;
+  private readonly parents = new DirtyParentSyncTracker();
+  private readonly replacements = new Map<number, Promise<PreparationOutcome>>();
   private resolved: ResolvedBatch = { resolved: [], targets: [] };
   constructor(files: readonly MutationInput[], options: ExecutionOptions) {
     this.files = files;
@@ -248,25 +275,56 @@ class EditingBatch {
       `${this.options.preview ? "Previewed" : "Planned"} ${plans.size}/${this.files.length}: ${plan.displayPath}. ${this.options.preview ? "No files written." : "No targets published."}`,
     );
   }
+  private async planOne(item: ResolvedMutation): Promise<PlanningOutcome> {
+    let bytesBefore: number | undefined;
+    try {
+      const plan = await planFile(item.file, item.inputPath, this.options, (bytes) => {
+        bytesBefore = bytes;
+      });
+      return { item, bytesBefore, plan };
+    } catch (error) {
+      return { item, bytesBefore, error: outcomeError(error) };
+    }
+  }
+  private recordOutcome(
+    plans: Map<number, PlannedEntry>,
+    outcome: PlanningOutcome,
+  ): ContentFailure | undefined {
+    const { item, bytesBefore } = outcome;
+    try {
+      throwIfAborted(this.options.signal);
+      if (bytesBefore !== undefined) {
+        this.receipts.sourceSize(item.index, bytesBefore);
+      }
+      if ("error" in outcome) {
+        throw outcome.error;
+      }
+      this.recordPlannedFile(plans, item, outcome.plan);
+      return;
+    } catch (error) {
+      this.receipts.fail([item.index]);
+      if (!(error instanceof FileContentPlanError) || this.options.signal?.aborted === true) {
+        throw this.receipts.failure(`files[${item.index}]: ${errorMessage(error)}`);
+      }
+      return { index: item.index, error };
+    }
+  }
   private async planFiles(): Promise<PlannedBatch> {
     const plans = new Map<number, PlannedEntry>();
     const contentFailures: ContentFailure[] = [];
     let totalContentFailures = 0;
-    for (const item of this.resolved.resolved) {
-      try {
-        throwIfAborted(this.options.signal);
-        const plan = await planFile(item.file, item.inputPath, this.options, (bytes) =>
-          this.receipts.sourceSize(item.index, bytes),
-        );
-        this.recordPlannedFile(plans, item, plan);
-      } catch (error) {
-        this.receipts.fail([item.index]);
-        if (!(error instanceof FileContentPlanError) || this.options.signal?.aborted === true) {
-          throw this.receipts.failure(`files[${item.index}]: ${errorMessage(error)}`);
+    const { resolved } = this.resolved;
+    for (let start = 0; start < resolved.length; start += FILE_IO_CONCURRENCY) {
+      const window = resolved.slice(start, start + FILE_IO_CONCURRENCY);
+      const outcomes = await Promise.all(window.map((item) => this.planOne(item)));
+      for (const outcome of outcomes) {
+        const failure = this.recordOutcome(plans, outcome);
+        if (failure === undefined) {
+          continue;
         }
         totalContentFailures++;
         if (contentFailures.length < MAX_REPORTED_FAILURES) {
-          contentFailures.push({ index: item.index, error });
+          contentFailures.push(failure);
         }
       }
     }
@@ -377,21 +435,104 @@ class EditingBatch {
       );
     }
   }
+  /** The reserved targets are disjoint. Only private staging can get ahead of publication. */
+  private fillReplacements(plans: ReadonlyMap<number, PlannedEntry>, index: number): void {
+    for (let next = index; next < index + FILE_IO_CONCURRENCY; next++) {
+      const plan = plans.get(next)?.plan;
+      if (
+        plan?.operation !== "edit" &&
+        plan?.operation !== "rewrite" &&
+        plan?.operation !== "patch"
+      ) {
+        break;
+      }
+      if (!this.replacements.has(next)) {
+        const pending = prepareReplacement(plan.snapshot, plan.nextBytes, this.options.signal, {
+          deferParentSync: (directory) => this.parents.register(directory, next),
+        });
+        // Observe rejections immediately, but report them only at the file's own turn.
+        this.replacements.set(
+          next,
+          pending.then(
+            (prepared) => ({ prepared }),
+            (error: unknown) => ({ error: outcomeError(error) }),
+          ),
+        );
+      }
+    }
+  }
+  private async publishNext(
+    plans: ReadonlyMap<number, PlannedEntry>,
+    index: number,
+    group: PreparedGroup | undefined,
+  ): Promise<string[]> {
+    const plan = required(plans.get(index)).plan;
+    const { signal } = this.options;
+    if (group !== undefined) {
+      return publishPreparedNestedFiles(group.files, signal);
+    }
+    if (this.files.length === 1) {
+      return commitPlannedMutation(plan, signal);
+    }
+    throwIfAborted(signal);
+    if (plan.operation === "create") {
+      return publishNewFile(plan.inputPath, plan.nextBytes, signal, plan.createPlan, {
+        deferParentSync: (directory) => this.parents.register(directory, index),
+      });
+    }
+    this.fillReplacements(plans, index);
+    const pending = this.replacements.get(index);
+    if (pending === undefined) {
+      return commitPlannedMutation(plan, signal);
+    }
+    const outcome = await pending;
+    this.replacements.delete(index);
+    if ("error" in outcome) {
+      throw outcome.error;
+    }
+    return publishPreparedReplacement(outcome.prepared);
+  }
+  private async flushParents(): Promise<void> {
+    await this.parents.flush((index, warning) => {
+      this.receipts.warnings(index, [warning]);
+    });
+  }
+  private async discardUnusedReplacements(): Promise<string[]> {
+    const failures: string[] = [];
+    for (const [index, pending] of this.replacements) {
+      const outcome = await pending;
+      if ("error" in outcome) {
+        const { error } = outcome;
+        if (error instanceof ReplacementPublicationError && error.cleanupFailures.length > 0) {
+          failures.push(`files[${index}]: ${error.cleanupFailures.join("; ")}`);
+        }
+        continue;
+      }
+      try {
+        await discardPreparedReplacement(outcome.prepared);
+      } catch (error) {
+        failures.push(`files[${index}]: ${errorMessage(error)}`);
+      }
+    }
+    this.replacements.clear();
+    return failures;
+  }
   private async publishGroup(
     plans: ReadonlyMap<number, PlannedEntry>,
     index: number,
     prepared: PreparedGroup | undefined,
-  ): Promise<void> {
+  ): Promise<FailedPublication | undefined> {
     const group = prepared?.indices ?? [index];
     const names = group.map((item) => required(plans.get(item)).plan.displayPath).join(", ");
     try {
+      const { operation } = required(plans.get(index)).plan;
+      if (prepared !== undefined || operation === "move" || operation === "delete") {
+        await this.flushParents();
+      }
       this.options.onProgress?.(
         `Publishing ${names} (${this.receipts.completedCount()}/${plans.size} files complete).`,
       );
-      const warnings =
-        prepared === undefined
-          ? await commitPlannedMutation(required(plans.get(index)).plan, this.options.signal)
-          : await publishPreparedNestedFiles(prepared.files, this.options.signal);
+      const warnings = await this.publishNext(plans, index, prepared);
       this.receipts.warnings(required(group[0]), warnings);
       for (const item of group) {
         this.receipts.complete(item, required(plans.get(item)).plan);
@@ -399,22 +540,30 @@ class EditingBatch {
       this.options.onProgress?.(
         `Completed ${this.receipts.completedCount()}/${plans.size}: ${names}.`,
       );
+      return;
     } catch (error) {
-      throw this.receipts.publicationFailure(error, index, group, planMutations(plans));
+      return { error, index, group };
     }
   }
   private async publishFiles(
     plans: ReadonlyMap<number, PlannedEntry>,
     prepared: ReadonlyMap<string, PreparedGroup>,
-  ): Promise<void> {
+  ): Promise<FailedPublication | undefined> {
     for (const [index, entry] of plans) {
       if (this.receipts.hasCompleted(index)) {
         continue;
       }
       const staged =
         entry.stagedRoot === undefined ? undefined : required(prepared.get(entry.stagedRoot));
-      await this.publishGroup(plans, index, staged);
+      const failure = await this.publishGroup(plans, index, staged);
+      if (failure !== undefined) {
+        if (failure.error instanceof ReplacementPublicationError) {
+          this.receipts.warnings(index, failure.error.warnings);
+        }
+        return failure;
+      }
     }
+    return;
   }
   private async cleanup(prepared: ReadonlyMap<string, PreparedGroup>): Promise<readonly string[]> {
     const failures: string[] = [];
@@ -430,19 +579,34 @@ class EditingBatch {
   private async publish(plans: ReadonlyMap<number, PlannedEntry>): Promise<void> {
     const prepared = new Map<string, PreparedGroup>();
     let failure: BatchPublicationError | undefined;
+    let publication: FailedPublication | undefined;
     try {
       for (const group of this.groupCreates(plans)) {
         prepared.set(group.root, await this.prepareGroup(plans, group.indices));
       }
-      await this.publishFiles(plans, prepared);
+      publication = await this.publishFiles(plans, prepared);
     } catch (error) {
       failure =
         error instanceof BatchPublicationError ? error : this.receipts.failure(errorMessage(error));
     }
+    const discarded = await this.discardUnusedReplacements();
     const cleanupFailures = await this.cleanup(prepared);
+    await this.flushParents();
+    // publicationFailure snapshots completed files and their warnings immediately.
+    if (publication !== undefined) {
+      const { error, index, group } = publication;
+      failure = this.receipts.publicationFailure(error, index, group, planMutations(plans));
+    }
+    const incomplete: string[] = [];
+    if (discarded.length > 0) {
+      incomplete.push(`Staged replacement cleanup was incomplete: ${discarded.join("; ")}`);
+    }
     if (cleanupFailures.length > 0) {
-      failure = this.receipts.failure(
-        `${failure === undefined ? "" : `${failure.message} `}Staged create cleanup was incomplete: ${cleanupFailures.join("; ")}`,
+      incomplete.push(`Staged create cleanup was incomplete: ${cleanupFailures.join("; ")}`);
+    }
+    if (incomplete.length > 0) {
+      throw this.receipts.failure(
+        `${failure === undefined ? "" : `${failure.message} `}${incomplete.join(" ")}`,
       );
     }
     if (failure !== undefined) {

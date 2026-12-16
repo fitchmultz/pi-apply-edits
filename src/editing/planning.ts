@@ -26,6 +26,7 @@ import {
   decodeText,
   countLeadingBomCharacters,
   detectLineEnding,
+  uniformLineEnding,
   convertLineEndings,
 } from "./text.ts";
 import { editTargetedText } from "./targeted.ts";
@@ -245,15 +246,18 @@ function targetedContent(
     operation: "edit",
   };
 }
+function formattedBody(content: string, original: string): string {
+  const ending = detectLineEnding(original);
+  const uniform = ending === "\n" ? !content.includes("\r") : uniformLineEnding(content) === ending;
+  return uniform ? content : convertLineEndings(content, ending);
+}
 function rewriteContent(
   input: Extract<MutationInput, { readonly kind: "write" }>,
   original: ReturnType<typeof decodeText>,
   exists: boolean,
 ): ContentUpdate {
   const preserve = exists && input.preserveFormatting !== false;
-  const body = preserve
-    ? convertLineEndings(input.content, detectLineEnding(original.body))
-    : input.content;
+  const body = preserve ? formattedBody(input.content, original.body) : input.content;
   const bom = preserve && original.hadBom && !body.startsWith("\uFEFF") ? "\uFEFF" : "";
   return { text: bom + body, matches: [], operation: "rewrite" };
 }

@@ -3,8 +3,10 @@ import { link, lstat, mkdir, open, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
   FileState,
+  PreparedReplacement,
   ReadonlyFileSnapshot,
   ReadonlyReplacementPublishHooks,
+  ReplacementSupport,
 } from "./contracts.ts";
 import {
   assertCreatedDirectoryOwner,
@@ -49,7 +51,51 @@ export async function publishReplacement(
   signal?: AbortSignal,
   hooks?: ReadonlyReplacementPublishHooks,
 ): Promise<string[]> {
-  return new ReplacementPublication(snapshot, bytes, signal, hooks).run();
+  const prepared = await prepareReplacement(snapshot, bytes, signal, hooks);
+  return publishPreparedReplacement(prepared);
+}
+
+export async function prepareReplacement(
+  snapshot: ReadonlyFileSnapshot,
+  bytes: Buffer,
+  signal?: AbortSignal,
+  hooks?: ReadonlyReplacementPublishHooks,
+): Promise<PreparedReplacement> {
+  await assertSafeToReplace(snapshot, signal);
+  const support = await replacementSupportInfo();
+  if (!support.supported) {
+    throw new Error(`${support.reason}. No changes were written.`);
+  }
+  return new ReplacementPublication(snapshot, bytes, signal, hooks).stage(support.strategy);
+}
+
+/** Consumes the preparation, including identity-checked cleanup on publication failure. */
+export function publishPreparedReplacement(prepared: PreparedReplacement): Promise<string[]> {
+  return prepared.publish();
+}
+
+export function discardPreparedReplacement(prepared: PreparedReplacement): Promise<void> {
+  return prepared.discard();
+}
+
+type ReplacementStrategy = Extract<ReplacementSupport, { supported: true }>["strategy"];
+
+/** Keep cleanup evidence separate from a speculative error whose turn may never arrive. */
+export class ReplacementPublicationError extends PublicationError {
+  readonly warnings: readonly string[];
+  readonly cleanupFailures: readonly string[];
+
+  constructor(
+    message: string,
+    modifiedFiles: readonly string[],
+    uncertainFiles: readonly string[],
+    cause: unknown,
+    details: { readonly warnings: readonly string[]; readonly cleanupFailures: readonly string[] },
+  ) {
+    super(message, modifiedFiles, uncertainFiles, cause);
+    this.warnings = details.warnings;
+    this.cleanupFailures = details.cleanupFailures;
+  }
 }
 
 type CommitEvidence =
@@ -92,18 +138,37 @@ class ReplacementPublication {
     this.recovery = temporaryPath(snapshot.actualPath);
   }
 
-  async run(): Promise<string[]> {
-    await assertSafeToReplace(this.snapshot, this.signal);
-    const support = await replacementSupportInfo();
-    if (!support.supported) {
-      throw new Error(`${support.reason}. No changes were written.`);
+  async stage(strategy: ReplacementStrategy): Promise<PreparedReplacement> {
+    try {
+      await this.prepare();
+    } catch (error) {
+      await this.cleanupPrivateFiles(error);
+      throw this.receipt(errorMessage(error), error);
     }
+    let consumed = false;
+    return {
+      publish: async () => {
+        if (consumed) {
+          throw new Error("Replacement preparation was already consumed");
+        }
+        consumed = true;
+        return this.publish(strategy);
+      },
+      discard: async () => {
+        if (!consumed) {
+          consumed = true;
+          await this.cleanupPrivateFiles(undefined);
+        }
+      },
+    };
+  }
+
+  private async publish(strategy: ReplacementStrategy): Promise<string[]> {
     let failure: unknown;
     let failed = false;
     try {
-      await this.prepare();
       await this.validatePrepared();
-      if (support.strategy === "exchange") {
+      if (strategy === "exchange") {
         await this.commitExchange();
       } else {
         await this.commitRename();
@@ -111,13 +176,16 @@ class ReplacementPublication {
       const verified = await this.verifyCommit();
       this.commitEvidence = verified;
       await this.cleanupRecovery(verified.recovery);
-      const warning = await syncDirectory(this.directory);
-      if (warning !== undefined) {
-        this.warnings.push(warning);
-      }
     } catch (error) {
       failure = error;
       failed = true;
+    }
+    // A recovery conflict can fail the batch after the target was verified committed.
+    if (!failed || this.targetVerified()) {
+      const warning = await syncDirectory(this.directory, this.hooks?.deferParentSync);
+      if (warning !== undefined) {
+        this.warnings.push(warning);
+      }
     }
     await this.cleanupPrivateFiles(failure);
     if (failed) {
@@ -126,15 +194,39 @@ class ReplacementPublication {
     return this.warnings;
   }
 
-  private receipt(message: string, cause?: unknown): PublicationError {
+  private targetVerified(): boolean {
+    return (
+      this.commitEvidence.kind === "versions-verified" ||
+      this.commitEvidence.kind === "target-verified-recovery-conflict"
+    );
+  }
+
+  private receipt(
+    message: string,
+    cause: unknown,
+    cleanupFailures: readonly string[] = [],
+  ): ReplacementPublicationError {
+    const details = { warnings: this.warnings, cleanupFailures };
     switch (this.commitEvidence.kind) {
       case "not-issued":
-        return new PublicationError(message, [], [], cause);
+        return new ReplacementPublicationError(message, [], [], cause, details);
       case "issued-unverified":
-        return new PublicationError(message, [], [this.snapshot.actualPath], cause);
+        return new ReplacementPublicationError(
+          message,
+          [],
+          [this.snapshot.actualPath],
+          cause,
+          details,
+        );
       case "target-verified-recovery-conflict":
       case "versions-verified":
-        return new PublicationError(message, [this.snapshot.actualPath], [], cause);
+        return new ReplacementPublicationError(
+          message,
+          [this.snapshot.actualPath],
+          [],
+          cause,
+          details,
+        );
       default: {
         const exhaustive: never = this.commitEvidence;
         return exhaustive;
@@ -405,6 +497,7 @@ class ReplacementPublication {
       throw this.receipt(
         `${failure === undefined ? "" : `${errorMessage(failure)} `}Cleanup was incomplete: ${failures.join("; ")}`,
         failure,
+        failures,
       );
     }
   }

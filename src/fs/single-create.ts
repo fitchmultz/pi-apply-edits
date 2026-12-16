@@ -107,7 +107,7 @@ class SingleCreation {
       throwIfAborted(this.signal);
       await this.publish(support);
       await this.cleanupCommittedSource();
-      const warning = await syncDirectory(this.directory);
+      const warning = await syncDirectory(this.directory, this.hooks?.deferParentSync);
       if (warning !== undefined) {
         this.warnings.push(warning);
       }
