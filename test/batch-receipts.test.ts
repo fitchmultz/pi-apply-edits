@@ -1,0 +1,1651 @@
+import assert from "node:assert/strict";
+import nodeFs from "node:fs";
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { basename, join } from "node:path";
+import { test as nodeTest } from "node:test";
+import {
+  writeFiles,
+  applyTargetedEdits,
+  replaceTextInFiles,
+  type EditingExecution,
+  type WriteFilesRequest,
+  type ReplaceTextRequest,
+  type TargetedEdit,
+} from "../src/apply-edits.ts";
+import type { ReadonlyApplyEditsBatchDetails } from "../src/editing/contracts.ts";
+import { createEditingTools } from "../src/tools.ts";
+
+import { withRacingFileSystem, withRacingEditing } from "./racing.ts";
+import { filePath, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
+
+nodeTest("rewrite creation is explicit and creates parent directories", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "nested", "file.txt");
+    await assertFailure(
+      writeFiles({ files: [{ path, content: "hello\n", mode: "replace" }] }, directory),
+      /mode: "create"/,
+    );
+    await assert.rejects(readFile(path), /ENOENT/);
+
+    const result = await writeFiles(
+      { files: [{ path, content: "hello\n", mode: "create" }] },
+      directory,
+    );
+    assert.equal(await readFile(path, "utf8"), "hello\n");
+    assert.equal(singleDetails(result.details).operation, "create");
+    assert.match(result.summary, /^Created 1 file.*nested\/file\.txt/);
+  });
+});
+
+nodeTest("missing rewrite failures identify the file before any write", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await assertFailure(
+      writeFiles(
+        {
+          files: [
+            { path: "a.txt", content: "A\n", mode: "replace" },
+            { path: "b.txt", content: "B\n", mode: "replace" },
+          ],
+        },
+        directory,
+      ),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /files\[0\].*mode: "create"/s);
+        return true;
+      },
+    );
+    await assert.rejects(readFile(join(directory, "a.txt")), /ENOENT/);
+    await assert.rejects(readFile(join(directory, "b.txt")), /ENOENT/);
+  });
+});
+
+nodeTest("create mode refuses a file that appeared", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "appeared.txt");
+    await writeFile(path, "external\n");
+
+    await assertFailure(
+      writeFiles({ files: [{ path, content: "agent\n", mode: "create" }] }, directory),
+      /File now exists.*No changes were written/s,
+    );
+    assert.equal(await readFile(path, "utf8"), "external\n");
+  });
+});
+
+nodeTest("create mode commits valid files while leaving an existing target untouched", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await writeFile(join(directory, "appeared.txt"), "external\n");
+
+    const result = await writeFiles(
+      {
+        files: [
+          { path: "still-missing.txt", content: "new\n", mode: "create" },
+          { path: "appeared.txt", content: "agent\n", mode: "create" },
+        ],
+      },
+      directory,
+    );
+    assert(result.details.error !== undefined);
+    assert.match(result.details.error, /Applied 1\/2 files.*Retry only the failed file/s);
+    assert.match(result.details.error, /files\[1\]: File now exists/);
+    assert.deepEqual(result.details.modifiedFiles, [
+      await realpath(join(directory, "still-missing.txt")),
+    ]);
+    assert.deepEqual(
+      result.details.files.map((file) => file.status),
+      ["applied", "failed"],
+    );
+    assert.equal(await readFile(join(directory, "still-missing.txt"), "utf8"), "new\n");
+    assert.equal(await readFile(join(directory, "appeared.txt"), "utf8"), "external\n");
+  });
+});
+
+nodeTest("create reports a file-valued parent without raw filesystem errors", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const parent = join(directory, "parent");
+    await writeFile(parent, "not a directory\n");
+
+    await assertFailure(
+      writeFiles(
+        { files: [{ path: join(parent, "child.txt"), content: "content\n", mode: "create" }] },
+        directory,
+      ),
+      /a parent path is not a directory\. No changes were written/,
+    );
+    assert.equal(await readFile(parent, "utf8"), "not a directory\n");
+  });
+});
+
+nodeTest("existing rewrites preserve UTF-8 BOM and CRLF line endings", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "windows.txt");
+    await writeFile(
+      path,
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("one\r\ntwo\r\n")]),
+    );
+
+    await writeFiles({ files: [{ path, content: "alpha\nbeta\n", mode: "replace" }] }, directory);
+
+    assert.deepEqual(
+      await readFile(path),
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("alpha\r\nbeta\r\n")]),
+    );
+  });
+});
+
+nodeTest(
+  "exact rewrite controls BOM and line endings per file while default and create behavior stay intact",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const original = "\uFEFFbefore\r\n";
+      await writeFile(join(directory, "default.txt"), original);
+      await writeFile(join(directory, "exact.txt"), original);
+      const created = "\uFEFFcreated\r\nmixed\nend\r";
+      await writeFiles(
+        {
+          files: [
+            { path: "default.txt", content: "after\n", mode: "replace" },
+            { path: "exact.txt", content: "after\n", mode: "replace", preserveFormatting: false },
+            { path: "created.txt", content: created, mode: "create", preserveFormatting: true },
+          ],
+        },
+        directory,
+      );
+      assert.deepEqual(
+        await readFile(join(directory, "default.txt")),
+        Buffer.from("\uFEFFafter\r\n"),
+      );
+      assert.deepEqual(await readFile(join(directory, "exact.txt")), Buffer.from("after\n"));
+      assert.deepEqual(await readFile(join(directory, "created.txt")), Buffer.from(created));
+      await writeFiles(
+        {
+          files: [
+            { path: "exact.txt", content: created, mode: "replace", preserveFormatting: false },
+          ],
+        },
+        directory,
+      );
+      assert.deepEqual(await readFile(join(directory, "exact.txt")), Buffer.from(created));
+    });
+  },
+);
+
+async function assertMalformedWriteRequestsReceiveReceipts(directory: string): Promise<void> {
+  // Shape-invalid requests still resolve to a receipt instead of rejecting from writeFiles.
+  for (const request of [
+    {},
+    { files: "x" },
+    { files: [null] },
+    { files: [{ path: "", content: "x", mode: "invalid" }] },
+  ]) {
+    const result: unknown = await Reflect.apply(writeFiles, undefined, [request, directory]);
+    assert(typeof result === "object" && result !== null && "details" in result);
+    const receipt = result.details;
+    assert(typeof receipt === "object" && receipt !== null && "error" in receipt);
+    assert.equal(typeof receipt.error, "string");
+    assert.deepEqual("files" in receipt ? receipt.files : undefined, []);
+  }
+}
+
+nodeTest("write controls and preview reject invalid types without writing", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await writeFile(join(directory, "file"), "before\n");
+    const tool = createEditingTools().find((candidate) => candidate.name === "write_files");
+    assert(tool?.prepareArguments);
+    const prepareArguments = tool.prepareArguments;
+    for (const flag of ["preserveFormatting", "preview"]) {
+      for (const value of ["false", 0]) {
+        const file = {
+          path: "file",
+          content: "after\n",
+          mode: "replace",
+          ...(flag === "preserveFormatting" ? { [flag]: value } : {}),
+        };
+        assert.throws(
+          () =>
+            prepareArguments({
+              files: [file],
+              ...(flag === "preview" ? { [flag]: value } : {}),
+            }),
+          new RegExp(`${flag} must be a boolean`),
+        );
+      }
+    }
+    await Promise.all(
+      ["\0", "\ud800"].map((content) =>
+        assertFailure(
+          writeFiles(
+            { files: [{ path: "file", content, mode: "replace", preserveFormatting: false }] },
+            directory,
+          ),
+          /NUL|valid Unicode/,
+        ),
+      ),
+    );
+    const invalidMode: unknown = await Reflect.apply(writeFiles, undefined, [
+      {
+        files: [
+          { path: "file", content: "after", mode: "create" },
+          { path: "second", content: "after", mode: "invalid" },
+        ],
+      },
+      directory,
+    ]);
+    assert(typeof invalidMode === "object" && invalidMode !== null && "details" in invalidMode);
+    const details = invalidMode.details;
+    assert(typeof details === "object" && details !== null && "error" in details);
+    assert(typeof details.error === "string");
+    assert.match(details.error, /mode must be/);
+    // An invalid request still names every resolvable input instead of dropping the evidence.
+    const files = "files" in details ? details.files : undefined;
+    assert(Array.isArray(files));
+    const rows = files.map((file: unknown) => {
+      assert(typeof file === "object" && file !== null);
+      const path = "path" in file ? file.path : undefined;
+      const status = "status" in file ? file.status : undefined;
+      const operation = "operation" in file ? file.operation : undefined;
+      assert(
+        typeof path === "string" && typeof status === "string" && typeof operation === "string",
+      );
+      return [basename(path), status, operation];
+    });
+    assert.deepEqual(rows, [
+      ["file", "unattempted", "create"],
+      ["second", "unattempted", "rewrite"],
+    ]);
+    await assertMalformedWriteRequestsReceiveReceipts(directory);
+    assert.equal(await readFile(join(directory, "file"), "utf8"), "before\n");
+    assert.deepEqual(await readdir(directory), ["file"]);
+  });
+});
+
+nodeTest(
+  "preview shares ordered range, normalization, insertion, and create planning without staging",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const original = "before\n  START\n  old\n  END\nafter\n";
+      await writeFile(join(directory, "file"), original);
+      const request: ReplaceTextRequest = {
+        files: [
+          {
+            path: "file",
+            edits: [
+              { oldText: "START\nold\n", endText: "END\n", newText: "const v = “draft”;\n" },
+              { oldText: 'const v = "draft";', newText: 'const v = "ready";' },
+              { oldText: 'const v = "ready";', newText: "\n  done();", insert: "after" },
+            ],
+          },
+        ],
+      };
+      const createRequest: WriteFilesRequest = {
+        files: [
+          {
+            path: "missing/nested.txt",
+            content: "\uFEFFexact\r\nmixed\n",
+            mode: "create",
+            preserveFormatting: false,
+          },
+        ],
+      };
+      let preview: EditingExecution | undefined;
+      let createPreview: EditingExecution | undefined;
+      await withRacingFileSystem(
+        (mock) => {
+          const noWrites = async () => {
+            throw new Error("preview attempted publication preflight or staging");
+          };
+          for (const name of [
+            "access",
+            "mkdir",
+            "mkdtemp",
+            "link",
+            "rename",
+            "writeFile",
+          ] as const) {
+            mock.method(nodeFs.promises, name, noWrites);
+          }
+        },
+        async () => {
+          preview = await replaceTextInFiles({ ...request, preview: true }, directory);
+          createPreview = await writeFiles({ ...createRequest, preview: true }, directory);
+        },
+      );
+      assert(preview && "files" in preview.details);
+      assert.equal(preview.details.preview, true);
+      assert.equal(
+        preview.details.files.every((file) => file.preview === true && file.editsApplied === 0),
+        true,
+      );
+      assert.deepEqual(
+        preview.details.files[0]?.matches.map((match) => match.strategy),
+        ["indent-normalized", "indent-normalized", "exact"],
+      );
+      assert.match(preview.summary, /Would update 1 file.*No files written/);
+      assert(createPreview && createPreview.details.error === undefined);
+      assert.match(createPreview.summary, /Would create 1 file.*No files written/);
+      assert.equal(createPreview.details.files[0]?.preview, true);
+      assert.match(preview.summary, /edits\[0\] used indent-normalized matching \(start line 2\)/);
+      assert.equal(await readFile(join(directory, "file"), "utf8"), original);
+      assert.deepEqual(await readdir(directory), ["file"]);
+      const applied = await replaceTextInFiles(request, directory);
+      const created = await writeFiles(createRequest, directory);
+      assert.equal(created.details.error, undefined);
+      assert.deepEqual(
+        created.details.files.map((file) => file.diff),
+        createPreview.details.files.map((file) => file.diff),
+      );
+      assert.equal(
+        await readFile(join(directory, "missing/nested.txt"), "utf8"),
+        "\uFEFFexact\r\nmixed\n",
+      );
+      assert("files" in applied.details);
+      assert.deepEqual(
+        applied.details.files.map((file) => file.diff),
+        preview.details.files.map((file) => file.diff),
+      );
+      assert.equal(
+        await readFile(join(directory, "file"), "utf8"),
+        'before\n  const v = "ready";\n  done();\nafter\n',
+      );
+    });
+  },
+);
+
+nodeTest("callers may assemble and revise request objects between editing calls", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "note.txt");
+    await writeFile(path, "alpha\nbeta\n");
+    const committed = [await realpath(path)];
+    const outcome = (details: ReadonlyApplyEditsBatchDetails) => ({
+      modifiedFiles: details.modifiedFiles,
+      files: details.files.map((file) => [file.path, file.status]),
+    });
+    const edit: TargetedEdit = { oldText: "alpha", newText: "draft" };
+    const replace: ReplaceTextRequest = { files: [], preview: true };
+    const replacementFile = { path, edits: [edit] };
+    replace.files.push(replacementFile);
+    const preview = await replaceTextInFiles(replace, directory);
+    assert.equal(preview.details.error, undefined, preview.summary);
+    assert.deepEqual(outcome(preview.details), {
+      modifiedFiles: [],
+      files: [[path, "unattempted"]],
+    });
+    assert.match(preview.details.files[0]?.diff ?? "", /^\+draft$/m);
+    edit.newText = "final";
+    replacementFile.edits.push({ oldText: "beta", newText: "gamma" });
+    replace.preview = false;
+    const applied = await replaceTextInFiles(replace, directory);
+    assert.equal(applied.details.error, undefined, applied.summary);
+    assert.deepEqual(outcome(applied.details), {
+      modifiedFiles: committed,
+      files: [[path, "applied"]],
+    });
+    assert.equal(await readFile(path, "utf8"), "final\ngamma\n");
+
+    const write: WriteFilesRequest = { files: [] };
+    const writeFileRequest: WriteFilesRequest["files"][number] = {
+      path,
+      content: "exact\r\nbytes\r\n",
+      mode: "create",
+    };
+    write.files.push(writeFileRequest);
+    const refused = await writeFiles(write, directory);
+    assert.match(refused.details.error ?? "", /Create mode refuses to overwrite/);
+    assert.deepEqual(outcome(refused.details), {
+      modifiedFiles: [],
+      files: [[path, "failed"]],
+    });
+    assert.equal(await readFile(path, "utf8"), "final\ngamma\n");
+    writeFileRequest.mode = "replace";
+    writeFileRequest.preserveFormatting = false;
+    const written = await writeFiles(write, directory);
+    assert.equal(written.details.error, undefined, written.summary);
+    assert.deepEqual(outcome(written.details), {
+      modifiedFiles: committed,
+      files: [[path, "applied"]],
+    });
+    assert.equal(await readFile(path, "utf8"), "exact\r\nbytes\r\n");
+  });
+});
+
+nodeTest(
+  "preview is advisory, allows read-only content, and never supplies a stale commit plan",
+  async (t) => {
+    await inTemporaryDirectory(async (directory) => {
+      const path = join(directory, "file");
+      await writeFile(path, "before\n");
+      await chmod(path, 0o444);
+      const request = { files: [{ path, edits: [{ oldText: "before", newText: "after" }] }] };
+      try {
+        const preview = await replaceTextInFiles({ ...request, preview: true }, directory);
+        assert.equal(preview.details.preview, true);
+        assert.equal(await readFile(path, "utf8"), "before\n");
+        await t.test(
+          "read-only commit refuses a non-root POSIX write",
+          { skip: process.getuid?.() === 0 },
+          async () => {
+            await assertFailure(replaceTextInFiles(request, directory), /readable and writable/);
+          },
+        );
+      } finally {
+        await chmod(path, 0o644);
+      }
+      await writeFile(path, "external\n");
+      await assertFailure(replaceTextInFiles(request, directory), /Could not find/);
+      assert.equal(await readFile(path, "utf8"), "external\n");
+    });
+  },
+);
+
+nodeTest("targeted edits preserve CRLF and BOM", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "windows.txt");
+    await writeFile(
+      path,
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("one\r\ntwo\r\n")]),
+    );
+
+    await replaceTextInFiles(
+      { files: [{ path, edits: [{ oldText: "one\ntwo", newText: "one\nthree" }] }] },
+      directory,
+    );
+
+    assert.deepEqual(
+      await readFile(path),
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("one\r\nthree\r\n")]),
+    );
+  });
+});
+
+nodeTest("CRLF anchors preserve supplied newlines and literal deletion boundaries", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "windows.txt");
+    async function verifyCrlfReplacement(
+      edits: readonly Readonly<TargetedEdit>[],
+      expected: string,
+    ): Promise<void> {
+      const original = "first\r\nsecond\r\n";
+      await writeFile(path, original);
+      await replaceTextInFiles({ files: [{ path, edits: [...edits] }] }, directory);
+      assert.equal(await readFile(path, "utf8"), expected);
+    }
+    for (const [edits, expected] of [
+      [[{ oldText: "\nsecond", newText: "\ninserted\nSECOND" }], "first\r\ninserted\r\nSECOND\r\n"],
+      [
+        [{ oldText: "\n", newText: "inserted\n", insert: "after", all: true }],
+        "first\r\ninserted\r\nsecond\r\ninserted\r\n",
+      ],
+      [
+        [{ oldText: "\nsecond", newText: "\ninserted", insert: "before" }],
+        "first\r\ninserted\r\nsecond\r\n",
+      ],
+      [[{ oldText: "\r\nsecond", newText: "" }], "first\r\n"],
+      [[{ oldText: "\r", newText: "", all: true }], "first\nsecond\n"],
+      [[{ oldText: "second\r", newText: "second" }], "first\r\nsecond\n"],
+      [[{ oldText: "\nsecond", newText: "" }], "first\r\r\n"],
+      [[{ oldText: "second\r", newText: "SECOND\n" }], "first\r\nSECOND\r\n"],
+      [
+        [{ oldText: "second\r", newText: "inserted\n", insert: "after" }],
+        "first\r\nsecond\r\ninserted\r\n",
+      ],
+    ] satisfies Array<[TargetedEdit[], string]>) {
+      await verifyCrlfReplacement(edits, expected);
+    }
+    await writeFile(path, "first\r\nsecond\r\nEND\r\n");
+    await replaceTextInFiles(
+      {
+        files: [{ path, edits: [{ oldText: "\nsecond", endText: "END\r", newText: "\nDONE\n" }] }],
+      },
+      directory,
+    );
+    assert.equal(await readFile(path, "utf8"), "first\r\nDONE\r\n");
+    await writeFile(path, "a\r\nb\r\nc\r\nd\r\n");
+    await replaceTextInFiles(
+      { files: [{ path, edits: [{ oldText: "\nb", endText: "c\r", newText: "X" }] }] },
+      directory,
+    );
+    assert.equal(await readFile(path, "utf8"), "a\rX\nd\r\n");
+  });
+});
+
+nodeTest("multi-file batch plans then writes all files", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await writeFile(join(directory, "a.ts"), "const a = 1;\n");
+    await writeFile(join(directory, "b.ts"), "const b = 1;\n");
+
+    const result = await replaceTextInFiles(
+      {
+        files: [
+          { path: "a.ts", edits: [{ oldText: "const a = 1;", newText: "const a = 2;" }] },
+          {
+            path: "b.ts",
+            edits: [{ oldText: "const b = 1;", newText: "\nexport {};", insert: "after" }],
+          },
+        ],
+      },
+      directory,
+    );
+
+    assert.match(result.summary, /Updated 2 files/);
+    assert.doesNotMatch(result.summary, /Warning:/);
+    assert.equal("files" in result.details, true);
+    if (!("files" in result.details)) {
+      throw new Error("expected batch details");
+    }
+    assert.equal(result.details.files.length, 2);
+    assert.equal(await readFile(join(directory, "a.ts"), "utf8"), "const a = 2;\n");
+    assert.equal(await readFile(join(directory, "b.ts"), "utf8"), "const b = 1;\nexport {};\n");
+  });
+});
+
+nodeTest("multi-file batch publishes sibling creates under one missing root together", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const result = await writeFiles(
+      {
+        files: [
+          { path: "shared/a.txt", content: "A\n", mode: "create" },
+          { path: "shared/b.txt", content: "B\n", mode: "create" },
+          { path: "shared/nested/c.txt", content: "C\n", mode: "create" },
+        ],
+      },
+      directory,
+    );
+
+    assert.match(result.summary, /Created 3 files/);
+    assert.equal(await readFile(join(directory, "shared/a.txt"), "utf8"), "A\n");
+    assert.equal(await readFile(join(directory, "shared/b.txt"), "utf8"), "B\n");
+    assert.equal(await readFile(join(directory, "shared/nested/c.txt"), "utf8"), "C\n");
+    await mkdir(join(directory, "native-parent"));
+    assert.equal(
+      (await stat(join(directory, "shared"))).mode & 0o777,
+      (await stat(join(directory, "native-parent"))).mode & 0o777,
+    );
+    assert.equal((await stat(join(directory, "shared/a.txt"))).nlink, 1);
+    assert.equal((await stat(join(directory, "shared/b.txt"))).nlink, 1);
+    assert.equal((await stat(join(directory, "shared/nested/c.txt"))).nlink, 1);
+    assert.equal(
+      (await readdir(directory)).some((name) => name.startsWith(".pi-apply-edits-")),
+      false,
+    );
+  });
+});
+
+nodeTest(
+  "batch failure lists completed out-of-order nested creates, failed, and unattempted paths",
+  { skip: process.platform === "android" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await writeFile(join(directory, "failed.txt"), "old\n");
+      await writeFile(join(directory, "last.txt"), "old\n");
+      const originalRename = nodeFs.promises.rename;
+      const updates: string[] = [];
+      await withRacingFileSystem(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "rename",
+            async (...args: Readonly<Parameters<typeof originalRename>>) => {
+              const [source, target] = args;
+              if (
+                basename(filePath(source)) === "replacement" &&
+                basename(filePath(target)) === "failed.txt"
+              ) {
+                throw Object.assign(new Error("forced publication failure"), { code: "EIO" });
+              }
+              return originalRename(...args);
+            },
+          );
+        },
+        async () => {
+          await assertFailure(
+            writeFiles(
+              {
+                files: [
+                  { path: "shared/a.txt", content: "A\n", mode: "create" },
+                  { path: "failed.txt", content: "new\n", mode: "replace" },
+                  { path: "shared/b.txt", content: "B\n", mode: "create" },
+                  { path: "last.txt", content: "new\n", mode: "replace" },
+                ],
+              },
+              directory,
+              undefined,
+              (update) => {
+                updates.push(update);
+              },
+            ),
+            (error: unknown) => {
+              assert(error instanceof Error);
+              assert.match(error.message, /after 2 verified path changes/);
+              assert.match(error.message, /Completed: shared\/a\.txt, shared\/b\.txt\n/);
+              assert.match(error.message, /Failed or uncertain: failed\.txt\n/);
+              assert.match(error.message, /Unattempted: last\.txt\n/);
+              return true;
+            },
+          );
+        },
+      );
+      assert(
+        updates.some((update) => /Completed 2\/4: shared\/a\.txt, shared\/b\.txt/.test(update)),
+      );
+      assert.equal(await readFile(join(directory, "shared/a.txt"), "utf8"), "A\n");
+      assert.equal(await readFile(join(directory, "shared/b.txt"), "utf8"), "B\n");
+      assert.equal(await readFile(join(directory, "failed.txt"), "utf8"), "old\n");
+      assert.equal(await readFile(join(directory, "last.txt"), "utf8"), "old\n");
+    });
+  },
+);
+
+nodeTest(
+  "combined planning and publication failures report only committed corrections once",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const edits = [{ oldText: "    old", newText: "    new" }];
+      await writeFile(join(directory, "first"), "  old\n");
+      await writeFile(join(directory, "last"), "  old\n");
+      const controller = new AbortController();
+      const result = await replaceTextInFiles(
+        { files: ["first", "missing", "last"].map((path) => ({ path, edits })) },
+        directory,
+        controller.signal,
+        (progress) => {
+          if (progress.startsWith("Completed")) {
+            controller.abort();
+          }
+        },
+      );
+      assert.equal(result.details.error, result.summary);
+      assert.match(result.summary, /Earlier planning failures/);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["applied", "failed", "failed"],
+      );
+      assert.match(result.summary, /first: edits\[0\] used indent-normalized matching/);
+      assert.equal(result.summary.match(/used indent-normalized matching/g)?.length, 1);
+      assert.equal(await readFile(join(directory, "last"), "utf8"), "  old\n");
+    });
+  },
+);
+
+nodeTest("progress cannot change a later file's requested edit list", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const edits = [{ oldText: "before", newText: "after" }];
+    const files = ["first", "last"].map((path) => ({ path, edits }));
+    for (const { path } of files) {
+      await writeFile(join(directory, path), "before\n");
+    }
+    const result = await replaceTextInFiles({ files }, directory, undefined, (progress) => {
+      if (progress.startsWith("Planned 1/")) {
+        const noop = { oldText: "after", newText: "after" };
+        edits.push(noop, noop);
+      }
+    });
+    assert.equal(edits.length, 3);
+    assert.equal(result.details.error, undefined);
+    assert.deepEqual(
+      result.details.files.map((file) => [
+        file.editsRequested,
+        file.editsApplied,
+        file.matches.length,
+      ]),
+      [
+        [1, 1, 1],
+        [1, 1, 1],
+      ],
+    );
+    assert.equal(await readFile(join(directory, "last"), "utf8"), "after\n");
+  });
+});
+
+nodeTest("malformed batch recovery does not read a throwing edits accessor twice", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    let reads = 0;
+    const inaccessible = {
+      path: "broken",
+      get edits(): TargetedEdit[] {
+        reads++;
+        throw new Error("inaccessible edits");
+      },
+    };
+    const result = await replaceTextInFiles(
+      { files: [{ path: "other", edits: [{ oldText: "a", newText: "b" }] }, inaccessible] },
+      directory,
+    );
+    assert.match(result.details.error ?? "", /inaccessible edits/);
+    assert.equal(reads, 1);
+    assert.deepEqual(
+      result.details.files.map((file) => [file.status, file.editsRequested]),
+      [
+        ["unattempted", 1],
+        ["unattempted", 0],
+      ],
+    );
+    assert.deepEqual(result.details.modifiedFiles, []);
+  });
+});
+
+nodeTest("progress callback failures still report files already committed", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await assertFailure(
+      writeFiles(
+        {
+          files: [
+            { path: "first.txt", content: "first\n", mode: "create" },
+            { path: "last.txt", content: "last\n", mode: "create" },
+          ],
+        },
+        directory,
+        undefined,
+        (progress) => {
+          if (progress.startsWith("Completed")) {
+            throw new Error("progress consumer failed");
+          }
+        },
+      ),
+      (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Completed: first\.txt\n/);
+        assert.match(error.message, /Failed or uncertain: none\n/);
+        assert.match(error.message, /Unattempted: last\.txt\n/);
+        return true;
+      },
+    );
+    assert.equal(await readFile(join(directory, "first.txt"), "utf8"), "first\n");
+    await assert.rejects(lstat(join(directory, "last.txt")), /ENOENT/);
+  });
+});
+
+nodeTest(
+  "a claimed but unverified nested create is not reported as completed",
+  { skip: process.platform === "android" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await writeFile(join(directory, "first.txt"), "old\n");
+      const originalLink = nodeFs.promises.link;
+      await withRacingFileSystem(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "link",
+            async (...args: Readonly<Parameters<typeof originalLink>>) => {
+              const [source, target] = args;
+              await originalLink(source, target);
+              if (filePath(target).endsWith("shared/a.txt")) {
+                await writeFile(target, "external\n");
+              }
+            },
+          );
+        },
+        async () => {
+          await assertFailure(
+            writeFiles(
+              {
+                files: [
+                  { path: "first.txt", content: "new\n", mode: "replace" },
+                  { path: "shared/a.txt", content: "A\n", mode: "create" },
+                  { path: "shared/b.txt", content: "B\n", mode: "create" },
+                  { path: "last.txt", content: "last\n", mode: "create" },
+                ],
+              },
+              directory,
+            ),
+            (error: unknown) => {
+              assert(error instanceof Error);
+              assert.match(error.message, /after 1 verified path change/);
+              assert.match(error.message, /Partial create publication retained 1 file/);
+              assert.match(error.message, /Completed: first\.txt\n/);
+              assert.match(error.message, /Failed or uncertain: shared\/a\.txt, shared\/b\.txt\n/);
+              assert.match(error.message, /Unattempted: last\.txt\n/);
+              return true;
+            },
+          );
+        },
+      );
+      assert.equal(await readFile(join(directory, "first.txt"), "utf8"), "new\n");
+      assert.equal(await readFile(join(directory, "shared/a.txt"), "utf8"), "external\n");
+      await assert.rejects(lstat(join(directory, "last.txt")), /ENOENT/);
+    });
+  },
+);
+
+for (const boundary of [
+  { method: "stat", closes: 1, bytes: "" },
+  { method: "close", closes: 2, bytes: "created\n" },
+] as const) {
+  nodeTest(
+    `nested fallback closes its descriptor and retains uncertainty after first ${boundary.method} failure`,
+    { skip: process.platform === "android" },
+    async () => {
+      await inTemporaryDirectory(async (directory) => {
+        const target = join(await realpath(directory), "missing", "file");
+        const originalLink = nodeFs.promises.link;
+        const originalOpen = nodeFs.promises.open;
+        let closes = 0;
+        let closed = false;
+        await withRacingEditing(
+          (mock) => {
+            mock.method(
+              nodeFs.promises,
+              "link",
+              async (...args: Readonly<Parameters<typeof originalLink>>) => {
+                if (filePath(args[1]) === target) {
+                  throw Object.assign(new Error("forced link failure"), { code: "EPERM" });
+                }
+                return originalLink(...args);
+              },
+            );
+            mock.method(
+              nodeFs.promises,
+              "open",
+              async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+                const handle = await originalOpen(...args);
+                if (filePath(args[0]) !== target || args[1] !== "wx") {
+                  return handle;
+                }
+                if (boundary.method === "stat") {
+                  mock.method(
+                    handle,
+                    "stat",
+                    async () => {
+                      throw new Error("forced first stat failure");
+                    },
+                    { times: 1 },
+                  );
+                }
+                const close = handle.close.bind(handle);
+                mock.method(handle, "close", async () => {
+                  closes += 1;
+                  if (boundary.method === "close" && closes === 1) {
+                    throw new Error("forced first close failure");
+                  }
+                  await close();
+                  closed = true;
+                });
+                return handle;
+              },
+            );
+          },
+          async (module) => {
+            const result = await module.writeFiles(
+              { files: [{ path: "missing/file", content: "created\n", mode: "create" }] },
+              directory,
+            );
+            assert.match(
+              result.details.error ?? "",
+              new RegExp(`forced first ${boundary.method} failure`),
+            );
+            assert.deepEqual(result.details.modifiedFiles, []);
+            assert.equal(
+              result.details.error?.split("\n").find((line) => line.startsWith("Uncertain paths:")),
+              `Uncertain paths: ${target}`,
+            );
+            assert.deepEqual(
+              result.details.files.map(({ path, status }) => ({ path, status })),
+              [{ path: join(directory, "missing", "file"), status: "uncertain" }],
+            );
+          },
+        );
+        assert.equal(closes, boundary.closes);
+        assert.equal(closed, true);
+        assert.equal(await readFile(target, "utf8"), boundary.bytes);
+      });
+    },
+  );
+}
+
+nodeTest("nested create staging failures are detected before earlier batch writes", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const sentinel = join(directory, "sentinel.txt");
+    await writeFile(sentinel, "old\n");
+
+    const result = await writeFiles(
+      {
+        files: [
+          { path: "sentinel.txt", content: "new\n", mode: "replace" },
+          { path: "ready/child.txt", content: "ready\n", mode: "create" },
+          {
+            path: `missing/${"x".repeat(300)}.txt`,
+            content: "content\n",
+            mode: "create",
+          },
+        ],
+      },
+      directory,
+    );
+    assert.match(result.details.error ?? "", /could not be prepared|ENAMETOOLONG/);
+    assert.deepEqual(result.details.modifiedFiles, []);
+    assert.deepEqual(
+      result.details.files.map((file) => file.status),
+      ["unattempted", "unattempted", "failed"],
+    );
+    assert.equal(await readFile(sentinel, "utf8"), "old\n");
+    assert.deepEqual(await readdir(directory), ["sentinel.txt"]);
+  });
+});
+
+nodeTest("sibling creates reject alias-spelled missing roots before publication", async (t) => {
+  await inTemporaryDirectory(async (directory) => {
+    const probe = join(directory, "probe");
+    let caseInsensitive = false;
+    try {
+      await mkdir(probe);
+      const { statSync } = await import("node:fs");
+      caseInsensitive = statSync(probe).ino === statSync(join(directory, "PROBE")).ino;
+      await rm(probe, { recursive: true });
+    } catch {
+      await rm(probe, { recursive: true, force: true });
+    }
+    if (!caseInsensitive) {
+      t.skip("Requires a case-insensitive filesystem");
+      return;
+    }
+
+    await assertFailure(
+      () =>
+        writeFiles(
+          {
+            files: [
+              { path: "Shared/a.txt", content: "A\n", mode: "create" },
+              { path: "shared/b.txt", content: "B\n", mode: "create" },
+            ],
+          },
+          directory,
+        ),
+      /alias spellings/,
+    );
+    await assert.rejects(() => readFile(join(directory, "shared/a.txt"), "utf8"), /ENOENT/);
+    await assert.rejects(() => readFile(join(directory, "Shared/b.txt"), "utf8"), /ENOENT/);
+  });
+});
+
+nodeTest(
+  "multi-file batch commits valid files when another file fails content matching",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await writeFile(join(directory, "a.ts"), "const a = 1;\n");
+      await writeFile(join(directory, "b.ts"), "const b = 1;\n");
+
+      const result = await replaceTextInFiles(
+        {
+          files: [
+            { path: "a.ts", edits: [{ oldText: "const a = 1;", newText: "const a = 2;" }] },
+            { path: "b.ts", edits: [{ oldText: "missing", newText: "x" }] },
+          ],
+        },
+        directory,
+      );
+      assert(result.details.error !== undefined);
+      assert.match(result.details.error, /Applied 1\/2 files.*Retry only the failed file/s);
+      assert.match(result.details.error, /Could not find edits\[0\]\.oldText/);
+      assert.deepEqual(result.details.modifiedFiles, [await realpath(join(directory, "a.ts"))]);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["applied", "failed"],
+      );
+      assert.equal(await readFile(join(directory, "a.ts"), "utf8"), "const a = 2;\n");
+      assert.equal(await readFile(join(directory, "b.ts"), "utf8"), "const b = 1;\n");
+    });
+  },
+);
+
+nodeTest(
+  "ambiguous batch anchors commit valid sibling files and identify the failing file and edit",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await writeFile(join(directory, "a.txt"), "first\n");
+      await writeFile(join(directory, "b.txt"), "target\ntarget\n");
+
+      const result = await replaceTextInFiles(
+        {
+          files: [
+            { path: "a.txt", edits: [{ oldText: "first", newText: "FIRST" }] },
+            { path: "b.txt", edits: [{ oldText: "target", newText: "changed" }] },
+          ],
+        },
+        directory,
+      );
+      assert(result.details.error !== undefined);
+      assert.match(result.details.error, /Applied 1\/2 files.*Retry only the failed file/s);
+      assert.match(result.details.error, /files\[1\].*matched 2 locations/s);
+      assert.deepEqual(result.details.modifiedFiles, [await realpath(join(directory, "a.txt"))]);
+      assert.equal(await readFile(join(directory, "a.txt"), "utf8"), "FIRST\n");
+      assert.equal(await readFile(join(directory, "b.txt"), "utf8"), "target\ntarget\n");
+    });
+  },
+);
+
+nodeTest("multi-file batch rejects duplicate resolved paths", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await writeFile(join(directory, "a.ts"), "x\n");
+    await assertFailure(
+      () =>
+        replaceTextInFiles(
+          {
+            files: [
+              { path: "a.ts", edits: [{ oldText: "x", newText: "y" }] },
+              { path: "./a.ts", edits: [{ oldText: "y", newText: "z" }] },
+            ],
+          },
+          directory,
+        ),
+      /same file/,
+    );
+  });
+});
+
+nodeTest("insert does not guess that adjacent text makes the request idempotent", () => {
+  const result = applyTargetedEdits(
+    'import fs from "node:fs";\nimport path from "node:path";\n',
+    [
+      {
+        oldText: 'import fs from "node:fs";',
+        newText: '\nimport path from "node:path";',
+        insert: "after",
+      },
+    ],
+    "a.ts",
+  );
+  assert.equal(
+    result.text,
+    'import fs from "node:fs";\nimport path from "node:path";\nimport path from "node:path";\n',
+  );
+});
+
+nodeTest("multi-file batch rejects symlink aliases of the same file", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await writeFile(join(directory, "a.txt"), "x\n");
+    await symlink(join(directory, "a.txt"), join(directory, "alias.txt"));
+    await assertFailure(
+      () =>
+        replaceTextInFiles(
+          {
+            files: [
+              { path: "a.txt", edits: [{ oldText: "x", newText: "y" }] },
+              { path: "alias.txt", edits: [{ oldText: "x", newText: "z" }] },
+            ],
+          },
+          directory,
+        ),
+      /same file/,
+    );
+    assert.equal(await readFile(join(directory, "a.txt"), "utf8"), "x\n");
+  });
+});
+
+nodeTest(
+  "multi-file batch rejects case-alias paths of the same file on case-insensitive volumes",
+  async (t) => {
+    await inTemporaryDirectory(async (directory) => {
+      const lower = join(directory, "a.txt");
+      await writeFile(lower, "x\n");
+      const upper = join(directory, "A.TXT");
+      // On case-insensitive APFS, upper is the same inode; on case-sensitive FS this is a second file.
+      let sameFile = false;
+      try {
+        const { statSync } = await import("node:fs");
+        sameFile = statSync(lower).ino === statSync(upper).ino;
+      } catch {
+        sameFile = false;
+      }
+      if (!sameFile) {
+        t.skip("Requires a case-insensitive filesystem");
+        return;
+      }
+
+      await assertFailure(
+        () =>
+          replaceTextInFiles(
+            {
+              files: [
+                { path: "a.txt", edits: [{ oldText: "x", newText: "y" }] },
+                { path: "A.TXT", edits: [{ oldText: "x", newText: "z" }] },
+              ],
+            },
+            directory,
+          ),
+        /same file/,
+      );
+      assert.equal(await readFile(lower, "utf8"), "x\n");
+    });
+  },
+);
+
+nodeTest(
+  "multi-file batch refuses hard-linked targets during plan before any write",
+  { skip: process.platform === "android" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const first = join(directory, "a.txt");
+      const second = join(directory, "b.txt");
+      const linked = join(directory, "b-link.txt");
+      await writeFile(first, "one\n");
+      await writeFile(second, "two\n");
+      await link(second, linked);
+
+      await assertFailure(
+        () =>
+          replaceTextInFiles(
+            {
+              files: [
+                { path: "a.txt", edits: [{ oldText: "one", newText: "ONE" }] },
+                { path: "b.txt", edits: [{ oldText: "two", newText: "TWO" }] },
+              ],
+            },
+            directory,
+          ),
+        /hard-linked file/,
+      );
+
+      assert.equal(await readFile(first, "utf8"), "one\n");
+      assert.equal(await readFile(second, "utf8"), "two\n");
+    });
+  },
+);
+
+nodeTest("missing text with no close match shows the file head", () => {
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        "alpha\nbeta\ngamma\n",
+        [{ oldText: "zzzz-not-present", newText: "nope" }],
+        "file.txt",
+      ),
+    /File starts with:\nalpha\nbeta\ngamma/,
+  );
+});
+
+nodeTest("insert all applies at anchors with adjacent short text", () => {
+  const result = applyTargetedEdits(
+    "x!\ny\nx\n",
+    [{ oldText: "x", newText: "!", insert: "after", all: true }],
+    "file.txt",
+  );
+  // short insert "!" is not treated as idempotent; both x get !
+  assert.equal(result.text, "x!!\ny\nx!\n");
+});
+
+nodeTest("insert all applies even when identical text is already adjacent", () => {
+  const result = applyTargetedEdits(
+    "x<!--done-->\ny\nx\n",
+    [{ oldText: "x", newText: "<!--done-->", insert: "after", all: true }],
+    "file.txt",
+  );
+  assert.equal(result.text, "x<!--done--><!--done-->\ny\nx<!--done-->\n");
+});
+
+nodeTest("short insert after shared prefix is not false-already-applied", () => {
+  const result = applyTargetedEdits(
+    "test\n",
+    [{ oldText: "tes", newText: "t", insert: "after" }],
+    "file.txt",
+  );
+  assert.equal(result.text, "testt\n");
+});
+
+nodeTest("exact overlapping matches are ambiguous without all", () => {
+  assert.throws(
+    () => applyTargetedEdits("banana\n", [{ oldText: "ana", newText: "X" }], "overlap.txt"),
+    /matched 2 locations/,
+  );
+});
+
+nodeTest("all: true selects overlapping matches left to right, like replaceAll", () => {
+  // Skipped windows must not count toward the expansion budget: 101 overlapping
+  // windows would exceed it, but the 2 selected windows stay well within it.
+  const large = "y".repeat(100_000);
+  for (const [original, edit, text, replacements] of [
+    ["banana\n", { oldText: "ana", newText: "X" }, "bXna\n", 1],
+    ["a\n\n\n\nb\n", { oldText: "\n\n\n", newText: "\n\n" }, "a\n\n\nb\n", 1],
+    ["def f():\n    return 1\n", { oldText: "  ", newText: "\t" }, "def f():\n\t\treturn 1\n", 2],
+    ["a   \na   \na   \na   \n", { oldText: "a\na", newText: "b" }, "b\nb\n", 2],
+    ["a \na \na \n", { oldText: "a\na", newText: "!", insert: "after" }, "a \na !\na \n", 1],
+    [
+      "x   \n".repeat(200),
+      { oldText: Array.from({ length: 100 }, () => "x").join("\n"), newText: large },
+      `${large}\n${large}\n`,
+      2,
+    ],
+  ] as const) {
+    const result = applyTargetedEdits(original, [{ ...edit, all: true }], "overlap.txt");
+    assert.equal(result.text, text);
+    assert.equal(result.matches[0]?.replacements, replacements);
+  }
+});
+
+nodeTest(
+  "multi-file batch rejects create aliases through symlink parents before any write",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const real = join(directory, "real");
+      const alias = join(directory, "alias");
+      await mkdir(real);
+      await symlink(real, alias);
+
+      await assertFailure(
+        () =>
+          writeFiles(
+            {
+              files: [
+                { path: join(real, "new.txt"), content: "first\n", mode: "create" },
+                { path: join(alias, "new.txt"), content: "second\n", mode: "create" },
+              ],
+            },
+            directory,
+          ),
+        /same file/,
+      );
+
+      await assert.rejects(() => readFile(join(real, "new.txt"), "utf8"), /ENOENT/);
+    });
+  },
+);
+
+nodeTest(
+  "multi-file batch rejects Unicode case-fold aliases of the same missing path",
+  async (t) => {
+    await inTemporaryDirectory(async (directory) => {
+      const plain = join(directory, "s");
+      const longS = join(directory, "ſ");
+      let aliases = false;
+      try {
+        await writeFile(plain, "probe\n");
+        const { statSync } = await import("node:fs");
+        aliases = statSync(plain).ino === statSync(longS).ino;
+        await unlink(plain);
+      } catch {
+        try {
+          await unlink(plain);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (!aliases) {
+        t.skip("Requires a filesystem that aliases these Unicode spellings");
+        return;
+      }
+
+      await assertFailure(
+        () =>
+          writeFiles(
+            {
+              files: [
+                { path: plain, content: "first\n", mode: "create" },
+                { path: longS, content: "second\n", mode: "create" },
+              ],
+            },
+            directory,
+          ),
+        /same file/,
+      );
+      await assert.rejects(() => readFile(plain, "utf8"), /ENOENT/);
+    });
+  },
+);
+
+nodeTest(
+  "Linux keeps distinct NFC and NFD missing paths",
+  { skip: process.platform !== "linux" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const nfc = "é.txt";
+      const nfd = "é.txt";
+      await writeFiles(
+        {
+          files: [
+            { path: nfc, content: "NFC\n", mode: "create" },
+            { path: nfd, content: "NFD\n", mode: "create" },
+          ],
+        },
+        directory,
+      );
+      assert.equal(await readFile(join(directory, nfc), "utf8"), "NFC\n");
+      assert.equal(await readFile(join(directory, nfd), "utf8"), "NFD\n");
+    });
+  },
+);
+
+nodeTest("multi-file batch rejects uppercase/lowercase sharp-S aliases", async (t) => {
+  await inTemporaryDirectory(async (directory) => {
+    const upper = join(directory, "ẞ.txt");
+    const lower = join(directory, "ß.txt");
+    let aliases = false;
+    try {
+      await writeFile(upper, "probe\n");
+      const { statSync } = await import("node:fs");
+      aliases = statSync(upper).ino === statSync(lower).ino;
+      await unlink(upper);
+    } catch {
+      try {
+        await unlink(upper);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!aliases) {
+      t.skip("Requires a filesystem that aliases these Unicode spellings");
+      return;
+    }
+
+    await assertFailure(
+      () =>
+        writeFiles(
+          {
+            files: [
+              { path: upper, content: "upper\n", mode: "create" },
+              { path: lower, content: "lower\n", mode: "create" },
+            ],
+          },
+          directory,
+        ),
+      /same file/,
+    );
+    await assert.rejects(() => readFile(upper, "utf8"), /ENOENT/);
+  });
+});
+
+nodeTest("exact match wins in mixed-line-ending files", () => {
+  const result = applyTargetedEdits(
+    "A\nB\n---\r\nA\r\nB\r\n",
+    [{ oldText: "A\nB\n", newText: "X\n" }],
+    "mixed.txt",
+  );
+  assert.equal(result.text, "X\n---\r\nA\r\nB\r\n");
+  assert.equal(result.matches[0]?.strategy, "exact");
+});
+
+nodeTest(
+  "Windows case aliases for a missing file are rejected before acquiring Pi's queue",
+  { timeout: 5000 },
+  async (t) => {
+    await inTemporaryDirectory(async (directory) => {
+      // Exercise Pi's Windows queue comparison with two missing paths on the local filesystem.
+      const platform = t.mock.property(process, "platform", "win32");
+      try {
+        const result = await writeFiles(
+          {
+            files: [
+              { path: "new.txt", content: "first\n", mode: "create" },
+              { path: "NEW.TXT", content: "second\n", mode: "create" },
+            ],
+          },
+          directory,
+        );
+        assert.match(result.details.error ?? "", /same file/);
+        assert.deepEqual(result.details.modifiedFiles, []);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["unattempted", "unattempted"],
+        );
+        await assert.rejects(readFile(join(directory, "new.txt"), "utf8"), { code: "ENOENT" });
+        await assert.rejects(readFile(join(directory, "NEW.TXT"), "utf8"), { code: "ENOENT" });
+      } finally {
+        platform.mock.restore();
+      }
+    });
+  },
+);
+
+nodeTest("multi-file batch rejects case-alias creates of the same missing path", async (t) => {
+  await inTemporaryDirectory(async (directory) => {
+    // On case-sensitive volumes this creates two different paths; skip if both can coexist.
+    const lower = join(directory, "new.txt");
+    const upper = join(directory, "NEW.TXT");
+    let caseInsensitive = false;
+    try {
+      await writeFile(lower, "probe\n");
+      const { statSync } = await import("node:fs");
+      caseInsensitive = statSync(lower).ino === statSync(upper).ino;
+      await unlink(lower);
+    } catch {
+      caseInsensitive = false;
+      try {
+        await unlink(lower);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!caseInsensitive) {
+      t.skip("Requires a case-insensitive filesystem");
+      return;
+    }
+
+    await assertFailure(
+      () =>
+        writeFiles(
+          {
+            files: [
+              { path: "new.txt", content: "first\n", mode: "create" },
+              { path: "NEW.TXT", content: "second\n", mode: "create" },
+            ],
+          },
+          directory,
+        ),
+      /same file/,
+    );
+    await assert.rejects(() => readFile(lower, "utf8"), /ENOENT/);
+  });
+});
+
+nodeTest(
+  "multi-file batch rejects create under an existing file parent before any write",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const first = join(directory, "first.txt");
+      const blocker = join(directory, "blocker");
+      await writeFile(first, "old\n");
+      await writeFile(blocker, "file\n");
+
+      await assertFailure(
+        () =>
+          writeFiles(
+            {
+              files: [
+                { path: "first.txt", content: "new\n", mode: "replace" },
+                { path: "blocker/child.txt", content: "child\n", mode: "create" },
+              ],
+            },
+            directory,
+          ),
+        /not a directory/,
+      );
+
+      assert.equal(await readFile(first, "utf8"), "old\n");
+    });
+  },
+);
+
+nodeTest(
+  "multi-file batch rejects a path nested under another batch target before any write",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const first = join(directory, "first.txt");
+      await writeFile(first, "old\n");
+
+      await assertFailure(
+        () =>
+          writeFiles(
+            {
+              files: [
+                { path: "first.txt", content: "new\n", mode: "replace" },
+                { path: "parent", content: "file\n", mode: "create" },
+                { path: "parent/child.txt", content: "child\n", mode: "create" },
+              ],
+            },
+            directory,
+          ),
+        /nested under/,
+      );
+
+      assert.equal(await readFile(first, "utf8"), "old\n");
+      await assert.rejects(() => readFile(join(directory, "parent"), "utf8"), /ENOENT/);
+    });
+  },
+);
+
+nodeTest("ancestor conflict detection cannot be bypassed by a locale-sort interloper", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await assertFailure(
+      () =>
+        writeFiles(
+          {
+            files: [
+              { path: "a", content: "file\n", mode: "create" },
+              { path: "a-", content: "other\n", mode: "create" },
+              { path: "a/x", content: "child\n", mode: "create" },
+            ],
+          },
+          directory,
+        ),
+      /nested under/,
+    );
+    await Promise.all(
+      ["a", "a-", "a/x"].map((path) =>
+        assert.rejects(() => readFile(join(directory, path), "utf8"), /ENOENT/),
+      ),
+    );
+  });
+});
+
+nodeTest("multi-file batch rejects dangling parent symlinks during plan", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await symlink(join(directory, "missing-dir"), join(directory, "dangling"));
+    await assertFailure(
+      () =>
+        writeFiles(
+          {
+            files: [
+              { path: "first.txt", content: "written\n", mode: "create" },
+              { path: "dangling/child.txt", content: "child\n", mode: "create" },
+            ],
+          },
+          directory,
+        ),
+      /dangling symbolic link/,
+    );
+    await assert.rejects(() => readFile(join(directory, "first.txt"), "utf8"), /ENOENT/);
+  });
+});
+
+nodeTest(
+  "summary deduplicates repeated warnings so unique ones stay visible",
+  { skip: process.platform === "android" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await Promise.all(
+        Array.from({ length: 4 }, (_, index) =>
+          writeFile(join(directory, `existing-${index}`), "a"),
+        ),
+      );
+      const canonicalDirectory = await realpath(directory);
+      const directorySyncFailure = "forced directory fsync failure";
+      const originalOpen = nodeFs.promises.open;
+      const originalRename = nodeFs.promises.rename;
+      const escaped = join(directory, "escaped-temporary-link");
+      let moved = false;
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "open",
+            async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+              const [path] = args;
+              const handle = await originalOpen(...args);
+              if (filePath(path) === canonicalDirectory) {
+                mock.method(handle, "sync", async () => {
+                  throw Object.assign(new Error(directorySyncFailure), { code: "EIO" });
+                });
+              }
+              return handle;
+            },
+          );
+          mock.method(
+            nodeFs.promises,
+            "rename",
+            async (...args: Readonly<Parameters<typeof originalRename>>) => {
+              const [source, target] = args;
+              if (
+                !moved &&
+                basename(filePath(source)) === "create" &&
+                basename(filePath(target)) === "entry"
+              ) {
+                await originalRename(source, escaped);
+                moved = true;
+              }
+              return originalRename(source, target);
+            },
+          );
+        },
+        async (module) => {
+          const files: Array<WriteFilesRequest["files"][number]> = Array.from(
+            { length: 4 },
+            (_, index) => ({
+              path: `existing-${index}`,
+              content: "ab",
+              mode: "replace",
+            }),
+          );
+          files.push({ path: "created", content: "secret\n", mode: "create" });
+          const result = await module.writeFiles({ files }, directory);
+          assert("files" in result.details);
+          const repeatedWarnings = result.details.files
+            .flatMap((file) => file.warnings)
+            .filter((warning) => warning.includes(directorySyncFailure));
+          assert.equal(repeatedWarnings.length, files.length);
+          assert.equal(new Set(repeatedWarnings).size, 1);
+          assert.equal(result.summary.split(directorySyncFailure).length - 1, 1);
+          assert.match(result.summary, /may remain hard-linked/);
+          assert.doesNotMatch(result.summary, / more\b/);
+        },
+      );
+      assert(moved);
+    });
+  },
+);
+
+nodeTest(
+  "multi-file planning failures commit valid files and report every failing file together",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await Promise.all([
+        writeFile(join(directory, "ok.txt"), "before\n"),
+        writeFile(join(directory, "bad-1.txt"), "actual one\n"),
+        writeFile(join(directory, "bad-2.txt"), "actual two\n"),
+      ]);
+      const result = await replaceTextInFiles(
+        {
+          files: [
+            { path: "ok.txt", edits: [{ oldText: "before", newText: "after" }] },
+            { path: "bad-1.txt", edits: [{ oldText: "missing one", newText: "x" }] },
+            { path: "bad-2.txt", edits: [{ oldText: "missing two", newText: "y" }] },
+          ],
+        },
+        directory,
+      );
+      assert(result.details.error !== undefined);
+      assert.match(result.details.error, /Applied 1\/3 files \(ok\.txt\); 2 files failed/);
+      assert.match(result.details.error, /files\[1\]: Could not find edits\[0\]\.oldText/);
+      assert.match(result.details.error, /files\[2\]: Could not find edits\[0\]\.oldText/);
+      assert.deepEqual(result.details.modifiedFiles, [await realpath(join(directory, "ok.txt"))]);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["applied", "failed", "failed"],
+      );
+      assert.equal(await readFile(join(directory, "ok.txt"), "utf8"), "after\n");
+      assert.equal(await readFile(join(directory, "bad-1.txt"), "utf8"), "actual one\n");
+      assert.equal(await readFile(join(directory, "bad-2.txt"), "utf8"), "actual two\n");
+    });
+  },
+);

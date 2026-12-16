@@ -9,7 +9,7 @@ npm ci
 PI_OFFLINE=1 npm run check:compat
 ```
 
-`npm ci` installs the pinned `pi-change-working-dir` Git companion using `.npmrc` (`allow-git=root`; transitive Git dependencies remain blocked). `npm run check:compat` runs `scripts/check.ts` across policy/coverage (`scripts/check-policy.ts`), `oxlint --deny-warnings .`, `oxfmt --check .`, `tsc --noEmit`, `node --test test/*.test.ts`, and `npm pack --dry-run`. Use `npm run lint:agent`, `npm run lint:fix`, and `npm run format` during iteration.
+`npm ci` installs the pinned `pi-change-working-dir` Git companion using `.npmrc` (`allow-git=root`; transitive Git dependencies remain blocked). `npm run check:compat` runs both phases of `scripts/check.ts`. `npm run check:static` runs policy, lint, formatting, quality probes and `npm pack --dry-run` once. `npm run check:runtime` runs typechecking and the remaining tests against each distinct host, starting the longest suites first. Use `npm run lint:agent`, `npm run lint:fix`, and `npm run format` during iteration.
 
 `tsconfig.json` maps `@earendil-works/pi-ai` to `pi-coding-agent/dist/core/extensions/pi-ai-extension-view.d.ts`, matching the view Pi's loader provides to extensions.
 

@@ -328,12 +328,18 @@
           "error",
           {
             "assertFunctionNames": [
+              { "source": "./test/editing-support.ts", "name": "assertFailure" },
               {
                 "source": "./test/quality-probe-support.ts",
                 "name": "expectDiagnostics"
               }
             ],
             "wrappers": [
+              {
+                "source": "./test/editing-support.ts",
+                "name": "inTemporaryDirectory",
+                "callback": 0
+              },
               {
                 "source": "./test/quality-probe-support.ts",
                 "name": "inProbe",
@@ -356,12 +362,18 @@
           "error",
           {
             "assertFunctionNames": [
+              { "source": "./test/editing-support.ts", "name": "assertFailure" },
               {
                 "source": "./test/quality-probe-support.ts",
                 "name": "expectDiagnostics"
               }
             ],
             "wrappers": [
+              {
+                "source": "./test/editing-support.ts",
+                "name": "inTemporaryDirectory",
+                "callback": 0
+              },
               {
                 "source": "./test/quality-probe-support.ts",
                 "name": "inProbe",
@@ -384,12 +396,18 @@
           "error",
           {
             "assertFunctionNames": [
+              { "source": "./test/editing-support.ts", "name": "assertFailure" },
               {
                 "source": "./test/quality-probe-support.ts",
                 "name": "expectDiagnostics"
               }
             ],
             "wrappers": [
+              {
+                "source": "./test/editing-support.ts",
+                "name": "inTemporaryDirectory",
+                "callback": 0
+              },
               {
                 "source": "./test/quality-probe-support.ts",
                 "name": "inProbe",

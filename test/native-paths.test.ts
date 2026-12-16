@@ -17,7 +17,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { applyPatchToFiles, replaceTextInFiles, writeFiles } from "../src/apply-edits.ts";
 import { planNewFile, publishNewFile } from "../src/file-system.ts";
@@ -168,38 +167,60 @@ for (const operation of ["delete", "move"] as const) {
 
 nodeTest(
   "public physical lock holds a native-addressed batch through callback completion",
+  { timeout: 5000 },
   async (t) => {
     const cwd = await fixture(t);
-    const held: PromiseWithResolvers<void> = Promise.withResolvers();
-    const started: PromiseWithResolvers<void> = Promise.withResolvers();
-    const blocker = withFileMutationQueue(join(cwd, "actual", "target"), async () => {
-      started.resolve();
-      await held.promise;
+    const physical = join(cwd, "actual", "target");
+    const lexical = join(cwd, "target");
+    const pending = await withFileMutationQueue(physical, async () => {
+      // Discovery looks up link/../target. Only Pi's queue gets the resolved physical path.
+      const requested: PromiseWithResolvers<void> = Promise.withResolvers();
+      const original = nodeFs.promises.realpath;
+      const lookup = t.mock.method(
+        nodeFs.promises,
+        "realpath",
+        async (...args: Readonly<Parameters<typeof original>>) => {
+          const result = await original(...args);
+          if (args[0] === physical) {
+            requested.resolve();
+          }
+          return result;
+        },
+      );
+      syncBuiltinESMExports();
+      try {
+        const batch = writeFiles(
+          {
+            files: [
+              { path: "link/../target", content: "changed", mode: "replace" },
+              { path: "target", content: "second", mode: "replace" },
+            ],
+          },
+          cwd,
+        );
+        await Promise.race([
+          requested.promise,
+          batch.then((result) => {
+            throw new Error(
+              `Batch finished before requesting its physical lock: ${result.summary}`,
+            );
+          }),
+        ]);
+        assert.equal(await readFile(physical, "utf8"), "native\n");
+        assert.equal(await readFile(lexical, "utf8"), "lexical\n");
+        // A later reader on this very key must see both writes when it acquires the lock.
+        const observed = withFileMutationQueue(physical, () =>
+          Promise.all([readFile(physical, "utf8"), readFile(lexical, "utf8")]),
+        );
+        return { batch, observed };
+      } finally {
+        lookup.mock.restore();
+        syncBuiltinESMExports();
+      }
     });
-    await started.promise;
-    let completed = false;
-    const batch = writeFiles(
-      {
-        files: [
-          { path: "link/../target", content: "changed", mode: "replace" },
-          { path: "target", content: "second", mode: "replace" },
-        ],
-      },
-      cwd,
-    ).then((result) => {
-      completed = true;
-      return result;
-    });
-    try {
-      await delay(40);
-      assert.equal(completed, false);
-      assert.equal(await readFile(join(cwd, "target"), "utf8"), "lexical\n");
-    } finally {
-      held.resolve();
-    }
-    await blocker;
-    const result = await batch;
+    const result = await pending.batch;
     assert.equal(result.details.error, undefined, result.summary);
+    assert.deepEqual(await pending.observed, ["changed", "second"]);
   },
 );
 
