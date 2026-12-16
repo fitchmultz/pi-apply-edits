@@ -218,10 +218,15 @@ for (const writer of [
         modifiedFiles: [],
         files: [{ path: join(cwd, "code.py"), status: "failed" }],
       });
-      assert.deepEqual(
-        api.getActiveTools(),
-        writer === "builtin" || owner ? [...beforeRefusal, "edit", "write"] : beforeRefusal,
+      const expectedAfterRefusal =
+        writer === "builtin" || owner ? [...beforeRefusal, "edit", "write"] : beforeRefusal;
+      assert.deepEqual(api.getActiveTools(), expectedAfterRefusal);
+      const nextTurn = await runner.emitBeforeAgentStart(
+        { messageType: "user", prompt: "next turn after filesystem fallback" },
+        { cwd, selectedTools: api.getActiveTools() },
       );
+      assert.deepEqual(api.getActiveTools(), expectedAfterRefusal);
+      assert.deepEqual(nextTurn.systemPromptOptions.selectedTools, expectedAfterRefusal);
       api.setActiveTools([...EDITING_TOOL_NAMES, "unrelated"]);
       const manuallySelected = api.getActiveTools();
       assert.equal((await refuse()).isError, true);
