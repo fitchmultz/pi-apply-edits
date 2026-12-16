@@ -65,13 +65,17 @@ export function lineStartAt(text: string, offset: number, floor: number): number
   }
   return floor === 0 || endsLineAt(text, floor - 1) ? floor : undefined;
 }
-export function countTextLines(text: string): number {
-  if (text.length === 0) {
-    return 0;
+function countLf(text: string): number {
+  let count = 0;
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
+    count++;
   }
-  let lines = 1;
-  for (let index = 0; index < text.length; index++) {
-    if (endsLineAt(text, index)) {
+  return count;
+}
+export function countTextLines(text: string): number {
+  let lines = text.length === 0 ? 0 : 1 + countLf(text);
+  for (let i = text.indexOf("\r"); i !== -1; i = text.indexOf("\r", i + 1)) {
+    if (text[i + 1] !== "\n") {
       lines++;
     }
   }
@@ -100,14 +104,22 @@ export function findOccurrences(
 }
 export function lineNumbersAt(content: string, offsets: readonly number[]): number[] {
   const lines: number[] = [];
+  if (offsets.length === 0) {
+    return lines;
+  }
   let line = 1;
-  let cursor = 0;
+  let lf = content.indexOf("\n");
+  let cr = content.indexOf("\r");
   for (const offset of offsets) {
-    while (cursor < offset) {
-      if (endsLineAt(content, cursor)) {
+    while (lf !== -1 && lf < offset) {
+      line++;
+      lf = content.indexOf("\n", lf + 1);
+    }
+    while (cr !== -1 && cr < offset) {
+      if (content[cr + 1] !== "\n") {
         line++;
       }
-      cursor++;
+      cr = content.indexOf("\r", cr + 1);
     }
     lines.push(line);
   }
@@ -135,48 +147,42 @@ export function lineEndingsAt(content: string, offsets: readonly number[]): Line
   }
   return endings;
 }
-function endingAt(text: string, index: number): LineEnding | undefined {
-  if (text[index] === "\r") {
-    return text[index + 1] === "\n" ? "\r\n" : "\r";
-  }
-  if (text[index] === "\n") {
-    return "\n";
-  }
-  return;
-}
 export function uniformLineEnding(text: string): LineEnding | undefined {
-  let found: LineEnding | undefined;
-  for (let index = 0; index < text.length; index++) {
-    const ending = endingAt(text, index);
-    if (ending === undefined) {
-      continue;
-    }
-    if (found !== undefined && ending !== found) {
+  let cr = text.indexOf("\r");
+  let lf = text.indexOf("\n");
+  if (cr === -1) {
+    return lf === -1 ? undefined : "\n";
+  }
+  if (lf === -1) {
+    return "\r";
+  }
+  while (cr !== -1 || lf !== -1) {
+    if (cr === -1 || cr + 1 !== lf) {
       return;
     }
-    found = ending;
-    if (ending === "\r\n") {
-      index++;
-    }
+    cr = text.indexOf("\r", lf + 1);
+    lf = text.indexOf("\n", lf + 1);
   }
-  return found;
+  return "\r\n";
 }
 export function detectLineEnding(text: string): LineEnding {
-  const counts = { "\r\n": 0, "\n": 0, "\r": 0 };
-  for (let index = 0; index < text.length; index++) {
-    const ending = endingAt(text, index);
-    if (ending === undefined) {
-      continue;
-    }
-    counts[ending]++;
-    if (ending === "\r\n") {
-      index++;
+  if (!text.includes("\r")) {
+    return "\n";
+  }
+  let crlf = 0;
+  let cr = 0;
+  for (let i = text.indexOf("\r"); i !== -1; i = text.indexOf("\r", i + 1)) {
+    if (text[i + 1] === "\n") {
+      crlf++;
+    } else {
+      cr++;
     }
   }
-  if (counts["\r\n"] >= counts["\n"] && counts["\r\n"] >= counts["\r"] && counts["\r\n"] > 0) {
+  const lf = countLf(text) - crlf;
+  if (crlf >= lf && crlf >= cr) {
     return "\r\n";
   }
-  return counts["\r"] > counts["\n"] && counts["\r"] > 0 ? "\r" : "\n";
+  return cr > lf ? "\r" : "\n";
 }
 export function lazyLineEnding(text: string): () => LineEnding {
   // Detection scans the whole text, but only a match without a local line ending needs it.

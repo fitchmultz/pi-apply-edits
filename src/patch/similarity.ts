@@ -4,6 +4,7 @@ import {
   diceSimilarityTo,
   normalizeForSimilarity,
   sampleWindowStarts,
+  windowScorer,
 } from "../editing/similarity.ts";
 
 // Heuristic cap on scored starts when short windows would otherwise allow thousands within EDIT_DIAGNOSTIC_WORK.
@@ -16,7 +17,7 @@ interface WindowScope {
 interface WindowSearch {
   readonly source: readonly string[];
   readonly length: number;
-  readonly score: (text: string) => number;
+  readonly score: (start: number, best: number) => number;
 }
 interface ScoredWindow {
   readonly start: number;
@@ -107,9 +108,7 @@ function bestScoredWindow(
       continue;
     }
     remaining -= work;
-    const score = search.score(
-      normalizeForSimilarity(search.source.slice(start, start + search.length).join("\n")),
-    );
+    const score = search.score(start, best?.score ?? 0);
     if (score >= MIN_SIMILARITY && (best === undefined || score > best.score)) {
       best = { start, score };
     }
@@ -127,20 +126,32 @@ export function closestPatchWindow(
   source: readonly string[],
   pattern: readonly string[],
   scope: WindowScope,
-): ScoredWindow | undefined {
+): (ScoredWindow & { readonly sampled: boolean }) | undefined {
   const wanted = normalizeForSimilarity(pattern.join("\n"));
   if (wanted.length === 0) {
     return undefined;
   }
   const length = Math.min(pattern.length, source.length - scope.start);
-  const search = { source, length, score: diceSimilarityTo(wanted) };
   const total = source.length - scope.start - length + 1;
   // Each scoped character is in at most `length` windows. Count one unit per line too.
   const exhaustiveWork = scope.scopedChars * pattern.length + total * length;
   if (exhaustiveWork <= EDIT_DIAGNOSTIC_WORK) {
-    return bestScoredWindow(search, scopedStarts(scope.start, total, total), EDIT_DIAGNOSTIC_WORK);
+    const score = windowScorer(wanted, source.slice(scope.start), length);
+    const best = bestScoredWindow(
+      { source, length, score: (start, cutoff) => score(start - scope.start, cutoff) },
+      scopedStarts(scope.start, total, total),
+      EDIT_DIAGNOSTIC_WORK,
+    );
+    return best === undefined ? undefined : { ...best, sampled: false };
   }
 
+  const similarity = diceSimilarityTo(wanted);
+  const search: WindowSearch = {
+    source,
+    length,
+    score: (start, cutoff) =>
+      similarity(normalizeForSimilarity(source.slice(start, start + length).join("\n")), cutoff),
+  };
   const anchors = distinctiveLines(pattern);
   const votes = voteForStarts(search, scope.start, anchors);
   // Allow each pass to score even the largest in-limit window and reserve work for the fallback.
@@ -151,12 +162,13 @@ export function closestPatchWindow(
     budget,
   );
   if (anchored !== undefined) {
-    return anchored;
+    return { ...anchored, sampled: true };
   }
   const samples = Math.min(
     total,
     MAX_CANDIDATES,
     Math.floor(budget / Math.max(wanted.length, length)),
   );
-  return bestScoredWindow(search, scopedStarts(scope.start, total, samples), budget);
+  const best = bestScoredWindow(search, scopedStarts(scope.start, total, samples), budget);
+  return best === undefined ? undefined : { ...best, sampled: true };
 }

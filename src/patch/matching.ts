@@ -42,9 +42,11 @@ interface ScanRange {
   readonly eof: boolean;
 }
 
+type SourceLineAt = (index: number) => string;
+
 /** KMP keeps repeated, long exact context linear. */
 function scanOccurrences(
-  source: readonly string[],
+  source: SourceLineAt,
   pattern: readonly string[],
   range: ScanRange,
   onMatch: (index: number) => void,
@@ -52,10 +54,11 @@ function scanOccurrences(
   const prefix = prefixTable(pattern);
   const first = range.eof ? Math.max(range.start, range.end - pattern.length) : range.start;
   for (let i = first, j = 0; i < range.end; i++) {
-    while (j > 0 && source[i] !== pattern[j]) {
+    const line = source(i);
+    while (j > 0 && line !== pattern[j]) {
       j = prefix[j - 1] ?? 0;
     }
-    if (source[i] === pattern[j]) {
+    if (line === pattern[j]) {
       j++;
     }
     if (j === pattern.length) {
@@ -63,19 +66,6 @@ function scanOccurrences(
       j = prefix[j - 1] ?? 0;
     }
   }
-}
-
-/** Keeps every hit as ambiguity evidence. */
-function occurrences(
-  source: readonly string[],
-  pattern: readonly string[],
-  range: ScanRange,
-): number[] {
-  const found: number[] = [];
-  scanOccurrences(source, pattern, range, (index) => {
-    found.push(index);
-  });
-  return found;
 }
 
 export interface MatchScope extends DiagnosticScope {
@@ -137,21 +127,49 @@ function withinCorrectionLimits(pattern: readonly string[], lines: number, chars
 export class PatchMatcher {
   readonly #source: readonly string[];
   readonly #bom: string;
+  readonly #exact: SourceLineAt;
+  readonly #normalized = new Map<NormalizationPass, SourceLineAt>();
+  readonly #results = new Map<string, MatchCandidates | undefined>();
 
   constructor(source: readonly string[], bom: string) {
     this.#source = source;
     this.#bom = bom;
+    this.#exact = (index) => source[index] ?? "";
   }
 
   /** Returns all hits from the highest-precedence matching pass, or undefined when none match. */
   findCandidates(pattern: readonly string[], scope: MatchScope): MatchCandidates | undefined {
-    const normalizationAllowed = this.normalizationAllowed(pattern, scope);
+    // Include the scoped character budget as well as the suffix and EOF constraint:
+    // identical patterns can have different correction eligibility. Chunk and anchor
+    // metadata affect only diagnostics, which are never shared across probes.
+    const key = `${scope.start}:${scope.scopedChars}:${Number(scope.eof)}:${JSON.stringify(pattern)}`;
+    if (this.#results.has(key)) {
+      return this.#results.get(key);
+    }
+    const result = this.search(pattern, scope);
+    this.#results.set(key, result);
+    return result;
+  }
+
+  private search(pattern: readonly string[], scope: MatchScope): MatchCandidates | undefined {
+    let normalizationAllowed: boolean | undefined;
     for (const pass of passes) {
-      if (pass.strategy !== "exact" && !normalizationAllowed) {
+      if (
+        pass.strategy !== "exact" &&
+        !(normalizationAllowed ??= this.normalizationAllowed(pattern, scope))
+      ) {
         break;
       }
-      const lines = this.candidates(pattern, scope, pass);
-      const includesBom = this.matchesBom(pattern, scope, pass) && !lines.includes(0);
+      const lines: number[] = [];
+      this.scan(
+        pattern,
+        { start: scope.start, end: this.#source.length, eof: scope.eof },
+        pass,
+        (index) => {
+          lines.push(index);
+        },
+      );
+      const includesBom = lines[0] !== 0 && this.matchesBom(pattern, scope, pass);
       if (includesBom) {
         lines.unshift(0);
       }
@@ -175,13 +193,12 @@ export class PatchMatcher {
     return ambiguousPatchChunk(this.#source, indices, scope, normalize);
   }
 
-  missing(pattern: readonly string[], scope: MatchScope): Error {
-    return new Error(
+  missing(pattern: readonly string[], scope: MatchScope): () => string {
+    return () =>
       missingPatchMessage(this.#source, pattern, scope, {
         sizeLimited: !this.normalizationAllowed(pattern, scope),
         earlierMatch: this.earlierMatch(pattern, scope),
-      }),
-    );
+      });
   }
 
   private earlierMatch(pattern: readonly string[], scope: MatchScope): number | undefined {
@@ -216,56 +233,38 @@ export class PatchMatcher {
     end: number,
     pass: NormalizationPass,
   ): number | undefined {
-    return this.latestInRange(pattern, { start: 0, end, eof: false }, pass);
+    let latest: number | undefined;
+    this.scan(pattern, { start: 0, end, eof: false }, pass, (index) => {
+      latest = index;
+    });
+    return latest;
   }
 
-  private latestInRange(
+  private scan(
     pattern: readonly string[],
     range: ScanRange,
     pass: NormalizationPass,
-  ): number | undefined {
+    onMatch: (index: number) => void,
+  ): void {
     if (pass.strategy === "exact") {
-      let latest: number | undefined;
-      scanOccurrences(this.#source, pattern, range, (index) => {
-        latest = index;
-      });
-      return latest;
+      scanOccurrences(this.#exact, pattern, range, onMatch);
+      return;
     }
-    const normalized = this.#source.slice(range.start, range.end).map(pass.normalize);
-    let latest: number | undefined;
-    scanOccurrences(
-      normalized,
-      pattern.map(pass.normalize),
-      { start: 0, end: normalized.length, eof: range.eof },
-      (index) => {
-        latest = index + range.start;
-      },
-    );
-    return latest;
+    let source = this.#normalized.get(pass);
+    if (source === undefined) {
+      // Cache by pass (trim and trimEnd are distinct), and touch only lines in scope.
+      const normalized: string[] = [];
+      source = (index) => {
+        normalized[index] ??= pass.normalize(this.#exact(index));
+        return normalized[index];
+      };
+      this.#normalized.set(pass, source);
+    }
+    scanOccurrences(source, pattern.map(pass.normalize), range, onMatch);
   }
 
   private normalizationAllowed(pattern: readonly string[], scope: MatchScope): boolean {
     return withinCorrectionLimits(pattern, this.#source.length - scope.start, scope.scopedChars);
-  }
-
-  private candidates(
-    pattern: readonly string[],
-    scope: DiagnosticScope,
-    pass: NormalizationPass,
-  ): number[] {
-    if (pass.strategy === "exact") {
-      return occurrences(this.#source, pattern, {
-        start: scope.start,
-        end: this.#source.length,
-        eof: scope.eof,
-      });
-    }
-    const normalized = this.#source.slice(scope.start).map(pass.normalize);
-    return occurrences(normalized, pattern.map(pass.normalize), {
-      start: 0,
-      end: normalized.length,
-      eof: scope.eof,
-    }).map((line) => line + scope.start);
   }
 
   private matchesBom(

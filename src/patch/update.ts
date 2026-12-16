@@ -60,10 +60,10 @@ type AnchorPlanResult =
       readonly recoveredNumericHeader: boolean;
     }
   | { readonly kind: "discarded-numeric" }
-  | { readonly kind: "error"; readonly message: string };
+  | { readonly kind: "error"; readonly message: () => string };
 type ContextPlanResult =
   | { readonly kind: "matched"; readonly step: PlannedContextStep }
-  | { readonly kind: "error"; readonly message: string };
+  | { readonly kind: "error"; readonly message: () => string };
 
 /** Each call allocates a fresh result; ownership transfers to the caller. */
 export interface PatchUpdateResult {
@@ -254,7 +254,7 @@ class PatchUpdater {
         message: this.#matcher.missing([input.anchor], {
           ...input.scope,
           numericHeader: input.isNumeric,
-        }).message,
+        }),
       };
     }
     if (input.trailing.length === 0) {
@@ -265,7 +265,7 @@ class PatchUpdater {
     if (match === undefined) {
       return {
         kind: "error",
-        message: this.#matcher.missing([input.trailing], trailingScope).message,
+        message: this.#matcher.missing([input.trailing], trailingScope),
       };
     }
     return {
@@ -390,11 +390,11 @@ class PatchUpdater {
   }): ContextPlanResult {
     const { primary, retry, retryLines, scope } = input;
     if (retryLines === undefined) {
-      return { kind: "error", message: this.#matcher.missing(primary.pattern, scope).message };
+      return { kind: "error", message: this.#matcher.missing(primary.pattern, scope) };
     }
     switch (retry.kind) {
       case "none":
-        return { kind: "error", message: this.#matcher.missing(primary.pattern, scope).message };
+        return { kind: "error", message: this.#matcher.missing(primary.pattern, scope) };
       case "empty-addition":
         return {
           kind: "matched",
@@ -415,7 +415,7 @@ class PatchUpdater {
       case "pattern": {
         const retryFound = this.#matcher.findCandidates(retry.spec.pattern, scope);
         if (retryFound === undefined) {
-          return { kind: "error", message: this.#matcher.missing(primary.pattern, scope).message };
+          return { kind: "error", message: this.#matcher.missing(primary.pattern, scope) };
         }
         return {
           kind: "matched",
@@ -470,7 +470,7 @@ class PatchUpdater {
         readonly ok: false;
         readonly anchorSteps: readonly PlannedAnchorStep[];
         readonly minStart: number;
-        readonly message: string;
+        readonly message: () => string;
       } {
     const anchorSteps: PlannedAnchorStep[] = [];
     let minStart = start;
@@ -504,10 +504,10 @@ class PatchUpdater {
     const errors: ChunkError[] = [];
     let totalErrors = 0;
     let minStart = 0;
-    const recordError = (chunkNumber: number, message: string): void => {
+    const recordError = (chunkNumber: number, message: () => string): void => {
       totalErrors++;
       if (errors.length < MAX_REPORTED_FAILURES) {
-        errors.push({ chunkNumber, message });
+        errors.push({ chunkNumber, message: message() });
       }
     };
     for (const [index, chunk] of chunks.entries()) {

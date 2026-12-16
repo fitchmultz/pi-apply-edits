@@ -1,21 +1,22 @@
-import { EXCERPT_BYTES, EXCERPT_LINES } from "./ambiguity.ts";
-import { FUZZY_PATTERN_BYTES, FUZZY_PATTERN_LINES, required } from "./contracts.ts";
+import { EXCERPT_BYTES, EXCERPT_LINES, driftSlice, matchExcerpt } from "./ambiguity.ts";
+import {
+  FUZZY_CONTENT_CHARS,
+  FUZZY_CONTENT_LINES,
+  FUZZY_PATTERN_BYTES,
+  FUZZY_PATTERN_LINES,
+  required,
+} from "./contracts.ts";
 import {
   EDIT_DIAGNOSTIC_WORK,
   MIN_SIMILARITY,
   diceSimilarityTo,
   failedMatchPercentage,
   normalizeForSimilarity,
+  windowScorer,
   sampleWindowStarts,
+  windowStart,
 } from "./similarity.ts";
-import {
-  findOccurrences,
-  lineNumbersAt,
-  splitLines,
-  truncateUtf8,
-  countTextLines,
-  type TextLine,
-} from "./text.ts";
+import { findOccurrences, lineNumbersAt, truncateUtf8 } from "./text.ts";
 
 interface MissingEdit {
   readonly oldText: string;
@@ -40,14 +41,13 @@ export function missingEditMessage(content: string, edit: MissingEdit): string {
     offsets.length > 0
       ? ` The replacement text already appears at line${offsets.length === 1 ? "" : "s"} ${lines.join(", ")}${suffix}; the edit may already be applied.`
       : "";
-  const closest = findClosestBlock(content, edit.oldText, edit.searchFromOffset ?? 0);
   const field = edit.field ?? "oldText";
   const state = orderedEditState(edit.index);
   const budget =
     edit.correctionSkipped === true
       ? `\nCorrected matching was skipped because its size or work budget was exceeded. Use exact ${field} or a smaller search block.`
       : "";
-  const hint = closest === undefined ? fileHeadHint(content) : closestBlockHint(closest, field);
+  const hint = missingHint(content, edit.oldText, edit.searchFromOffset ?? 0, field);
   return `Could not find edits[${edit.index}].${field} in ${edit.path}.${state}${budget}${alreadyPresent}${hint}\nNo changes were written.`;
 }
 // Bound the probe independently of excerpt rendering. Include the interior so shared
@@ -61,20 +61,65 @@ function formatLineRange(start: number, end: number): string {
 }
 function closestBlockHint(block: SimilarBlock, field: "oldText" | "endText"): string {
   const label = block.sampled ? "Similar sampled block" : "Closest block";
-  const detail =
-    block.showingRange === undefined
-      ? ""
-      : `[Excerpt truncated; showing ${formatLineRange(block.showingRange.start, block.showingRange.end)}${block.showingRange.clipped ? " (clipped)" : ""} of matched lines ${block.startLine}-${block.endLine}; first difference at line ${block.showingRange.diffLine}.]\n`;
-  const retry =
-    block.truncated || block.showingRange !== undefined
-      ? `${block.truncated && block.showingRange === undefined ? "[Excerpt truncated.] " : ""}Read or reconstruct the full block for lines ${block.startLine}-${block.endLine} before retrying; do not use this partial excerpt as ${field}.`
-      : `Use the actual block above as ${field} and retry.`;
-  return `\n${label} is lines ${block.startLine}-${block.endLine} (${failedMatchPercentage(block.score)}% similar):\n${block.excerpt}\n${detail}${retry}`;
+  const { startLine, endLine, actual, requested } = block;
+  const excerpt = matchExcerpt(actual, requested, block.score, block.sampled);
+  const range = `lines ${startLine}-${endLine}`;
+  const header = `\n${label} is ${range} (${failedMatchPercentage(block.score)}% similar):\n${excerpt.text}\n`;
+  if (!excerpt.complete) {
+    const showing = formatLineRange(startLine + excerpt.start, startLine + excerpt.end - 1);
+    return (
+      header +
+      `[Excerpt truncated; showing ${showing}${excerpt.clipped ? " (clipped)" : ""} of matched ${range}; first difference at line ${startLine + excerpt.diff}.]\nRead or reconstruct the full block for ${range} before retrying; do not use this partial excerpt as ${field}.`
+    );
+  }
+  if (looksInline(actual, requested)) {
+    return header + "Check the differing text and preserve surrounding content.";
+  }
+  const retry = `Use the actual block above as ${field} and retry.`;
+  if (Buffer.byteLength(excerpt.text) > EXCERPT_BYTES) {
+    const diff = startLine + excerpt.diff;
+    const line = required(actual[excerpt.diff]);
+    if (Buffer.byteLength(line) > EXCERPT_BYTES) {
+      const focus = driftSlice(line, required(requested[excerpt.diff]), 120);
+      return (
+        header +
+        retry +
+        `\nDetail of first difference at line ${diff}, showing line ${diff} (clipped):\n${focus.text}${focus.truncated ? "…" : ""}`
+      );
+    }
+    if (endLine - startLine < EXCERPT_LINES) {
+      return header + `Check the first difference at line ${diff}. ` + retry;
+    }
+  }
+  return header + retry;
 }
-function fileHeadHint(content: string): string {
+function fileHeadHint(content: string, scoped: boolean, field: "oldText" | "endText"): string {
   if (content.length === 0) {
+    if (scoped) {
+      return field === "endText"
+        ? "\nNo text remains after oldText. Check the range start and end."
+        : "\nSearch scope is empty. Check the search start.";
+    }
     return "\nFile is empty. Re-read the target area and retry with the current text.";
   }
+  const scopeLabel =
+    field === "endText" ? "Text after oldText starts with" : "Search scope starts with";
+  const label = scoped ? scopeLabel : "File starts with";
+  return `\n${label}:\n${headExcerpt(content)}\nRe-read the target area and retry with the current text.`;
+}
+
+function splitsPair(content: string, end: number): boolean {
+  if (end === 0 || end >= content.length) {
+    return false;
+  }
+  const previous = content.charCodeAt(end - 1);
+  return (
+    (previous >= 0xd800 && previous <= 0xdbff) ||
+    (content[end - 1] === "\r" && content[end] === "\n")
+  );
+}
+
+function headExcerpt(content: string): string {
   let end = 0;
   let lines = 1;
   const scanLimit = Math.min(content.length, EXCERPT_BYTES);
@@ -84,84 +129,39 @@ function fileHeadHint(content: string): string {
       lines++;
     }
   }
-  const excerpt = truncateUtf8(content.slice(0, end).replace(/\r\n|\r/g, "\n"), EXCERPT_BYTES).text;
-  return `\nFile starts with:\n${excerpt}${end < content.length ? "\n..." : ""}\nRe-read the target area and retry with the current text.`;
+  if (splitsPair(content, end)) {
+    end--;
+  }
+  const excerpt = truncateUtf8(content.slice(0, end).replace(/\r\n|\r/g, "\n"), EXCERPT_BYTES);
+  return end < content.length || excerpt.truncated ? `${excerpt.text}\n...` : excerpt.text;
 }
 interface SimilarBlock {
   readonly startLine: number;
   readonly endLine: number;
   readonly score: number;
-  readonly excerpt: string;
+  readonly actual: readonly string[];
+  readonly requested: readonly string[];
   readonly sampled: boolean;
-  readonly truncated: boolean;
-  readonly showingRange?: {
-    readonly start: number;
-    readonly end: number;
-    readonly diffLine: number;
-    readonly clipped: boolean;
-  };
 }
-function diagnosticLines(
-  content: string,
-  search: string,
-): { readonly content: readonly TextLine[]; readonly search: readonly TextLine[] } | undefined {
-  if (Buffer.byteLength(search) > FUZZY_PATTERN_BYTES) {
+function diagnosticLines(text: string, limit: number): string[] | undefined {
+  // A trailing newline terminates the last line; a capped split may end on an interior blank.
+  const lines = text.includes("\r")
+    ? text.split(/\r\n?|\n/, limit + 2)
+    : text.split("\n", limit + 2);
+  if (lines.length <= limit + 1 && lines.at(-1) === "") {
+    lines.pop();
+  }
+  if (lines.length > limit) {
     return;
   }
-  const searchLines = splitLines(search);
-  if (searchLines.length === 0 || searchLines.length > FUZZY_PATTERN_LINES) {
-    return;
-  }
-  if (content.length > 500_000 || countTextLines(content) > 20_000) {
-    return;
-  }
-  const contentLines = splitLines(content);
-  if (contentLines.length > 0 && contentLines.length >= searchLines.length) {
-    return { content: contentLines, search: searchLines };
-  }
-  return;
+  return lines;
 }
-function firstDifferingOffset(matched: readonly TextLine[], search: readonly TextLine[]): number {
-  const limit = Math.min(matched.length, search.length);
-  for (let offset = 0; offset < limit; offset++) {
-    if ((matched[offset]?.body ?? "") !== (search[offset]?.body ?? "")) {
-      return offset;
-    }
+/** A short token inside a line isn't a safe whole-line replacement. */
+function looksInline(actual: readonly string[], search: readonly string[]): boolean {
+  if (search.length !== 1) {
+    return false;
   }
-  return 0;
-}
-function renderClosestExcerpt(
-  matched: readonly TextLine[],
-  search: readonly TextLine[],
-  startLine: number,
-): Pick<SimilarBlock, "excerpt" | "truncated" | "showingRange"> {
-  const fullText = matched.map((line) => line.body).join("\n");
-  const fullExcerpt = truncateUtf8(fullText, EXCERPT_BYTES);
-  if (!fullExcerpt.truncated) {
-    return { excerpt: fullExcerpt.text, truncated: false };
-  }
-  const diffOffset = firstDifferingOffset(matched, search);
-  const windowLength = Math.min(matched.length, EXCERPT_LINES);
-  const windowStart = Math.max(0, Math.min(diffOffset - 2, matched.length - windowLength));
-  const windowEnd = windowStart + windowLength;
-  const sliced = matched
-    .slice(windowStart, windowEnd)
-    .map((line) => line.body)
-    .join("\n");
-  const excerpt = truncateUtf8(sliced, EXCERPT_BYTES);
-  const shownLines = excerpt.truncated
-    ? Math.max(1, excerpt.text.split("\n").length)
-    : windowEnd - windowStart;
-  return {
-    excerpt: excerpt.text,
-    truncated: true,
-    showingRange: {
-      start: startLine + windowStart,
-      end: startLine + windowStart + shownLines - 1,
-      diffLine: startLine + diffOffset,
-      clipped: excerpt.truncated,
-    },
-  };
+  return (actual[0] ?? "").length > (search[0] ?? "").length;
 }
 interface ScoredWindow {
   readonly start: number;
@@ -182,31 +182,45 @@ function probeLineOffsets(length: number): readonly number[] {
     ...edge.map((offset) => offset + length - PROBE_EDGE_LINES),
   ];
 }
+/** Lines have already been normalized. Empty lines collapse into the same single separator. */
 function probeWindowText(
-  lines: readonly TextLine[],
+  lines: readonly string[],
   start: number,
   offsets: readonly number[],
 ): string {
-  return offsets.map((offset) => lines[start + offset]?.body ?? "").join("\n");
+  let text = "";
+  for (const offset of offsets) {
+    const line = lines[start + offset] ?? "";
+    if (line.length > 0) {
+      text = text.length === 0 ? line : text + " " + line;
+    }
+  }
+  return text;
 }
-function keepTopCandidates(
-  existing: readonly ScoredWindow[],
-  candidate: ScoredWindow,
+function topWindows(
+  scoreAt: (start: number, best: number) => number,
+  total: number,
+  count: number,
   limit: number,
 ): ScoredWindow[] {
-  const worst = existing.at(-1);
-  if (existing.length >= limit && worst !== undefined && candidate.score <= worst.score) {
-    return [...existing];
+  const top: ScoredWindow[] = [];
+  for (let index = 0; index < count; index++) {
+    const start = windowStart(index, total, count);
+    const cutoff = top[limit - 1]?.score ?? -1;
+    const score = scoreAt(start, cutoff);
+    if (score > cutoff) {
+      top.splice(limit - 1, 1);
+      top.push({ start, score });
+      if (limit > 1) {
+        top.sort((left, right) => right.score - left.score);
+      }
+    }
   }
-  const next = [...existing, candidate];
-  next.sort((left, right) =>
-    right.score !== left.score ? right.score - left.score : left.start - right.start,
-  );
-  return next.length > limit ? next.slice(0, limit) : next;
+  return top;
 }
 function bestProbeWindows(
-  contentLines: readonly TextLine[],
-  searchLines: readonly TextLine[],
+  contentLines: readonly string[],
+  searchLines: readonly string[],
 ):
   | {
       readonly candidates: readonly ScoredWindow[];
@@ -217,27 +231,34 @@ function bestProbeWindows(
   const windowLength = searchLines.length;
   const offsets = probeLineOffsets(windowLength);
   const partialProbe = offsets.length < windowLength;
-  const wanted = normalizeForSimilarity(probeWindowText(searchLines, 0, offsets));
+  const wanted = probeWindowText(searchLines.map(normalizeForSimilarity), 0, offsets);
   if (wanted.length === 0) {
     return;
   }
-  const similarity = diceSimilarityTo(wanted);
   const totalWindows = contentLines.length - windowLength + 1;
   const windows = Math.min(
     totalWindows,
     Math.max(1, Math.floor(EDIT_DIAGNOSTIC_WORK / wanted.length)),
   );
   const limit = partialProbe ? MAX_FULL_SCORE_CANDIDATES : 1;
-  let top: ScoredWindow[] = [];
-  for (const start of sampleWindowStarts(totalWindows, windows)) {
-    const score = similarity(normalizeForSimilarity(probeWindowText(contentLines, start, offsets)));
-    top = keepTopCandidates(top, { start, score }, limit);
-  }
+  const scoreAt = partialProbe
+    ? probeScorer(wanted, contentLines, offsets)
+    : windowScorer(wanted, contentLines, windowLength);
+  const top = topWindows(scoreAt, totalWindows, windows, limit);
   const best = top[0];
   if (best === undefined || best.score < MIN_SIMILARITY) {
     return;
   }
   return { candidates: top, partialProbe, sampled: windows < totalWindows };
+}
+function probeScorer(
+  wanted: string,
+  lines: readonly string[],
+  offsets: readonly number[],
+): (start: number, best: number) => number {
+  const score = diceSimilarityTo(wanted);
+  const normalized = lines.map(normalizeForSimilarity);
+  return (start, best) => score(probeWindowText(normalized, start, offsets), best);
 }
 function scopeDiagnosticContent(
   content: string,
@@ -251,16 +272,34 @@ function scopeDiagnosticContent(
     lineOffset: required(lineNumbersAt(content, [searchFromOffset])[0]) - 1,
   };
 }
-function findClosestBlock(
+function missingHint(
   content: string,
   search: string,
-  searchFromOffset = 0,
-): SimilarBlock | undefined {
+  searchFromOffset: number,
+  field: "oldText" | "endText",
+): string {
   const { scoped, lineOffset } = scopeDiagnosticContent(content, searchFromOffset);
-  const lines = diagnosticLines(scoped, search);
+  const lines =
+    scoped.length <= FUZZY_CONTENT_CHARS ? diagnosticLines(scoped, FUZZY_CONTENT_LINES) : undefined;
   if (lines === undefined) {
-    return;
+    return "\nSimilarity search was skipped because the file exceeds the size limit. Re-read the target area and retry with exact text.";
   }
+  const pattern =
+    Buffer.byteLength(search) <= FUZZY_PATTERN_BYTES
+      ? diagnosticLines(search, FUZZY_PATTERN_LINES)
+      : undefined;
+  const closest =
+    pattern !== undefined && pattern.length > 0 && pattern.length <= lines.length
+      ? findClosestBlock({ content: lines, search: pattern }, lineOffset)
+      : undefined;
+  return closest === undefined
+    ? fileHeadHint(scoped, searchFromOffset > 0, field)
+    : closestBlockHint(closest, field);
+}
+function findClosestBlock(
+  lines: { readonly content: readonly string[]; readonly search: readonly string[] },
+  lineOffset: number,
+): SimilarBlock | undefined {
   const probed = bestProbeWindows(lines.content, lines.search);
   if (probed === undefined) {
     return;
@@ -269,14 +308,10 @@ function findClosestBlock(
   if (!probed.partialProbe) {
     winner = probed.candidates[0];
   } else {
-    const fullSimilarity = diceSimilarityTo(
-      normalizeForSimilarity(lines.search.map((line) => line.body).join("\n")),
-    );
+    const fullSimilarity = diceSimilarityTo(normalizeForSimilarity(lines.search.join("\n")));
     for (const candidate of probed.candidates) {
       const matched = lines.content.slice(candidate.start, candidate.start + lines.search.length);
-      const score = fullSimilarity(
-        normalizeForSimilarity(matched.map((line) => line.body).join("\n")),
-      );
+      const score = fullSimilarity(normalizeForSimilarity(matched.join("\n")), winner?.score);
       if (winner === undefined || score > winner.score) {
         winner = { start: candidate.start, score };
       }
@@ -291,7 +326,8 @@ function findClosestBlock(
     startLine,
     endLine: startLine + lines.search.length - 1,
     score: winner.score,
-    ...renderClosestExcerpt(matched, lines.search, startLine),
+    actual: matched,
+    requested: lines.search,
     sampled: probed.sampled,
   };
 }

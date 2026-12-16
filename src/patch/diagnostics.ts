@@ -1,7 +1,11 @@
 import {
   EXCERPT_LINES,
+  EXCERPT_BYTES,
+  focusedExcerpt,
+  matchExcerpt,
+  type MatchExcerpt,
   LISTED_MATCHES,
-  distinguishingLinesAbove,
+  distinguishingLines,
   renderExcerpt,
 } from "../editing/ambiguity.ts";
 import { MAX_REPORTED_FAILURES } from "../editing/contracts.ts";
@@ -28,8 +32,8 @@ interface MissingEvidence {
 }
 
 interface NearestWindow {
-  readonly start: number;
-  readonly end: number;
+  readonly excerpt: MatchExcerpt;
+  readonly sampled: boolean;
   readonly matchStart: number;
   readonly matchEnd: number;
   readonly score: number;
@@ -43,20 +47,6 @@ function trimTrailingEmpty(lines: readonly string[]): readonly string[] {
     end--;
   }
   return end === lines.length ? lines : lines.slice(0, end);
-}
-
-function firstDifferingOffset(
-  source: readonly string[],
-  pattern: readonly string[],
-  matchStart: number,
-  windowLen: number,
-): number {
-  for (let offset = 0; offset < windowLen; offset++) {
-    if ((source[matchStart + offset] ?? "") !== (pattern[offset] ?? "")) {
-      return offset;
-    }
-  }
-  return 0;
 }
 
 function canScanForSimilarity(sourceLength: number, scope: DiagnosticScope): boolean {
@@ -81,14 +71,58 @@ function findNearestScopeWindow(
   }
   const matchStart = best.start;
   const matchEnd = matchStart + windowLen;
-  if (windowLen <= EXCERPT_LINES) {
-    return { start: matchStart, end: matchEnd, matchStart, matchEnd, score: best.score };
-  }
-  const diff = firstDifferingOffset(source, effective, matchStart, windowLen);
-  const start = matchStart + Math.max(0, Math.min(diff - 2, windowLen - EXCERPT_LINES));
-  return { start, end: start + EXCERPT_LINES, matchStart, matchEnd, score: best.score };
+  const actual = source.slice(matchStart, matchEnd);
+  const excerpt = matchExcerpt(actual, effective, best.score);
+  return { excerpt, matchStart, matchEnd, score: best.score, sampled: best.sampled };
 }
-
+function focusWindow(
+  actual: readonly string[],
+  pattern: readonly string[],
+  nearest: NearestWindow,
+): MatchExcerpt {
+  const { excerpt, sampled } = nearest;
+  // Preserve the focused location for long chunks. Supply any remaining lines
+  // in source order when the full match fits, without repeating the window.
+  return excerpt.complete &&
+    actual.length > EXCERPT_LINES &&
+    (sampled || excerpt.diff >= EXCERPT_LINES)
+    ? focusedExcerpt(actual, pattern, excerpt.diff, 2 * EXCERPT_BYTES)
+    : excerpt;
+}
+function closestHint(
+  source: readonly string[],
+  pattern: readonly string[],
+  nearest: NearestWindow,
+): string {
+  const { matchStart, matchEnd, score, excerpt, sampled } = nearest;
+  const actual = source.slice(matchStart, matchEnd);
+  const focus = focusWindow(actual, pattern, nearest);
+  const start = matchStart + focus.start + 1;
+  const end = matchStart + focus.end;
+  const label = sampled ? "\nSampled search (not exhaustive)." : "";
+  const before =
+    excerpt.complete && focus.start > 0
+      ? `\nPreceding lines ${matchStart + 1}-${start - 1}:\n${actual.slice(0, focus.start).join("\n")}`
+      : "";
+  const after =
+    excerpt.complete && end < matchEnd
+      ? `\nFollowing lines ${end + 1}-${matchEnd}:\n${actual.slice(focus.end).join("\n")}`
+      : "";
+  const range = focus.complete
+    ? ""
+    : `\n[Showing lines ${start}-${end} of matched lines ${matchStart + 1}-${matchEnd}.]`;
+  const diff = excerpt.complete
+    ? ""
+    : `\n[Excerpt truncated.] First difference at line ${matchStart + excerpt.diff + 1}.`;
+  return (
+    label +
+    before +
+    `\nClosest match in scope (lines ${start}-${end}, ${failedMatchPercentage(score)}% similar):\n${focus.text}` +
+    range +
+    after +
+    diff
+  );
+}
 function currentScope(
   source: readonly string[],
   pattern: readonly string[],
@@ -101,17 +135,7 @@ function currentScope(
   }
   const header = `\nSearch scope: original source lines ${start + 1}-${source.length}.`;
   if (nearest !== undefined) {
-    const excerpt = renderExcerpt(source, nearest.start, nearest.end);
-    const partial =
-      !excerpt.truncated && nearest.matchEnd - nearest.matchStart > nearest.end - nearest.start
-        ? `\n[Showing lines ${nearest.start + 1}-${nearest.end} of matched lines ${nearest.matchStart + 1}-${nearest.matchEnd}.]`
-        : "";
-    return (
-      header +
-      `\nClosest match in scope (lines ${nearest.start + 1}-${nearest.end}, ${failedMatchPercentage(nearest.score)}% similar):\n` +
-      excerpt.text +
-      partial
-    );
+    return header + closestHint(source, pattern, nearest);
   }
   const location = scope.eof ? "at the tail" : "first lines";
   return (
@@ -189,6 +213,45 @@ export function chunkFailure(errors: readonly ChunkError[], total: number): Erro
     : new Error(message);
 }
 
+/** An @@ header narrows the suffix, so it cannot by itself select an earlier hit. */
+function anchorHint(
+  source: readonly string[],
+  candidates: readonly number[],
+  scope: DiagnosticScope,
+): string {
+  const last = candidates.at(-1);
+  if (last === undefined || candidates.length > LISTED_MATCHES) {
+    return "";
+  }
+  if (scope.chunk === 1 && last < source.length - 1 && !/^\s*[})\]]/.test(source[last] ?? "")) {
+    return "";
+  }
+  // The header must come after the penultimate hit to leave only the last hit in scope.
+  const previous = candidates.at(-2) ?? scope.start - 1;
+  const floor = Math.max(scope.start, previous + 1, last - EXCERPT_LINES);
+  for (let index = last - 1; index >= floor; index--) {
+    const line = source[index];
+    if (uniqueAnchor(source, line, scope.start, index)) {
+      return `\nFor line ${last + 1}, use:\n@@ ${line}`;
+    }
+  }
+  return "";
+}
+function uniqueAnchor(
+  source: readonly string[],
+  line: string | undefined,
+  scopeStart: number,
+  index: number,
+): line is string {
+  return (
+    line !== undefined &&
+    line.trim().length > 0 &&
+    Buffer.byteLength(line) <= EXCERPT_BYTES &&
+    source.indexOf(line, scopeStart) === index &&
+    source.lastIndexOf(line) === index
+  );
+}
+
 /** Failure evidence only: names the matches and never selects one. */
 export function ambiguousPatchChunk(
   source: readonly string[],
@@ -200,20 +263,25 @@ export function ambiguousPatchChunk(
   const more = candidates.length - listed.length;
   const chunkNumber = scope.chunk;
   const header = `Ambiguous ${scopeLabel(scope)}: matches at lines ${listed.map((line) => line + 1).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
-  if (scope.kind === "anchor") {
-    if (scope.numericHeader === true) {
-      return { chunkNumber, message: header + NUMERIC_HEADER_HINT };
-    }
-    return { chunkNumber, message: header, needsAmbiguityHint: true };
+  if (scope.kind === "anchor" && scope.numericHeader === true) {
+    return { chunkNumber, message: header + NUMERIC_HEADER_HINT };
   }
-  const above = distinguishingLinesAbove({
+  const context = distinguishingLines({
     source,
     candidates,
     start: scope.start,
     scopeDescription: `original source lines ${scope.start + 1}-${source.length}`,
     normalize,
   });
-  return { chunkNumber, message: `${header} Context above:\n${above}`, needsAmbiguityHint: true };
+  const hint =
+    scope.kind === "anchor"
+      ? "\nUse bare @@ and include the repeated anchor plus a unique adjacent line as chunk context."
+      : anchorHint(source, candidates, scope);
+  return {
+    chunkNumber,
+    message: `${header} Context above:\n${context}${hint}`,
+    needsAmbiguityHint: true,
+  };
 }
 
 /** Failure evidence only: never selects a replacement or widens the original-source scope. */
@@ -229,13 +297,21 @@ export function missingPatchMessage(
     scope.start < source.length
       ? findNearestScopeWindow(source, pattern, scope, sizeLimited)
       : undefined;
+  const request =
+    nearest?.excerpt.complete === true && Buffer.byteLength(nearest.excerpt.text) > EXCERPT_BYTES
+      ? renderExcerpt(pattern, 0, pattern.length, EXCERPT_BYTES / 3)
+      : renderExcerpt(pattern, 0, pattern.length);
+  const retry =
+    nearest?.excerpt.complete === true
+      ? "Retry with the current, unique context above."
+      : "Re-read the scoped source and retry with current, unique context.";
   return (
     `Could not find ${scopeLabel(scope)}${location}.` +
     numeric +
     orderingHint(scope, earlierMatch, pattern.length, nearest !== undefined) +
     sizeHint(source.length, scope, sizeLimited) +
-    `\nRequested text:\n${renderExcerpt(pattern, 0, pattern.length).text}` +
+    `\nRequested text:\n${request.text}` +
     currentScope(source, pattern, scope, nearest) +
-    "\nRe-read the scoped source and retry with current, unique context."
+    `\n${retry}`
   );
 }

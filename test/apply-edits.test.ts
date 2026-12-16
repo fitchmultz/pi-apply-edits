@@ -690,7 +690,7 @@ nodeTest("ambiguous normalized matches fail without choosing one", () => {
 
 const longDiagnosticBlock = Array.from(
   { length: 15 },
-  (_, index) => `const label_${index} = "${"abcdefgh".repeat(12)}";`,
+  (_, index) => `const label_${index} = "${"abcdefgh".repeat(19)}";`,
 ).join("\n");
 function boilerplateRecovery(body: readonly string[], decoys: number, label: string) {
   const head = [

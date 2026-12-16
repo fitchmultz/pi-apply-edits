@@ -1,5 +1,5 @@
 import { sep } from "node:path";
-import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
+import { FILE_HEADERS_ONLY, formatPatch, structuredPatch, type StructuredPatch } from "diff";
 import { PublicationError } from "../file-system.ts";
 import { countTextLines } from "./text.ts";
 import { resolveInputPath } from "./queue.ts";
@@ -92,55 +92,235 @@ export function displayPathFor(path: string, cwd: string): string {
   const display = path.slice(prefix.length);
   return display.length > 0 ? literalTilde(display) : ".";
 }
-interface BoundedPatch {
-  readonly text: string;
-  readonly addedLines: number;
-  readonly deletedLines: number;
+const MAX_DIFF_EDIT_LENGTH = 4_000;
+const PATCH_OPTIONS = { context: 3, timeout: 100, maxEditLength: MAX_DIFF_EDIT_LENGTH };
+const OMITTED_DIFF = {
+  diff: "",
+  diffTruncated: true,
+  addedLines: undefined,
+  deletedLines: undefined,
+};
+
+/** jsdiff attaches LF (including CRLF) to its line; a bare CR is ordinary content. */
+function tokenEnd(text: string, start: number): number {
+  const lf = text.indexOf("\n", start);
+  return lf === -1 ? text.length : lf + 1;
 }
-function boundedPatch(path: string, oldText: string, newText: string): BoundedPatch | undefined {
-  if (oldText === newText) {
-    return { text: "", addedLines: 0, deletedLines: 0 };
+
+function equalToken(
+  before: string,
+  oldStart: number,
+  after: string,
+  newStart: number,
+  length: number,
+): boolean {
+  for (let i = 0; i < length; i++) {
+    if (before.charCodeAt(oldStart + i) !== after.charCodeAt(newStart + i)) {
+      return false;
+    }
   }
-  if (
-    Buffer.byteLength(oldText) + Buffer.byteLength(newText) > 1024 * 1024 ||
-    countTextLines(oldText) + countTextLines(newText) > 20_000
-  ) {
+  return true;
+}
+
+/** Exhibit one valid edit script without allocating tokens: replace mismatched
+ * pairs and insert/delete the tail. Exceeding the budget here is inconclusive. */
+function fitsPositionally(before: string, after: string, start: number): boolean {
+  let oldStart = start;
+  let newStart = start;
+  let cost = 0;
+  while (oldStart < before.length && newStart < after.length) {
+    const oldEnd = tokenEnd(before, oldStart);
+    const newEnd = tokenEnd(after, newStart);
+    const length = oldEnd - oldStart;
+    if (length !== newEnd - newStart || !equalToken(before, oldStart, after, newStart, length)) {
+      cost += 2;
+      if (cost > MAX_DIFF_EDIT_LENGTH) {
+        return false;
+      }
+    }
+    oldStart = oldEnd;
+    newStart = newEnd;
+  }
+  const tail = oldStart < before.length ? before : after;
+  let cursor = oldStart < before.length ? oldStart : newStart;
+  while (cursor < tail.length && cost <= MAX_DIFF_EDIT_LENGTH) {
+    cost++;
+    cursor = tokenEnd(tail, cursor);
+  }
+  return cost <= MAX_DIFF_EDIT_LENGTH;
+}
+
+function exceedsEditBudget(before: string, after: string, firstDifference: number): boolean {
+  if (fitsPositionally(before, after, firstDifference)) {
+    return false;
+  }
+  // Each insertion/deletion can reduce the multiset distance by at most one.
+  // Cancel equal tokens regardless of order, counting both unmatched sides.
+  const counts = new Map<string, number>();
+  let remaining = 0;
+  for (let start = firstDifference; start < before.length;) {
+    const end = tokenEnd(before, start);
+    const line = before.slice(start, end);
+    counts.set(line, (counts.get(line) ?? 0) + 1);
+    remaining++;
+    start = end;
+  }
+  let added = 0;
+  for (let start = firstDifference; start < after.length;) {
+    const end = tokenEnd(after, start);
+    const line = after.slice(start, end);
+    const count = counts.get(line) ?? 0;
+    if (count === 0) {
+      added++;
+      if (added > MAX_DIFF_EDIT_LENGTH) {
+        return true;
+      }
+    } else {
+      counts.set(line, count - 1);
+      remaining--;
+    }
+    start = end;
+  }
+  return remaining + added > MAX_DIFF_EDIT_LENGTH;
+}
+
+function previousStart(text: string, start: number): number {
+  return start < 2 ? 0 : text.lastIndexOf("\n", start - 2) + 1;
+}
+
+interface PatchWindow {
+  readonly before: string;
+  readonly after: string;
+  readonly skipped: number;
+}
+
+function commonPrefix(before: string, after: string): { start: number; prefix: number } {
+  let start = 0;
+  let prefix = 0;
+  while (start < before.length && start < after.length) {
+    const end = tokenEnd(before, start);
+    // An unterminated final token may be a proper prefix of the other side's line.
+    if (before[end - 1] !== "\n" || after.slice(start, end) !== before.slice(start, end)) {
+      break;
+    }
+    start = end;
+    prefix++;
+  }
+  return { start, prefix };
+}
+
+function localWindow(
+  before: string,
+  after: string,
+  start: number,
+  prefix: number,
+): PatchWindow | undefined {
+  // Myers consumes the maximal common prefix before considering edits. For a
+  // single substitution the only two cost-one paths are insertion and deletion.
+  // Neither may advance over the first suffix token, or jsdiff might place the
+  // other edit later (e.g. x,b,b,... -> b,b,b,...).
+  if (start >= before.length || start >= after.length) {
     return;
   }
-  const patch = structuredPatch(path, path, oldText, newText, undefined, undefined, {
-    context: 3,
-    timeout: 100,
-    maxEditLength: 4_000,
-  });
-  if (patch === undefined) {
+  const oldEnd = tokenEnd(before, start);
+  const newEnd = tokenEnd(after, start);
+  if (before.slice(oldEnd) !== after.slice(newEnd)) {
     return;
   }
-  const lines = patch.hunks.flatMap((hunk) => hunk.lines);
+  const oldToken = before.slice(start, oldEnd);
+  const newToken = after.slice(start, newEnd);
+  const previous = before.slice(previousStart(before, start), start);
+  const next = before.slice(oldEnd, tokenEnd(before, oldEnd));
+  if (previous === oldToken || previous === newToken || next === oldToken || next === newToken) {
+    return;
+  }
+  let from = start;
+  let to = oldEnd;
+  for (let i = 0; i < PATCH_OPTIONS.context; i++) {
+    from = previousStart(before, from);
+    to = tokenEnd(before, to);
+  }
   return {
-    text: formatPatch(patch, FILE_HEADERS_ONLY),
-    addedLines: lines.filter((line) => line.startsWith("+")).length,
-    deletedLines: lines.filter((line) => line.startsWith("-")).length,
+    before: before.slice(from, to),
+    after: after.slice(from, newEnd + (to - oldEnd)),
+    skipped: Math.max(0, prefix - PATCH_OPTIONS.context),
+  };
+}
+
+type BoundedPatch = Pick<
+  ApplyEditsDetails,
+  "diff" | "diffTruncated" | "addedLines" | "deletedLines"
+>;
+function boundedPatch(path: string, oldText: string, newText: string, bytes: number): BoundedPatch {
+  if (oldText === newText) {
+    return { diff: "", diffTruncated: false, addedLines: 0, deletedLines: 0 };
+  }
+  if (bytes > 1024 * 1024) {
+    return OMITTED_DIFF;
+  }
+  const lines = countTextLines(oldText) + countTextLines(newText);
+  if (lines > 20_000) {
+    return OMITTED_DIFF;
+  }
+  const { start, prefix } = commonPrefix(oldText, newText);
+  const local = localWindow(oldText, newText, start, prefix);
+  if (
+    local === undefined &&
+    lines > MAX_DIFF_EDIT_LENGTH &&
+    exceedsEditBudget(oldText, newText, start)
+  ) {
+    return OMITTED_DIFF;
+  }
+  const { before, after, skipped } = local ?? { before: oldText, after: newText, skipped: 0 };
+  const patch = structuredPatch(path, path, before, after, undefined, undefined, PATCH_OPTIONS);
+  if (patch === undefined) {
+    return OMITTED_DIFF;
+  }
+  return formatBoundedPatch(patch, skipped);
+}
+
+function formatBoundedPatch(patch: StructuredPatch, skipped: number): BoundedPatch {
+  let addedLines = 0;
+  let deletedLines = 0;
+  for (const hunk of patch.hunks) {
+    hunk.oldStart += skipped;
+    hunk.newStart += skipped;
+    for (const line of hunk.lines) {
+      if (line.startsWith("+")) {
+        addedLines++;
+      } else if (line.startsWith("-")) {
+        deletedLines++;
+      }
+    }
+  }
+  return {
+    diff: formatPatch(patch, FILE_HEADERS_ONLY),
+    diffTruncated: false,
+    addedLines,
+    deletedLines,
   };
 }
 function receiptContent(
   plan: PlannedMutation,
-  counts: { readonly addedLines: number | undefined; readonly deletedLines: number | undefined },
-): Required<Pick<ApplyEditsDetails, "bytesBefore" | "bytesAfter">> &
-  Pick<ApplyEditsDetails, "addedLines" | "deletedLines"> {
+): BoundedPatch & Required<Pick<ApplyEditsDetails, "bytesBefore" | "bytesAfter">> {
   if (plan.operation === "delete" || (plan.operation === "move" && plan.snapshot === undefined)) {
     const entry = plan.operation === "delete" ? plan.entry : plan.movePlan.entry;
     const bytesBefore = Number(entry.stats.size);
     return {
       bytesBefore,
       bytesAfter: plan.operation === "delete" ? 0 : bytesBefore,
+      diff: "",
+      diffTruncated: false,
       addedLines: undefined,
       deletedLines: undefined,
     };
   }
+  const bytesBefore = plan.operation === "create" ? 0 : required(plan.snapshot).bytes.length;
+  const bytesAfter = plan.nextBytes.length;
   return {
-    bytesBefore: Buffer.byteLength(plan.originalText),
-    bytesAfter: Buffer.byteLength(plan.nextText),
-    ...counts,
+    bytesBefore,
+    bytesAfter,
+    ...boundedPatch(plan.displayPath, plan.originalText, plan.nextText, bytesBefore + bytesAfter),
   };
 }
 function receiptForPlan(
@@ -148,19 +328,17 @@ function receiptForPlan(
   preview: boolean,
   editsRequested: number,
 ): ReceiptEvidence {
-  const patch = boundedPatch(plan.displayPath, plan.originalText, plan.nextText);
+  const content = receiptContent(plan);
   return {
     path: plan.inputPath,
     operation: plan.operation,
     // Each targeted edit produces one match record, including zero-replacement pairs.
     editsRequested: plan.operation === "edit" ? plan.matches.length : editsRequested,
     matches: plan.matches,
-    ...receiptContent(plan, {
-      addedLines: patch?.addedLines,
-      deletedLines: patch?.deletedLines,
-    }),
-    diff: patch?.text ?? "[Diff omitted: input size or diff work exceeded the bounded budget.]",
-    diffTruncated: patch === undefined,
+    ...content,
+    diff: content.diffTruncated
+      ? "[Diff omitted: input size or diff work exceeded the bounded budget.]"
+      : content.diff,
     warnings: unchangedEditWarnings(plan),
     ...(preview ? { preview: true } : {}),
     ...(plan.operation === "move" ? { moveTo: plan.movePlan.destination.inputPath } : {}),
