@@ -1,4 +1,3 @@
-import { constants as bufferConstants } from "node:buffer";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, stat, type FileHandle } from "node:fs/promises";
 import { FILE_IO_CONCURRENCY, type DeferParentSync, type FileState } from "./contracts.ts";
@@ -66,30 +65,6 @@ export async function lstatIfExists(path: string): Promise<BigIntStats | undefin
   }
 }
 
-// Match Node's fs.readFile I/O ceiling and chunk size (internal/fs/utils). Leave unknown
-// sizes and oversized inputs to readFile, including its native file-too-large diagnostic.
-const MAX_READ_SIZE = BigInt(Math.min(bufferConstants.MAX_LENGTH, 2 ** 31 - 1));
-async function readObservedBytes(
-  handle: FileHandle,
-  before: BigIntStats,
-): Promise<Buffer | undefined> {
-  if (!before.isFile() || before.size <= 0n || before.size > MAX_READ_SIZE) {
-    return handle.readFile();
-  }
-  const bytes = Buffer.alloc(Number(before.size));
-  let offset = 0;
-  while (offset < bytes.length) {
-    const length = Math.min(bytes.length - offset, 512 * 1024);
-    const { bytesRead } = await handle.read(bytes, offset, length, offset);
-    if (bytesRead === 0) {
-      return;
-    }
-    offset += bytesRead;
-  }
-  // The caller's second stat also rejects growth beyond this exact-length read.
-  return bytes;
-}
-
 export async function readStableRegularEntry(path: string): Promise<FileState> {
   const entryBefore = await lstat(path, { bigint: true });
   if (!entryBefore.isFile() || entryBefore.isSymbolicLink()) {
@@ -101,11 +76,11 @@ export async function readStableRegularEntry(path: string): Promise<FileState> {
     if (!sameSnapshotStats(entryBefore, before)) {
       throw new Error(`Created file path changed during publication: ${path}`);
     }
-    const bytes = await readObservedBytes(handle, before);
+    const bytes = await handle.readFile();
     const after = await handle.stat({ bigint: true });
     const entryAfter = await lstat(path, { bigint: true });
     if (
-      bytes === undefined ||
+      BigInt(bytes.length) !== after.size ||
       !sameSnapshotStats(before, after) ||
       !sameSnapshotStats(after, entryAfter)
     ) {
@@ -121,11 +96,11 @@ export async function readStableFile(path: string): Promise<FileState> {
   const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const before = await handle.stat({ bigint: true });
-    const bytes = await readObservedBytes(handle, before);
+    const bytes = await handle.readFile();
     const after = await handle.stat({ bigint: true });
     const pathStats = await lstat(path, { bigint: true });
     if (
-      bytes === undefined ||
+      BigInt(bytes.length) !== after.size ||
       !sameSnapshotStats(before, after) ||
       !sameIdentity(after, pathStats)
     ) {
