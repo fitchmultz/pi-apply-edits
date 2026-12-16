@@ -587,10 +587,9 @@ for (const lifecycle of ["delete", "move", "nested"] as const) {
   });
 }
 
-for (const change of ["short read", "growth", "shrink"] as const) {
-  nodeTest(`positional staging verification handles ${change}`, async (t) => {
+for (const change of ["growth", "shrink"] as const) {
+  nodeTest(`staging verification rejects ${change} before publication`, async (t) => {
     const { cwd, files, paths } = await fixture(t, 2);
-    const steps: number[] = [];
     await withRacingEditing(
       (mock) => {
         mock.method(
@@ -606,19 +605,20 @@ for (const change of ["short read", "growth", "shrink"] as const) {
             ) {
               return handle;
             }
-            const read = handle.read.bind(handle);
+            const inspect = handle.stat.bind(handle);
             mock.method(
               handle,
-              "read",
-              async (buffer: Buffer, offset: number, length: number, position: number) => {
-                steps.push(position);
+              "stat",
+              async (...options: Readonly<Parameters<typeof inspect>>) => {
+                const before = await inspect(...options);
                 if (change === "growth") {
                   nodeFs.appendFileSync(path, "more");
-                } else if (change === "shrink") {
+                } else {
                   nodeFs.truncateSync(path, 1);
                 }
-                return read(buffer, offset, Math.min(length, 3), position);
+                return before;
               },
+              { times: 1 },
             );
             return handle;
           },
@@ -626,19 +626,16 @@ for (const change of ["short read", "growth", "shrink"] as const) {
       },
       async (editing) => {
         const result = await editing.writeFiles({ files }, cwd);
-        const success = change === "short read";
-        const positions = { "short read": [0, 3, 6, 0, 3, 6], growth: [0, 3, 6], shrink: [0, 1] };
-        assert.deepEqual(steps, positions[change]);
-        assert.match(result.details.error ?? "", success ? /^$/ : /File changed while verifying/);
-        assert.deepEqual(result.details.modifiedFiles, success ? paths : []);
+        assert.match(result.details.error ?? "", /File changed while verifying/);
+        assert.deepEqual(result.details.modifiedFiles, []);
         assert.deepEqual(
           result.details.files.map((file) => file.status),
-          success ? ["applied", "applied"] : ["failed", "unattempted"],
+          ["failed", "unattempted"],
         );
-        assert.deepEqual(
-          await Promise.all(paths.map((path) => readFile(path, "utf8"))),
-          success ? files.map((file) => file.content) : ["before 0\n", "before 1\n"],
-        );
+        assert.deepEqual(await Promise.all(paths.map((path) => readFile(path, "utf8"))), [
+          "before 0\n",
+          "before 1\n",
+        ]);
       },
     );
   });

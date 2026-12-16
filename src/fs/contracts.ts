@@ -1,5 +1,7 @@
 import type { BigIntStats } from "node:fs";
 
+// Match libuv's default pool of four workers for asynchronous filesystem operations.
+// https://nodejs.org/api/cli.html#uv_threadpool_sizesize
 export const FILE_IO_CONCURRENCY = 4;
 
 export type DeferParentSync = (directory: string) => Promise<void>;
