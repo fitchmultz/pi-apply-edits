@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.27 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: optimize batch publication, diffing, matching, and cross-model recovery (#187) ([ade5178](https://github.com/fitchmultz/pi-apply-edits/commit/ade5178d638e1840bd27bff439a6fd6e81c2c6ae))
+
+### What's Changed
+
+- perf: optimize batch publication, diffing, matching, and cross-model recovery by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/187
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.26...v1.1.27
+
 ## 1.1.26 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
