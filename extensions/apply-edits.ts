@@ -164,8 +164,13 @@ function builtinWriterReplacement(
     if (plan.activeKept !== undefined) {
       pi.setActiveTools(plan.activeKept);
     }
-    const retained = suppression.kind === "suppressed" ? suppression.names : [];
-    suppression = { kind: "suppressed", names: [...new Set([...retained, ...plan.removed])] };
+    if (plan.activeRemoved.length > 0) {
+      const retained = suppression.kind === "suppressed" ? suppression.names : [];
+      suppression = {
+        kind: "suppressed",
+        names: [...new Set([...retained, ...plan.activeRemoved])],
+      };
+    }
     return plan.selectedKept;
   };
 }
@@ -178,7 +183,7 @@ interface WriterUpdate {
 interface SuppressionPlan {
   readonly activeKept: string[] | undefined;
   readonly selectedKept: string[] | undefined;
-  readonly removed: string[];
+  readonly activeRemoved: readonly string[];
 }
 
 function planWriterSuppression(
@@ -197,11 +202,14 @@ function planWriterSuppression(
   const replaceable = replaceableWriterNames(pi);
   const activeUpdate = stripReplaceableWriters(activeCandidate, replaceable);
   const selectedUpdate = stripReplaceableWriters(selectedCandidate, replaceable);
-  const removed = [...activeUpdate.removed, ...selectedUpdate.removed];
-  if (removed.length === 0) {
+  if (activeUpdate.removed.length === 0 && selectedUpdate.removed.length === 0) {
     return;
   }
-  return { activeKept: activeUpdate.kept, selectedKept: selectedUpdate.kept, removed };
+  return {
+    activeKept: activeUpdate.kept,
+    selectedKept: selectedUpdate.kept,
+    activeRemoved: activeUpdate.removed,
+  };
 }
 
 function candidateTools(

@@ -329,7 +329,7 @@ function createReplaceTool(admission: CwdAdmission): ReplaceTool {
     name: "replace_text",
     label: "replace text",
     description:
-      "Replace text, inclusive ranges, or insert at anchors; unique match unless all:true. Exact first, then unambiguous whole-line typography, trailing-space, or uniform-indent correction. Per-file atomic; valid files apply if others fail.",
+      "Replace text, inclusive ranges, or insert at anchors; unique match unless all:true. Exact first, then unambiguous whole-line typography, trailing-space, or uniform-indent correction. Per-file atomic; match failures skip only that file’s edits.",
     promptSnippet: "Compact repeated replacements, anchored ranges, and inserts.",
     parameters: replaceTextSchema,
     getLocalEditTargets: structuredEditTargets,
