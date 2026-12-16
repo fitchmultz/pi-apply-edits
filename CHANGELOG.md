@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.28 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor: use native FileHandle.readFile and plain jsdiff receipts (#188) ([821d913](https://github.com/fitchmultz/pi-apply-edits/commit/821d913998631534e909b57fd09e0499bef6f1df))
+
+### What's Changed
+
+- refactor: use native FileHandle.readFile and plain jsdiff receipts by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/188
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.27...v1.1.28
+
 ## 1.1.27 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
