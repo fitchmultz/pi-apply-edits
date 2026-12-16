@@ -17,7 +17,10 @@ import {
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { TSchema } from "typebox";
 import { createEditingTools, EDITING_TOOL_NAMES } from "../src/tools.ts";
-import { supportsExistingFileReplacement } from "../src/file-system.ts";
+import {
+  maySupportExistingFileReplacement,
+  supportsExistingFileReplacement,
+} from "../src/file-system.ts";
 import { harness } from "./extension-harness.ts";
 
 type StartOptions = Readonly<Pick<BuildSystemPromptOptions, "cwd">>;
@@ -216,6 +219,37 @@ nodeTest("environment opt-in and later manual selection survive the first turn",
   await emitBeforeAgentStart(emit, runner.createContext().cwd);
   assert.deepEqual(fixture.state.active, ["read", "write"]);
 });
+
+nodeTest(
+  "before_agent_start re-suppresses mid-session built-in edit/write re-activation idempotently",
+  { skip: !maySupportExistingFileReplacement() },
+  async (t) => {
+    const fixture = await harness(t);
+    const runner = fixture.session.extensionRunner;
+    const { cwd } = runner.createContext();
+    await runner.emit({ type: "session_start", reason: "new" });
+    assert.deepEqual(fixture.state.active, ["read", ...EDITING_TOOL_NAMES]);
+
+    fixture.state.active = ["read", "edit", "write", ...EDITING_TOOL_NAMES];
+    const reactivated = await runner.emitBeforeAgentStart(
+      { messageType: "user", prompt: "turn 2" },
+      { cwd, selectedTools: [...fixture.state.active] },
+    );
+    assert.deepEqual(fixture.state.active, ["read", ...EDITING_TOOL_NAMES]);
+    assert.deepEqual(reactivated.systemPromptOptions.selectedTools, [
+      "read",
+      ...EDITING_TOOL_NAMES,
+    ]);
+
+    const activeBefore = fixture.state.active;
+    const promptReactivated = await runner.emitBeforeAgentStart(
+      { messageType: "user", prompt: "turn 3" },
+      { cwd, selectedTools: ["read", "edit", "write", "replace_text"] },
+    );
+    assert.equal(fixture.state.active, activeBefore);
+    assert.deepEqual(promptReactivated.systemPromptOptions.selectedTools, ["read", "replace_text"]);
+  },
+);
 
 nodeTest(
   "preparation expands leading ~, binds literal paths, and leaves optional-null validation to the host",

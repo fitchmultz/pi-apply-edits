@@ -396,8 +396,8 @@ nodeTest(
         (tool.promptGuidelines ?? []).join("").length,
       0,
     );
-    // Same three declaration fields totaled 5,601 characters before deduplication.
-    assert(Math.ceil(chars / 4) < Math.ceil(5601 / 4));
+    // Guard total declaration footprint across descriptions, schemas, and guidelines.
+    assert(Math.ceil(chars / 4) < Math.ceil(4025 / 4));
     for (const tool of tools) {
       assert.equal(tool.outputSchema, receiptSchema);
       assert.partialDeepStrictEqual(tool.parameters, { additionalProperties: false });

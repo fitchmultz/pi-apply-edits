@@ -22,13 +22,13 @@ const pathSchema = Type.String({
   description: "Relative to cwd, absolute, or ~/.",
 });
 const previewSchema = Type.Optional(
-  Type.Boolean({ description: "Read-only; no staging or publication probes." }),
+  Type.Boolean({ description: "Read-only; no staging or probes." }),
 );
 export const patchSchema = Type.Object(
   {
     input: Type.String({
       description:
-        "*** Begin Patch … *** End Patch. Headers: *** Add File:, *** Update File: (optional *** Move to:), *** Delete File:. Updates: original order; @@ or @@ <literal source line>, never line numbers. Prefix context/removals/additions with space/-/+. End an EOF append with *** End of File. Add File: + on every line, even blank; no @@.",
+        "*** Begin Patch … *** End Patch. *** Add File:, *** Update File: (optional *** Move to:), *** Delete File:. Updates: original order; @@ or @@ <literal line> (no line numbers); space/-/+ (context/remove/add); *** End of File for EOF append. Add File: + on all lines (even blank), no @@.",
     }),
     preview: previewSchema,
   },
@@ -45,26 +45,25 @@ export const replaceTextSchema = Type.Object(
               {
                 oldText: Type.String({
                   minLength: 1,
-                  description: "Text to replace, insertion anchor or inclusive start.",
+                  description: "Text to replace, insert anchor, or range start.",
                 }),
                 newText: Type.String({
-                  description: "Replacement or insertion, including separators. Empty deletes.",
+                  description: "New text (include separators; empty deletes).",
                 }),
                 endText: Type.Optional(
                   Type.String({
                     minLength: 1,
-                    description:
-                      "Unique inclusive end after oldText. Excludes all:true and insert.",
+                    description: "Unique inclusive end after oldText (no all/insert).",
                   }),
                 ),
                 all: Type.Optional(
                   Type.Boolean({
-                    description: "All non-overlapping matches (default false).",
+                    description: "All non-overlapping matches.",
                   }),
                 ),
                 insert: Type.Optional(
                   StringEnum(["before", "after"] as const, {
-                    description: "Keep oldText; no implicit separator.",
+                    description: "Keep oldText; no added separator.",
                   }),
                 ),
               },
@@ -73,7 +72,7 @@ export const replaceTextSchema = Type.Object(
             {
               minItems: 1,
               maxItems: MAX_EDITS_PER_FILE,
-              description: "Each edit sees all preceding edits.",
+              description: "Ordered; each sees prior edits.",
             },
           ),
         },
@@ -93,12 +92,12 @@ export const writeFilesSchema = Type.Object(
           path: pathSchema,
           content: Type.String(),
           mode: StringEnum(["create", "replace"] as const, {
-            description: "create refuses existing entries; replace requires an existing file.",
+            description: "create: path must not exist; replace: existing file.",
           }),
           preserveFormatting: Type.Optional(
             Type.Boolean({
               description:
-                "Preserve BOM and dominant line ending on replace (default true). Creates always use exact content.",
+                "Keep BOM and dominant line ending on replace (default true); create is exact.",
             }),
           ),
         },
@@ -257,11 +256,11 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     name: "apply_patch",
     label: "apply patch",
     description:
-      "Apply a Codex patch. Add/move never overwrite. Each file is planned before writing; valid files still apply on other files’ match failures. Every chunk, including chunk 2+, must match uniquely in the remaining original source. Never rely on closing lines (`}`, `});`) alone: include 2–3 distinctive lines or use `@@ <unique line>`. Preserves BOM, local line endings and unchanged bytes; added indentation is literal.",
+      "Apply a Codex patch; add/move never overwrite. Per-file atomic; valid files apply if others fail matching. Every chunk (including chunk 2+) must match uniquely in remaining source: never rely on `}`/`});` alone; use 2–3 distinctive lines or `@@ <unique line>`. Keeps BOM, line endings, and untouched bytes; added indent is literal.",
     promptSnippet: "Focused multi-file patches, creates, deletes, and moves.",
     promptGuidelines: [
       DEFAULT_EDITING_GUIDELINE,
-      "Check each file’s status after editing errors. Retry only failed or unattempted files, never applied or uncertain ones.",
+      "After errors, check per-file status; retry only failed or unattempted files, never applied or uncertain.",
       nestedReceiptGuideline,
     ],
     parameters: patchSchema,
@@ -330,7 +329,7 @@ function createReplaceTool(admission: CwdAdmission): ReplaceTool {
     name: "replace_text",
     label: "replace text",
     description:
-      "Replace text or inclusive ranges, or insert at anchors. Matches must be unique unless all:true. Exact first, then unambiguous whole-line typography, trailing-space or uniform-indent correction. A match failure skips that file’s edits; valid files still apply.",
+      "Replace text, inclusive ranges, or insert at anchors; unique match unless all:true. Exact first, then unambiguous whole-line typography, trailing-space, or uniform-indent correction. Per-file atomic; match failures skip only that file’s edits.",
     promptSnippet: "Compact repeated replacements, anchored ranges, and inserts.",
     parameters: replaceTextSchema,
     getLocalEditTargets: structuredEditTargets,
@@ -364,8 +363,7 @@ function createWriteTool(admission: CwdAdmission): WriteTool {
     ...shared,
     name: "write_files",
     label: "write files",
-    description:
-      "Write complete UTF-8 files. Valid files still apply if another fails existence checks.",
+    description: "Write full UTF-8 files; valid files apply if others fail existence checks.",
     promptSnippet: "Complete file writes with explicit create/replace modes.",
     parameters: writeFilesSchema,
     getLocalEditTargets: structuredEditTargets,

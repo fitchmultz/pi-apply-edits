@@ -218,10 +218,15 @@ for (const writer of [
         modifiedFiles: [],
         files: [{ path: join(cwd, "code.py"), status: "failed" }],
       });
-      assert.deepEqual(
-        api.getActiveTools(),
-        writer === "builtin" || owner ? [...beforeRefusal, "edit", "write"] : beforeRefusal,
+      const expectedAfterRefusal =
+        writer === "builtin" || owner ? [...beforeRefusal, "edit", "write"] : beforeRefusal;
+      assert.deepEqual(api.getActiveTools(), expectedAfterRefusal);
+      const nextTurn = await runner.emitBeforeAgentStart(
+        { messageType: "user", prompt: "next turn after filesystem fallback" },
+        { cwd, selectedTools: api.getActiveTools() },
       );
+      assert.deepEqual(api.getActiveTools(), expectedAfterRefusal);
+      assert.deepEqual(nextTurn.systemPromptOptions.selectedTools, expectedAfterRefusal);
       api.setActiveTools([...EDITING_TOOL_NAMES, "unrelated"]);
       const manuallySelected = api.getActiveTools();
       assert.equal((await refuse()).isError, true);
@@ -230,3 +235,85 @@ for (const writer of [
     },
   );
 }
+
+nodeTest(
+  "prompt-only suppression never activates built-in writers that were not active at startup",
+  { skip },
+  async (t) => {
+    const cwd = await fixture(t);
+    const settings = SettingsManager.inMemory({});
+    const runtime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsStore: new InMemoryModelsStore(),
+      modelsPath: null,
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    });
+    let capturedApi: ExtensionAPI | undefined;
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir: join(cwd, "agent"),
+      settingsManager: settings,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      extensionFactories: [
+        (pi) => {
+          capturedApi = pi;
+          editingExtension(pi);
+        },
+      ],
+    });
+    await loader.reload({ resolveProjectTrust: async () => false });
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir: join(cwd, "agent"),
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(cwd),
+      settingsManager: settings,
+      modelRuntime: runtime,
+    });
+    t.after(async () => {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      session.dispose();
+    });
+    const api = capturedApi;
+    assert(api);
+    api.setActiveTools(["read", ...EDITING_TOOL_NAMES]);
+    const runner = session.extensionRunner;
+    const promptFiltered = await runner.emitBeforeAgentStart(
+      { messageType: "user", prompt: "prompt snapshot includes inactive built-ins" },
+      { cwd, selectedTools: ["read", "edit", "write", ...EDITING_TOOL_NAMES] },
+    );
+    assert.deepEqual(api.getActiveTools(), ["read", ...EDITING_TOOL_NAMES]);
+    assert.deepEqual(promptFiltered.systemPromptOptions.selectedTools, [
+      "read",
+      ...EDITING_TOOL_NAMES,
+    ]);
+    const replace = session.getToolDefinition("replace_text");
+    assert(replace);
+    const result = await replace.execute(
+      "refused",
+      { files: [{ path: "code.py", edits: [{ oldText: "hello", newText: "world" }] }] },
+      undefined,
+      undefined,
+      runner.createToolContext("refused", runner.createContext().signal),
+    );
+    assert.equal(result.isError, true);
+    assert.deepEqual(api.getActiveTools(), ["read", ...EDITING_TOOL_NAMES]);
+    // After the refusal, manually enabling a built-in writer must stay active on later turns.
+    api.setActiveTools(["read", ...EDITING_TOOL_NAMES, "write"]);
+    const nextTurn = await runner.emitBeforeAgentStart(
+      { messageType: "user", prompt: "turn after refusal with manually enabled write" },
+      { cwd, selectedTools: api.getActiveTools() },
+    );
+    assert.deepEqual(api.getActiveTools(), ["read", ...EDITING_TOOL_NAMES, "write"]);
+    assert.deepEqual(nextTurn.systemPromptOptions.selectedTools, [
+      "read",
+      ...EDITING_TOOL_NAMES,
+      "write",
+    ]);
+  },
+);

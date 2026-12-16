@@ -46,21 +46,24 @@ export default function editingExtension(pi: ExtensionAPI): void {
   registerCallTracking(pi, ownsTool, tracker);
 
   const replaceBuiltins = builtinWriterReplacement(pi, ownsTool);
-  const start = (ctx: ExtensionContext) => {
+  const start = (
+    ctx: ExtensionContext,
+    selectedTools?: readonly string[],
+  ): string[] | undefined => {
     nativeContext = ctx;
-    replaceBuiltins();
+    return replaceBuiltins(selectedTools);
   };
   pi.on("session_start", (_event, ctx) => {
     start(ctx);
   });
   pi.on("before_agent_start", (event, ctx) => {
-    // Bare SDK prompts do not emit session_start.
-    if (nativeContext === undefined) {
-      start(ctx);
-    } else {
-      nativeContext = ctx;
+    const { systemPromptOptions } = event;
+    // Bare SDK prompts omit session_start, and later tool changes can re-activate built-in writers.
+    const nextSelected = start(ctx, systemPromptOptions.selectedTools);
+    if (nextSelected !== undefined) {
+      systemPromptOptions.selectedTools = nextSelected;
     }
-    const { selectedTools, toolGuidelines } = event.systemPromptOptions;
+    const { selectedTools, toolGuidelines } = systemPromptOptions;
     if (
       /^(?:.*\/)?gemini(?:-live)?-4(?:$|[.-])/i.test(ctx.model?.id ?? "") &&
       selectedTools.includes("replace_text") &&
@@ -121,61 +124,125 @@ function registerCallTracking(
  */
 type WriterSuppression =
   | { readonly kind: "none" }
-  | { readonly kind: "suppressed"; readonly names: readonly string[] };
+  | { readonly kind: "suppressed"; readonly names: readonly string[] }
+  | { readonly kind: "restored" };
 
 function builtinWriterReplacement(
   pi: ExtensionAPI,
   ownsTool: (name: string) => boolean,
-): () => void {
+): (selectedTools?: readonly string[]) => string[] | undefined {
   let suppression: WriterSuppression = { kind: "none" };
   let stopWatching: (() => void) | undefined;
   const restore = () => {
-    if (suppression.kind === "none") {
-      return;
+    if (suppression.kind === "suppressed") {
+      const { names } = suppression;
+      const active = pi.getActiveTools();
+      const eligible = replaceableWriterNames(pi);
+      const restored = names.filter((name) => !active.includes(name) && eligible.has(name));
+      if (restored.length > 0) {
+        pi.setActiveTools([...active, ...restored]);
+      }
     }
-    const { names } = suppression;
-    const active = pi.getActiveTools();
-    const eligible = new Set(
-      pi
-        .getAllTools()
-        .filter(isReplaceableWriter)
-        .map((tool) => tool.name),
-    );
-    const restored = names.filter((name) => !active.includes(name) && eligible.has(name));
-    if (restored.length > 0) {
-      pi.setActiveTools([...active, ...restored]);
-    }
-    // Forget the names only after the restore is published; a rejected restore stays retryable.
-    suppression = { kind: "none" };
+    // Remember the refusal even when no built-ins needed restoring; a rejected restore stays retryable.
+    suppression = { kind: "restored" };
   };
   pi.on("session_shutdown", () => {
     stopWatching?.();
     stopWatching = undefined;
     suppression = { kind: "none" };
   });
-  return () => {
+  return (selectedTools) => {
     stopWatching ??= onUnsupportedFilesystem(restore);
-    const active = pi.getActiveTools();
-    if (!active.some((name) => ownsTool(name)) || keepBuiltins(pi)) {
+    if (suppression.kind === "restored") {
       return;
     }
-    if (!maySupportExistingFileReplacement()) {
+    const plan = planWriterSuppression(pi, ownsTool, selectedTools);
+    if (plan === undefined) {
       return;
     }
-    const replaceable = new Set(
-      pi
-        .getAllTools()
-        .filter(isReplaceableWriter)
-        .map((tool) => tool.name),
-    );
-    const names = active.filter((name) => replaceable.has(name));
-    if (names.length === 0) {
-      return;
+    if (plan.activeKept !== undefined) {
+      pi.setActiveTools(plan.activeKept);
     }
-    pi.setActiveTools(active.filter((name) => !replaceable.has(name)));
-    const retained = suppression.kind === "suppressed" ? suppression.names : [];
-    suppression = { kind: "suppressed", names: [...new Set([...retained, ...names])] };
+    if (plan.activeRemoved.length > 0) {
+      const retained = suppression.kind === "suppressed" ? suppression.names : [];
+      suppression = {
+        kind: "suppressed",
+        names: [...new Set([...retained, ...plan.activeRemoved])],
+      };
+    }
+    return plan.selectedKept;
   };
+}
+
+interface WriterUpdate {
+  readonly kept?: string[];
+  readonly removed: readonly string[];
+}
+
+interface SuppressionPlan {
+  readonly activeKept: string[] | undefined;
+  readonly selectedKept: string[] | undefined;
+  readonly activeRemoved: readonly string[];
+}
+
+function planWriterSuppression(
+  pi: ExtensionAPI,
+  ownsTool: (name: string) => boolean,
+  selectedTools: readonly string[] | undefined,
+): SuppressionPlan | undefined {
+  if (keepBuiltins(pi) || !maySupportExistingFileReplacement()) {
+    return;
+  }
+  const activeCandidate = candidateTools(pi.getActiveTools(), ownsTool);
+  const selectedCandidate = candidateTools(selectedTools, ownsTool);
+  if (activeCandidate === undefined && selectedCandidate === undefined) {
+    return;
+  }
+  const replaceable = replaceableWriterNames(pi);
+  const activeUpdate = stripReplaceableWriters(activeCandidate, replaceable);
+  const selectedUpdate = stripReplaceableWriters(selectedCandidate, replaceable);
+  if (activeUpdate.removed.length === 0 && selectedUpdate.removed.length === 0) {
+    return;
+  }
+  return {
+    activeKept: activeUpdate.kept,
+    selectedKept: selectedUpdate.kept,
+    activeRemoved: activeUpdate.removed,
+  };
+}
+
+function candidateTools(
+  tools: readonly string[] | undefined,
+  ownsTool: (name: string) => boolean,
+): readonly string[] | undefined {
+  return tools !== undefined &&
+    tools.some((name) => name === "edit" || name === "write") &&
+    tools.some((name) => ownsTool(name))
+    ? tools
+    : undefined;
+}
+
+function replaceableWriterNames(pi: ExtensionAPI): ReadonlySet<string> {
+  return new Set(
+    pi
+      .getAllTools()
+      .filter(isReplaceableWriter)
+      .map((tool) => tool.name),
+  );
+}
+
+function stripReplaceableWriters(
+  tools: readonly string[] | undefined,
+  replaceable: ReadonlySet<string>,
+): WriterUpdate {
+  if (tools === undefined) {
+    return { removed: [] };
+  }
+  const removed = tools.filter((name) => replaceable.has(name));
+  if (removed.length === 0) {
+    return { removed };
+  }
+  return { kept: tools.filter((name) => !replaceable.has(name)), removed };
 }
 
 function isReplaceableWriter(tool: Readonly<ToolInfo>): boolean {
