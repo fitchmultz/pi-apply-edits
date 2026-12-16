@@ -7,6 +7,7 @@ import { mock, type MockTracker } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as filesystem from "../src/file-system.ts";
 import * as editing from "../src/apply-edits.ts";
+import type { registerMutation } from "../src/editing/queue.ts";
 
 type FileSystemModule = Readonly<
   Pick<
@@ -100,11 +101,20 @@ export async function withRacingFileSystem(
 
 export async function withRacingEditing(
   patch: (tracker: MockTracker) => void,
-  run: (module: EditingModule) => Promise<void>,
+  run: (module: EditingModule, registered: () => Promise<void>) => Promise<void>,
 ): Promise<void> {
   await withPrivateSources(patch, async (source) => {
     const loaded: unknown = await import(pathToFileURL(join(source, "apply-edits.ts")).href);
     assert(isEditingModule(loaded), "private editing module exports differ from source");
-    await run(loaded);
+    await run(loaded, async () => {
+      // Queue a marker behind discovery, without waiting for publication of held keys.
+      const queue: unknown = await import(pathToFileURL(join(source, "editing/queue.ts")).href);
+      assert(isQueue(queue));
+      await queue.registerMutation(() => Promise.resolve({ operation: Promise.resolve() }));
+    });
   });
+}
+
+function isQueue(value: unknown): value is { readonly registerMutation: typeof registerMutation } {
+  return isNamespace(value) && typeof value.registerMutation === "function";
 }

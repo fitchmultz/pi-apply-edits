@@ -150,3 +150,51 @@ export function expectDiagnostics(
     result.stdout,
   );
 }
+
+type ProbeDiagnostic = readonly [string, number];
+interface ProbeComparison {
+  readonly name: string;
+  readonly actual: readonly ProbeDiagnostic[];
+  readonly expected: readonly ProbeDiagnostic[];
+}
+
+/** One module per case keeps bindings private while sharing compiler and plugin startup. */
+export async function lintProbes(
+  probes: readonly {
+    readonly name?: string;
+    readonly body: string;
+    readonly expected: readonly ProbeDiagnostic[];
+  }[],
+  testImport: string,
+): Promise<ProbeComparison[]> {
+  const path = (index: number) => `test/probe-${index}.test.ts`;
+  const paths = probes.map((_, index) => path(index));
+  const files: Record<string, string> = {
+    ".oxlintrc.json": frameworkConfig(),
+    "test/foreign.ts":
+      "export function inProbe(_files: unknown, _run: () => void): void {} export function expectDiagnostics(): void {}",
+  };
+  for (const [index, probe] of probes.entries()) {
+    files[path(index)] = `${testImport}\nimport assert from "node:assert/strict";\n${probe.body}`;
+  }
+  const result = await inProbe(files, (directory) => Promise.resolve(lint(directory, paths)));
+  assert.equal(
+    result.status,
+    probes.some((probe) => probe.expected.length > 0) ? 1 : 0,
+    result.stdout,
+  );
+  assert(
+    result.diagnostics.every(({ filename }) => paths.includes(filename)),
+    result.stdout,
+  );
+  const compare = (a: ProbeDiagnostic, b: ProbeDiagnostic) =>
+    a[1] === b[1] ? a[0].localeCompare(b[0]) : a[1] - b[1];
+  return probes.map((probe, index) => ({
+    name: probe.name ?? path(index),
+    actual: result.diagnostics
+      .filter(({ filename }) => filename === paths[index])
+      .map(({ identity, line }): ProbeDiagnostic => [identity, line])
+      .sort(compare),
+    expected: probe.expected.toSorted(compare),
+  }));
+}

@@ -1,5 +1,12 @@
+import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
-import { expectDiagnostics, frameworkConfig, inProbe, lint } from "./quality-probe-support.ts";
+import {
+  expectDiagnostics,
+  frameworkConfig,
+  inProbe,
+  lint,
+  lintProbes,
+} from "./quality-probe-support.ts";
 
 const missing = "node-test(expect-assertions)";
 const conditional = "node-test(no-conditional-assertions)";
@@ -626,26 +633,6 @@ const cases = [
   readonly expected: readonly (readonly [string, number])[];
 }[];
 
-for (const probe of cases) {
-  nodeTest(`native scope/code-path assertion ownership: ${probe.name}`, async () => {
-    await inProbe(
-      {
-        ".oxlintrc.json": frameworkConfig(),
-        "test/probe.test.ts": `import test from "node:test";\nimport assert from "node:assert/strict";\n${probe.body}`,
-        "test/foreign.ts":
-          "export function inProbe(_files: unknown, _run: () => void): void {} export function expectDiagnostics(): void {}",
-      },
-      async (directory) => {
-        expectDiagnostics(
-          lint(directory, ["test/probe.test.ts"]),
-          probe.expected,
-          "test/probe.test.ts",
-        );
-      },
-    );
-  });
-}
-
 const exceptionCases = [
   {
     name: "native handler cannot suppress optional payload",
@@ -784,20 +771,10 @@ for (const [index, probe] of originCases.entries()) {
   });
 }
 
-for (const probe of exceptionCases) {
-  nodeTest(`conditional exception proof: ${probe.name}`, async () => {
-    await inProbe(
-      {
-        ".oxlintrc.json": frameworkConfig(),
-        "test/probe.test.ts": `import test from "node:test";\nimport assert from "node:assert/strict";\n${probe.body}`,
-      },
-      async (directory) => {
-        expectDiagnostics(
-          lint(directory, ["test/probe.test.ts"]),
-          probe.expected,
-          "test/probe.test.ts",
-        );
-      },
-    );
-  });
-}
+nodeTest("native assertion ownership and conditional exceptions", async () => {
+  const results = await lintProbes([...cases, ...exceptionCases], 'import test from "node:test";');
+  assert.equal(results.length, cases.length + exceptionCases.length);
+  for (const { name, actual, expected } of results) {
+    assert.deepEqual(actual, expected, name);
+  }
+});

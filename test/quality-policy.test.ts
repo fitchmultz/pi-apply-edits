@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test as nodeTest } from "node:test";
 import { checkSuppressions } from "../scripts/suppression-policy.ts";
 import { checkLanguageScope, checkSourceProfiles } from "../scripts/language-policy.ts";
-import { expectDiagnostics, frameworkConfig, inProbe, lint } from "./quality-probe-support.ts";
+import { lintProbes } from "./quality-probe-support.ts";
 
 const unauthorized = "Unauthorized directive: use a recorded QX ID at its exact file and operation";
 const compilerSuppression = "Compiler suppression is forbidden in maintained source";
@@ -80,9 +80,9 @@ for (const [index, directive] of directives.entries()) {
 nodeTest(
   "exception authorization binds the actual file and operation, not ID or total count",
   () => {
-    const path = "test/apply-edits.test.ts";
+    const path = "test/entry-queue.test.ts";
     const source = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-    const call = "assert.match(result.details.error, expected);";
+    const call = 'assert.equal(await readlink(join(cwd, "moved")), "loop");';
     const directive =
       /^ *\/\/ oxlint-disable-next-line node-test\/no-conditional-assertions[^\n]*\n/mu.exec(
         source,
@@ -95,11 +95,7 @@ nodeTest(
       checkSuppressions("test/copied.test.ts", source)[0]?.message ?? "",
       /Unauthorized directive/u,
     );
-    assert(
-      inspect(source.replace(call, "assert.match(result.summary, expected);")).includes(
-        unauthorized,
-      ),
-    );
+    assert(inspect(source.replace(call, call.replace("loop", "different"))).includes(unauthorized));
     assert(inspect(source.replace("-- QX-003:", "-- QX-999:")).includes(unauthorized));
     const duplicate = inspect(source.replace(call, `${call}\n${directive}    ${call}`));
     assert.match(duplicate[0] ?? "", /Stale or duplicated QX-003.*expected 1, found 2/u);
@@ -200,17 +196,10 @@ const assertionCases = [
   readonly expected: readonly (readonly [string, number])[];
 }[];
 
-for (const [index, probe] of assertionCases.entries()) {
-  nodeTest(`node:test assertion ownership case ${index}`, async () => {
-    await inProbe(
-      {
-        ".oxlintrc.json": frameworkConfig(),
-        "test/probe.test.ts": `import { test as nodeTest } from "node:test";\nimport assert from "node:assert/strict";\n${probe.body}`,
-      },
-      async (directory) => {
-        const result = lint(directory, ["test/probe.test.ts"]);
-        expectDiagnostics(result, probe.expected, "test/probe.test.ts");
-      },
-    );
-  });
-}
+nodeTest("node:test assertion ownership", async () => {
+  const results = await lintProbes(assertionCases, 'import { test as nodeTest } from "node:test";');
+  assert.equal(results.length, assertionCases.length);
+  for (const { name, actual, expected } of results) {
+    assert.deepEqual(actual, expected, name);
+  }
+});

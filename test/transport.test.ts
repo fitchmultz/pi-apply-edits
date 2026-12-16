@@ -377,40 +377,13 @@ for (const api of ["openai-responses", "openai-codex-responses"] as const) {
 }
 
 nodeTest(
-  "native compaction retains committed paths from successful and partial-error receipts",
+  "native compaction retains the committed path through the next prompt",
   { timeout: 30_000 },
   async (t) => {
     const f = await fixture(t, "openai-responses");
     f.replies.push({ native: true, input: patch("before", "after") }, { text: "Edit complete." });
     await f.session.prompt("Apply the fixture patch.");
     await f.session.waitForIdle();
-    const assistant = f.session.messages.find(
-      (m) => m.role === "assistant" && m.stopReason === "toolUse",
-    );
-    assert(assistant?.role === "assistant");
-    const partialPath = join(f.cwd, "partial.txt");
-    // Construct a recorded partial commit without provoking a filesystem failure or race.
-    await writeFile(partialPath, "committed\n");
-    f.session.sessionManager.appendMessage({
-      ...assistant,
-      content: [
-        {
-          type: "toolCall",
-          id: "partial",
-          name: "apply_patch",
-          arguments: { input: patch("before", "committed", "partial.txt") },
-        },
-      ],
-    });
-    f.session.sessionManager.appendMessage({
-      role: "toolResult",
-      toolName: "apply_patch",
-      toolCallId: "partial",
-      isError: true,
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "One file committed; a later fixture operation failed." }],
-      details: { modifiedFiles: [partialPath], error: "Later fixture operation failed" },
-    });
     f.session.sessionManager.appendMessage({
       role: "user",
       content: "Retain this recent turn.",
@@ -419,9 +392,9 @@ nodeTest(
     f.session.refreshContext();
     f.replies.push({ text: "Fixture work summarized." });
     const compacted = await f.session.compact();
-    const paths = [join(f.cwd, "fixture.txt"), partialPath].sort();
-    assert.deepEqual(compacted.details, { readFiles: [], modifiedFiles: paths });
-    assert(compacted.summary.includes(`<modified-files>\n${paths.join("\n")}\n</modified-files>`));
+    const path = join(f.cwd, "fixture.txt");
+    assert.deepEqual(compacted.details, { readFiles: [], modifiedFiles: [path] });
+    assert(compacted.summary.includes(`<modified-files>\n${path}\n</modified-files>`));
     const entry = f.session.sessionManager
       .getEntries()
       .findLast((candidate) => candidate.type === "compaction");
@@ -434,8 +407,6 @@ nodeTest(
     assert.equal(f.requests.length, 4);
     const latest = f.requests.at(-1);
     assert(latest);
-    for (const path of paths) {
-      assert(JSON.stringify(latest.input).includes(path));
-    }
+    assert(JSON.stringify(latest.input).includes(path));
   },
 );

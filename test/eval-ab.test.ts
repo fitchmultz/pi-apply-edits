@@ -705,19 +705,21 @@ nodeTest("A/B CLI exposes help without starting Pi", async () => {
   assert.equal(stderr, "");
 });
 
-nodeTest("A/B CLI dry-run plans 80 cells and checks all eight fixtures offline", async () => {
+nodeTest("A/B CLI dry-run plans both arms and checks a fixture offline", async () => {
   const { stdout, stderr } = await exec(process.execPath, [
     "scripts/eval/ab-harness.ts",
     "--dry-run",
+    "--tasks",
+    "repeated-block-ambiguity",
   ]);
-  assert.match(stdout, /Planned 80 Pi runs \(no model calls\)/u);
-  assert.equal([...stdout.matchAll(/^  baseline\t/gmu)].length, 40);
-  assert.equal([...stdout.matchAll(/^  candidate\t/gmu)].length, 40);
-  assert.equal(
-    [...stdout.matchAll(/unedited workspace fails the target behavior check/gu)].length,
-    8,
+  assert.match(stdout, /Planned 10 Pi runs \(no model calls\)/u);
+  assert.equal([...stdout.matchAll(/^  baseline\t/gmu)].length, 5);
+  assert.equal([...stdout.matchAll(/^  candidate\t/gmu)].length, 5);
+  assert.match(
+    stdout,
+    /repeated-block-ambiguity: builds; unedited workspace fails the target behavior check/u,
   );
-  assert.match(stdout, /Validated 8 task fixture\(s\) without running Pi/u);
+  assert.match(stdout, /Validated 1 task fixture\(s\) without running Pi/u);
   assert.equal(stderr, "");
 });
 

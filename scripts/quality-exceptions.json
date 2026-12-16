@@ -1,48 +1,34 @@
 [
   {
-    "path": "test/apply-edits.test.ts",
-    "rule": "node-test/no-conditional-assertions",
-    "id": "QX-003",
-    "selector": "function assertFailure > if expected instanceof RegExp > assert.match(result.details.error, expected)",
-    "count": 1
-  },
-  {
-    "path": "test/apply-edits.test.ts",
-    "rule": "node-test/no-conditional-assertions",
-    "id": "QX-003",
-    "selector": "function assertFailure > else expected instanceof RegExp > assert.equal( expected(Object.assign(new Error(result.details.error), { details: result.details })), true, )",
-    "count": 1
-  },
-  {
-    "path": "test/apply-edits.test.ts",
+    "path": "test/publication.test.ts",
     "rule": "node-test/no-conditional-assertions",
     "id": "QX-003",
     "selector": "test `${linkCode === \"EIO\" ? \"create failure\" : \"exclusive-create fallback success\"} discloses an unverifiable temporary file` > if linkCode === \"EIO\" > assertFailure( operation, /the temporary create file's cleanup failed and its final state is unknown; it may remain at .* or elsewhere, or only leftover temporary directories may remain/s, )",
     "count": 1
   },
   {
-    "path": "test/apply-edits.test.ts",
+    "path": "test/publication.test.ts",
     "rule": "node-test/no-conditional-assertions",
     "id": "QX-003",
     "selector": "test `${linkCode === \"EIO\" ? \"create failure\" : \"exclusive-create fallback success\"} discloses an unverifiable temporary file` > if linkCode === \"EIO\" > assert.rejects(lstat(join(directory, \"file\")), /ENOENT/)",
     "count": 1
   },
   {
-    "path": "test/apply-edits.test.ts",
+    "path": "test/publication.test.ts",
     "rule": "node-test/no-conditional-assertions",
     "id": "QX-003",
     "selector": "test `${linkCode === \"EIO\" ? \"create failure\" : \"exclusive-create fallback success\"} discloses an unverifiable temporary file` > else linkCode === \"EIO\" > assert.equal(await readFile(join(directory, \"file\"), \"utf8\"), \"secret\\n\")",
     "count": 1
   },
   {
-    "path": "test/apply-edits.test.ts",
+    "path": "test/publication.test.ts",
     "rule": "node-test/no-conditional-assertions",
     "id": "QX-003",
     "selector": "test `${linkCode === \"EIO\" ? \"create failure\" : \"exclusive-create fallback success\"} discloses an unverifiable temporary file` > else linkCode === \"EIO\" > assert.match(result.summary, /used exclusive write publication/)",
     "count": 1
   },
   {
-    "path": "test/apply-edits.test.ts",
+    "path": "test/publication.test.ts",
     "rule": "node-test/no-conditional-assertions",
     "id": "QX-003",
     "selector": "test `${linkCode === \"EIO\" ? \"create failure\" : \"exclusive-create fallback success\"} discloses an unverifiable temporary file` > else linkCode === \"EIO\" > assert.match( result.summary, /temporary link's cleanup failed and its final state is unknown/, )",

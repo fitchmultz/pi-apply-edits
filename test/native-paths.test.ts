@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { registerMutation } from "../src/editing/queue.ts";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { applyPatchToFiles, replaceTextInFiles, writeFiles } from "../src/apply-edits.ts";
 import { planNewFile, publishNewFile } from "../src/file-system.ts";
@@ -191,7 +191,7 @@ nodeTest(
       return result;
     });
     try {
-      await delay(40);
+      await registerMutation(() => Promise.resolve({ operation: Promise.resolve() }));
       assert.equal(completed, false);
       assert.equal(await readFile(join(cwd, "target"), "utf8"), "lexical\n");
     } finally {

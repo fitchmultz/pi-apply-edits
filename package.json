@@ -48,6 +48,8 @@
     "format:check": "oxfmt --check .",
     "policy:check": "node scripts/check-policy.ts",
     "quality:probes": "node --test test/quality*.test.ts",
+    "check:static": "node scripts/check.ts static",
+    "check:runtime": "node scripts/check.ts runtime",
     "check": "node scripts/check.ts",
     "check:compat": "npm run check",
     "prepublishOnly": "npm run check"
