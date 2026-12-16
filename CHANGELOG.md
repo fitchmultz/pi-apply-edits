@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 1.1.29 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor: split static/runtime compatibility gates, wire release coverage reuse, and speed up tests (#189) ([e28bb85](https://github.com/fitchmultz/pi-apply-edits/commit/e28bb85cb21b6e1df2b094ab671cf6d27fd54ee0))
+
+### What's Changed
+
+- refactor: split static/runtime compatibility gates, wire release coverage reuse, and speed up tests by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/189
+- Schedule larger runtime suites first and refresh CI action pins by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/190
+- perf: guard mid-session builtin edit/write re-activation and tighten tool schemas by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/191
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.28...v1.1.29
+
 ## 1.1.28 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
