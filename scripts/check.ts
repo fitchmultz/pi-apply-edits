@@ -18,12 +18,12 @@ if (gates.length === 0) {
 // Start long-running suites first so a late worker cannot strand the rest of the pool.
 function runtimeTests(): string[] {
   const priority = [
+    "batch-receipts",
     "eval-ab",
     "apply-edits",
     "publication",
     "native-metadata",
     "queue-paths",
-    "batch-opt",
   ]
     .map((name) => name + ".test.ts")
     .reverse();

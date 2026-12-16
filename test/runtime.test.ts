@@ -645,6 +645,12 @@ nodeTest(
       [call("denied", { files: [{ path: "denied", content: "bad", mode: "create" }] })],
       [call("apply-patch", { input: patch("same.txt", "before", "changed") }, "apply_patch")],
       [
+        call("preview-write", {
+          files: [{ path: "same.txt", content: "preview\n", mode: "replace" }],
+          preview: true,
+        }),
+      ],
+      [
         call("create", {
           files: [
             { path: "created", content: createBody, mode: "create", preserveFormatting: null },
@@ -730,6 +736,7 @@ nodeTest(
     for (const id of [
       "preview-patch",
       "apply-patch",
+      "preview-write",
       "create",
       "replace",
       "batch",
