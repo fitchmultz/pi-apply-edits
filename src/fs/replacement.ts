@@ -52,7 +52,7 @@ export async function publishReplacement(
   hooks?: ReadonlyReplacementPublishHooks,
 ): Promise<string[]> {
   const prepared = await prepareReplacement(snapshot, bytes, signal, hooks);
-  return publishPreparedReplacement(prepared);
+  return prepared.publish();
 }
 
 export async function prepareReplacement(
@@ -67,15 +67,6 @@ export async function prepareReplacement(
     throw new Error(`${support.reason}. No changes were written.`);
   }
   return new ReplacementPublication(snapshot, bytes, signal, hooks).stage(support.strategy);
-}
-
-/** Consumes the preparation, including identity-checked cleanup on publication failure. */
-export function publishPreparedReplacement(prepared: PreparedReplacement): Promise<string[]> {
-  return prepared.publish();
-}
-
-export function discardPreparedReplacement(prepared: PreparedReplacement): Promise<void> {
-  return prepared.discard();
 }
 
 type ReplacementStrategy = Extract<ReplacementSupport, { supported: true }>["strategy"];

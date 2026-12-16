@@ -3,12 +3,10 @@ import { AmbiguousPatchError } from "../patch/diagnostics.ts";
 import {
   DirtyParentSyncTracker,
   discardPreparedNestedFiles,
-  discardPreparedReplacement,
   preparePlannedNestedFiles,
   prepareReplacement,
   publishNewFile,
   publishPreparedNestedFiles,
-  publishPreparedReplacement,
   throwIfAborted,
   type PreparedReplacement,
 } from "../file-system.ts";
@@ -490,7 +488,7 @@ class EditingBatch {
     if ("error" in outcome) {
       throw outcome.error;
     }
-    return publishPreparedReplacement(outcome.prepared);
+    return outcome.prepared.publish();
   }
   private async flushParents(): Promise<void> {
     await this.parents.flush((index, warning) => {
@@ -509,7 +507,7 @@ class EditingBatch {
         continue;
       }
       try {
-        await discardPreparedReplacement(outcome.prepared);
+        await outcome.prepared.discard();
       } catch (error) {
         failures.push(`files[${index}]: ${errorMessage(error)}`);
       }
