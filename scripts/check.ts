@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { run } from "node:test";
 import { spec } from "node:test/reporters";
 
@@ -15,22 +15,14 @@ if (gates.length === 0) {
   throw new Error("Expected static or runtime");
 }
 
-// Start long-running suites first so a late worker cannot strand the rest of the pool.
+// Start larger suites first so fewer workers sit idle waiting for the last suite to finish.
 function runtimeTests(): string[] {
-  const priority = [
-    "batch-receipts",
-    "eval-ab",
-    "apply-edits",
-    "publication",
-    "native-metadata",
-    "queue-paths",
-  ]
-    .map((name) => name + ".test.ts")
-    .reverse();
   return readdirSync("test")
     .filter((name) => name.endsWith(".test.ts") && !name.startsWith("quality"))
-    .sort((a, b) => priority.indexOf(b) - priority.indexOf(a))
-    .map((name) => "test/" + name);
+    .map((name) => "test/" + name)
+    .map((file) => ({ file, size: statSync(file).size }))
+    .sort((a, b) => (a.size === b.size ? a.file.localeCompare(b.file) : b.size - a.size))
+    .map(({ file }) => file);
 }
 
 for (const gate of gates) {
