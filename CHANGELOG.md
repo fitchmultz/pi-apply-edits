@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.30 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: index corrected line matches and defer editing engines (#192) ([a30346e](https://github.com/fitchmultz/pi-apply-edits/commit/a30346ec31e094d0174afd77c07884ddf022de57))
+
+### What's Changed
+
+- perf: index corrected line matches and defer editing engines by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/192
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.29...v1.1.30
+
 ## 1.1.29 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
