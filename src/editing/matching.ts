@@ -1,6 +1,5 @@
 import {
   FUZZY_CONTENT_CHARS,
-  FUZZY_CONTENT_LINES,
   FUZZY_PATTERN_BYTES,
   FUZZY_PATTERN_LINES,
   MAX_REPLACEMENTS,
@@ -12,7 +11,6 @@ import {
 } from "./contracts.ts";
 import { prepareIndentLine, reindentReplacement, type PreparedIndentLine } from "./indentation.ts";
 import {
-  countTextLines,
   findOccurrences,
   splitLines,
   uniformLineEnding,
@@ -23,9 +21,9 @@ import {
   hasFinalLineEnding,
   lazyLineEnding,
   type LineEnding,
-  type TextLine,
 } from "./text.ts";
-import { throwExpansionError } from "./replacements.ts";
+import { applyReplacements, throwExpansionError } from "./replacements.ts";
+import { CorrectionLines } from "./correction-lines.ts";
 
 export function toReplacement(
   range: {
@@ -97,8 +95,10 @@ interface MatchFailure {
 }
 export type MatchAttempt = MatchResult | MatchFailure;
 interface SearchLines {
-  readonly content: readonly TextLine[];
-  readonly search: readonly TextLine[];
+  readonly content: CorrectionLines;
+  readonly bodies: readonly string[];
+  readonly probeOffsets: readonly number[];
+  readonly candidates: readonly number[];
 }
 const NO_MATCH: MatchFailure = { strategy: "missing", correctionSkipped: false };
 const CORRECTION_LIMIT: MatchFailure = { strategy: "missing", correctionSkipped: true };
@@ -107,15 +107,58 @@ const CORRECTION_LIMIT: MatchFailure = { strategy: "missing", correctionSkipped:
 // 10M comparisons without a guard; 2M finishes in ~15 ms while normal 250 KB+ files pass).
 const MAX_NORMALIZED_LINE_COMPARISONS = 2_000_000;
 
-export function findMatch(content: string, search: EditSearch): MatchAttempt {
-  const exact = exactMatches(content, search);
-  if (exact.length > 0) {
-    return { strategy: "exact", replacements: exact };
+/** Each ordered file plan owns its index. Exact-only plans never build one. */
+export class MatchingDocument {
+  private lines: CorrectionLines | undefined;
+  text: string;
+
+  constructor(text: string) {
+    this.text = text;
   }
-  const lines = searchableLines(content, search);
-  if ("strategy" in lines) {
-    return lines;
+
+  apply(edits: readonly Replacement[], maxResultLength: number): void {
+    const next = applyReplacements(this.text, edits, maxResultLength);
+    this.lines = next.length <= FUZZY_CONTENT_CHARS ? this.lines?.update(next, edits) : undefined;
+    this.text = next;
   }
+
+  find(search: EditSearch): MatchAttempt {
+    const exact = exactMatches(this.text, search);
+    if (exact.length > 0) {
+      return { strategy: "exact", replacements: exact };
+    }
+    if (
+      this.text.length > FUZZY_CONTENT_CHARS ||
+      Buffer.byteLength(search.oldText) > FUZZY_PATTERN_BYTES
+    ) {
+      return CORRECTION_LIMIT;
+    }
+    const pattern = splitLines(search.oldText);
+    if (pattern.length > FUZZY_PATTERN_LINES) {
+      return CORRECTION_LIMIT;
+    }
+    this.lines ??= new CorrectionLines(this.text);
+    if (this.lines.overBudget) {
+      return CORRECTION_LIMIT;
+    }
+    const first = search.partialFirstLine === true ? 1 : 0;
+    if (pattern.length === 0 || this.lines.length - first < pattern.length) {
+      return NO_MATCH;
+    }
+    const bodies = pattern.map((line) => line.body);
+    const probeOffsets = selectProbeOffsets(bodies);
+    const probe = literalProbe(bodies, probeOffsets);
+    const candidates = this.lines.candidates(probe, first, this.lines.length - pattern.length);
+    return correctedMatch(this.text, search, {
+      content: this.lines,
+      bodies,
+      probeOffsets,
+      candidates,
+    });
+  }
+}
+
+function correctedMatch(content: string, search: EditSearch, lines: SearchLines): MatchAttempt {
   const normalized = lineBlockMatches(content, search, lines, false);
   if (normalized === "budget-exceeded") {
     return CORRECTION_LIMIT;
@@ -132,26 +175,21 @@ export function findMatch(content: string, search: EditSearch): MatchAttempt {
   }
   return NO_MATCH;
 }
-function searchableLines(content: string, search: EditSearch): SearchLines | MatchFailure {
-  if (Buffer.byteLength(search.oldText) > FUZZY_PATTERN_BYTES) {
-    return CORRECTION_LIMIT;
+// Typography only produces spaces, quotes and hyphens. Every other literal
+// inside a normalized probe must occur verbatim even after an indent shift.
+// Restrict this filter to existing probes so it cannot bypass the work budget.
+function literalProbe(bodies: readonly string[], offsets: readonly number[]) {
+  let literal = "";
+  let offset = 0;
+  for (const index of offsets) {
+    for (const part of normalizeLine(required(bodies[index])).split(/["' \t-]+/)) {
+      if (part.length > literal.length) {
+        literal = part;
+        offset = index;
+      }
+    }
   }
-  const searchLines = splitLines(search.oldText);
-  if (searchLines.length > FUZZY_PATTERN_LINES) {
-    return CORRECTION_LIMIT;
-  }
-  if (searchLines.length === 0) {
-    return NO_MATCH;
-  }
-  if (content.length > FUZZY_CONTENT_CHARS || countTextLines(content) > FUZZY_CONTENT_LINES) {
-    return CORRECTION_LIMIT;
-  }
-  const lines = splitLines(content);
-  const contentLines = search.partialFirstLine === true ? lines.slice(1) : lines;
-  if (contentLines.length >= searchLines.length) {
-    return { content: contentLines, search: searchLines };
-  }
-  return NO_MATCH;
+  return { literal, offset, key: normalizeLine(required(bodies[offset])).trimStart() };
 }
 function selectProbeOffsets(lines: readonly string[]): readonly number[] {
   const last = lines.length - 1;
@@ -173,16 +211,11 @@ function selectProbeOffsets(lines: readonly string[]): readonly number[] {
   }
   return offsets;
 }
-interface BlockSearch {
-  readonly lines: readonly TextLine[];
+interface BlockSearch extends SearchLines {
   readonly size: number;
   readonly ignoreBaseIndent: boolean;
-  readonly probeOffsets: readonly number[];
   readonly normalizedSearch?: readonly string[] | undefined;
-  readonly normalizedContent?: readonly string[] | undefined;
   readonly indentSearch?: readonly PreparedIndentLine[] | undefined;
-  readonly indentContent?: readonly PreparedIndentLine[] | undefined;
-  readonly bodies: readonly string[];
   readonly includeFinalEnding: boolean;
   readonly fallbackEnding: () => LineEnding;
   readonly search: EditSearch;
@@ -194,13 +227,12 @@ interface WindowCheck {
 }
 function matchNormalizedWindow(block: BlockSearch, start: number, budget: number): WindowCheck {
   const search = required(block.normalizedSearch);
-  const content = required(block.normalizedContent);
   for (const offset of block.probeOffsets) {
-    if (content[start + offset] !== search[offset]) {
+    if (block.content.at(start + offset).normalized !== search[offset]) {
       return { matched: false, remaining: budget };
     }
   }
-  if (block.includeFinalEnding && block.lines[start + block.size - 1]?.ending === "") {
+  if (block.includeFinalEnding && block.content.line(start + block.size - 1).ending === "") {
     return { matched: false, remaining: budget };
   }
   let remaining = budget;
@@ -209,7 +241,7 @@ function matchNormalizedWindow(block: BlockSearch, start: number, budget: number
     if (remaining < 0) {
       return { matched: false, remaining };
     }
-    if (content[start + offset] !== search[offset]) {
+    if (block.content.at(start + offset).normalized !== search[offset]) {
       return { matched: false, remaining };
     }
   }
@@ -231,22 +263,20 @@ function nextIndentDelta(
 }
 function probesMatchIndent(block: BlockSearch, start: number): boolean {
   const search = required(block.indentSearch);
-  const content = required(block.indentContent);
   return block.probeOffsets.every((offset) => {
-    const candidate = content[start + offset];
+    const candidate = block.content.at(start + offset).indent;
     const expected = search[offset];
-    return candidate !== undefined && expected !== undefined && candidate.body === expected.body;
+    return expected !== undefined && candidate.body === expected.body;
   });
 }
 function matchIndentedWindow(block: BlockSearch, start: number, budget: number): WindowCheck {
   if (
     !probesMatchIndent(block, start) ||
-    (block.includeFinalEnding && block.lines[start + block.size - 1]?.ending === "")
+    (block.includeFinalEnding && block.content.line(start + block.size - 1).ending === "")
   ) {
     return { matched: false, remaining: budget };
   }
   const search = required(block.indentSearch);
-  const content = required(block.indentContent);
   let remaining = budget;
   let delta: number | undefined;
   for (let offset = 0; offset < block.size; offset++) {
@@ -254,7 +284,7 @@ function matchIndentedWindow(block: BlockSearch, start: number, budget: number):
     if (remaining < 0) {
       return { matched: false, remaining };
     }
-    const step = nextIndentDelta(content[start + offset], search[offset], delta);
+    const step = nextIndentDelta(block.content.at(start + offset).indent, search[offset], delta);
     if (!step.ok) {
       return { matched: false, remaining };
     }
@@ -263,7 +293,7 @@ function matchIndentedWindow(block: BlockSearch, start: number, budget: number):
   return { matched: true, remaining };
 }
 function windowReplacement(block: BlockSearch, start: number): Replacement {
-  const window = block.lines.slice(start, start + block.size);
+  const window = block.bodies.map((_, offset) => block.content.line(start + offset));
   const first = required(window[0]);
   const last = required(window.at(-1));
   const ending = window.find((line) => line.ending !== "")?.ending;
@@ -294,21 +324,13 @@ function lineBlockMatches(
   lines: SearchLines,
   ignoreBaseIndent: boolean,
 ): Replacement[] | "budget-exceeded" {
-  const bodies = lines.search.map((line) => line.body);
+  const { bodies } = lines;
   return collectBlockMatches(content, search, {
-    lines: lines.content,
-    size: lines.search.length,
+    ...lines,
+    size: bodies.length,
     ignoreBaseIndent,
-    probeOffsets: selectProbeOffsets(bodies),
-    bodies,
     normalizedSearch: ignoreBaseIndent ? undefined : bodies.map(normalizeLine),
-    normalizedContent: ignoreBaseIndent
-      ? undefined
-      : lines.content.map((line) => normalizeLine(line.body)),
     indentSearch: ignoreBaseIndent ? bodies.map(prepareIndentLine) : undefined,
-    indentContent: ignoreBaseIndent
-      ? lines.content.map((line) => prepareIndentLine(line.body))
-      : undefined,
     includeFinalEnding: hasFinalLineEnding(search.oldText),
     fallbackEnding: lazyLineEnding(content),
     search,
@@ -342,7 +364,7 @@ function collectBlockMatches(
   // all: true applies only non-overlapping windows, so only those count toward expansion.
   let countedEnd = 0;
   let remaining = MAX_NORMALIZED_LINE_COMPARISONS;
-  for (let start = 0; start <= block.lines.length - block.size; start++) {
+  for (const start of block.candidates) {
     const check = block.ignoreBaseIndent
       ? matchIndentedWindow(block, start, remaining)
       : matchNormalizedWindow(block, start, remaining);

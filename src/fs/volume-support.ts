@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { temporaryPath, unlinkOwnedPath } from "./cleanup.ts";
 import { errorMessage, fallbackAllowed } from "./errors.ts";
 import { sameIdentity } from "./observation.ts";
+import { notifyUnsupportedFilesystem } from "./support.ts";
 
 interface VolumeSupport {
   /** How the filesystem breaks the file identity that publication verifies, if it does. */
@@ -12,22 +13,6 @@ interface VolumeSupport {
 }
 
 const volumes = new Map<bigint, Promise<VolumeSupport>>();
-const listeners = new Set<(directory: string) => void>();
-
-/** Observe publications refused because their filesystem cannot support them. */
-export function onUnsupportedFilesystem(listener: (directory: string) => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-export function notifyUnsupportedFilesystem(directory: string): void {
-  for (const listener of listeners) {
-    listener(directory);
-  }
-}
-
 /**
  * Hard-link publication verifies inode identity and link counts. Filesystems such as FAT,
  * exFAT, and Docker Desktop's VirtioFS do not keep them, so their files are refused before

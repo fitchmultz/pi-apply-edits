@@ -17,10 +17,10 @@ import {
 } from "../fs/contracts.ts";
 import { isMissingPathError } from "../fs/errors.ts";
 import { ReplacementPublicationError } from "../fs/replacement.ts";
+import { resolveInputPath } from "../native-path.ts";
 import {
   registerMutation,
   withMutationLocks,
-  resolveInputPath,
   mutationQueueKeys,
   entryMutationQueueKeys,
   assertDistinctTargets,
@@ -254,7 +254,7 @@ class EditingBatch {
         async () => {
           // An earlier move may have introduced aliases; refresh while reservations remain held.
           this.resolved = await this.resolveFiles();
-          return this.resolved.targets.flatMap((item) => item.queueKeys);
+          return this.resolved.targets;
         },
       ),
     };

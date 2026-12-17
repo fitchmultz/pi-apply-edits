@@ -13,7 +13,7 @@ import {
 } from "./editing/contracts.ts";
 
 export { applyTargetedEdits } from "./editing/targeted.ts";
-export { resolveInputPath } from "./editing/queue.ts";
+export { resolveInputPath } from "./native-path.ts";
 export { MAX_EDITS_PER_FILE, MAX_BATCH_FILES } from "./editing/contracts.ts";
 export type {
   InsertPosition,

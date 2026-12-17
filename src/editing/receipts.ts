@@ -2,7 +2,7 @@ import { sep } from "node:path";
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch, type StructuredPatch } from "diff";
 import { PublicationError } from "../file-system.ts";
 import { countTextLines } from "./text.ts";
-import { resolveInputPath } from "./queue.ts";
+import { resolveInputPath } from "../native-path.ts";
 import {
   errorMessage,
   required,
@@ -229,7 +229,7 @@ function emptyReceipt(input: UnreachedFile, cwd: string): ReceiptEvidence {
     ...(input.moveTo === undefined ? {} : { moveTo: resolveInputPath(input.moveTo, cwd) }),
   };
 }
-export function mutableDetails(details: ApplyEditsBatchDetails): MutableBatchDetails {
+function mutableDetails(details: ApplyEditsBatchDetails): MutableBatchDetails {
   return {
     ...details,
     modifiedFiles: [...details.modifiedFiles],

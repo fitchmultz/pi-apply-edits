@@ -12,7 +12,7 @@ import {
 } from "./errors.ts";
 import { copyMacosFile, macosAddon, macosSystemError, transferMacosAcl } from "./macos-acl.ts";
 import { lstatIfExists, sameIdentity, sameSnapshotStats } from "./observation.ts";
-import { notifyUnsupportedFilesystem } from "./volume-support.ts";
+import { notifyUnsupportedFilesystem } from "./support.ts";
 
 type SupportedReplacement = Exclude<ReplacementSupport, { readonly supported: false }>;
 
@@ -48,18 +48,6 @@ export function execText(
 }
 
 let cachedReplacementSupport: Promise<ReplacementSupport> | undefined;
-
-/**
- * Fast, side-effect-free platform gate for session startup. Avoids loading the macOS native
- * addon or spawning Linux/Android probe subprocesses until an edit actually runs.
- */
-export function maySupportExistingFileReplacement(): boolean {
-  return (
-    (process.platform === "darwin" && process.arch === "arm64") ||
-    process.platform === "linux" ||
-    process.platform === "android"
-  );
-}
 
 export async function supportsExistingFileReplacement(): Promise<boolean> {
   return (await replacementSupportInfo()).supported;

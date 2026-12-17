@@ -366,6 +366,74 @@ nodeTest("benign typography and trailing whitespace drift match only as complete
   assert.equal(result.matches[0]?.strategy, "normalized");
 });
 
+nodeTest("corrected lookups see changed, shifted and newly inserted rows in order", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "ordered.ts");
+    await writeFile(path, "  “marker”  \r\nsecond\r\n  “other”\r\n");
+    const result = await replaceTextInFiles(
+      {
+        files: [
+          {
+            path,
+            edits: [
+              { oldText: '"marker"', newText: "first" },
+              { oldText: "second", newText: "  “marker”" },
+              { oldText: '  "marker"', newText: "longer replacement\nadded" },
+              { oldText: '"other"', newText: "done" },
+            ],
+          },
+        ],
+      },
+      directory,
+    );
+    assert.equal(result.details.error, undefined, result.summary);
+    assert.equal(result.details.files[0]?.status, "applied");
+    assert.deepEqual(
+      result.details.files[0].matches.map((match) => [match.strategy, match.lines]),
+      [
+        ["indent-normalized", [1]],
+        ["exact", [2]],
+        ["normalized", [2]],
+        ["indent-normalized", [4]],
+      ],
+    );
+    assert.equal(
+      await readFile(path, "utf8"),
+      "  first\r\nlonger replacement\r\nadded\r\n  done\r\n",
+    );
+  });
+});
+
+nodeTest(
+  "a new corrected duplicate makes a later lookup ambiguous without publishing",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const path = join(directory, "ambiguous.txt");
+      const original = "before\n“marker”\n";
+      await writeFile(path, original);
+      const result = await replaceTextInFiles(
+        {
+          files: [
+            {
+              path,
+              edits: [
+                { oldText: '"marker"', newText: '"marker"' },
+                { oldText: "before", newText: "“marker”" },
+                { oldText: '"marker"', newText: "wrong" },
+              ],
+            },
+          ],
+        },
+        directory,
+      );
+      assert.match(result.details.error ?? "", /matched 2 locations.*lines 1, 2/);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.equal(result.details.files[0]?.status, "failed");
+      assert.equal(await readFile(path, "utf8"), original);
+    });
+  },
+);
+
 nodeTest("corrected matching does not fold distinct Unicode identifiers", async () => {
   await inTemporaryDirectory(async (directory) => {
     const path = join(directory, "demo.js");

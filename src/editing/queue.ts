@@ -21,23 +21,14 @@ interface MutationQueues {
 }
 const queues: MutationQueues = pi;
 
-export interface QueueTarget {
+export interface QueueTarget extends QueueKeys {
   readonly inputPath: string;
-  readonly targetKey: string;
-  readonly queueKeys: readonly string[];
-  readonly needsCreateLock: boolean;
   readonly index: number;
 }
 export interface QueueKeys {
   readonly targetKey: string;
   readonly queueKeys: readonly string[];
-  readonly needsCreateLock: boolean;
-}
-export function resolveInputPath(input: string, cwd: string): string {
-  if (typeof input !== "string" || input.length === 0) {
-    throw new Error("path must be a non-empty string");
-  }
-  return operationPath(input, cwd);
+  readonly createRoots: readonly string[];
 }
 function hostMutationKey(path: string): string {
   // Pi folds Windows queue keys even when the file does not exist. Use the key only for comparison.
@@ -89,12 +80,12 @@ export async function entryMutationQueueKeys(filePath: string): Promise<QueueKey
     }
     throw error;
   });
-  return { targetKey: normalizeLockKey(entryPath), queueKeys: [key], needsCreateLock: false };
+  return { targetKey: normalizeLockKey(entryPath), queueKeys: [key], createRoots: [] };
 }
 export async function mutationQueueKeys(filePath: string): Promise<QueueKeys> {
   const resolvedPath = operationPath(filePath);
   try {
-    return contentQueueKeys(await realpath(resolvedPath), false);
+    return contentQueueKeys(await realpath(resolvedPath), []);
   } catch (error) {
     if (!isMissingPathError(error)) {
       if ((await lstat(resolvedPath)).isSymbolicLink()) {
@@ -105,17 +96,19 @@ export async function mutationQueueKeys(filePath: string): Promise<QueueKeys> {
   }
   // Reject dangling aliases before single-key Pi hosts can collapse two locks onto one.
   await assertNotDanglingSymbolicLink(resolvedPath);
-  return contentQueueKeys(await prospectiveTarget(resolvedPath), true);
+  const roots = new Set<string>();
+  const key = await prospectiveTarget(resolvedPath, roots);
+  return contentQueueKeys(key, [...roots].map(normalizeLockKey));
 }
-function contentQueueKeys(key: string, needsCreateLock: boolean): QueueKeys {
-  return { targetKey: normalizeLockKey(key), queueKeys: [key], needsCreateLock };
+function contentQueueKeys(key: string, createRoots: readonly string[]): QueueKeys {
+  return { targetKey: normalizeLockKey(key), queueKeys: [key], createRoots };
 }
-function isAncestor(left: QueueTarget, right: QueueTarget): boolean {
-  const prefix = left.targetKey.endsWith(sep) ? left.targetKey : `${left.targetKey}${sep}`;
-  return right.targetKey.startsWith(prefix);
+function isAncestor(left: string, right: string): boolean {
+  const prefix = left.endsWith(sep) ? left : `${left}${sep}`;
+  return right.startsWith(prefix);
 }
 function rejectAncestorPair(left: QueueTarget, right: QueueTarget): void {
-  if (isAncestor(left, right)) {
+  if (isAncestor(left.targetKey, right.targetKey)) {
     throw new Error(
       `files[${right.index}] (${right.inputPath}) is nested under files[${left.index}] (${left.inputPath}). A batch cannot target a path and one of its ancestors.`,
     );
@@ -191,36 +184,99 @@ export function registerMutation<T>(
   canonicalLockRegistration = registration.then(registrationSettled, registrationSettled);
   return registration.then(({ operation }) => operation);
 }
-const createMutationKey = Symbol("create");
-const pendingMutations = new Map<string | symbol, Promise<void>>();
-export function withMutationLocks<T>(
-  targets: readonly QueueTarget[],
-  operation: () => Promise<T>,
-  refresh: () => Promise<readonly string[]>,
-): Promise<T> {
-  const paths = targets.flatMap((target) => target.queueKeys);
-  const keys: (string | symbol)[] = [
-    ...new Set([...paths.map(hostMutationKey), ...targets.map((target) => target.targetKey)]),
-  ];
-  if (targets.some((target) => target.needsCreateLock)) {
-    keys.push(createMutationKey);
+interface Reservation {
+  readonly keys: Set<string>;
+  readonly roots: Set<string>;
+  readonly settled: Promise<void>;
+  readonly order: number;
+  readonly refresh: () => Promise<readonly QueueTarget[]>;
+}
+let nextReservationOrder = 0;
+const pendingMutations = new Set<Reservation>();
+const publishing = new Set<Reservation>();
+
+function reserve(reservation: Reservation, targets: readonly QueueTarget[]): void {
+  for (const target of targets) {
+    reservation.keys.add(target.targetKey);
+    for (const path of target.queueKeys) {
+      reservation.keys.add(hostMutationKey(path));
+    }
+    for (const root of target.createRoots) {
+      reservation.roots.add(root);
+    }
   }
-  const previous = keys.flatMap((key) => pendingMutations.get(key) ?? []);
-  const run = Promise.all(previous).then(async () =>
-    withOrderedFileLocks(previous.length > 0 ? await refresh() : paths, operation),
-  );
-  const release = (): void => {
-    for (const key of keys) {
-      if (pendingMutations.get(key) === settled) {
-        pendingMutations.delete(key);
+}
+
+function conflicts(left: Reservation, right: Reservation): boolean {
+  for (const key of left.keys) {
+    if (right.keys.has(key)) {
+      return true;
+    }
+  }
+  // As ancestors appear, a later request may discover a deeper missing root.
+  // Reserve the entire claimed subtree locally, never as extra Pi queue keys.
+  for (const a of left.roots) {
+    for (const b of right.roots) {
+      if (a === b || isAncestor(a, b) || isAncestor(b, a)) {
+        return true;
       }
     }
-  };
-  const settled = run.then(release, release);
-  for (const key of keys) {
-    pendingMutations.set(key, settled);
   }
-  return run;
+  return false;
+}
+
+export async function withMutationLocks<T>(
+  targets: readonly QueueTarget[],
+  operation: () => Promise<T>,
+  refresh: () => Promise<readonly QueueTarget[]>,
+): Promise<T> {
+  const { promise: settled, resolve }: PromiseWithResolvers<void> = Promise.withResolvers();
+  const request: Reservation = {
+    keys: new Set(),
+    roots: new Set(),
+    settled,
+    order: ++nextReservationOrder,
+    refresh,
+  };
+  reserve(request, targets);
+  let blockers = [...pendingMutations].filter((other) => conflicts(request, other));
+  pendingMutations.add(request);
+  try {
+    let current = targets;
+    while (blockers.length > 0) {
+      await Promise.all(blockers.map((other) => other.settled));
+      // A link move can make previously disjoint waiters aliases. Re-register
+      // them in order, even if the first waiter's realpath lookup is slower.
+      current = await registerMutation(async () => {
+        for (const other of pendingMutations) {
+          if (other.order < request.order && !publishing.has(other)) {
+            // A waiter can still be blocked on another file. Only its own turn reports a failed lookup.
+            reserve(other, await other.refresh().catch(() => []));
+          }
+        }
+        const refreshed = await refresh();
+        reserve(request, refreshed);
+        return { operation: Promise.resolve(refreshed) };
+      });
+      blockers = [...pendingMutations].filter(
+        (other) => other.order < request.order && conflicts(request, other),
+      );
+      // An independent writer may already own the newly discovered subtree.
+      // Publishers have left the reservation wait graph and cannot wait on us.
+      if (blockers.length === 0) {
+        blockers = [...publishing].filter((other) => conflicts(request, other));
+      }
+    }
+    publishing.add(request);
+    return await withOrderedFileLocks(
+      current.flatMap((target) => target.queueKeys),
+      operation,
+    );
+  } finally {
+    publishing.delete(request);
+    pendingMutations.delete(request);
+    resolve();
+  }
 }
 async function withOrderedFileLocks<T>(
   unordered: readonly string[],

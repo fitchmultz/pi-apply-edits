@@ -29,6 +29,13 @@ export function operationPath(input: string, cwd = process.cwd()): string {
   return relativePath(expanded, directory);
 }
 
+export function resolveInputPath(input: string, cwd: string): string {
+  if (typeof input !== "string" || input.length === 0) {
+    throw new Error("path must be a non-empty string");
+  }
+  return operationPath(input, cwd);
+}
+
 export async function nativeRealpath(path: string): Promise<string> {
   // macOS realpath alone accepts file/ and file/..; stat enforces native traversal.
   await stat(path);
@@ -95,7 +102,7 @@ export async function prospectiveDirectory(path: string): Promise<string> {
 }
 
 // Resolve parents before retrying the target; detects dangling ancestors before queue acquisition.
-export async function prospectiveTarget(path: string): Promise<string> {
+export async function prospectiveTarget(path: string, missingRoots: Set<string>): Promise<string> {
   const parent = dirname(path);
   if (parent === path) {
     return path;
@@ -108,7 +115,7 @@ export async function prospectiveTarget(path: string): Promise<string> {
       throw error;
     }
     await assertNotDanglingSymbolicLink(parent);
-    canonicalParent = await prospectiveTarget(parent);
+    canonicalParent = await prospectiveTarget(parent, missingRoots);
   }
   const candidate = join(canonicalParent, basename(path));
   try {
@@ -119,6 +126,14 @@ export async function prospectiveTarget(path: string): Promise<string> {
     }
     await assertNotDanglingSymbolicLink(candidate);
   }
+  // Keep the first missing component of each branch, including traversal through
+  // missing/../other. Storing every full prefix would cost quadratic space.
+  for (const root of missingRoots) {
+    if (candidate.startsWith(`${root}${sep}`)) {
+      return candidate;
+    }
+  }
+  missingRoots.add(candidate);
   return candidate;
 }
 

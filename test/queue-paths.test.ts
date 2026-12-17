@@ -15,7 +15,12 @@ import { basename, dirname, join, relative as relativePath } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setImmediate as immediate, setTimeout as delay } from "node:timers/promises";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { writeFiles, replaceTextInFiles, resolveInputPath } from "../src/apply-edits.ts";
+import {
+  applyPatchToFiles,
+  writeFiles,
+  replaceTextInFiles,
+  resolveInputPath,
+} from "../src/apply-edits.ts";
 
 import { withRacingFileSystem, withRacingEditing } from "./racing.ts";
 import { filePath, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
@@ -472,6 +477,232 @@ nodeTest(
     });
   },
 );
+
+nodeTest("a blocked create leaves disjoint roots and sibling files free to publish", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const cwd = await realpath(directory);
+    const held = join(cwd, "held/a.txt");
+    let pending!: ReturnType<typeof writeFiles>;
+    await withFileMutationQueue(held, async () => {
+      pending = writeFiles({ files: [{ path: held, content: "held\n", mode: "create" }] }, cwd);
+      const other = await withTimeout(
+        writeFiles(
+          {
+            files: [
+              { path: "held-elsewhere/b.txt", content: "other\n", mode: "create" },
+              { path: "sibling.txt", content: "sibling\n", mode: "create" },
+            ],
+          },
+          cwd,
+        ),
+        "disjoint creates",
+      );
+      assert.equal(other.details.error, undefined, other.summary);
+      assert.deepEqual(
+        other.details.files.map((file) => file.status),
+        ["applied", "applied"],
+      );
+      assert.equal(await readFile(join(cwd, "held-elsewhere/b.txt"), "utf8"), "other\n");
+      assert.equal(await readFile(join(cwd, "sibling.txt"), "utf8"), "sibling\n");
+      await assert.rejects(lstat(held), /ENOENT/);
+    });
+    const result = await pending;
+    assert.equal(result.details.error, undefined, result.summary);
+    assert.equal(await readFile(held, "utf8"), "held\n");
+  });
+});
+
+nodeTest("two waiters newly aliased by a link move still publish in invocation order", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const cwd = await realpath(directory);
+    const real = join(cwd, "real");
+    await mkdir(real);
+    await symlink("real", join(cwd, "source-link"));
+    await writeFile(join(cwd, "gate"), "before\n");
+    const originalRealpath = nodeFs.promises.realpath;
+    const alias = join(cwd, "alias/shared/item");
+    let initialDiscovery = true;
+    let delayed = false;
+    await withRacingEditing(
+      (mock) => {
+        mock.method(
+          nodeFs.promises,
+          "realpath",
+          async (...args: Readonly<Parameters<typeof originalRealpath>>) => {
+            if (!initialDiscovery && !delayed && filePath(args[0]) === alias) {
+              delayed = true;
+              // Give the direct spelling time to finish its refresh first.
+              await delay(100);
+            }
+            return originalRealpath(...args);
+          },
+        );
+      },
+      async (module, registered) => {
+        let move!: ReturnType<typeof module.applyPatchToFiles>;
+        let create!: ReturnType<typeof writeFiles>;
+        let rewrite!: ReturnType<typeof writeFiles>;
+        await withFileMutationQueue(real, async () => {
+          // Both calls wait for the move but their original paths are disjoint.
+          move = module.applyPatchToFiles(
+            "*** Begin Patch\n*** Update File: source-link\n*** Move to: alias\n*** Update File: gate\n@@\n-before\n+opened\n*** End Patch",
+            cwd,
+          );
+          create = module.writeFiles(
+            { files: [{ path: alias, content: "created\n", mode: "create" }] },
+            cwd,
+          );
+          rewrite = module.writeFiles(
+            {
+              files: [
+                { path: "gate", content: "closed\n", mode: "replace" },
+                { path: "real/shared/item", content: "rewritten\n", mode: "replace" },
+              ],
+            },
+            cwd,
+          );
+          await withTimeout(registered(), "both reservations");
+          initialDiscovery = false;
+        });
+        const results = await withTimeout(Promise.all([move, create, rewrite]), "alias waiters");
+        assert.equal(delayed, true);
+        for (const result of results) {
+          assert.equal(result.details.error, undefined, result.summary);
+          assert.ok(result.details.files.every((file) => file.status === "applied"));
+        }
+        assert.equal(await readFile(alias, "utf8"), "rewritten\n");
+        assert.equal(await readFile(join(cwd, "gate"), "utf8"), "closed\n");
+      },
+    );
+  });
+});
+
+nodeTest(
+  "a refreshed writer waits behind an earlier alias still blocked on another file",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const cwd = await realpath(directory);
+      const a = join(cwd, "a.txt");
+      const real = join(cwd, "real_dir");
+      await mkdir(real);
+      await symlink("real_dir", join(cwd, "source-link"));
+      await writeFile(a, "initial\n");
+      const marker = () =>
+        writeFiles(
+          { preview: true, files: [{ path: "marker", content: "probe", mode: "create" }] },
+          cwd,
+        );
+      let held!: ReturnType<typeof writeFiles>;
+      let move!: ReturnType<typeof applyPatchToFiles>;
+      let earlier!: ReturnType<typeof replaceTextInFiles>;
+      let later!: ReturnType<typeof replaceTextInFiles>;
+      await withFileMutationQueue(a, async () => {
+        held = writeFiles({ files: [{ path: a, content: "held\n", mode: "replace" }] }, cwd);
+        await withFileMutationQueue(real, async () => {
+          move = applyPatchToFiles(
+            "*** Begin Patch\n*** Update File: source-link\n*** Move to: link\n*** Add File: real_dir/x.txt\n+first\n*** End Patch",
+            cwd,
+          );
+          earlier = replaceTextInFiles(
+            {
+              files: [
+                { path: a, edits: [{ oldText: "held", newText: "released" }] },
+                { path: "link/x.txt", edits: [{ oldText: "first", newText: "second" }] },
+              ],
+            },
+            cwd,
+          );
+          later = replaceTextInFiles(
+            {
+              files: [{ path: "real_dir/x.txt", edits: [{ oldText: "second", newText: "third" }] }],
+            },
+            cwd,
+          );
+          assert.equal(
+            (await withTimeout(marker(), "initial reservations")).details.error,
+            undefined,
+          );
+        });
+        const moved = await withTimeout(move, "link publication");
+        assert.equal(moved.details.error, undefined, moved.summary);
+        // Let the later writer refresh while the earlier writer is still waiting on a.txt.
+        assert.equal(
+          (await withTimeout(marker(), "refreshed reservations")).details.error,
+          undefined,
+        );
+        assert.equal(await readFile(join(real, "x.txt"), "utf8"), "first\n");
+      });
+      const results = await withTimeout(Promise.all([held, earlier, later]), "ordered writes");
+      for (const result of results) {
+        assert.equal(result.details.error, undefined, result.summary);
+        assert.ok(result.details.files.every((file) => file.status === "applied"));
+      }
+      assert.equal(await readFile(a, "utf8"), "released\n");
+      assert.equal(await readFile(join(real, "x.txt"), "utf8"), "third\n");
+    });
+  },
+);
+
+nodeTest("a queued link move redirects a pending create onto an active missing root", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const cwd = await realpath(directory);
+    const real = join(cwd, "real");
+    await mkdir(real);
+    await symlink("real", join(cwd, "source-link"));
+    const originalMkdir = nodeFs.promises.mkdir;
+    const claimed: PromiseWithResolvers<void> = Promise.withResolvers();
+    const release: PromiseWithResolvers<void> = Promise.withResolvers();
+    await withRacingEditing(
+      (mock) => {
+        mock.method(
+          nodeFs.promises,
+          "mkdir",
+          async (...args: Readonly<Parameters<typeof originalMkdir>>) => {
+            if (filePath(args[0]) === join(real, "shared")) {
+              claimed.resolve();
+              await release.promise;
+            }
+            return originalMkdir(...args);
+          },
+        );
+      },
+      async (module, registered) => {
+        let move!: ReturnType<typeof module.applyPatchToFiles>;
+        let redirected!: ReturnType<typeof writeFiles>;
+        let direct!: ReturnType<typeof writeFiles>;
+        try {
+          await withFileMutationQueue(real, async () => {
+            move = module.applyPatchToFiles(
+              "*** Begin Patch\n*** Update File: source-link\n*** Move to: alias\n*** End Patch",
+              cwd,
+            );
+            redirected = module.writeFiles(
+              { files: [{ path: "alias/shared/a", content: "a", mode: "create" }] },
+              cwd,
+            );
+            await withTimeout(registered(), "initial alias reservation");
+            direct = module.writeFiles(
+              { files: [{ path: "real/shared/b", content: "b", mode: "create" }] },
+              cwd,
+            );
+            await withTimeout(claimed.promise, "direct create before the move");
+          });
+          const moved = await withTimeout(move, "link move");
+          assert.equal(moved.details.error, undefined, moved.summary);
+        } finally {
+          release.resolve();
+        }
+        const results = await withTimeout(Promise.all([redirected, direct]), "both creates");
+        for (const result of results) {
+          assert.equal(result.details.error, undefined, result.summary);
+          assert.equal(result.details.files[0]?.status, "applied");
+        }
+        assert.equal(await readFile(join(real, "shared/a"), "utf8"), "a");
+        assert.equal(await readFile(join(real, "shared/b"), "utf8"), "b");
+      },
+    );
+  });
+});
 
 nodeTest(
   "concurrent creates under one missing root serialize instead of racing the claim",

@@ -2,21 +2,22 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text } from "@earendil-works/pi-tui";
 import { Type, type Static, type TSchema } from "typebox";
-import {
-  applyPatchToFiles,
-  replaceTextInFiles,
-  writeFiles,
-  resolveInputPath,
-  MAX_BATCH_FILES,
-  MAX_EDITS_PER_FILE,
-  type ApplyEditsBatchDetails,
-} from "./apply-edits.ts";
-import { isRecord } from "./editing/contracts.ts";
-import { bindPatchPaths, parsePatch, PATCH_GRAMMAR } from "./patch.ts";
+import type * as Editing from "./apply-edits.ts";
+import { isRecord, MAX_BATCH_FILES, MAX_EDITS_PER_FILE } from "./editing/contracts.ts";
+import { resolveInputPath } from "./native-path.ts";
+import { bindPatchPaths, parsePatch, PATCH_GRAMMAR } from "./patch/parser.ts";
 import { editingResultRenderer } from "./tool-rendering.ts";
 import { receiptSchema, toolResult } from "./tool-results.ts";
 
 export { EDITING_TOOL_NAMES } from "./editing/contracts.ts";
+
+// Share one load so concurrent first calls enter the mutation queue in invocation order.
+let engine: Promise<typeof Editing> | undefined;
+function loadEngine() {
+  engine ??= import("./apply-edits.ts");
+  return engine;
+}
+
 const pathSchema = Type.String({
   minLength: 1,
   description: "Relative to cwd, absolute, or ~/.",
@@ -112,7 +113,7 @@ export const writeFilesSchema = Type.Object(
 
 export type ReplaceTextParameters = Static<typeof replaceTextSchema>;
 export type WriteFilesParameters = Static<typeof writeFilesSchema>;
-type Details = ApplyEditsBatchDetails | undefined;
+type Details = Editing.ApplyEditsBatchDetails | undefined;
 
 // Older hosts ignore the hook. Use the host's parameter type even when it supplies
 // a different TypeBox release than this extension's development dependencies.
@@ -284,6 +285,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     },
     async execute(id, params, signal, onUpdate, ctx) {
       const cwd = admission.resolve(id, params, ctx);
+      const { applyPatchToFiles } = await loadEngine();
       return toolResult(
         await applyPatchToFiles(params.input, cwd, params.preview === true, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
@@ -346,6 +348,7 @@ function createReplaceTool(admission: CwdAdmission): ReplaceTool {
     },
     async execute(id, params, signal, onUpdate, ctx) {
       const cwd = admission.resolve(id, params, ctx);
+      const { replaceTextInFiles } = await loadEngine();
       return toolResult(
         await replaceTextInFiles(params, cwd, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
@@ -380,6 +383,7 @@ function createWriteTool(admission: CwdAdmission): WriteTool {
     },
     async execute(id, params, signal, onUpdate, ctx) {
       const cwd = admission.resolve(id, params, ctx);
+      const { writeFiles } = await loadEngine();
       return toolResult(
         await writeFiles(params, cwd, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
