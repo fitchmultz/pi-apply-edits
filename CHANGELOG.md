@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.31 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Adopt strict Oxlint and Oxfmt v6 and share Node test checks (#193) ([057881f](https://github.com/fitchmultz/pi-apply-edits/commit/057881fd14dc5725c0768e20da8005f3bf890bc7))
+
+### What's Changed
+
+- Adopt strict Oxlint and Oxfmt v6 and share Node test checks by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/193
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.30...v1.1.31
+
 ## 1.1.30 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
