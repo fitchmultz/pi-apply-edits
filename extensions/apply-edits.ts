@@ -6,7 +6,7 @@ import type {
   SourceInfo,
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
-import { maySupportExistingFileReplacement, onUnsupportedFilesystem } from "../src/file-system.ts";
+import { maySupportExistingFileReplacement, onUnsupportedFilesystem } from "../src/fs/support.ts";
 import { isRecord } from "../src/editing/contracts.ts";
 import {
   createEditingCallTracker,

@@ -33,12 +33,7 @@ export interface QueueKeys {
   readonly queueKeys: readonly string[];
   readonly needsCreateLock: boolean;
 }
-export function resolveInputPath(input: string, cwd: string): string {
-  if (typeof input !== "string" || input.length === 0) {
-    throw new Error("path must be a non-empty string");
-  }
-  return operationPath(input, cwd);
-}
+export { resolveInputPath } from "../native-path.ts";
 function hostMutationKey(path: string): string {
   // Pi folds Windows queue keys even when the file does not exist. Use the key only for comparison.
   return process.platform === "win32" ? win32.resolve(path).toLowerCase() : path;

@@ -1112,15 +1112,23 @@ nodeTest(
 const execFile = promisify(execFileCallback);
 
 nodeTest(
-  "session_start defers native addon loading and probe subprocesses until first edit",
+  "session_start defers the editing engine, native addon and probes until first edit",
   async (t) => {
     const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-lazy-start-")));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     await writeFile(join(cwd, "sample.txt"), "before\n");
     const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
+    const engineUrl = new URL("../src/apply-edits.ts", import.meta.url).href;
     const script = `
       import childProcess from "node:child_process";
-      import { syncBuiltinESMExports } from "node:module";
+      import { registerHooks, syncBuiltinESMExports } from "node:module";
+      let engineLoads = 0;
+      registerHooks({
+        load(url, context, nextLoad) {
+          if (url === ${JSON.stringify(engineUrl)}) engineLoads++;
+          return nextLoad(url, context);
+        },
+      });
       const dlopened = [];
       const originalDlopen = process.dlopen;
       process.dlopen = function patchedDlopen(moduleRef, filename, ...rest) {
@@ -1174,6 +1182,7 @@ nodeTest(
       }
       const afterStart = {
         active: [...active],
+        engineLoads,
         dlopened: [...dlopened],
         spawned: [...spawned],
       };
@@ -1187,6 +1196,7 @@ nodeTest(
       );
       const afterFirstEdit = {
         isError: firstEdit.isError === true,
+        engineLoads,
         dlopened: [...dlopened],
         spawned: [...spawned],
       };
@@ -1199,6 +1209,7 @@ nodeTest(
       );
       const afterSecondEdit = {
         isError: secondEdit.isError === true,
+        engineLoads,
         dlopened: [...dlopened],
         spawned: [...spawned],
       };
@@ -1207,7 +1218,9 @@ nodeTest(
     const { stdout } = await execFile(process.execPath, ["--input-type=module", "-e", script]);
     const observed: unknown = JSON.parse(stdout);
     assert.partialDeepStrictEqual(observed, {
-      afterStart: { dlopened: [], spawned: [] },
+      afterStart: { engineLoads: 0, dlopened: [], spawned: [] },
+      afterFirstEdit: { engineLoads: 1 },
+      afterSecondEdit: { engineLoads: 1 },
     });
     await t.test(
       "macOS arm64 loads native addon lazily once and spawns zero subprocesses across edits",

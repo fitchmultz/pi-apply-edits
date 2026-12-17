@@ -20,6 +20,13 @@ export function relativePath(input: string, directory: string): string {
   return isAbsolute(input) ? input : `${prefix}${input}`;
 }
 
+export function resolveInputPath(input: string, cwd: string): string {
+  if (typeof input !== "string" || input.length === 0) {
+    throw new Error("path must be a non-empty string");
+  }
+  return operationPath(input, cwd);
+}
+
 export function operationPath(input: string, cwd = process.cwd()): string {
   const expanded = expandTilde(input);
   if (isAbsolute(expanded)) {

@@ -1,13 +1,12 @@
 import { StringEnum, type JsonValue } from "@earendil-works/pi-ai";
 import { truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import type { ApplyEditsBatchDetails } from "./apply-edits.ts";
+import type { ApplyEditsBatchDetails, EditingExecution } from "./apply-edits.ts";
 import type {
   ReadonlyEditingExecution,
   ReadonlyFileReceipt,
   ReadonlyAppliedEditDetail,
 } from "./editing/contracts.ts";
-import { mutableDetails } from "./editing/receipts.ts";
 
 const matchSchema = Type.Object({
   index: Type.Number(),
@@ -113,7 +112,7 @@ function structuredFile(file: ReadonlyFileReceipt): Static<typeof fileReceiptSch
   };
 }
 
-export function toolResult(result: ReadonlyEditingExecution): {
+export function toolResult(result: EditingExecution): {
   content: { type: "text"; text: string }[];
   details: ApplyEditsBatchDetails;
   structuredContent: JsonValue;
@@ -124,7 +123,7 @@ export function toolResult(result: ReadonlyEditingExecution): {
   if (preview !== undefined) {
     content.push({ type: "text", text: preview.text });
   }
-  // Separate copies keep details and structuredContent independently mutable by hooks and callers.
+  // The execution owns its details; give structuredContent an independent copy for hooks.
   const receipt = {
     modifiedFiles: [...result.details.modifiedFiles],
     files: result.details.files.map(structuredFile),
@@ -143,7 +142,7 @@ export function toolResult(result: ReadonlyEditingExecution): {
   };
   return {
     content,
-    details: mutableDetails(result.details),
+    details: result.details,
     structuredContent,
     isError: result.details.error !== undefined,
   };

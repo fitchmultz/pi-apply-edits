@@ -12,16 +12,11 @@ import {
   type MatchStrategy,
   type InsertPosition,
 } from "./contracts.ts";
-import { findMatch, toReplacement, type MatchAttempt } from "./matching.ts";
+import { MatchingDocument, toReplacement, type MatchAttempt } from "./matching.ts";
 import { missingEditMessage, orderedEditState } from "./diagnostics.ts";
 import { targetedAmbiguity, type AmbiguityMode } from "./ambiguity.ts";
 import { hasFinalLineEnding, lineNumbersAt, lineStartAt } from "./text.ts";
-import {
-  EditExpansionError,
-  applyReplacements,
-  hasOverlaps,
-  nonOverlapping,
-} from "./replacements.ts";
+import { EditExpansionError, hasOverlaps, nonOverlapping } from "./replacements.ts";
 
 function validateEditStrings(edit: ReadonlyTargetedEdit, index: number): void {
   if (typeof edit.oldText !== "string" || typeof edit.newText !== "string") {
@@ -142,7 +137,7 @@ function assertUniqueRange(
 }
 /** Searches only after oldText, so earlier occurrences cannot make the range end ambiguous. */
 function endMatchAfter(
-  content: string,
+  document: MatchingDocument,
   start: Replacement,
   endText: string,
   location: EditLocation,
@@ -154,15 +149,16 @@ function endMatchAfter(
     maxResultLength: Number.MAX_SAFE_INTEGER,
     field: "endText" as const,
   };
+  const { text: content } = document;
   const offset = start.matchEnd;
-  const endMatch = findMatch(content.slice(offset), {
+  const endMatch = new MatchingDocument(content.slice(offset)).find({
     ...search,
     // Exact matches may start mid-line, but correction is only for whole source lines.
     partialFirstLine: lineStartAt(content, offset, offset) === undefined,
   });
   if (endMatch.strategy === "missing") {
     requireDiagnostic(location);
-    const earlier = findMatch(content, search);
+    const earlier = document.find(search);
     if (earlier.strategy !== "missing" && required(earlier.replacements[0]).matchEnd <= offset) {
       throw new Error(
         `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${required(earlier.replacements[0]).line}). No changes were written.`,
@@ -195,12 +191,13 @@ function endMatchAfter(
   };
 }
 function rangeMatch(
-  content: string,
+  document: MatchingDocument,
   edit: ReadonlyTargetedEdit,
   endText: string,
   location: EditLocation,
 ): MatchAttempt {
-  const startMatch = findMatch(content, {
+  const { text: content } = document;
+  const startMatch = document.find({
     oldText: edit.oldText,
     newText: edit.newText,
     applyAll: false,
@@ -211,7 +208,7 @@ function rangeMatch(
   }
   assertUniqueRange(content, startMatch, location, "oldText");
   const start = required(startMatch.replacements[0]);
-  const endMatch = endMatchAfter(content, start, endText, location);
+  const endMatch = endMatchAfter(document, start, endText, location);
   assertUniqueRange(content, endMatch, location, "endText", start);
   const end = required(endMatch.replacements[0]);
   return {
@@ -308,11 +305,11 @@ function editDetail(
  * zero replacements. Text that is not there is refused: the caller believes otherwise.
  */
 function identicalPairDetail(
-  content: string,
+  document: MatchingDocument,
   edit: ReadonlyTargetedEdit,
   location: EditLocation,
 ): AppliedEditDetail {
-  const match = findMatch(content, {
+  const match = document.find({
     oldText: edit.oldText,
     newText: edit.newText,
     applyAll: true,
@@ -326,21 +323,17 @@ function identicalPairDetail(
   }
   return { ...editDetail(location.index, match.strategy, match.replacements), replacements: 0 };
 }
-interface AppliedEdit {
-  readonly text: string;
-  readonly detail: AppliedEditDetail;
-}
 function applyEdit(
-  current: string,
+  document: MatchingDocument,
   edit: ReadonlyTargetedEdit,
   location: EditLocation,
   maxResultLength: number,
-): AppliedEdit {
+): AppliedEditDetail {
   const mode = editMode(edit);
   const match =
     mode.kind === "range"
-      ? rangeMatch(current, edit, mode.endText, location)
-      : findMatch(current, {
+      ? rangeMatch(document, edit, mode.endText, location)
+      : document.find({
           oldText: edit.oldText,
           newText: edit.newText,
           insert: mode.kind === "insert" ? mode.direction : undefined,
@@ -350,7 +343,7 @@ function applyEdit(
   if (match.strategy === "missing") {
     requireDiagnostic(location);
     throw new Error(
-      missingEditMessage(current, {
+      missingEditMessage(document.text, {
         ...location,
         oldText: edit.oldText,
         newText: edit.newText,
@@ -358,11 +351,9 @@ function applyEdit(
       }),
     );
   }
-  const effective = effectiveReplacements(current, match, mode, location);
-  return {
-    text: applyReplacements(current, effective, maxResultLength),
-    detail: editDetail(location.index, match.strategy, effective),
-  };
+  const effective = effectiveReplacements(document.text, match, mode, location);
+  document.apply(effective, maxResultLength);
+  return editDetail(location.index, match.strategy, effective);
 }
 function formatEditFailures(failures: readonly string[], total: number): string {
   const first = failures[0];
@@ -385,16 +376,16 @@ function formatEditFailures(failures: readonly string[], total: number): string 
  * zero replacements; when every edit is one, the text is returned as is.
  */
 function runEditStep(
-  current: string,
+  document: MatchingDocument,
   edit: ReadonlyTargetedEdit,
   location: EditLocation,
   maxResultLength: number,
-): AppliedEdit {
+): AppliedEditDetail {
   validateEdit(edit, location.index);
   if (isIdenticalPair(edit)) {
-    return { text: current, detail: identicalPairDetail(current, edit, location) };
+    return identicalPairDetail(document, edit, location);
   }
-  return applyEdit(current, edit, location, maxResultLength);
+  return applyEdit(document, edit, location, maxResultLength);
 }
 interface ExactSpan {
   readonly index: number;
@@ -569,7 +560,7 @@ function sequentialReplacements(
   displayPath: string,
   maxResultLength: number,
 ): TextEditResult {
-  let current = original;
+  const document = new MatchingDocument(original);
   const matches: AppliedEditDetail[] = [];
   const failures: string[] = [];
   let totalFailures = 0;
@@ -580,9 +571,7 @@ function sequentialReplacements(
         index,
         report: failures.length < MAX_REPORTED_FAILURES,
       };
-      const applied = runEditStep(current, edit, location, maxResultLength);
-      current = applied.text;
-      matches.push(applied.detail);
+      matches.push(runEditStep(document, edit, location, maxResultLength));
     } catch (error) {
       if (error instanceof EditExpansionError) {
         throw error;
@@ -596,12 +585,12 @@ function sequentialReplacements(
   if (totalFailures > 0) {
     throw new Error(formatEditFailures(failures, totalFailures));
   }
-  if (current === original && matches.some((match) => match.replacements > 0)) {
+  if (document.text === original && matches.some((match) => match.replacements > 0)) {
     throw new Error(
       `The ordered edits cancel each other out in ${displayPath}; no changes were written.`,
     );
   }
-  return { text: current, matches };
+  return { text: document.text, matches };
 }
 /** Single-text API: refuses a list in which every edit is an identical pair. */
 export function applyTargetedEdits(
