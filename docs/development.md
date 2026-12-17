@@ -13,6 +13,8 @@ PI_OFFLINE=1 npm run check:compat
 
 `tsconfig.json` maps `@earendil-works/pi-ai` to `pi-coding-agent/dist/core/extensions/pi-ai-extension-view.d.ts`, matching the view Pi's loader provides to extensions.
 
+`npm run policy:check` compares maintained files with the actual lint command's `--debug=files` output and the root compiler's effective options and import closure. Check [quality qualification](quality-qualification.md) when changing source ownership, test helpers or tool versions. The [automatic npm release workflow](https://github.com/fitchmultz/.github/blob/main/docs/npm-releases.md) verifies the packed extension on both hosts.
+
 ## Platform and host prerequisites
 
 - **Apple Silicon macOS:** Uses shipped `native/darwin-arm64.node` (`clonefile(2)` with a `copyfile(3)` fallback; `test/macos-acl.test.ts` verifies its embedded SHA-256 against `native/macos-acl.c` and `scripts/build-macos-addon.mjs`). Rebuild after C or build-script edits with `npm run build:macos`. Temp directories inherited from `/tmp` may need the user's primary group for permission-bit tests.

@@ -2,7 +2,7 @@
 
 ## Overview
 
-Install `@fitchmultz/pi-apply-edits` from npm or Git on official Pi or Fitch Pi ≥1.9.0. Pi handles tool dispatch and mutation queues; the extension plans, writes, and reports changes. Android/Termux needs the utilities in `docs/reference.md`.
+Install `@fitchmultz/pi-apply-edits` from npm or Git on a [supported Pi host](docs/reference.md#requirements). Pi handles tool dispatch and mutation queues; the extension plans, writes, and reports changes. Android/Termux needs the utilities in `docs/reference.md`.
 
 Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort and is not tested in CI; file an issue or PR if you hit a Windows issue.
 
@@ -29,4 +29,5 @@ Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is 
 ## Verification
 
 - Docs: `npm run format:check`. Full gate: `PI_OFFLINE=1 npm run check:compat`.
-- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (Appendix B adoption and `QX-003` exception record in [`docs/quality-qualification.md`](docs/quality-qualification.md), bound in `scripts/quality-exceptions.json`). `npm run check:compat` enforces policy, lint, formatting, compiler, tests, and `npm pack --dry-run`.
+- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) and [adoption and exception record](docs/quality-qualification.md). `npm run check:compat` enforces policy, type-aware lint, formatting, compiler, tests, and `npm pack --dry-run`.
+- Reserve `nodeTest` for top-level `node:test` registration in `test/*.test.ts`; await or return nested subtests. Keep negative type cases in `*.test-d.ts` or `*.spec-d.ts`.

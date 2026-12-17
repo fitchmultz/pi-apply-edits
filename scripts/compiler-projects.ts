@@ -8,16 +8,10 @@ const effectiveConfigSchema = Type.Object({
   compilerOptions: Type.Record(Type.String(), Type.Unknown()),
 });
 
-export interface CompilerProject {
+interface CompilerProject {
   readonly files: ReadonlySet<string>;
   readonly checkJs: boolean;
   readonly skipLibCheck: boolean;
-}
-
-export function compilerProjects(paths: readonly string[]): readonly CompilerProject[] {
-  return paths
-    .filter((path) => /(?:^|\/)(?:ts|js)config(?:\.[^/]+)?\.json$/u.test(path))
-    .map(readProject);
 }
 
 function compilerOutput(path: string, option: "--showConfig" | "--listFilesOnly"): string {
@@ -35,13 +29,15 @@ function compilerOutput(path: string, option: "--showConfig" | "--listFilesOnly"
 }
 
 /** Resolve inherited settings and the compiler's import closure, not merely its root-file globs. */
-function readProject(path: string): CompilerProject {
+export function compilerProject(path: string): CompilerProject {
   const configuration: unknown = JSON.parse(compilerOutput(path, "--showConfig"));
   if (!Value.Check(effectiveConfigSchema, configuration)) {
     throw new Error(`Invalid effective compiler configuration for ${path}`);
   }
   for (const option of [
     "strict",
+    "noUnusedLocals",
+    "noUnusedParameters",
     "noImplicitReturns",
     "noFallthroughCasesInSwitch",
     "noImplicitOverride",

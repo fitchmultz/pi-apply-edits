@@ -61,16 +61,16 @@
     "@earendil-works/pi-ai": "1.10.0",
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@earendil-works/pi-tui": "1.10.0",
-    "@oxlint/plugins": "1.97.0",
+    "@oxlint/plugins": "1.98.0",
     "@types/eslint": "9.6.1",
-    "@types/node": "24.19.4",
-    "oxc-parser": "0.162.0",
-    "oxfmt": "0.82.0",
-    "oxlint": "1.97.0",
-    "pi-change-working-dir": "git+https://github.com/fitchmultz/pi-change-working-dir.git#8e84b4f880954114cac0ec893c3bea028039b01b",
-    "tsrs": "7.1.0-beta.tsrs8",
-    "typebox": "1.4.8",
-    "typescript": "7.0.2"
+    "@types/node": "24.19.5",
+    "oxc-parser": "0.163.0",
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
+    "pi-change-working-dir": "git+https://github.com/fitchmultz/pi-change-working-dir.git#5adf96328d58e3cd944308752d95c329b1dacad4",
+    "tsrs": "7.1.0-rc.5",
+    "typebox": "1.4.10",
+    "typescript": "7.1.2"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -93,12 +93,12 @@
     }
   },
   "overrides": {
-    "minimatch": "11.0.10"
+    "minimatch": "11.0.15"
   },
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"
   },
-  "packageManager": "npm@12.2.0",
+  "packageManager": "npm@12.2.3",
   "pi": {
     "extensions": [
       "./extensions/apply-edits.ts"

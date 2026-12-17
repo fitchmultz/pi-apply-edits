@@ -29,7 +29,9 @@ export function checkLanguageScope(
 
 function testOnly(path: string): boolean {
   return (
-    path.startsWith("test/") || /(?:\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/)/u.test(path)
+    /(?:^|[/\\])(?:__tests__|tests?|test-support|test-fixtures)[/\\]/u.test(path) ||
+    /\.(?:test|spec|test-fixtures|test-support)\.[cm]?[jt]sx?$/u.test(path) ||
+    /\.(?:test|spec)-d\.[cm]?ts$/u.test(path)
   );
 }
 

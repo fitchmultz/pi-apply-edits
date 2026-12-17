@@ -1,4 +1,4 @@
-import { parseSync, Visitor } from "oxc-parser";
+import { type Program, Visitor } from "oxc-parser";
 
 interface Span {
   readonly start: number;
@@ -7,15 +7,16 @@ interface Span {
 interface Owner extends Span {
   readonly label: string;
 }
-function collect(
-  source: string,
-  path: string,
-): {
+interface Operations {
   readonly owners: readonly Owner[];
   readonly calls: readonly Span[];
-} {
+  readonly variants: readonly Span[];
+}
+
+export function collectOperations(source: string, program: Program): Operations {
   const owners: Owner[] = [];
   const calls: Span[] = [];
+  const variants: Span[] = [];
   const text = (node: Span): string => siteText(source, node);
   new Visitor({
     FunctionDeclaration(node) {
@@ -51,14 +52,20 @@ function collect(
     IfStatement(node) {
       owners.push({ ...node.consequent, label: `if ${text(node.test)}` });
       if (node.alternate !== null) {
+        variants.push(node);
         owners.push({ ...node.alternate, label: `else ${text(node.test)}` });
+      }
+    },
+    SwitchStatement(node) {
+      if (node.cases.some((branch) => branch.test === null)) {
+        variants.push(node);
       }
     },
     SwitchCase(node) {
       owners.push({ ...node, label: node.test === null ? "default" : `case ${text(node.test)}` });
     },
-  }).visit(parseSync(path, source).program);
-  return { owners, calls };
+  }).visit(program);
+  return { owners, calls, variants };
 }
 
 function siteText(source: string, node: Span): string {
@@ -66,16 +73,24 @@ function siteText(source: string, node: Span): string {
 }
 
 /** File + enclosing test/function + branch + actual operation, independent of line numbers. */
-export function exceptionSite(path: string, source: string, offset: number): string | undefined {
+export function exceptionSite(
+  operations: Operations,
+  source: string,
+  offset: number,
+): string | undefined {
   const start = source.indexOf("\n", offset) + 1;
   const newline = source.indexOf("\n", start);
   const end = newline < 0 ? source.length : newline;
-  const { owners, calls } = collect(source, path);
+  const { owners, calls, variants } = operations;
   const targets = calls
     .filter((call) => call.start >= start && call.start < end)
     .sort((a, b) => a.start - b.start);
   const target = targets[0];
   if (target === undefined || targets.some((operation) => operation.start > target.end)) {
+    return;
+  }
+  // The plugin additionally proves assertion ownership on every arm.
+  if (!variants.some((variant) => variant.start <= target.start && variant.end >= target.end)) {
     return;
   }
   const context = owners

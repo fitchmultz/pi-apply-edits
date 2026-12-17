@@ -2,8 +2,7 @@ import { readFileSync } from "node:fs";
 import { parseSync } from "oxc-parser";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import { conditionalExceptionShape } from "./exception-shapes.ts";
-import { exceptionSite } from "./exception-sites.ts";
+import { collectOperations, exceptionSite } from "./exception-sites.ts";
 import { lintDirective } from "./lint-directives.ts";
 
 export interface PolicyFinding {
@@ -35,15 +34,13 @@ const authorized = readSites();
 
 function authorizedSite(
   path: string,
-  source: string,
-  offset: number,
+  selector: string | undefined,
   text: string,
 ): AuthorizedSite | undefined {
   const directive = lintDirective(text);
-  if (directive === undefined) {
+  if (directive === undefined || !/\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(path)) {
     return;
   }
-  const selector = exceptionSite(path, source, offset);
   return authorized.find(
     (entry) =>
       entry.path === path &&
@@ -80,19 +77,21 @@ export function checkSuppressions(path: string, source: string): readonly Policy
     message: `Cannot audit invalid source: ${error.message}`,
   }));
   const uses = new Map<AuthorizedSite, number>();
+  let operations: ReturnType<typeof collectOperations> | undefined;
   for (const comment of parsed.comments) {
     const line = source.slice(0, comment.start).split("\n").length;
     for (const text of comment.value
       .split("\n")
       .map((value) => value.trim().replace(/^\*\s*/u, ""))) {
-      const compiler = compilerSuppressionError(path, text);
+      const compiler = compilerSuppressionError(path, text.replace(/^[*/]+\s*/u, ""));
       if (compiler !== undefined) {
         findings.push({ path, line, message: compiler });
       }
       if (!/^(?:oxlint(?:-|\s)|eslint(?:-|\s))/u.test(text)) {
         continue;
       }
-      const site = authorizedSite(path, source, comment.start, text);
+      operations ??= collectOperations(source, parsed.program);
+      const site = authorizedSite(path, exceptionSite(operations, source, comment.start), text);
       if (site === undefined) {
         findings.push({
           path,
@@ -102,28 +101,20 @@ export function checkSuppressions(path: string, source: string): readonly Policy
         continue;
       }
       uses.set(site, (uses.get(site) ?? 0) + 1);
-      if (
-        site.rule === "node-test/no-conditional-assertions" &&
-        !conditionalExceptionShape(path, source, comment.start)
-      ) {
-        findings.push({
-          path,
-          line,
-          message: "QX-003 requires exhaustive variant assertions, not an optional branch",
-        });
-      }
     }
   }
   return [...findings, ...checkCounts(path, uses)];
 }
 
 function compilerSuppressionError(path: string, text: string): string | undefined {
-  if (/^@ts-(?:ignore|nocheck)\b/u.test(text)) {
+  if (/^@ts-(?:ignore|nocheck)/iu.test(text)) {
     return "Compiler suppression is forbidden in maintained source";
   }
   if (
-    /^@ts-expect-error\b/u.test(text) &&
-    (!/\.test-d\.[cm]?ts$/u.test(path) || text.replace(/^@ts-expect-error\s*/u, "").length < 10)
+    /^@ts-expect-error/iu.test(text) &&
+    (!/\.(?:test|spec)-d\.[cm]?ts$/u.test(path) ||
+      !/^@ts-expect-error(?:\s|:)/u.test(text) ||
+      text.replace(/^@ts-expect-error:?\s*/u, "").length < 10)
   ) {
     return "Expected compiler errors require a dedicated type test and a description of at least 10 characters";
   }
