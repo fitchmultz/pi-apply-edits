@@ -705,6 +705,62 @@ nodeTest("a queued link move redirects a pending create onto an active missing r
 });
 
 nodeTest(
+  "a fresh create submitted after a link move waits behind an earlier blocked waiter",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const cwd = await realpath(directory);
+      const gate = join(cwd, "gate.txt");
+      const real = join(cwd, "real");
+      await writeFile(gate, "initial\n");
+      await mkdir(real);
+      await symlink("real", join(cwd, "source-link"));
+
+      let held!: ReturnType<typeof writeFiles>;
+      let move!: ReturnType<typeof applyPatchToFiles>;
+      let earlier!: ReturnType<typeof applyPatchToFiles>;
+      let fresh!: ReturnType<typeof writeFiles>;
+
+      await withFileMutationQueue(gate, async () => {
+        held = writeFiles({ files: [{ path: gate, content: "held\n", mode: "replace" }] }, cwd);
+        move = applyPatchToFiles(
+          "*** Begin Patch\n*** Update File: source-link\n*** Move to: alias\n*** End Patch",
+          cwd,
+        );
+        earlier = applyPatchToFiles(
+          "*** Begin Patch\n*** Update File: gate.txt\n@@\n-held\n+released\n*** Add File: alias/x.txt\n+from-earlier\n*** End Patch",
+          cwd,
+        );
+        const moved = await withTimeout(move, "link move settles while gate is held");
+        assert.equal(moved.details.error, undefined, moved.summary);
+        // Submit a fresh create through the direct spelling while earlier is still blocked on gate.txt.
+        fresh = writeFiles(
+          { files: [{ path: "real/x.txt", content: "from-fresh\n", mode: "create" }] },
+          cwd,
+        );
+        const probe = await withTimeout(
+          writeFiles(
+            { preview: true, files: [{ path: "probe", content: "ok", mode: "create" }] },
+            cwd,
+          ),
+          "fresh reservation registered",
+        );
+        assert.equal(probe.details.error, undefined);
+      });
+
+      const [heldResult, earlierResult, freshResult] = await withTimeout(
+        Promise.all([held, earlier, fresh]),
+        "ordered completion",
+      );
+      assert.equal(heldResult.details.error, undefined, heldResult.summary);
+      assert.equal(earlierResult.details.error, undefined, earlierResult.summary);
+      assert.match(freshResult.details.error ?? "", /File already exists|File now exists/);
+      assert.equal(await readFile(join(real, "x.txt"), "utf8"), "from-earlier\n");
+      assert.equal(await readFile(gate, "utf8"), "released\n");
+    });
+  },
+);
+
+nodeTest(
   "concurrent creates under one missing root serialize instead of racing the claim",
   async () => {
     await inTemporaryDirectory(async (directory) => {

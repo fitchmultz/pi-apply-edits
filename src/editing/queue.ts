@@ -180,7 +180,15 @@ export function registerMutation<T>(
   discover: () => Promise<{ readonly operation: Promise<T> }>,
 ): Promise<T> {
   // Discovery/reservation is ordered, but publication does not block unrelated discovery.
-  const registration = canonicalLockRegistration.then(discover);
+  // Refresh blocked waiters before admitting a new writer so settled link moves take effect first.
+  const registration = canonicalLockRegistration.then(async () => {
+    for (const waiter of pendingMutations) {
+      if (!publishing.has(waiter)) {
+        reserve(waiter, await waiter.refresh().catch(() => []));
+      }
+    }
+    return discover();
+  });
   canonicalLockRegistration = registration.then(registrationSettled, registrationSettled);
   return registration.then(({ operation }) => operation);
 }
