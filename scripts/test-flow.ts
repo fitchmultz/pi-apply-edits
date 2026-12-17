@@ -191,28 +191,23 @@ export function flowSummaries(
       registration.target === undefined ? [] : [registration.target],
     ),
   );
-  for (let pass = 0; pass <= flows.length; pass += 1) {
-    for (const flow of flows) {
-      const synchronousCallbacks = new Set(
-        Array.from({ length: flow.parameterCount }, (_, index) => index).filter((index) =>
-          proves(flow, (event) => parameterCall(event, flow.start, index) && !event.caught),
+  const context = { tests: contexts, helpers, wrappers };
+  for (const flow of flows) {
+    const parameters = Array.from({ length: flow.parameterCount }, (_, index) => index);
+    const invoked = (event: ResolvedCallEvent, index: number): boolean =>
+      parameterCall(event, flow.start, index) && !event.caught;
+    summaries.set(flow.start, {
+      asserts: false,
+      promise: flow.promise,
+      synchronousCallbacks: new Set(
+        parameters.filter((index) => proves(flow, (event) => invoked(event, index))),
+      ),
+      asynchronousCallbacks: new Set(
+        parameters.filter((index) =>
+          proves(flow, (event) => event.evidence.kind !== "deferred" && invoked(event, index)),
         ),
-      );
-      const asynchronousCallbacks = new Set(
-        Array.from({ length: flow.parameterCount }, (_, index) => index).filter((index) =>
-          proves(
-            flow,
-            (event) =>
-              parameterCall(event, flow.start, index) &&
-              event.evidence.kind !== "deferred" &&
-              !event.caught,
-          ),
-        ),
-      );
-      const asserts = proves(flow, (event) =>
-        ownsAssertions(event, summaries, { tests: contexts, helpers, wrappers }),
-      );
-      const calledCallbacks = new Set(
+      ),
+      calledCallbacks: new Set(
         flow.segments
           .flatMap((segment) => segment.events)
           .flatMap((event) =>
@@ -221,16 +216,25 @@ export function flowSummaries(
               ? [event.binding.parameter]
               : [],
           ),
-      );
-      summaries.set(flow.start, {
-        asserts,
-        asynchronousCallbacks,
-        synchronousCallbacks,
-        calledCallbacks,
-        promise: flow.promise,
-      });
-    }
+      ),
+    });
   }
+  // Only assertion ownership depends on other functions' summaries. It can
+  // propagate from a helper to its callers, but cannot be revoked.
+  let changed;
+  do {
+    changed = false;
+    for (const flow of flows) {
+      const summary = summaries.get(flow.start);
+      if (
+        summary?.asserts === false &&
+        proves(flow, (event) => ownsAssertions(event, summaries, context))
+      ) {
+        summaries.set(flow.start, { ...summary, asserts: true });
+        changed = true;
+      }
+    }
+  } while (changed);
   return summaries;
 }
 
@@ -264,16 +268,24 @@ export function proves(
       (event) => event.offset >= region.start && event.end <= region.end && satisfies(event),
     ),
   );
-  for (let pass = 0; pass <= flow.segments.length; pass += 1) {
+  let changed;
+  do {
+    changed = false;
     for (const segment of flow.segments) {
+      if (guaranteed.get(segment.id) === false) {
+        continue;
+      }
       const direct =
         segment.events.some(satisfies) ||
         iterations.some((region) => region.after?.includes(segment.id) === true);
       const inherited =
         segment.previous.length > 0 && segment.previous.every((id) => guaranteed.get(id) === true);
-      guaranteed.set(segment.id, direct || inherited);
+      if (!direct && !inherited) {
+        guaranteed.set(segment.id, false);
+        changed = true;
+      }
     }
-  }
+  } while (changed);
   return flow.returns.every((id) => guaranteed.get(id) === true);
 }
 

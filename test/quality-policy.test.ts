@@ -31,6 +31,21 @@ const directives = [
     expected: [compilerSuppression],
   },
   {
+    source: "// @TS-NOCHECK\nexport const value = 1;",
+    path: "scripts/probe.mjs",
+    expected: [compilerSuppression],
+  },
+  {
+    source: "//// @ts-ignore:legacy\nexport const value = 1;",
+    path: "scripts/probe.js",
+    expected: [compilerSuppression],
+  },
+  {
+    source: "/* /***** @ts-ignorehidden */\nexport const value = 1;",
+    path: "scripts/probe.js",
+    expected: [compilerSuppression],
+  },
+  {
     source: "/**\n * @ts-nocheck\n */\nexport const value = 1;",
     path: "src/probe.ts",
     expected: [compilerSuppression],
@@ -49,6 +64,16 @@ const directives = [
     source: '// @ts-expect-error short\nconsole.log("type test");',
     path: "test/probe.test-d.ts",
     expected: [expectedError],
+  },
+  {
+    source: "// @ts-expect-error: expected literal mismatch\nexport const value: 1 = 2;",
+    path: "test/probe.spec-d.mts",
+    expected: [],
+  },
+  {
+    source: "// oxlint-disable-next-line no-void complexity -- QX-003: Wrong pair.\nvoid work();",
+    path: "src/probe.ts",
+    expected: [unauthorized],
   },
   {
     source:
@@ -128,11 +153,13 @@ const imports = [
   'export { value } from "../test/support.ts";',
   'export * from "../test/support.ts";',
   'export const value = import("../test/support.ts");',
+  'export { value } from "./internal.test-support.ts";',
 ];
 for (const source of imports) {
   nodeTest(`production cannot acquire test-only coverage through ${source}`, () => {
     assert.deepEqual(checkSourceProfiles("test/consumer.ts", source), []);
-    assert.deepEqual(checkSourceProfiles("src/consumer.ts", source.replace("../test/", "./")), []);
+    const shared = source.replace("../test/", "./").replace(".test-support.ts", ".ts");
+    assert.deepEqual(checkSourceProfiles("src/consumer.ts", shared), []);
     assert.match(
       checkSourceProfiles("src/consumer.ts", source)[0]?.message ?? "",
       /Production source cannot depend on test-only support/u,

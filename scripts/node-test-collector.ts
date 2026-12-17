@@ -68,32 +68,33 @@ interface FrameState {
   readonly iterations: FlowRegion[];
 }
 
+export type AssertionRule = "expect-assertions" | "no-conditional-assertions" | "valid-exceptions";
+
 /** Oxc owns scopes and code paths; this per-file collector owns only copied IDs and events. */
 export class NodeTestCollector {
+  readonly rules = new Map<AssertionRule, Rule.RuleContext>();
   private readonly context: Rule.RuleContext;
   private readonly helpers: readonly AssertionHelper[];
   private readonly frames: FrameState[] = [];
   private readonly stack: FrameState[] = [];
   private readonly registrations: Registration[] = [];
-  private readonly rule: string;
   private readonly wrappers: readonly TestWrapper[];
 
-  constructor(
-    context: Rule.RuleContext,
-    helpers: readonly AssertionHelper[],
-    rule: string,
-    wrappers: readonly TestWrapper[],
-  ) {
+  constructor(context: Rule.RuleContext) {
     this.context = context;
-    this.helpers = helpers.map((helper) => ({
-      ...helper,
-      source: canonicalPath(context.cwd, helper.source),
-    }));
-    this.rule = rule;
-    this.wrappers = wrappers.map((wrapper) => ({
-      ...wrapper,
-      source: canonicalPath(context.cwd, wrapper.source),
-    }));
+    const editing = canonicalPath(context.cwd, "test/editing-support.ts");
+    const probes = canonicalPath(context.cwd, "test/quality-probe-support.ts");
+    const racing = canonicalPath(context.cwd, "test/racing.ts");
+    this.helpers = [
+      { source: editing, name: "assertFailure" },
+      { source: probes, name: "expectDiagnostics" },
+    ];
+    this.wrappers = [
+      { source: editing, name: "inTemporaryDirectory", callback: 0 },
+      { source: probes, name: "inProbe", callback: 1 },
+      { source: racing, name: "withRacingFileSystem", callback: 1 },
+      { source: racing, name: "withRacingEditing", callback: 1 },
+    ];
   }
 
   listeners(): Rule.RuleListener {
@@ -383,6 +384,9 @@ export class NodeTestCollector {
   }
 
   private readonly report: NonNullable<Rule.RuleListener["Program:exit"]> = () => {
+    if (this.registrations.length === 0) {
+      return;
+    }
     const raw: RawFunctionFlow[] = this.frames
       .filter((frame) => frame.function)
       .map((frame) => ({
@@ -419,33 +423,31 @@ export class NodeTestCollector {
         .flatMap((flow) => flow.segments.flatMap((segment) => segment.events))
         .map((event) => [event.offset, event]),
     );
-    for (let pass = 0; pass <= flows.length; pass += 1) {
+    const registered = new Set(this.registrations.map((entry) => entry.offset));
+    let previousSize;
+    do {
+      previousSize = contexts.size;
       for (const event of events.values()) {
-        if (
-          !subtestCall(event, contexts) ||
-          this.registrations.some((entry) => entry.offset === event.offset)
-        ) {
+        if (registered.has(event.offset) || !subtestCall(event, contexts)) {
           continue;
         }
+        registered.add(event.offset);
         const target = [...event.callbacks.values()].at(-1);
         this.registrations.push({ offset: event.offset, line: event.line, target });
         if (target !== undefined) {
           contexts.add(target);
         }
       }
-    }
+    } while (contexts.size !== previousSize);
   }
 
   private checkPassingPaths(summaries: ReadonlyMap<number, FlowSummary>): void {
-    if (this.rule !== "node-test/expect-assertions") {
-      return;
-    }
     for (const registration of this.registrations) {
       if (
         registration.target === undefined ||
         summaries.get(registration.target)?.asserts !== true
       ) {
-        this.context.report({
+        this.rules.get("expect-assertions")?.report({
           loc: { line: registration.line, column: 0 },
           message:
             "Every passing node:test path must execute assertions; unsupported callback references cannot silently pass",
@@ -459,12 +461,6 @@ export class NodeTestCollector {
     summaries: ReadonlyMap<number, FlowSummary>,
     contexts: ReadonlySet<number>,
   ): void {
-    if (
-      this.rule !== "node-test/no-conditional-assertions" &&
-      this.rule !== "node-test/valid-exceptions"
-    ) {
-      return;
-    }
     const owned = ownedFunctions(flows, contexts, summaries, {
       tests: contexts,
       wrappers: this.wrappers,
@@ -489,21 +485,18 @@ export class NodeTestCollector {
     if (!event.conditional || !bearing || proven) {
       return;
     }
-    if (this.rule === "node-test/valid-exceptions") {
-      if (
-        hasConditionalDirective(this.context.sourceCode, event.line) &&
-        !exhaustive(event, flow, summaries, context)
-      ) {
-        this.context.report({
-          loc: { line: event.line, column: 0 },
-          message:
-            "Conditional assertion suppression does not prove exhaustive variant coverage or fail-closed narrowing",
-        });
-      }
-      return;
+    if (
+      hasConditionalDirective(this.context.sourceCode, event.line) &&
+      !exhaustive(event, flow, summaries, context)
+    ) {
+      this.rules.get("valid-exceptions")?.report({
+        loc: { line: event.line, column: 0 },
+        message:
+          "Conditional assertion suppression does not prove exhaustive variant coverage or fail-closed narrowing",
+      });
     }
     if (event.suffix !== ".skip") {
-      this.context.report({
+      this.rules.get("no-conditional-assertions")?.report({
         loc: { line: event.line, column: 0 },
         message: "Conditional assertions require exhaustive variant or fail-closed proof",
       });

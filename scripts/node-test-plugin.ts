@@ -1,49 +1,25 @@
 import type { RuleMeta } from "@oxlint/plugins";
 import type { Rule } from "eslint";
-import { Type } from "typebox";
-import { Value } from "typebox/value";
-import { NodeTestCollector } from "./node-test-collector.ts";
+import { NodeTestCollector, type AssertionRule } from "./node-test-collector.ts";
 
-const optionsSchema = Type.Object(
-  {
-    assertFunctionNames: Type.Optional(
-      Type.Array(
-        Type.Object(
-          { source: Type.String(), name: Type.String() },
-          { additionalProperties: false },
-        ),
-      ),
-    ),
-    wrappers: Type.Optional(
-      Type.Array(
-        Type.Object(
-          {
-            source: Type.String(),
-            name: Type.String(),
-            callback: Type.Integer({ minimum: 0 }),
-          },
-          { additionalProperties: false },
-        ),
-      ),
-    ),
-  },
-  { additionalProperties: false },
-);
+// Share one Oxc traversal per program. Each diagnostic still belongs to its own
+// rule context, so a conditional-assertion directive cannot hide an empty arm.
+const programs = new WeakMap<Rule.RuleContext["sourceCode"]["ast"], NodeTestCollector>();
 
-function assertionRule(rule: string): Rule.RuleModule {
+function assertionRule(rule: AssertionRule): Rule.RuleModule {
   return {
-    meta: {
-      type: "problem",
-      schema: [optionsSchema],
-    } satisfies RuleMeta,
+    meta: { type: "problem", schema: [] } satisfies RuleMeta,
     create(context) {
-      const options = Value.Check(optionsSchema, context.options[0]) ? context.options[0] : {};
-      return new NodeTestCollector(
-        context,
-        options.assertFunctionNames ?? [],
-        rule,
-        options.wrappers ?? [],
-      ).listeners();
+      const { ast } = context.sourceCode;
+      const existing = programs.get(ast);
+      if (existing !== undefined) {
+        existing.rules.set(rule, context);
+        return {};
+      }
+      const collector = new NodeTestCollector(context);
+      collector.rules.set(rule, context);
+      programs.set(ast, collector);
+      return collector.listeners();
     },
   };
 }
@@ -51,8 +27,8 @@ function assertionRule(rule: string): Rule.RuleModule {
 export default {
   meta: { name: "node-test" },
   rules: {
-    "expect-assertions": assertionRule("node-test/expect-assertions"),
-    "no-conditional-assertions": assertionRule("node-test/no-conditional-assertions"),
-    "valid-exceptions": assertionRule("node-test/valid-exceptions"),
+    "expect-assertions": assertionRule("expect-assertions"),
+    "no-conditional-assertions": assertionRule("no-conditional-assertions"),
+    "valid-exceptions": assertionRule("valid-exceptions"),
   },
 };

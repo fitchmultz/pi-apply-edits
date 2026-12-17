@@ -18,7 +18,13 @@
     "respectEslintDisableDirectives": false
   },
   "rules": {
-    "array-callback-return": "error",
+    "array-callback-return": [
+      "error",
+      {
+        "checkForEach": true,
+        "allowVoid": false
+      }
+    ],
     "typescript/no-explicit-any": [
       "error",
       {
@@ -90,7 +96,7 @@
     "typescript/no-unnecessary-condition": [
       "error",
       {
-        "checkTypePredicates": false,
+        "checkTypePredicates": true,
         "allowConstantLoopConditions": "only-allowed-literals"
       }
     ],
@@ -143,7 +149,11 @@
     ],
     "typescript/no-misused-promises": [
       "error",
-      { "checksConditionals": { "flagUnions": "strict" } }
+      {
+        "checksConditionals": {
+          "flagUnions": "strict"
+        }
+      }
     ],
     "typescript/await-thenable": "error",
     "typescript/return-await": ["error", "error-handling-correctness-only"],
@@ -154,6 +164,12 @@
         "ignoreArrowShorthand": true,
         "ignoreVoidOperator": false,
         "ignoreVoidReturningFunctions": false
+      }
+    ],
+    "no-void": [
+      "error",
+      {
+        "allowAsStatement": true
       }
     ],
     "typescript/no-meaningless-void-operator": "error",
@@ -209,9 +225,7 @@
     "import/no-cycle": [
       "error",
       {
-        "ignoreTypes": false,
-        "ignoreExternal": true,
-        "allowUnsafeDynamicCyclicDependency": false
+        "ignoreTypes": false
       }
     ],
     "import/no-self-import": "error",
@@ -235,7 +249,12 @@
         "max": 3
       }
     ],
-    "max-params": ["error", { "max": 5 }],
+    "max-params": [
+      "error",
+      {
+        "max": 5
+      }
+    ],
     "max-lines": [
       "error",
       {
@@ -252,6 +271,15 @@
     "no-sequences": "error",
     "no-multi-assign": "error",
     "no-else-return": "error",
+    "no-useless-assignment": "error",
+    "no-case-declarations": "error",
+    "guard-for-in": "error",
+    "no-prototype-builtins": "error",
+    "prefer-object-has-own": "error",
+    "radix": "error",
+    "oxc/bad-bitwise-operator": "error",
+    "no-self-compare": "error",
+    "unicorn/prefer-node-protocol": "error",
     "no-eval": "error",
     "no-implied-eval": "error",
     "no-new-func": "error",
@@ -275,6 +303,7 @@
     "unicorn/no-abusive-eslint-disable": "error",
     "typescript/prefer-readonly-parameter-types": "off",
     "no-await-in-loop": "off",
+    "oxc/no-async-endpoint-handlers": "off",
     "require-await": "off",
     "typescript/require-await": "off",
     "typescript/consistent-return": "off",
@@ -286,12 +315,24 @@
   "overrides": [
     {
       "files": [
-        "test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
         "**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
         "**/*.spec.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
-        "**/__tests__/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
+        "**/__tests__/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/tests/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/test-support/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/test-fixtures/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/*.test-fixtures.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/*.test-support.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
       ],
       "rules": {
+        "typescript/no-unnecessary-condition": [
+          "error",
+          {
+            "checkTypePredicates": false,
+            "allowConstantLoopConditions": "only-allowed-literals"
+          }
+        ],
         "complexity": [
           "error",
           {
@@ -312,6 +353,14 @@
           }
         ],
         "max-lines": "off",
+        "node-test/expect-assertions": "error",
+        "node-test/valid-exceptions": "error",
+        "node-test/no-conditional-assertions": "error"
+      }
+    },
+    {
+      "files": ["test/*.test.ts"],
+      "rules": {
         "typescript/no-floating-promises": [
           "error",
           {
@@ -319,117 +368,19 @@
             "ignoreIIFE": false,
             "ignoreVoid": false,
             "allowForKnownSafeCalls": [
-              { "from": "package", "package": "node:test", "name": ["nodeTest"] }
+              {
+                "from": "package",
+                "package": "node:test",
+                "name": ["nodeTest"]
+              }
             ],
             "allowForKnownSafePromises": []
-          }
-        ],
-        "node-test/expect-assertions": [
-          "error",
-          {
-            "assertFunctionNames": [
-              { "source": "./test/editing-support.ts", "name": "assertFailure" },
-              {
-                "source": "./test/quality-probe-support.ts",
-                "name": "expectDiagnostics"
-              }
-            ],
-            "wrappers": [
-              {
-                "source": "./test/editing-support.ts",
-                "name": "inTemporaryDirectory",
-                "callback": 0
-              },
-              {
-                "source": "./test/quality-probe-support.ts",
-                "name": "inProbe",
-                "callback": 1
-              },
-              {
-                "source": "./test/racing.ts",
-                "name": "withRacingFileSystem",
-                "callback": 1
-              },
-              {
-                "source": "./test/racing.ts",
-                "name": "withRacingEditing",
-                "callback": 1
-              }
-            ]
-          }
-        ],
-        "node-test/valid-exceptions": [
-          "error",
-          {
-            "assertFunctionNames": [
-              { "source": "./test/editing-support.ts", "name": "assertFailure" },
-              {
-                "source": "./test/quality-probe-support.ts",
-                "name": "expectDiagnostics"
-              }
-            ],
-            "wrappers": [
-              {
-                "source": "./test/editing-support.ts",
-                "name": "inTemporaryDirectory",
-                "callback": 0
-              },
-              {
-                "source": "./test/quality-probe-support.ts",
-                "name": "inProbe",
-                "callback": 1
-              },
-              {
-                "source": "./test/racing.ts",
-                "name": "withRacingFileSystem",
-                "callback": 1
-              },
-              {
-                "source": "./test/racing.ts",
-                "name": "withRacingEditing",
-                "callback": 1
-              }
-            ]
-          }
-        ],
-        "node-test/no-conditional-assertions": [
-          "error",
-          {
-            "assertFunctionNames": [
-              { "source": "./test/editing-support.ts", "name": "assertFailure" },
-              {
-                "source": "./test/quality-probe-support.ts",
-                "name": "expectDiagnostics"
-              }
-            ],
-            "wrappers": [
-              {
-                "source": "./test/editing-support.ts",
-                "name": "inTemporaryDirectory",
-                "callback": 0
-              },
-              {
-                "source": "./test/quality-probe-support.ts",
-                "name": "inProbe",
-                "callback": 1
-              },
-              {
-                "source": "./test/racing.ts",
-                "name": "withRacingFileSystem",
-                "callback": 1
-              },
-              {
-                "source": "./test/racing.ts",
-                "name": "withRacingEditing",
-                "callback": 1
-              }
-            ]
           }
         ]
       }
     },
     {
-      "files": ["**/*.d.ts", "**/*.d.mts", "**/*.d.cts"],
+      "files": ["**/*.d.{ts,mts,cts}"],
       "rules": {
         "complexity": "off",
         "max-depth": "off",
@@ -438,7 +389,7 @@
       }
     },
     {
-      "files": ["**/*.test-d.{ts,mts,cts}"],
+      "files": ["**/*.test-d.{ts,mts,cts}", "**/*.spec-d.{ts,mts,cts}"],
       "rules": {
         "typescript/ban-ts-comment": [
           "error",
@@ -448,6 +399,13 @@
             "ts-ignore": true,
             "ts-nocheck": true,
             "minimumDescriptionLength": 10
+          }
+        ],
+        "typescript/no-unnecessary-condition": [
+          "error",
+          {
+            "checkTypePredicates": false,
+            "allowConstantLoopConditions": "only-allowed-literals"
           }
         ],
         "complexity": [

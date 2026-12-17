@@ -2,20 +2,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test as nodeTest } from "node:test";
-import { isRecord } from "../src/editing/contracts.ts";
 import { inProbe } from "./quality-probe-support.ts";
 
-const assets = Object.fromEntries(
-  [".oxfmtrc.json", ".gitignore", "package.json"].map((path) => [
-    path,
-    readFileSync(new URL(`../${path}`, import.meta.url), "utf8"),
-  ]),
-);
-const manifest: unknown = JSON.parse(
-  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-);
-assert(isRecord(manifest));
-assert(isRecord(manifest.scripts));
+const format = readFileSync(new URL("../.oxfmtrc.json", import.meta.url), "utf8");
 
 const cases = [
   { name: "baseline", inputs: {}, expected: [] },
@@ -43,18 +32,13 @@ const cases = [
     ],
   },
   {
-    name: "reduced command scope",
-    inputs: {
-      "package.json": JSON.stringify({
-        ...manifest,
-        scripts: { ...manifest.scripts, lint: "oxlint src" },
-      }),
-    },
+    name: "bulk exception bypass",
+    inputs: { "oxlint-suppressions.json": "{}" },
     expected: [
       {
-        path: "package.json",
+        path: "oxlint-suppressions.json",
         line: 1,
-        message: "Restore the required lint command: oxlint --deny-warnings .",
+        message: "Bulk suppressions bypass operation-specific exception review",
       },
     ],
   },
@@ -62,7 +46,7 @@ const cases = [
 
 for (const probe of cases) {
   nodeTest(`quality-gate coverage: ${probe.name}`, async () => {
-    const files = { ...assets, ...probe.inputs };
+    const files = { ".oxfmtrc.json": format, ...probe.inputs };
     await inProbe(files, async (directory) => {
       const module = new URL("../scripts/quality-config.ts", import.meta.url).href;
       const script = `import { checkQualityConfig } from ${JSON.stringify(module)}; const findings = checkQualityConfig(${JSON.stringify(Object.keys(files))}); console.log(JSON.stringify(findings)); process.exitCode = findings.length === 0 ? 0 : 1;`;

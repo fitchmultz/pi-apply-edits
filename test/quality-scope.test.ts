@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { isRecord } from "../src/editing/contracts.ts";
+import { compilerProject } from "../scripts/compiler-projects.ts";
 import { inProbe } from "./quality-probe-support.ts";
 
 const root = resolve(import.meta.dirname, "..");
@@ -26,16 +26,10 @@ nodeTest(
         "imported.js": "export const value = 1;",
       },
       async (directory) => {
-        const module = resolve(root, "scripts/compiler-projects.ts");
+        const project = compilerProject(resolve(directory, "tsconfig.json"));
         const imported = realpathSync(resolve(directory, "imported.js"));
-        const script = `import { compilerProjects } from ${JSON.stringify(module)}; const [project] = compilerProjects(["tsconfig.json"]); console.log(JSON.stringify({checkJs:project.checkJs, imported:project.files.has(${JSON.stringify(imported)})}));`;
-        const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
-          cwd: directory,
-          encoding: "utf8",
-        });
-        assert.equal(result.error, undefined);
-        assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(JSON.parse(result.stdout), { checkJs: true, imported: true });
+        assert(project.checkJs);
+        assert(project.files.has(imported));
       },
     );
   },
@@ -67,15 +61,10 @@ for (const downgrade of [
         "src/probe.ts": "export const value = 1;",
       },
       async (directory) => {
-        const module = new URL("../scripts/compiler-projects.ts", import.meta.url).href;
-        const script = `import { compilerProjects } from ${JSON.stringify(module)}; compilerProjects(["tsconfig.json"]);`;
-        const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
-          cwd: directory,
-          encoding: "utf8",
-        });
-        assert.equal(result.error, undefined);
-        assert.equal(result.status, 1);
-        assert(result.stderr.includes(downgrade.message), result.stderr);
+        assert.throws(
+          () => compilerProject(resolve(directory, "tsconfig.json")),
+          (error: unknown) => error instanceof Error && error.message.includes(downgrade.message),
+        );
       },
     );
   });

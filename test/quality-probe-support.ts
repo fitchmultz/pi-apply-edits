@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { readFileSync } from "node:fs";
@@ -29,7 +29,7 @@ export interface ProbeResult {
   readonly stderr: string;
 }
 
-/** Keep the repository's exact runner rule options while isolating control-flow diagnostics. */
+/** Exercise the registered plugin rules in isolation from unrelated diagnostics. */
 export function frameworkConfig(): string {
   assert(isRecord(policy));
   assert(Array.isArray(policy.overrides));
@@ -57,17 +57,7 @@ export async function inProbe<T>(
 ): Promise<T> {
   const directory = await mkdtemp(join(tmpdir(), "pi-quality-"));
   try {
-    await mkdir(join(directory, "node_modules"));
-    const dependencies = await readdir(join(root, "node_modules"));
-    await Promise.all(
-      dependencies.map(async (dependency) => {
-        await symlink(
-          join(root, "node_modules", dependency),
-          join(directory, "node_modules", dependency),
-          "dir",
-        );
-      }),
-    );
+    await symlink(join(root, "node_modules"), join(directory, "node_modules"), "junction");
     const inputs = {
       "package.json": '{"type":"module"}',
       "tsconfig.json": JSON.stringify({

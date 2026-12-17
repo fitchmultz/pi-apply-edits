@@ -936,18 +936,25 @@ nodeTest("nested create staging failures are detected before earlier batch write
   });
 });
 
+function aliasesExistingPath(path: string, alias: string): boolean {
+  return nodeFs.statSync(path).ino === nodeFs.statSync(alias, { throwIfNoEntry: false })?.ino;
+}
+
+async function aliasesMissingPath(path: string, alias: string): Promise<boolean> {
+  await writeFile(path, "probe\n");
+  try {
+    return aliasesExistingPath(path, alias);
+  } finally {
+    await unlink(path);
+  }
+}
+
 nodeTest("sibling creates reject alias-spelled missing roots before publication", async (t) => {
   await inTemporaryDirectory(async (directory) => {
     const probe = join(directory, "probe");
-    let caseInsensitive = false;
-    try {
-      await mkdir(probe);
-      const { statSync } = await import("node:fs");
-      caseInsensitive = statSync(probe).ino === statSync(join(directory, "PROBE")).ino;
-      await rm(probe, { recursive: true });
-    } catch {
-      await rm(probe, { recursive: true, force: true });
-    }
+    await mkdir(probe);
+    const caseInsensitive = aliasesExistingPath(probe, join(directory, "PROBE"));
+    await rm(probe, { recursive: true });
     if (!caseInsensitive) {
       t.skip("Requires a case-insensitive filesystem");
       return;
@@ -1092,15 +1099,7 @@ nodeTest(
       const lower = join(directory, "a.txt");
       await writeFile(lower, "x\n");
       const upper = join(directory, "A.TXT");
-      // On case-insensitive APFS, upper is the same inode; on case-sensitive FS this is a second file.
-      let sameFile = false;
-      try {
-        const { statSync } = await import("node:fs");
-        sameFile = statSync(lower).ino === statSync(upper).ino;
-      } catch {
-        sameFile = false;
-      }
-      if (!sameFile) {
+      if (!aliasesExistingPath(lower, upper)) {
         t.skip("Requires a case-insensitive filesystem");
         return;
       }
@@ -1259,20 +1258,7 @@ nodeTest(
     await inTemporaryDirectory(async (directory) => {
       const plain = join(directory, "s");
       const longS = join(directory, "ſ");
-      let aliases = false;
-      try {
-        await writeFile(plain, "probe\n");
-        const { statSync } = await import("node:fs");
-        aliases = statSync(plain).ino === statSync(longS).ino;
-        await unlink(plain);
-      } catch {
-        try {
-          await unlink(plain);
-        } catch {
-          /* ignore */
-        }
-      }
-      if (!aliases) {
+      if (!(await aliasesMissingPath(plain, longS))) {
         t.skip("Requires a filesystem that aliases these Unicode spellings");
         return;
       }
@@ -1321,20 +1307,7 @@ nodeTest("multi-file batch rejects uppercase/lowercase sharp-S aliases", async (
   await inTemporaryDirectory(async (directory) => {
     const upper = join(directory, "ẞ.txt");
     const lower = join(directory, "ß.txt");
-    let aliases = false;
-    try {
-      await writeFile(upper, "probe\n");
-      const { statSync } = await import("node:fs");
-      aliases = statSync(upper).ino === statSync(lower).ino;
-      await unlink(upper);
-    } catch {
-      try {
-        await unlink(upper);
-      } catch {
-        /* ignore */
-      }
-    }
-    if (!aliases) {
+    if (!(await aliasesMissingPath(upper, lower))) {
       t.skip("Requires a filesystem that aliases these Unicode spellings");
       return;
     }
@@ -1403,21 +1376,7 @@ nodeTest("multi-file batch rejects case-alias creates of the same missing path",
     // On case-sensitive volumes this creates two different paths; skip if both can coexist.
     const lower = join(directory, "new.txt");
     const upper = join(directory, "NEW.TXT");
-    let caseInsensitive = false;
-    try {
-      await writeFile(lower, "probe\n");
-      const { statSync } = await import("node:fs");
-      caseInsensitive = statSync(lower).ino === statSync(upper).ino;
-      await unlink(lower);
-    } catch {
-      caseInsensitive = false;
-      try {
-        await unlink(lower);
-      } catch {
-        /* ignore */
-      }
-    }
-    if (!caseInsensitive) {
+    if (!(await aliasesMissingPath(lower, upper))) {
       t.skip("Requires a case-insensitive filesystem");
       return;
     }

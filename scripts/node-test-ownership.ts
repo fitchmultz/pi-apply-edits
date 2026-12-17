@@ -18,15 +18,16 @@ export function ownedFunctions(
   context: AssertionContext,
 ): ReadonlySet<number> {
   const owned = new Set(contexts);
-  for (let pass = 0; pass <= flows.length; pass += 1) {
-    for (const flow of flows.filter((candidate) => owned.has(candidate.start))) {
-      flow.segments
-        .flatMap((segment) => segment.events)
-        .flatMap((event) => ownedTargets(event, summaries, context))
-        .forEach((target) => {
-          owned.add(target);
-        });
-    }
+  const functions = new Map(flows.map((flow) => [flow.start, flow]));
+  // Set iteration visits newly added targets and never revisits a cycle.
+  for (const offset of owned) {
+    functions
+      .get(offset)
+      ?.segments.flatMap((segment) => segment.events)
+      .flatMap((event) => ownedTargets(event, summaries, context))
+      .forEach((target) => {
+        owned.add(target);
+      });
   }
   return owned;
 }
