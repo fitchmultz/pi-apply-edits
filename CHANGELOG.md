@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.1.32 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Prebuild the apply-edits extension and split the edit engine (#194) ([835a8e4](https://github.com/fitchmultz/pi-apply-edits/commit/835a8e4cec433b03d575f2a7eae7241db9d50717))
+
+### What's Changed
+
+- Prebuild the apply-edits extension and split the edit engine by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/194
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.31...v1.1.32
+
 ## 1.1.31 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
