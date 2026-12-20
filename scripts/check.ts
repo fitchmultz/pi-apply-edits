@@ -9,7 +9,7 @@ if (phase === undefined || phase === "static") {
   gates.push("policy:check", "lint", "format:check", "quality:probes", "pack:check");
 }
 if (phase === undefined || phase === "runtime") {
-  gates.push("typecheck");
+  gates.push("build", "typecheck");
 }
 if (gates.length === 0) {
   throw new Error("Expected static or runtime");

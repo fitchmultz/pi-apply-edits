@@ -165,9 +165,7 @@ async function fixture(t: TestContext, api: Api) {
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    additionalExtensionPaths: [
-      fileURLToPath(new URL("../extensions/apply-edits.ts", import.meta.url)),
-    ],
+    additionalExtensionPaths: [fileURLToPath(new URL("../", import.meta.url))],
   });
   await loader.reload({ resolveProjectTrust: async () => false });
   assert.deepEqual(loader.getExtensions().errors, []);

@@ -24,8 +24,7 @@
     "url": "git+https://github.com/fitchmultz/pi-apply-edits.git"
   },
   "files": [
-    "extensions",
-    "src",
+    "dist",
     "native/darwin-arm64.node",
     "README.md",
     "CHANGELOG.md",
@@ -37,7 +36,9 @@
     "access": "public"
   },
   "scripts": {
-    "test": "node --test test/*.test.ts",
+    "build": "node scripts/build.mjs",
+    "prepare": "node scripts/prepare.mjs",
+    "test": "npm run build && node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "build:macos": "node scripts/build-macos-addon.mjs",
     "pack:check": "npm pack --dry-run",
@@ -64,6 +65,7 @@
     "@oxlint/plugins": "1.98.0",
     "@types/eslint": "9.6.1",
     "@types/node": "24.19.5",
+    "esbuild": "0.28.2",
     "oxc-parser": "0.163.0",
     "oxfmt": "0.83.0",
     "oxlint": "1.98.0",
@@ -101,7 +103,7 @@
   "packageManager": "npm@12.2.3",
   "pi": {
     "extensions": [
-      "./extensions/apply-edits.ts"
+      "./dist/extensions/apply-edits.js"
     ]
   }
 }
