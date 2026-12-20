@@ -22,10 +22,11 @@ if (existsSync("node_modules/esbuild/package.json")) {
     "--no-fund",
     `esbuild@${pkg.devDependencies.esbuild}`,
   ];
-  if (npm === undefined) {
-    execFileSync("npm", args, { stdio: "inherit" });
-  } else {
+  // Bun and pnpm also set npm_execpath, sometimes to a native binary.
+  if (npm?.endsWith("npm-cli.js") === true) {
     execFileSync(process.execPath, [npm, ...args], { stdio: "inherit" });
+  } else {
+    execFileSync("npm", args, { stdio: "inherit" });
   }
   // Resolve esbuild beside the copied script, keeping the package as the working directory.
   const script = join(prefix.path, "build.mjs");
