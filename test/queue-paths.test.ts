@@ -14,8 +14,9 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative as relativePath } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setImmediate as immediate, setTimeout as delay } from "node:timers/promises";
-import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import { createEditTool, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { writeFiles, replaceTextInFiles, resolveInputPath } from "../src/apply-edits.ts";
+import { registerMutation } from "../src/editing/queue.ts";
 
 import { withRacingFileSystem, withRacingEditing } from "./racing.ts";
 import { filePath, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
@@ -223,6 +224,88 @@ nodeTest(
     });
   },
 );
+
+nodeTest("a blocked batch reserves both spellings before a later native edit", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const plain = join(directory, "A PM.txt");
+    const narrow = join(directory, "A\u202fPM.txt");
+    await Promise.all([writeFile(plain, "plain\n"), writeFile(narrow, "narrow\n")]);
+    const { batch, edit } = await withFileMutationQueue(plain, async () => {
+      const editing = replaceTextInFiles(
+        {
+          files: [
+            { path: plain, edits: [{ oldText: "plain", newText: "batch" }] },
+            { path: narrow, edits: [{ oldText: "narrow", newText: "other" }] },
+          ],
+        },
+        directory,
+      );
+      // Wait for discovery, not publication. Native edit queues both spellings;
+      // a batch that asks for the second only after getting the first would deadlock.
+      await registerMutation(() => Promise.resolve({ operation: Promise.resolve() }));
+      const native = createEditTool(directory).execute("native", {
+        path: plain,
+        edits: [{ oldText: "batch", newText: "native" }],
+      });
+      return { batch: editing, edit: native };
+    });
+    const [result] = await withTimeout(Promise.all([batch, edit]), "overlapping native edit");
+    assert.equal(result.details.error, undefined, result.summary);
+    assert.deepEqual(
+      result.details.files.map((file) => file.status),
+      ["applied", "applied"],
+    );
+    assert.equal(await readFile(plain, "utf8"), "native\n");
+    assert.equal(await readFile(narrow, "utf8"), "other\n");
+  });
+});
+
+nodeTest("a failed queue reservation releases keys still waiting on another writer", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const first = join(directory, "a");
+    const alias = join(directory, "alias");
+    const second = join(directory, "b");
+    await Promise.all([writeFile(first, "one"), writeFile(second, "two"), symlink("a", alias)]);
+    const key = await realpath(first);
+    const original = nodeFs.promises.realpath;
+    await withRacingEditing(
+      (mock) => {
+        mock.method(
+          nodeFs.promises,
+          "realpath",
+          async (...args: Readonly<Parameters<typeof original>>) => {
+            // Discovery resolves the alias; only Pi looks up its canonical queue key.
+            if (filePath(args[0]) === key) {
+              throw new Error("queue lookup failed");
+            }
+            return original(...args);
+          },
+        );
+      },
+      async (module) => {
+        const result = await withFileMutationQueue(second, () =>
+          withTimeout(
+            module.writeFiles(
+              {
+                files: [alias, second].map((path) => ({ path, mode: "replace", content: "new" })),
+              },
+              directory,
+            ),
+            "failed reservation",
+          ),
+        );
+        assert.match(result.details.error ?? "", /queue lookup failed/);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["unattempted", "unattempted"],
+        );
+        const next = withFileMutationQueue(second, () => readFile(second, "utf8"));
+        assert.equal(await withTimeout(next, "subsequent writer"), "two");
+        assert.equal(await readFile(first, "utf8"), "one");
+      },
+    );
+  });
+});
 
 nodeTest("real and symbolic paths share Pi's mutation queue", async () => {
   await inTemporaryDirectory(async (directory) => {
