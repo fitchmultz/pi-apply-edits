@@ -50,13 +50,34 @@ In the first round, four tasks were held back from prompt development. Across bo
 
 Astra finished 95/95 on both versions but moved the file and then edited it in separate turns in four baseline and five revised runs, once using the shell. The first-turn score was 91 → 89 of 95. Two connection errors on a single revised run returned no usage, so the gate withheld its token comparison. We tested guidance to include the edits in the move section rather than treating a two-step operation as a failed edit. After inspecting this round, the original four tasks were no longer unseen.
 
+## Direct editing: repeat with revised guidance
+
+We repeated the full matrix against **the original baseline**, not the preceding run. The revised prompts direct edits to named sites and keep a move and its changes in one section. We tested the final range diagnostic separately by replaying the overlapping end marker from the first round. It did not occur in the repeat. We replayed all 304 revised edit calls through the release build; file statuses and first-turn and final verdicts matched. All 570 trials reported complete usage. Each row has 95 trials per arm.
+
+| Model         | Exact first turn |   Exact final | Retries after errors |   Tokens/completion |
+| ------------- | ---------------: | ------------: | -------------------: | ------------------: |
+| GPT-6.3 Astra |          90 → 95 |       94 → 95 |                0 → 0 |     16,407 → 15,214 |
+| Gemini Helium |          70 → 87 |       83 → 92 |               10 → 4 |     40,025 → 30,582 |
+| Gemini 4 Neon |          87 → 89 |       90 → 90 |                3 → 1 |     61,854 → 47,022 |
+| **All three** |    **247 → 271** | **267 → 277** |           **13 → 5** | **39,068 → 30,653** |
+
+The denominator is a completed task. The numerator includes input, output and cached tokens across **all** attempts, including 1,128,133 → 509,241 tokens on unsuccessful tasks. No trials timed out or were discarded. One baseline completion used a shell move. Across 570 intended path outcomes per arm, 552 → 562 were exact at completion. No unexpected paths changed at either snapshot. This does not imply that every edit within a requested file was correct.
+
+- **Astra:** All five first-turn gains were on the same move. One baseline patch added a literal extra indentation space. The revised runs each used one exact patch. This is evidence about that operation, not a broad accuracy gain.
+- **Gemini:** Combined tokens per completed task fell 24.7%, from 51,381 to 38,712. Both models used fewer tokens per completion in all five repeats. Read requests starting at the beginning without a line limit fell from 379 to 188, while grep calls rose from 66 to 308. Four revised retries followed ambiguous replacement targets and one followed missing patch context. Both partial failures retried only the failed path. All five recovered without rereading first.
+- **Remaining failures:** Eight revised tasks failed despite successful receipts. Three Helium and five Neon runs changed the same adjacent serializer. The editor applied what the models requested; matching more loosely could not fix this. The comparison requires the exact requested code and spacing, so even a semantically equivalent deviation counts as a miss.
+
+As a separate check after tuning, we used four different commits for [previews](https://github.com/fitchmultz/pi-apply-edits/commit/6303d3f5d3daf1373a50cf05c2122e0fb20545fa), [copy support](https://github.com/fitchmultz/pi-apply-edits/commit/ef28dd6a453a4b452a1ab79df6ad793468a032b1), [filesystem checks](https://github.com/fitchmultz/pi-apply-edits/commit/9eabf35e4817fe9361955e07bb8b023e7eecda23) and [writer restoration](https://github.com/fitchmultz/pi-apply-edits/commit/d589e3b68efc3d63e2e22b54e86613b67610d90c). These had more prescriptive instructions and a disposable Git repository. Three repetitions per model yielded **36/36 first-turn and final completions for both arms**, no retries and 63/63 correct target paths. Tokens/completion fell from 20,907 to 18,366. This small sample shows a cost difference, not an accuracy gain.
+
 ## Editing inside Codemode
 
-We ran four historical tasks five times per arm with the real nested tools. One task explicitly required the patch tool; three allowed any editor. The shell was disabled. The models were asked to use Codemode, and all 96 edit attempts were nested. We graded the first mutation turn and final tree separately, including neighboring files. Tokens include all assistant turns and cache reads, divided by exact completions. Baseline: [1.1.32](https://github.com/fitchmultz/pi-apply-edits/commit/3456cd26fd2cb3e1b11e45634eeb685e923625a8).
+We ran four historical tasks five times per arm with the real nested tools, then repeated the comparison with the final build. One task explicitly required the patch tool; three allowed any editor. The shell was disabled. The models were asked to use Codemode; all attempts were nested. We graded the first mutation turn and final tree separately, including neighboring files. Tokens include all assistant turns and cache reads, divided by exact completions.
+
+In the first comparison, exact first turns went from 27 to 38 of 40 and retries fell from 14 to zero. Ten baseline calls passed raw strings that the patch adapter rejected. Here is the **final repeat** against 1.1.32:
 
 | Model         | Exact first turn | Exact final | Retries after errors | Tokens/completion |
 | ------------- | ---------------: | ----------: | -------------------: | ----------------: |
-| GPT-6.3 Astra |    10 → 20 of 20 |     20 → 20 |               11 → 0 |   22,214 → 15,327 |
-| Gemini Helium |    17 → 18 of 20 |     20 → 20 |                3 → 0 |   48,345 → 46,126 |
+| GPT-6.3 Astra |    12 → 20 of 20 |     20 → 20 |                8 → 0 |   21,666 → 15,308 |
+| Gemini Helium |    17 → 20 of 20 |     20 → 20 |                3 → 0 |   38,230 → 40,980 |
 
-Ten baseline GPT calls passed raw patch strings that the adapter rejected. The revised adapter accepted those calls; first-turn accuracy improved in all five repeats. Helium’s remaining two first turns missed inline fields and needed a second edit despite clean receipts. One extra first-turn success is too small to establish a general Gemini gain. Across both models, 74 → 98 of 100 target paths were exact on the first turn. All were exact at completion with no unexpected paths.
+All 40 revised trials were exact on the first editing turn, versus 29 before. First-turn target paths went from 80 to 100 of 100; no unexpected paths changed. Eight baseline GPT calls failed on raw patch strings. Helium’s three baseline errors occurred on the patch-only task. Total tokens per completion fell 6%, but the Helium slice **increased 7%**: Helium made follow-up checks after the last edit on 12 tasks versus 5, replaying more cached context. Its first comparison had used 5% fewer tokens. We cannot conclude that the nested change saves Gemini tokens.
