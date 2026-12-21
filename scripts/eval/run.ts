@@ -177,7 +177,6 @@ function failedCell(result: RunResult, stage: string, error: unknown): RunResult
     ...result,
     processError:
       result.processError === undefined ? message : `${result.processError}\n${message}`,
-    verification: { ...result.verification, passed: false },
     passed: false,
   };
 }
@@ -191,8 +190,20 @@ async function cleanWorkspace(workspace: TaskWorkspace, result: RunResult): Prom
   }
 }
 
-async function readObservation(dir: string): Promise<Observation> {
-  const entry: unknown = JSON.parse(await readFile(join(dir, "observation.json"), "utf8"));
+async function readObservation(
+  dir: string,
+  interrupted: boolean,
+): Promise<Observation | undefined> {
+  let entry: unknown;
+  try {
+    entry = JSON.parse(await readFile(join(dir, "observation.json"), "utf8"));
+  } catch (error: unknown) {
+    // An interrupted first turn has no turn_end observation to read.
+    if (interrupted && isCode(error, "ENOENT")) {
+      return undefined;
+    }
+    throw error;
+  }
   if (!Value.Check(observationSchema, entry)) {
     throw new Error("Invalid Pi observation.");
   }
@@ -209,7 +220,11 @@ function checkExposure(result: RunResult, observation: Observation): void {
   if (result.metrics.models.some((model) => model !== observation.model)) {
     throw new Error("Assistant provider/model differs from selection.");
   }
-  if (result.metrics.editCalls > 0 && observation.firstMutationTurn === null) {
+  if (
+    result.processError === undefined &&
+    result.metrics.editCalls > 0 &&
+    observation.firstMutationTurn === null
+  ) {
     throw new Error("Missing first mutation snapshot.");
   }
 }
@@ -233,17 +248,27 @@ async function runCell(cell: PlannedCell, thinking: string, timeoutMs: number): 
     workspace = await cell.definition.createWorkspace();
     stage = "Pi execution";
     dir = await mkdtemp(join(tmpdir(), "pi-eval-observe-"));
-    result = { ...result, ...(await invokePi(cell, workspace.workdir, thinking, timeoutMs, dir)) };
-    stage = "Verification";
-    const verification = await cell.definition.verify(workspace.workdir, timeoutMs);
-    result = {
+    const piResult = {
       ...result,
-      verification,
-      passed: verification.passed && result.processError === undefined,
+      ...(await invokePi(cell, workspace.workdir, thinking, timeoutMs, dir)),
     };
-    if (result.metrics.turns > 0) {
-      stage = "Pi observation";
-      const observation = await readObservation(dir);
+    result = piResult;
+    try {
+      const verification = await cell.definition.verify(workspace.workdir, timeoutMs);
+      result = {
+        ...result,
+        verification,
+        passed: verification.passed && result.processError === undefined,
+      };
+    } catch (error: unknown) {
+      result = failedCell(result, "Verification", error);
+    }
+    stage = "Pi observation";
+    const observation =
+      result.metrics.turns === 0
+        ? undefined
+        : await readObservation(dir, piResult.processError !== undefined);
+    if (observation !== undefined) {
       result = { ...result, observation };
       if (observation.firstMutationTurn !== null) {
         stage = "First mutation verification";
@@ -251,7 +276,7 @@ async function runCell(cell: PlannedCell, thinking: string, timeoutMs: number): 
         result = { ...result, firstMutation };
       }
       stage = "Pi exposure";
-      checkExposure(result, observation);
+      checkExposure(piResult, observation);
     }
   } catch (error: unknown) {
     result = failedCell(result, stage, error);

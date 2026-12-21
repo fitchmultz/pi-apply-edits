@@ -8,7 +8,7 @@ import {
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { getPackageDir, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { EDITING_TOOL_NAMES } from "../../src/editing/contracts.ts";
 import { isMutationAttempt, pinnedTools } from "./environment.ts";
@@ -18,7 +18,9 @@ import type { Observation } from "./types.ts";
 function fingerprint(root: string): string {
   const digest = createHash("sha256");
   function visit(dir: string): void {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )) {
       if (entry.name === ".git") {
         continue;
       }
@@ -43,9 +45,14 @@ function matchesTools(active: readonly string[]): boolean {
 
 function matchesExtension(pi: ExtensionAPI, extension: string): boolean {
   const tools = pi.getAllTools();
+  const selected = realpathSync(extension);
   return EDITING_TOOL_NAMES.every((name) => {
     const tool = tools.find((item) => item.name === name);
-    return tool !== undefined && realpathSync(tool.sourceInfo.path) === realpathSync(extension);
+    if (tool === undefined) {
+      return false;
+    }
+    const source = realpathSync(tool.sourceInfo.path);
+    return source === selected || source.startsWith(selected + sep);
   });
 }
 
@@ -61,35 +68,59 @@ export default function observe(pi: ExtensionAPI): void {
   let turn = 0;
   let mutationTurns = 0;
   let bypassTurns = 0;
+  let unattributedTurns = 0;
+  let firstMutationShell: Observation["firstMutationShell"] = "none";
   let firstMutationTurn: number | null = null;
   let edit = false;
-  let beforeShell: string | undefined;
+  let shell: Observation["firstMutationShell"] = "none";
+  const editors = new Set<string>();
+  const shells = new Map<string, { before: string; overlaps: boolean }>();
   let toolsMatch = true;
   let extensionMatch = true;
   pi.on("turn_start", () => {
     turn++;
     edit = false;
-    beforeShell = undefined;
+    shell = "none";
+    editors.clear();
+    shells.clear();
   });
-  pi.on("tool_execution_start", ({ toolName, args }) => {
+  pi.on("tool_execution_start", ({ toolCallId, toolName, args }) => {
     if (toolName === "bash") {
-      beforeShell ??= fingerprint(root);
+      shells.set(toolCallId, { before: fingerprint(root), overlaps: editors.size > 0 });
     }
     if (isMutationAttempt(toolName, args)) {
       edit = true;
+      editors.add(toolCallId);
+      for (const pending of shells.values()) {
+        pending.overlaps = true;
+      }
+    }
+  });
+  pi.on("tool_execution_end", ({ toolCallId }) => {
+    editors.delete(toolCallId);
+    const pending = shells.get(toolCallId);
+    if (pending !== undefined) {
+      shells.delete(toolCallId);
+      if (pending.before !== fingerprint(root) && shell !== "bypass") {
+        // Pi preflights parallel calls together. A changed tree alone cannot
+        // distinguish a concurrent editor publication from the shell's work.
+        shell = pending.overlaps ? "unattributed" : "bypass";
+      }
     }
   });
   pi.on("turn_end", (_event, ctx) => {
     toolsMatch &&= matchesTools(pi.getActiveTools());
     extensionMatch &&= matchesExtension(pi, extension);
-    const bypass = !edit && beforeShell !== undefined && beforeShell !== fingerprint(root);
-    if (bypass) {
+    if (shell === "bypass") {
       bypassTurns++;
+    } else if (shell === "unattributed") {
+      unattributedTurns++;
     }
-    if (edit || bypass) {
+    if (edit || shell !== "none") {
       mutationTurns++;
       if (firstMutationTurn === null) {
         firstMutationTurn = turn;
+        firstMutationShell = shell;
         cpSync(root, join(out, "first"), { recursive: true, verbatimSymlinks: true });
       }
     }
@@ -101,6 +132,8 @@ export default function observe(pi: ExtensionAPI): void {
       extensionMatch,
       mutationTurns,
       bypassTurns,
+      unattributedTurns,
+      firstMutationShell,
       firstMutationTurn,
     };
     writeFileSync(join(out, "observation.json"), JSON.stringify(observation));

@@ -119,6 +119,8 @@ export class PiMetrics {
   readonly #cwd: string;
   readonly #activeEdits = new Map<string, EditAttempt>();
   readonly #failedTargets = new Set<string>();
+  readonly #turnFailures = new Set<string>();
+  readonly #turnSuccesses = new Set<string>();
   readonly #tools = new Map<string, number>();
   readonly #errors = new Map<string, number>();
   #editCalls = 0;
@@ -237,6 +239,16 @@ export class PiMetrics {
       this.#recordEditFailure(edit, undefined);
     }
     this.#activeEdits.clear();
+    // Sibling calls all respond to the same prior failures. A failure this turn
+    // stays open even if another sibling succeeded on that path.
+    for (const target of this.#turnSuccesses) {
+      this.#failedTargets.delete(target);
+    }
+    this.#turnSuccesses.clear();
+    for (const target of this.#turnFailures) {
+      this.#failedTargets.add(target);
+    }
+    this.#turnFailures.clear();
   }
 
   #recordMessage(message: unknown): void {
@@ -345,15 +357,13 @@ export class PiMetrics {
     const receipt = receiptTargetOutcomes(event.result, this.#cwd);
     if (event.isError || hasReceiptFailure(event.result, receipt)) {
       this.#recordEditFailure(edit, event.result, receipt);
+    } else if (edit.firstTry) {
+      this.#firstTryEditSuccesses++;
     } else {
-      for (const path of edit.targets) {
-        this.#failedTargets.delete(path);
+      for (const target of edit.targets) {
+        this.#turnSuccesses.add(target);
       }
-      if (edit.firstTry) {
-        this.#firstTryEditSuccesses++;
-      } else {
-        this.#failedTargets.delete("");
-      }
+      this.#turnSuccesses.add("");
     }
   }
 
@@ -368,15 +378,15 @@ export class PiMetrics {
         this.#partialFailures++;
       }
       for (const path of receipt.succeeded) {
-        this.#failedTargets.delete(path);
+        this.#turnSuccesses.add(path);
       }
       for (const path of receipt.failed.length > 0 ? receipt.failed : [""]) {
-        this.#failedTargets.add(path);
+        this.#turnFailures.add(path);
       }
       return;
     }
     for (const path of edit.targets.length > 0 ? edit.targets : [""]) {
-      this.#failedTargets.add(path);
+      this.#turnFailures.add(path);
     }
   }
 }

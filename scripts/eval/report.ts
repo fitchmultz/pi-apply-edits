@@ -69,15 +69,21 @@ function combineMetrics(
 }
 
 function bypassed(run: RunResult): boolean {
-  return (run.observation?.bypassTurns ?? 0) > 0 || run.metrics.bashEditFallbacks > 0;
+  return (run.observation?.bypassTurns ?? run.metrics.bashEditFallbacks) > 0;
+}
+
+function editorOnly(run: RunResult): boolean {
+  return !bypassed(run) && (run.observation?.unattributedTurns ?? 0) === 0;
 }
 
 function acceptedFirstTurn(run: RunResult): boolean {
-  return run.metrics.firstEditFailures === 0 && run.metrics.editCalls > 0 && !bypassed(run);
+  const firstEditorOnly =
+    run.observation === undefined ? !bypassed(run) : run.observation.firstMutationShell === "none";
+  return run.metrics.firstEditFailures === 0 && run.metrics.editCalls > 0 && firstEditorOnly;
 }
 
 function cleanEdits(run: RunResult): boolean {
-  return run.metrics.editCalls > 0 && run.metrics.editFailures === 0 && !bypassed(run);
+  return run.metrics.editCalls > 0 && run.metrics.editFailures === 0 && editorOnly(run);
 }
 
 function wrongFile(run: RunResult): boolean {
@@ -89,6 +95,7 @@ function wrongFile(run: RunResult): boolean {
 
 function summarize(runs: readonly RunResult[]): ArmAggregate {
   const passes = runs.filter((run) => run.passed).length;
+  const unattributed = runs.filter((run) => (run.observation?.unattributedTurns ?? 0) > 0);
   const metrics = combineMetrics(runs);
   const firstPasses = runs.filter(
     (run) => run.firstMutation?.passed === true && acceptedFirstTurn(run),
@@ -102,12 +109,24 @@ function summarize(runs: readonly RunResult[]): ArmAggregate {
     firstPasses,
     firstPassRate: runs.length === 0 ? null : firstPasses / runs.length,
     noRecoveryPasses: runs.filter((run) => run.passed && cleanEdits(run)).length,
-    recovered: runs.filter((run) => run.passed && run.metrics.editFailures > 0).length,
-    recoveredPartial: runs.filter((run) => run.passed && run.metrics.partialFailures > 0).length,
+    recovered: runs.filter((run) => run.passed && editorOnly(run) && run.metrics.editFailures > 0)
+      .length,
+    recoveredPartial: runs.filter(
+      (run) => run.passed && editorOnly(run) && run.metrics.partialFailures > 0,
+    ).length,
     bypassRuns: runs.filter(bypassed).length,
-    acceptedButIncorrect: runs.filter((run) => !run.verification.passed && cleanEdits(run)).length,
+    shellAssistedPasses: runs.filter((run) => run.passed && bypassed(run)).length,
+    unattributedRuns: unattributed.length,
+    unattributedPasses: unattributed.filter((run) => run.passed).length,
+    acceptedButIncorrect: runs.filter(
+      (run) => run.processError === undefined && !run.verification.passed && cleanEdits(run),
+    ).length,
     acceptedThenCompleted: runs.filter(
-      (run) => run.passed && run.firstMutation?.passed === false && acceptedFirstTurn(run),
+      (run) =>
+        run.passed &&
+        editorOnly(run) &&
+        run.firstMutation?.passed === false &&
+        acceptedFirstTurn(run),
     ).length,
     incompleteUsageRuns,
     tokensPerSuccess: incompleteUsageRuns === 0 ? observedTokensPerSuccess : null,
@@ -308,7 +327,23 @@ function scoreboardRow(
   { baseline, candidate }: Comparison,
   passed: boolean,
 ): string {
-  return `| ${label.replaceAll("|", "\\|")} | ${baseline.passes}/${baseline.runs} → ${candidate.passes}/${candidate.runs} | ${percent(baseline.firstPassRate)} → ${percent(candidate.firstPassRate)} | ${baseline.noRecoveryPasses} → ${candidate.noRecoveryPasses} | ${baseline.metrics.retryCount} → ${candidate.metrics.retryCount} | ${tokens(baseline.tokensPerSuccess)} → ${tokens(candidate.tokensPerSuccess)} | ${baseline.wrongFileRuns} → ${candidate.wrongFileRuns} | ${baseline.wallTimeMs} → ${candidate.wallTimeMs} | ${baseline.metrics.totalTokens} → ${candidate.metrics.totalTokens} | ${baseline.metrics.costUsd.toFixed(4)} → ${candidate.metrics.costUsd.toFixed(4)} | ${passed ? "PASS" : "FAIL"} |`;
+  const pair = (value: (arm: ArmAggregate) => string | number) =>
+    `${value(baseline)} → ${value(candidate)}`;
+  return [
+    `| ${label.replaceAll("|", "\\|")}`,
+    pair((arm) => `${arm.passes}/${arm.runs}`),
+    pair((arm) => percent(arm.firstPassRate)),
+    pair((arm) => arm.noRecoveryPasses),
+    pair((arm) => arm.shellAssistedPasses),
+    pair((arm) => `${arm.unattributedPasses}/${arm.unattributedRuns}`),
+    pair((arm) => arm.metrics.retryCount),
+    pair((arm) => tokens(arm.tokensPerSuccess)),
+    pair((arm) => arm.wrongFileRuns),
+    pair((arm) => arm.wallTimeMs),
+    pair((arm) => arm.metrics.totalTokens),
+    pair((arm) => arm.metrics.costUsd.toFixed(4)),
+    passed ? "PASS |" : "FAIL |",
+  ].join(" | ");
 }
 
 export function formatScoreboard(report: EvalReport): string {
@@ -316,8 +351,8 @@ export function formatScoreboard(report: EvalReport): string {
     report.gate.models.filter((gate) => !gate.passed).map((gate) => gate.model),
   );
   return [
-    "| Model | Tasks passed | First turn correct | No edit failures | Retries | Tokens/success | Wrong-file runs | Total wall time (ms) | Total tokens | Cost (USD) | Gate |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    "| Model | Tasks passed | First turn correct | No edit failures | Shell-assisted passes | Unattributed passed/total | Retries | Tokens/success | Wrong-file runs | Total wall time (ms) | Total tokens | Cost (USD) | Gate |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ...report.models.map((model) => scoreboardRow(model.model, model, !failed.has(model.model))),
     scoreboardRow("**Overall**", report.overall, report.gate.passed),
   ].join("\n");
@@ -332,7 +367,8 @@ export function formatMarkdown(report: EvalReport): string {
     "# Pi editing tools A/B evaluation",
     "",
     "Scores show baseline → candidate. The overall gate requires every model to pass.",
-    "First turn correct requires a passing workspace at the first non-preview mutation turn, no failed edits that turn and no shell bypass. No edit failures counts completed tasks, including clean multi-turn work.",
+    "First turn correct grades only the first mutation turn: the workspace must pass without failed edits or shell changes. No edit failures counts completed editor-only tasks, including staged work.",
+    "Shell changes overlapping an editor are unattributed. Tasks passed includes shell-assisted and unattributed completions.",
     "Tokens/success divides all reported tokens (including failures and cache) by completed tasks. Missing usage or zero completions gives n/a.",
     "",
     formatScoreboard(report),

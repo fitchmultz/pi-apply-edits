@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import type { Stats } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
@@ -12,12 +13,15 @@ interface Revision {
   readonly commit: string;
   /** A projection of the same paths on both sides, including unchanged neighbors. */
   readonly paths: readonly string[];
+  /** New files only. Moves retain the original permissions. */
+  readonly creates?: readonly string[];
   readonly prompt: string;
 }
 
 interface Entry {
   readonly mode: number;
   readonly bytes?: Buffer;
+  readonly created?: boolean;
 }
 
 type Tree = ReadonlyMap<string, Entry>;
@@ -33,7 +37,11 @@ async function git(args: readonly string[]): Promise<Buffer> {
 }
 
 // Use raw blobs, never checkout filters, the index, or the working copy.
-async function treeAt(ref: string, paths: readonly string[]): Promise<Tree> {
+async function treeAt(
+  ref: string,
+  paths: readonly string[],
+  creates: readonly string[] = [],
+): Promise<Tree> {
   const tree = new Map<string, Entry>([[".", { mode: 0o700 }]]);
   const listing = await git(["ls-tree", "-z", ref, "--", ...paths]);
   for (const line of listing.toString().split("\0")) {
@@ -50,6 +58,7 @@ async function treeAt(ref: string, paths: readonly string[]): Promise<Tree> {
     tree.set(path, {
       mode: Number.parseInt(mode, 8),
       bytes: await git(["show", `${ref}:${path}`]),
+      created: creates.includes(path),
     });
   }
   return tree;
@@ -75,13 +84,17 @@ async function workspace(tree: Tree): Promise<TaskWorkspace> {
   }
 }
 
-async function difference(file: string, entry: Entry): Promise<string | undefined> {
-  const stat = await lstat(file);
+async function difference(file: string, entry: Entry, stat: Stats): Promise<string | undefined> {
   if (entry.bytes === undefined ? !stat.isDirectory() : !stat.isFile()) {
     return entry.bytes === undefined ? "expected directory" : "expected regular file";
   }
   const mode = stat.mode & 0o7777;
-  if (mode !== entry.mode) {
+  // Git's ce_permissions records owner execute, not the permissions selected by the creator's umask.
+  if (entry.created === true) {
+    if ((mode & 0o100) !== (entry.mode & 0o100)) {
+      return "executable bit differs";
+    }
+  } else if (mode !== entry.mode) {
     return `mode ${mode.toString(8)}, expected ${entry.mode.toString(8)}`;
   }
   if (entry.bytes === undefined) {
@@ -131,10 +144,12 @@ export async function verifyHistoryTree(
     unseen.delete(path);
     const file = join(workdir, path);
     try {
-      const reason = await difference(file, entry);
+      const stat = await lstat(file);
+      const reason = await difference(file, entry, stat);
       if (reason !== undefined) {
         mismatch(path, reason);
-      } else if (entry.bytes === undefined) {
+      }
+      if (entry.bytes === undefined && stat.isDirectory()) {
         for (const name of (await readdir(file)).sort()) {
           await visit(posix.join(path, name));
         }
@@ -157,7 +172,7 @@ export async function verifyHistoryTree(
   };
 }
 
-function historyTask({ id, commit, paths, prompt }: Revision): EvalTask {
+function historyTask({ id, commit, paths, creates, prompt }: Revision): EvalTask {
   let source: Promise<Tree> | undefined;
   let target: Promise<Tree> | undefined;
   function before(): Promise<Tree> {
@@ -170,7 +185,7 @@ function historyTask({ id, commit, paths, prompt }: Revision): EvalTask {
     createWorkspace: async () => workspace(await before()),
     async verify(workdir) {
       const original = await before();
-      target ??= treeAt(commit, paths);
+      target ??= treeAt(commit, paths, creates);
       return verifyHistoryTree(workdir, original, await target);
     },
   };
@@ -241,6 +256,7 @@ export const historyTasks: readonly EvalTask[] = [
   {
     id: "history-split-support",
     commit: "a30346ec31e094d0174afd77c07884ddf022de57",
+    creates: ["src/fs/support.ts"],
     paths: [
       "src/fs/platform.ts",
       "src/fs/volume-support.ts",

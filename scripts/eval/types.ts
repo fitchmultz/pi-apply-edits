@@ -79,6 +79,12 @@ export const observationSchema = Type.Object(
     extensionMatch: Type.Boolean(),
     mutationTurns: Type.Integer(),
     bypassTurns: Type.Integer(),
+    unattributedTurns: Type.Integer(),
+    firstMutationShell: Type.Union([
+      Type.Literal("none"),
+      Type.Literal("bypass"),
+      Type.Literal("unattributed"),
+    ]),
     firstMutationTurn: Type.Union([Type.Integer(), Type.Null()]),
   },
   { additionalProperties: false },
@@ -105,6 +111,9 @@ export interface ArmAggregate {
   readonly recovered: number;
   readonly recoveredPartial: number;
   readonly bypassRuns: number;
+  readonly shellAssistedPasses: number;
+  readonly unattributedRuns: number;
+  readonly unattributedPasses: number;
   readonly acceptedButIncorrect: number;
   readonly acceptedThenCompleted: number;
   readonly incompleteUsageRuns: number;

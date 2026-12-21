@@ -358,6 +358,7 @@ nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
     stream(
       start("ed1", "replace_text", { files: [{ path: "./src/index.ts" }] }),
       end("ed1", "replace_text", true, "Ambiguous chunk: matches at lines 7, 12."),
+      { type: "turn_end" },
       start("read1", "read", { path: "src/helper.ts" }),
       start("preview", "apply_patch", { preview: true, input: "*** Update File: src/index.ts" }),
       end("preview", "apply_patch"),
@@ -366,6 +367,7 @@ nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
         input: "*** Begin Patch\n*** Update File: src/index.ts\n@@\n-before\n+after\n*** End Patch",
       }),
       end("ed2", "apply_patch"),
+      { type: "turn_end" },
       start("read3", "read", { path: "src/index.ts" }),
     ),
   );
@@ -377,6 +379,31 @@ nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
   assert.equal(metrics.postErrorReads, 1);
   assert.deepEqual(metrics.toolBreakdown, { replace_text: 1, apply_patch: 2, read: 3 });
   assert.deepEqual(metrics.errorCategories, { ambiguity: 1 });
+});
+
+nodeTest("sibling calls cannot recover a failure until the next assistant turn", () => {
+  const edit = (id: string) => start(id, "replace_text", { files: [{ path: "a" }] });
+  const metrics = parseMetrics(
+    stream(
+      { type: "turn_start" },
+      edit("bad"),
+      edit("sibling"),
+      end("bad", "replace_text", true),
+      end("sibling", "replace_text"),
+      { type: "turn_end" },
+      { type: "turn_start" },
+      start("check", "read", { path: "a" }),
+      edit("retry"),
+      end("retry", "replace_text"),
+      edit("second"),
+      end("second", "replace_text"),
+      { type: "turn_end" },
+      start("after", "read", { path: "a" }),
+    ),
+  );
+  assert.equal(metrics.retryCount, 2);
+  assert.equal(metrics.firstTryEditSuccesses, 1);
+  assert.equal(metrics.postErrorReads, 1);
 });
 
 nodeTest("replace_text diagnostics classify the cause before quoted source", () => {
@@ -421,6 +448,7 @@ nodeTest("a failed move receipt tracks moveTo for destination-side recovery", ()
           },
         },
       },
+      { type: "turn_end" },
       start("read-dest", "read", { path: "src/text/slug.ts" }),
       start("write-dest", "write_files", { files: [{ path: "src/text/slug.ts" }] }),
       end("write-dest", "write_files"),
@@ -453,6 +481,7 @@ nodeTest("a partial batch failure marks only non-applied files for recovery", ()
           },
         },
       },
+      { type: "turn_end" },
       start("read-a", "read", { path: "src/a.ts" }),
       start("edit-a", "replace_text", { files: [{ path: "src/a.ts" }] }),
       end("edit-a", "replace_text"),
@@ -473,12 +502,14 @@ nodeTest("a successful edit on B does not close the recovery window for A", () =
     stream(
       start("a", "edit", { path: "src/a.ts" }),
       end("a", "edit", true, "Could not find the old text"),
+      { type: "turn_end" },
       start("b", "edit", { path: "src/b.ts" }),
       end("b", "edit"),
       start("read-b", "read", { path: "src/b.ts" }),
       start("read-a", "read", { path: "./src/a.ts" }),
       start("retry-a", "replace_text", { files: [{ path: "src/a.ts" }] }),
       end("retry-a", "replace_text"),
+      { type: "turn_end" },
       start("read-a-after-success", "read", { path: "src/a.ts" }),
     ),
   );
@@ -492,11 +523,14 @@ nodeTest("recovery reads fall back when either tool call has no usable path", ()
     stream(
       start("unknown-edit", "edit", {}),
       end("unknown-edit", "edit", true),
+      { type: "turn_end" },
       start("read-a", "read", { path: "src/a.ts" }),
       start("retry", "edit", { path: "src/a.ts" }),
       end("retry", "edit"),
+      { type: "turn_end" },
       start("edit-b", "edit", { path: "src/b.ts" }),
       end("edit-b", "edit", true),
+      { type: "turn_end" },
       start("read-unknown", "read", {}),
     ),
   );
@@ -852,6 +886,133 @@ nodeTest("A/B CLI dry-run plans both arms and checks a fixture offline", async (
   assert.equal(stderr, "");
 });
 
+const scriptedProvider = `  pi.registerProvider("regression-probe", {
+    api: "regression-probe", baseUrl: "http://127.0.0.1:1", apiKey: "offline",
+    streamSimple(model) {
+      const calls = steps.shift();
+      const reason = calls ? "toolUse" : "stop";
+      const message = {role: "assistant", content: calls ?? [{type: "text", text: "done"}],
+        api: model.api, provider: model.provider, model: model.id, stopReason: reason,
+        usage: {input: 8, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 10,
+          cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}},
+        timestamp: Date.now()};
+      const stream = createAssistantMessageEventStream();
+      stream.push({type: "done", reason, message});
+      return stream;
+    },
+    models: [{ id: "scripted", name: "Scripted", input: ["text"], reasoning: false,
+      contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  });`;
+
+nodeTest(
+  "real Pi distinguishes mixed shell writes, later changes and read-only controls",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-mixed-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const extensionPath = join(root, "package");
+    await mkdir(extensionPath);
+    await symlink(process.env.PI_HOST_CLI ?? resolve("node_modules/.bin/pi"), join(root, "pi"));
+    await writeFile(
+      join(extensionPath, "package.json"),
+      JSON.stringify({ pi: { extensions: ["./probe.js"] } }),
+    );
+    await writeFile(
+      join(extensionPath, "probe.js"),
+      `import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import applyEdits from ${JSON.stringify(resolve("extensions/apply-edits.ts"))};
+export default function (pi) {
+  applyEdits(pi);
+  const steps = JSON.parse(process.env.PROBE_STEPS);
+${scriptedProvider}
+}`,
+    );
+    const definition: EvalTask = {
+      id: "two-files",
+      prompt: "Update both files.",
+      createWorkspace: async () => {
+        const workdir = await mkdtemp(join(root, "fixture-"));
+        await writeFile(join(workdir, "a"), "old");
+        await writeFile(join(workdir, "b"), "old");
+        return { workdir, clean: async () => rm(workdir, { recursive: true, force: true }) };
+      },
+      verify: async (dir) => {
+        const passed =
+          (await readFile(join(dir, "a"), "utf8")) === "new" &&
+          (await readFile(join(dir, "b"), "utf8")) === "new";
+        return { passed, behaviorPassed: passed, unexpectedFiles: [], missingEdits: [] };
+      },
+    };
+    const call = (id: string, name: string, args: object) => ({
+      type: "toolCall",
+      id,
+      name,
+      arguments: args,
+    });
+    const edit = (path: string) =>
+      call(path, "replace_text", {
+        files: [{ path, edits: [{ oldText: "old", newText: "new" }] }],
+      });
+    const steps = [
+      [
+        [call("r", "read", { path: "a" }), edit("a"), edit("b")],
+        [call("noop", "bash", { command: "rm -f scratch" })],
+      ],
+      [[call("shell", "bash", { command: "printf new > a" }), edit("b")]],
+      [
+        [edit("a"), edit("b")],
+        [call("late", "bash", { command: "printf old > a" })],
+        [call("restore", "bash", { command: "printf new > a" })],
+      ],
+    ];
+    const plan = steps.map((calls, index) => {
+      const configuration: EvalArm = {
+        name: "candidate",
+        extensionPath,
+        env: {
+          PATH: `${root}${delimiter}${process.env.PATH ?? ""}`,
+          PI_OFFLINE: "1",
+          PI_CODING_AGENT_DIR: join(root, `agent-${index}`),
+          PROBE_STEPS: JSON.stringify(calls),
+        },
+      };
+      return {
+        arm: configuration.name,
+        configuration,
+        definition,
+        task: definition.id,
+        model: "regression-probe/scripted",
+        runIndex: index + 1,
+      };
+    });
+    const results = await runMatrix(plan, "off", 15_000, 3);
+    assert.deepEqual(
+      results.map((row) => [
+        row.processError,
+        row.firstMutation?.passed,
+        row.passed,
+        row.metrics.retryCount,
+      ]),
+      steps.map(() => [undefined, true, true, 0]),
+    );
+    assert.deepEqual(
+      results.map((row) => {
+        const arm = buildReport([row]).overall.candidate;
+        return [arm.firstPasses, arm.noRecoveryPasses];
+      }),
+      [
+        [1, 1],
+        [0, 0],
+        [1, 0],
+      ],
+    );
+    const report = buildReport(results).overall.candidate;
+    assert.equal(report.bypassRuns, 1);
+    assert.equal(report.unattributedRuns, 1);
+    assert.equal(report.unattributedPasses, 1);
+    assert.equal(report.shellAssistedPasses, 1);
+  },
+);
+
 nodeTest(
   "real Pi gets pinned tools, clean prompt inputs, and no Git repository overrides",
   async (context) => {
@@ -920,23 +1081,7 @@ export default function (pi) {
   const steps = process.env.PROBE_RETRY
     ? [[edit("bad", [])], [edit("retry", [price, ...rest])]]
     : [[edit("price", [price]), edit("other", rest)]];
-  pi.registerProvider("regression-probe", {
-    api: "regression-probe", baseUrl: "http://127.0.0.1:1", apiKey: "offline",
-    streamSimple(model) {
-      const calls = steps.shift();
-      const reason = calls ? "toolUse" : "stop";
-      const message = {role: "assistant", content: calls ?? [{type: "text", text: "done"}],
-        api: model.api, provider: model.provider, model: model.id, stopReason: reason,
-        usage: {input: 8, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 10,
-          cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}},
-        timestamp: Date.now()};
-      const stream = createAssistantMessageEventStream();
-      stream.push({type: "done", reason, message});
-      return stream;
-    },
-    models: [{ id: "scripted", name: "Scripted", input: ["text"], reasoning: false,
-      contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-  });
+${scriptedProvider}
   pi.on("session_start", (_event, ctx) => {
     const keys = ${JSON.stringify(Object.keys(overrides))};
     appendFileSync(${JSON.stringify(receipt)}, JSON.stringify({
@@ -1062,11 +1207,13 @@ const { writeFileSync } = require("node:fs");
 if (process.argv.at(-1) === "cli") {
   process.stderr.write("Model unavailable");
   process.exitCode = 2;
+} else {
+  writeFileSync(process.env.PAE_EVAL_OBSERVATION + "/observation.json", JSON.stringify({
+    host: "test", model: "test/local", thinking: "off", toolsMatch: true, extensionMatch: true,
+    mutationTurns: 1, bypassTurns: 0, unattributedTurns: 0, firstMutationShell: "none",
+    firstMutationTurn: process.argv.at(-1) === "missing" ? null : 1,
+  }));
 }
-writeFileSync(process.env.PAE_EVAL_OBSERVATION + "/observation.json", JSON.stringify({
-  host: "test", model: "test/local", thinking: "off", toolsMatch: true, extensionMatch: true,
-  mutationTurns: 1, bypassTurns: 0, firstMutationTurn: 1,
-}));
 process.stdout.write(${JSON.stringify(ndjson)});\n`,
       { mode: 0o700 },
     );
@@ -1082,7 +1229,7 @@ process.stdout.write(${JSON.stringify(ndjson)});\n`,
       unexpectedFiles: [],
       missingEdits: [],
     };
-    const cases = ["setup", "verify", "cleanup", "cli", "healthy"];
+    const cases = ["setup", "verify", "missing", "cleanup", "cli", "healthy"];
     const definitions: EvalTask[] = cases.map((stage) => ({
       id: stage,
       prompt: stage,
@@ -1100,8 +1247,8 @@ process.stdout.write(${JSON.stringify(ndjson)});\n`,
           },
         };
       },
-      verify: async () => {
-        if (stage === "verify") {
+      verify: async (dir) => {
+        if ((stage === "verify" || stage === "missing") && dir === root) {
           throw new Error("verify failed");
         }
         return passing;
@@ -1128,11 +1275,21 @@ process.stdout.write(${JSON.stringify(ndjson)});\n`,
       [
         ["setup", "Workspace creation: setup failed", 0, 0, false, false],
         ["verify", "Verification: verify failed", 70, 1, false, false],
-        ["cleanup", "Workspace cleanup: cleanup failed", 70, 1, false, false],
+        [
+          "missing",
+          "Verification: verify failed\nPi exposure: Missing first mutation snapshot.",
+          70,
+          1,
+          false,
+          false,
+        ],
+        ["cleanup", "Workspace cleanup: cleanup failed", 70, 1, true, false],
         ["cli", "Pi failed (exit 2): Model unavailable", 70, 1, true, false],
         ["healthy", undefined, 70, 1, true, true],
       ],
     );
-    assert.deepEqual(cleaned.toSorted(), ["cleanup", "cli", "healthy", "verify"]);
+    assert.deepEqual(cleaned.toSorted(), ["cleanup", "cli", "healthy", "missing", "verify"]);
+    assert.equal(results.find((row) => row.task === "verify")?.firstMutation?.passed, true);
+    assert.equal(buildReport(results).overall.baseline.acceptedButIncorrect, 0);
   },
 );
