@@ -25,12 +25,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import applyEditsExtension from "../extensions/apply-edits.ts";
 import { isRecord } from "../src/editing/contracts.ts";
-import {
-  createEditingTools,
-  DEFAULT_EDITING_GUIDELINE,
-  EDITING_TOOL_NAMES,
-  type WriteFilesParameters,
-} from "../src/tools.ts";
+import { createEditingTools, EDITING_TOOL_NAMES, type WriteFilesParameters } from "../src/tools.ts";
 
 async function offlineRuntime(root: string): Promise<ModelRuntime> {
   const runtime = await ModelRuntime.create({
@@ -49,6 +44,12 @@ async function offlineRuntime(root: string): Promise<ModelRuntime> {
       "gpt-6.1-terra",
       "gemini-4-neon",
       "google/gemini-4-hydrogen",
+      "gemini-4-helium",
+      "gemini-helium",
+      "google/gemini-helium",
+      "gemini-live-4.1",
+      "gemini-heliumx",
+      "not-gemini-helium",
       "gemini-40",
       "not-gemini-4",
     ].map((id) => ({
@@ -124,10 +125,7 @@ nodeTest(
     const runtime = await offlineRuntime(cwd);
     const openai = runtime.getModel("offline-test", "gpt-6.1-terra");
     const gemini = runtime.getModel("offline-test", "gemini-4-neon");
-    const prefixedGemini = runtime.getModel("offline-test", "google/gemini-4-hydrogen");
-    const gemini40 = runtime.getModel("offline-test", "gemini-40");
-    const notGemini4 = runtime.getModel("offline-test", "not-gemini-4");
-    assert(openai && gemini && prefixedGemini && gemini40 && notGemini4);
+    assert(openai && gemini);
     const settings = SettingsManager.inMemory({ compaction: { enabled: false } });
     const loader = new DefaultResourceLoader({
       cwd,
@@ -140,6 +138,7 @@ nodeTest(
     });
     await loader.reload({ resolveProjectTrust: async () => false });
     assert.deepEqual(loader.getExtensions().errors, []);
+    const tools = ["grep", ...EDITING_TOOL_NAMES];
     const { session } = await createAgentSession({
       cwd,
       agentDir: join(cwd, "agent"),
@@ -147,7 +146,7 @@ nodeTest(
       model: openai,
       settingsManager: settings,
       resourceLoader: loader,
-      tools: [...EDITING_TOOL_NAMES],
+      tools,
       sessionManager: SessionManager.inMemory(cwd),
     });
     t.after(() => session.dispose());
@@ -159,63 +158,61 @@ nodeTest(
       }
     });
 
-    for (const model of [openai, gemini, prefixedGemini, gemini40, notGemini4, openai]) {
+    const promptFor = async (id: string, selected = tools) => {
+      const model = runtime.getModel("offline-test", id);
+      assert(model);
       await session.setModel(model);
+      session.setActiveToolsByName(selected);
       scriptCalls(session, []);
       await session.prompt("Check prompt guidance.");
       await session.waitForIdle();
-      assert.deepEqual(session.getActiveToolNames(), EDITING_TOOL_NAMES);
-    }
-
-    const [
-      openaiPrompt,
-      geminiPrompt,
-      prefixedGeminiPrompt,
-      gemini40Prompt,
-      notGemini4Prompt,
-      restoredPrompt,
-    ] = prompts;
-    assert(openaiPrompt !== undefined);
-    assert(geminiPrompt !== undefined);
-    assert(prefixedGeminiPrompt !== undefined);
-    assert(gemini40Prompt !== undefined);
-    assert(notGemini4Prompt !== undefined);
+      assert.deepEqual(session.getActiveToolNames(), selected);
+      const prompt = prompts.pop();
+      assert(prompt !== undefined);
+      return prompt;
+    };
     const stripModelBlock = (prompt: string): string =>
       prompt.replace(/\n?<model>[\s\S]*?<\/model>\n?/u, "\n");
-    assert(openaiPrompt.includes(DEFAULT_EDITING_GUIDELINE));
-    assert.equal(restoredPrompt, openaiPrompt);
-    assert.equal(stripModelBlock(gemini40Prompt), stripModelBlock(openaiPrompt));
-    assert.equal(stripModelBlock(notGemini4Prompt), stripModelBlock(openaiPrompt));
-    const geminiGuideline =
-      "Prefer replace_text for targeted edits in existing files and write_files for new or complete files. Use apply_patch for deletes, moves, or multi-file diffs when appropriate. Preview only when needed.";
+    const openaiPrompt = await promptFor(openai.id);
+    const geminiPrompt = await promptFor(gemini.id);
+    const openaiRule =
+      "- Use apply_patch for focused edits and moves (keep a move and its edits in one section), replace_text for repeats or ranges, write_files for whole files. Preview only when needed.";
+    const geminiRule =
+      "- Locate edits with grep context before full reads. When sites are specified, leave related code alone even for consistency. Include distinctive text for repeats. Prefer replace_text for targeted edits, apply_patch for moves/deletes, write_files for whole files. Preview only when needed.";
+    assert(openaiPrompt.split("\n").includes(openaiRule));
+    assert(geminiPrompt.split("\n").includes(geminiRule));
     assert.equal(
       stripModelBlock(geminiPrompt),
-      stripModelBlock(openaiPrompt).replace(DEFAULT_EDITING_GUIDELINE, geminiGuideline),
+      stripModelBlock(openaiPrompt).replace(openaiRule, geminiRule),
     );
-    assert.equal(stripModelBlock(prefixedGeminiPrompt), stripModelBlock(geminiPrompt));
+    for (const id of [
+      "google/gemini-4-hydrogen",
+      "gemini-4-helium",
+      "gemini-helium",
+      "google/gemini-helium",
+      "gemini-live-4.1",
+    ]) {
+      assert.equal(stripModelBlock(await promptFor(id)), stripModelBlock(geminiPrompt), id);
+    }
+    for (const id of ["gemini-40", "not-gemini-4", "gemini-heliumx", "not-gemini-helium"]) {
+      assert.equal(stripModelBlock(await promptFor(id)), stripModelBlock(openaiPrompt), id);
+    }
+    assert.equal(await promptFor(openai.id), openaiPrompt);
 
-    await session.setModel(gemini);
-    session.setActiveToolsByName(["apply_patch", "write_files"]);
-    scriptCalls(session, []);
-    await session.prompt("Keep the selected tools.");
-    await session.waitForIdle();
-    assert.deepEqual(session.getActiveToolNames(), ["apply_patch", "write_files"]);
-    const restrictedPrompt = prompts.at(-1);
-    assert(restrictedPrompt !== undefined);
-    assert(restrictedPrompt.includes(DEFAULT_EDITING_GUIDELINE));
-    assert(!restrictedPrompt.includes(geminiGuideline));
-
-    session.setActiveToolsByName(["apply_patch", "replace_text"]);
-    scriptCalls(session, []);
-    await session.prompt("Omit write_files clause when write_files is inactive.");
-    await session.waitForIdle();
-    const noWritePrompt = prompts.at(-1);
-    assert(noWritePrompt !== undefined);
-    assert(
-      noWritePrompt.includes(
-        "Prefer replace_text for targeted edits in existing files. Use apply_patch for deletes, moves, or multi-file diffs when appropriate. Preview only when needed.",
-      ),
-    );
+    const noReplace = await promptFor(gemini.id, ["grep", "apply_patch", "write_files"]);
+    assert(noReplace.includes(openaiRule.replace(" replace_text for repeats or ranges,", "")));
+    assert.doesNotMatch(noReplace, /replace_text|Locate edits with grep/);
+    const noWrite = await promptFor(gemini.id, ["apply_patch", "replace_text"]);
+    assert.match(noWrite, /Prefer replace_text.*apply_patch for moves\/deletes/);
+    assert.doesNotMatch(noWrite, /write_files|\bgrep\b/);
+    const noPatch = await promptFor(gemini.id, ["replace_text"]);
+    assert.match(noPatch, /Prefer replace_text.*Preview only when needed/);
+    assert.match(noPatch, /Retry failed or unattempted files only/);
+    assert.doesNotMatch(noPatch, /apply_patch|write_files|\bgrep\b/);
+    const writeOnly = await promptFor(openai.id, ["write_files"]);
+    assert.match(writeOnly, /Use write_files.*Preview only when needed/);
+    assert.match(writeOnly, /Retry failed or unattempted files only/);
+    assert.doesNotMatch(writeOnly, /apply_patch|replace_text/);
   },
 );
 
@@ -258,7 +255,7 @@ nodeTest(
       resourceLoader: loader,
       modelRuntime: runtime,
       model,
-      tools: ["codemode", "write_files", "replace_text"],
+      tools: ["codemode", ...EDITING_TOOL_NAMES],
       sessionManager: manager,
       settingsManager: settings,
     });
@@ -276,6 +273,10 @@ const failed = await tools.replace_text({ files: [
   { path: "new.txt", edits: [{ oldText: "EDITED", newText: "PARTIAL" }] },
   { path: "other.txt", edits: [{ oldText: "absent", newText: "unused" }] },
 ] });
+const input = "*** Begin Patch\n*** Add File: nested.txt\n+first\n*** End Patch";
+const planned = await tools.apply_patch({ patch: input, preview: true });
+const added = await tools.apply_patch(input);
+const updated = await tools.apply_patch({ patch: "*** Begin Patch\n*** Update File: nested.txt\n@@\n+second\n*** End Patch" });
 const declaration = await describeTool("write_files");
 const select = ({ previewDiff, error, files, ...receipt }) => ({
   ...receipt,
@@ -288,6 +289,9 @@ const select = ({ previewDiff, error, files, ...receipt }) => ({
   })),
 });
 return [...[preview, created, edited, failed].map(select), {
+  planned: planned.preview,
+  added: added.modifiedFiles,
+  updated: updated.modifiedFiles,
   hasDiff: declaration.includes("diff: string"),
   hasMatches: declaration.includes("matches: Array<"),
   hasError: declaration.includes("error?: string"),
@@ -303,15 +307,12 @@ return [...[preview, created, edited, failed].map(select), {
     assert.equal(script.isError, false, contentText(script.content));
     const output = script.content.at(-1);
     assert(output?.type === "text");
+    assert.match(session.systemPrompt, /Nested edits: check receipt\.error/);
     assert.match(
       session.systemPrompt,
-      /Nested editing calls, such as codemode's, return full receipts/,
+      /on error include error, modifiedFiles and each file's path and status/,
     );
-    assert.match(
-      session.systemPrompt,
-      /on error include error, modifiedFiles, and each file's path and status/,
-    );
-    assert.equal((session.systemPrompt.match(/Nested editing calls/g) ?? []).length, 1);
+    assert.equal((session.systemPrompt.match(/Nested edits:/g) ?? []).length, 1);
     // Count the full generated body inside the sandbox without emitting it to the model.
     const file = join(cwd, "new.txt");
     const createReceipt = { path: file, operation: "create", editsRequested: 1, matches: [] };
@@ -381,7 +382,7 @@ return [...[preview, created, edited, failed].map(select), {
       },
       {
         summary:
-          "Editing failed (1 verified committed paths). Inspect error and per-file outcomes before retrying.",
+          "Editing partially failed (1 verified committed path). files[1] failed. Inspect error before retrying.",
         error:
           "Applied 1/2 files (new.txt); 1 file failed and was not modified. Retry only the failed file:",
         errorMentionsFailedFile: true,
@@ -418,8 +419,16 @@ return [...[preview, created, edited, failed].map(select), {
           },
         ],
       },
-      { hasDiff: true, hasMatches: true, hasError: true },
+      {
+        planned: true,
+        added: [join(cwd, "nested.txt")],
+        updated: [join(cwd, "nested.txt")],
+        hasDiff: true,
+        hasMatches: true,
+        hasError: true,
+      },
     ]);
+    assert.equal(await readFile(join(cwd, "nested.txt"), "utf8"), "first\nsecond\n");
     assert.equal(await readFile(file, "utf8"), "line\n".repeat(3_000) + "PARTIAL\n");
     assert.equal(await readFile(join(cwd, "other.txt"), "utf8"), "other\n");
     const journalPath = manager.getSessionFile();
@@ -713,6 +722,11 @@ nodeTest(
           { input: patch("same.txt", "done", "bad"), preview: "false" },
           "apply_patch",
         ),
+        call(
+          "unknown-patch-field",
+          { patch: patch("same.txt", "B", "bad"), typo: true },
+          "apply_patch",
+        ),
       ],
     ]);
     await session.prompt("Run the local scripted tool flow.");
@@ -730,6 +744,7 @@ nodeTest(
       "unknown-field",
       "invalid-preview",
       "invalid-patch-preview",
+      "unknown-patch-field",
     ]) {
       assert.equal(results.get(id)?.isError, true, id);
     }
@@ -788,6 +803,7 @@ nodeTest(
       "unknown-field",
       "invalid-preview",
       "invalid-patch-preview",
+      "unknown-patch-field",
     ]) {
       assert.equal(seen.has(id), false, id);
     }

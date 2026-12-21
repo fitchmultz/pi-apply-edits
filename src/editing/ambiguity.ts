@@ -104,6 +104,7 @@ interface AmbiguousMatches {
   readonly source: readonly string[];
   /** Zero-based first lines of every match, ascending. */
   readonly candidates: readonly number[];
+  readonly matchLength: number;
   readonly start: number;
   readonly scopeDescription: string;
   readonly normalize: (line: string, matchIndex: number) => string;
@@ -164,15 +165,18 @@ function uniqueLinesBelow(
   candidate: number,
   index: number,
 ): string | undefined {
+  const after = candidate + matches.matchLength;
   const shared = sharedDepth(matches.candidates.length, index, (other, depth) =>
-    patchLinesAgree(matches, index, other, depth + 1),
+    patchLinesAgree(matches, index, other, matches.matchLength + depth),
   );
-  const last = candidate + shared + 1;
+  const last = after + shared;
   if (shared === EXCERPT_LINES || last >= matches.source.length) {
     return;
   }
-  const range = shared === 0 ? `line ${last + 1}` : `lines ${candidate + 2}-${last + 1}`;
-  return `Below line ${candidate + 1} (${range}):\n${renderExcerpt(matches.source, candidate + 1, last + 1).text}`;
+  const matched =
+    matches.matchLength === 1 ? `line ${candidate + 1}` : `lines ${candidate + 1}-${after}`;
+  const range = shared === 0 ? `line ${last + 1}` : `lines ${after + 1}-${last + 1}`;
+  return `Below ${matched} (${range}):\n${renderExcerpt(matches.source, after, last + 1).text}`;
 }
 
 export function distinguishingLines(matches: AmbiguousMatches): string {

@@ -1,10 +1,22 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { EDITING_TOOL_NAMES } from "../../src/editing/contracts.ts";
+import { Value } from "typebox/value";
 import { errorMessage, isCode } from "../../src/fs/errors.ts";
-import { withoutGitRepositoryOverrides } from "./environment.ts";
+import { pinnedTools, withoutGitRepositoryOverrides } from "./environment.ts";
 import { PiMetrics } from "./metrics.ts";
-import type { EvalArm, EvalCell, EvalTask, RunMetrics, RunResult, TaskWorkspace } from "./types.ts";
+import {
+  observationSchema,
+  type EvalArm,
+  type EvalCell,
+  type EvalTask,
+  type Observation,
+  type RunMetrics,
+  type RunResult,
+  type TaskWorkspace,
+} from "./types.ts";
 
 export interface PlannedCell extends EvalCell {
   readonly definition: EvalTask;
@@ -19,14 +31,6 @@ interface Invocation {
 
 // Give Pi the same grace period it gives subprocesses before escalating (core/exec.ts).
 const forceKillDelayMs = 5_000;
-export const pinnedTools: readonly string[] = [
-  "read",
-  "bash",
-  "grep",
-  "find",
-  "ls",
-  ...EDITING_TOOL_NAMES,
-];
 
 function forceKill(child: ChildProcess): void {
   if (child.pid === undefined) {
@@ -62,6 +66,8 @@ function piArgs(cell: PlannedCell, thinking: string): string[] {
     pinnedTools.join(","),
     "-e",
     cell.configuration.extensionPath,
+    "-e",
+    join(import.meta.dirname, "observe.ts"),
     "--model",
     cell.model,
     "--thinking",
@@ -76,12 +82,18 @@ function invokePi(
   cwd: string,
   thinking: string,
   timeoutMs: number,
+  observation: string,
 ): Promise<Invocation> {
   const start = performance.now();
   const metrics = new PiMetrics(cwd);
   const child = spawn("pi", piArgs(cell, thinking), {
     cwd,
-    env: withoutGitRepositoryOverrides({ ...process.env, ...cell.configuration.env }),
+    env: withoutGitRepositoryOverrides({
+      ...process.env,
+      ...cell.configuration.env,
+      PAE_EVAL_OBSERVATION: observation,
+      PAE_EVAL_EXTENSION: cell.configuration.extensionPath,
+    }),
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
   });
@@ -165,7 +177,6 @@ function failedCell(result: RunResult, stage: string, error: unknown): RunResult
     ...result,
     processError:
       result.processError === undefined ? message : `${result.processError}\n${message}`,
-    verification: { ...result.verification, passed: false },
     passed: false,
   };
 }
@@ -176,6 +187,45 @@ async function cleanWorkspace(workspace: TaskWorkspace, result: RunResult): Prom
     return result;
   } catch (error: unknown) {
     return failedCell(result, "Workspace cleanup", error);
+  }
+}
+
+async function readObservation(
+  dir: string,
+  interrupted: boolean,
+): Promise<Observation | undefined> {
+  let entry: unknown;
+  try {
+    entry = JSON.parse(await readFile(join(dir, "observation.json"), "utf8"));
+  } catch (error: unknown) {
+    // An interrupted first turn has no turn_end observation to read.
+    if (interrupted && isCode(error, "ENOENT")) {
+      return undefined;
+    }
+    throw error;
+  }
+  if (!Value.Check(observationSchema, entry)) {
+    throw new Error("Invalid Pi observation.");
+  }
+  return entry;
+}
+
+function checkExposure(result: RunResult, observation: Observation): void {
+  if (!observation.toolsMatch || !observation.extensionMatch) {
+    throw new Error("Unexpected tool selection or editing extension.");
+  }
+  if (result.model.includes("/") && result.model !== observation.model) {
+    throw new Error("Requested and selected Pi models differ.");
+  }
+  if (result.metrics.models.some((model) => model !== observation.model)) {
+    throw new Error("Assistant provider/model differs from selection.");
+  }
+  if (
+    result.processError === undefined &&
+    result.metrics.editCalls > 0 &&
+    observation.firstMutationTurn === null
+  ) {
+    throw new Error("Missing first mutation snapshot.");
   }
 }
 
@@ -192,20 +242,50 @@ async function runCell(cell: PlannedCell, thinking: string, timeoutMs: number): 
     passed: false,
   };
   let workspace: TaskWorkspace | undefined;
+  let dir: string | undefined;
   let stage = "Workspace creation";
   try {
     workspace = await cell.definition.createWorkspace();
     stage = "Pi execution";
-    result = { ...result, ...(await invokePi(cell, workspace.workdir, thinking, timeoutMs)) };
-    stage = "Verification";
-    const verification = await cell.definition.verify(workspace.workdir, timeoutMs);
-    result = {
+    dir = await mkdtemp(join(tmpdir(), "pi-eval-observe-"));
+    const piResult = {
       ...result,
-      verification,
-      passed: verification.passed && result.processError === undefined,
+      ...(await invokePi(cell, workspace.workdir, thinking, timeoutMs, dir)),
     };
+    result = piResult;
+    try {
+      const verification = await cell.definition.verify(workspace.workdir, timeoutMs);
+      result = {
+        ...result,
+        verification,
+        passed: verification.passed && result.processError === undefined,
+      };
+    } catch (error: unknown) {
+      result = failedCell(result, "Verification", error);
+    }
+    stage = "Pi observation";
+    const observation =
+      result.metrics.turns === 0
+        ? undefined
+        : await readObservation(dir, piResult.processError !== undefined);
+    if (observation !== undefined) {
+      result = { ...result, observation };
+      if (observation.firstMutationTurn !== null) {
+        stage = "First mutation verification";
+        const firstMutation = await cell.definition.verify(join(dir, "first"), timeoutMs);
+        result = { ...result, firstMutation };
+      }
+      stage = "Pi exposure";
+      checkExposure(piResult, observation);
+    }
   } catch (error: unknown) {
     result = failedCell(result, stage, error);
+  }
+  if (dir !== undefined) {
+    result = await cleanWorkspace(
+      { workdir: dir, clean: async () => rm(dir, { recursive: true, force: true }) },
+      result,
+    );
   }
   return workspace === undefined ? result : cleanWorkspace(workspace, result);
 }

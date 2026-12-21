@@ -1380,3 +1380,96 @@ nodeTest(
     );
   },
 );
+
+nodeTest(
+  "suggested @@ anchors skip bare delimiters and numeric headers and stack after existing anchors",
+  async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-anchor-hints-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const path = join(cwd, "file.ts");
+
+    const closing =
+      "const head = 1;\nfunction first() {\n  run({\n    firstItem: 1,\n  });\n}\n" +
+      "function second() {\n  run({\n    secondItem: 2,\n    });\n}\n";
+    await writeFile(path, closing);
+    const chunk1 = "@@\n-const head = 1;\n+const head = 2;\n";
+    const refused = await applyPatchToFiles(
+      wrap(`*** Update File: file.ts\n${chunk1}@@\n }\n+function third() {}`),
+      cwd,
+    );
+    assert.equal(refused.details.files[0]?.status, "failed");
+    assert.match(refused.details.error ?? "", /^For line 11, use:\n@@     secondItem: 2,$/m);
+    const retried = await applyPatchToFiles(
+      wrap(`*** Update File: file.ts\n${chunk1}@@     secondItem: 2,\n }\n+function third() {}`),
+      cwd,
+    );
+    assert.equal(retried.details.error, undefined);
+    assert.equal(retried.details.files[0]?.status, "applied");
+    assert.equal(
+      await readFile(path, "utf8"),
+      closing.replace("head = 1", "head = 2") + "function third() {}\n",
+    );
+
+    const numericSource = "fn first() {\n}\nfn second() {\n-1,2 +1,2 @@ section\n}\n";
+    await writeFile(path, numericSource);
+    const numeric = await applyPatchToFiles(wrap("*** Update File: file.ts\n@@\n }\n+end"), cwd);
+    assert.equal(numeric.details.files[0]?.status, "failed");
+    assert.match(numeric.details.error ?? "", /^For line 5, use:\n@@ fn second\(\) \{$/m);
+    const numericRetried = await applyPatchToFiles(
+      wrap("*** Update File: file.ts\n@@ fn second() {\n }\n+end"),
+      cwd,
+    );
+    assert.equal(numericRetried.details.error, undefined);
+    assert.equal(await readFile(path, "utf8"), `${numericSource}end\n`);
+
+    const stacked = "class A {\n  bar() {\n  }\n}\nclass B {\n  foo() {\n  }\n  bar() {\n  }\n}\n";
+    await writeFile(path, stacked);
+    const anchored = await applyPatchToFiles(
+      wrap("*** Update File: file.ts\n@@ class B {\n-  }\n+  };"),
+      cwd,
+    );
+    assert.equal(anchored.details.files[0]?.status, "failed");
+    assert.match(
+      anchored.details.error ?? "",
+      /^For line 9, add after the existing @@ anchor:\n@@   bar\(\) \{$/m,
+    );
+    const stackedRetried = await applyPatchToFiles(
+      wrap("*** Update File: file.ts\n@@ class B {\n@@   bar() {\n-  }\n+  };"),
+      cwd,
+    );
+    assert.equal(stackedRetried.details.error, undefined);
+    assert.equal(stackedRetried.details.files[0]?.status, "applied");
+    assert.equal(
+      await readFile(path, "utf8"),
+      "class A {\n  bar() {\n  }\n}\nclass B {\n  foo() {\n  }\n  bar() {\n  };\n}\n",
+    );
+  },
+);
+
+nodeTest("below-match ambiguity context starts after the full multi-line match", async (t) => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-below-multiline-")));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const path = join(cwd, "file.txt");
+
+  const pad = Array.from({ length: 8 }, (_, i) => `pad_${i + 1}`).join("\n");
+  const block = Array.from({ length: 9 }, (_, i) => `line_${i + 1}`).join("\n");
+  await writeFile(path, `${pad}\n${block}\nfirst_tail\n${pad}\n${block}\nsecond_tail\n`);
+  const body = block
+    .split("\n")
+    .map((line, i) => (i === 8 ? `-${line}\n+edited_9` : ` ${line}`))
+    .join("\n");
+  const refused = await applyPatchToFiles(wrap(`*** Update File: file.txt\n@@\n${body}`), cwd);
+  assert.equal(refused.details.files[0]?.status, "failed");
+  assert.match(refused.details.error ?? "", /Below lines 9-17 \(line 18\):\nfirst_tail/);
+  assert.match(refused.details.error ?? "", /Below lines 27-35 \(line 36\):\nsecond_tail/);
+  const retried = await applyPatchToFiles(
+    wrap(`*** Update File: file.txt\n@@\n${body}\n first_tail`),
+    cwd,
+  );
+  assert.equal(retried.details.error, undefined);
+  assert.equal(retried.details.files[0]?.status, "applied");
+  assert.equal(
+    await readFile(path, "utf8"),
+    `${pad}\n${block.replace("line_9", "edited_9")}\nfirst_tail\n${pad}\n${block}\nsecond_tail\n`,
+  );
+});

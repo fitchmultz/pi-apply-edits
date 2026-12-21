@@ -159,10 +159,21 @@ function endMatchAfter(
   if (endMatch.strategy === "missing") {
     requireDiagnostic(location);
     const earlier = document.find(search);
-    if (earlier.strategy !== "missing" && required(earlier.replacements[0]).matchEnd <= offset) {
-      throw new Error(
-        `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${required(earlier.replacements[0]).line}). No changes were written.`,
+    if (earlier.strategy !== "missing") {
+      const suffix = earlier.replacements.find(
+        (item) => item.matchStart >= start.matchStart && item.matchEnd === offset,
       );
+      if (suffix !== undefined) {
+        throw new Error(
+          `edits[${location.index}].endText already matches the end of oldText in ${location.path} (oldText line ${start.line}, endText line ${suffix.line}), with no match after oldText. Omit endText to replace oldText alone, or use a distinct endText after it. No changes were written.`,
+        );
+      }
+      const first = required(earlier.replacements[0]);
+      if (first.matchEnd <= offset) {
+        throw new Error(
+          `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${first.line}). No changes were written.`,
+        );
+      }
     }
     throw new Error(
       missingEditMessage(content, {

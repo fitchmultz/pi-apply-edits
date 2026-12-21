@@ -11,7 +11,7 @@ import { isRecord } from "../src/editing/contracts.ts";
 import {
   createEditingCallTracker,
   createEditingTools,
-  DEFAULT_EDITING_GUIDELINE,
+  EDITING_TOOL_NAMES,
   type EditingCallTracker,
 } from "../src/tools.ts";
 
@@ -36,11 +36,11 @@ export default function editingExtension(pi: ExtensionAPI): void {
   pi.registerTool(apply);
   pi.registerTool(replace);
   pi.registerTool(write);
-  const ownsTool = (name: string) =>
+  const ownsTool = (name: string, catalog?: readonly ToolInfo[]) =>
     tools.some(
       (tool) =>
         tool.name === name &&
-        pi.getAllTools().find((registered) => registered.name === name)?.parameters ===
+        (catalog ?? pi.getAllTools()).find((registered) => registered.name === name)?.parameters ===
           tool.parameters,
     );
   registerCallTracking(pi, ownsTool, tracker);
@@ -63,19 +63,16 @@ export default function editingExtension(pi: ExtensionAPI): void {
     if (nextSelected !== undefined) {
       systemPromptOptions.selectedTools = nextSelected;
     }
-    const { selectedTools, toolGuidelines } = systemPromptOptions;
-    if (
-      /^(?:.*\/)?gemini(?:-live)?-4(?:$|[.-])/i.test(ctx.model?.id ?? "") &&
-      selectedTools.includes("replace_text") &&
-      selectedTools.includes("apply_patch")
-    ) {
-      const writeClause = selectedTools.includes("write_files")
-        ? " and write_files for new or complete files"
-        : "";
-      const geminiGuideline = `Prefer replace_text for targeted edits in existing files${writeClause}. Use apply_patch for deletes, moves, or multi-file diffs when appropriate. Preview only when needed.`;
-      toolGuidelines.apply_patch = (toolGuidelines.apply_patch ?? []).map((guideline) =>
-        guideline === DEFAULT_EDITING_GUIDELINE ? geminiGuideline : guideline,
-      );
+    const { selectedTools, hiddenTools, toolGuidelines } = systemPromptOptions;
+    const visible = (name: string) => selectedTools.includes(name) && !hiddenTools.includes(name);
+    const catalog = pi.getAllTools();
+    const writers = EDITING_TOOL_NAMES.filter((name) => visible(name) && ownsTool(name, catalog));
+    const [first] = writers;
+    if (first !== undefined) {
+      toolGuidelines[first] = [
+        editingGuideline(writers, ctx.model?.id ?? "", visible("grep")),
+        ...(toolGuidelines[first] ?? []),
+      ];
     }
   });
   pi.on("session_before_compact", (event) => {
@@ -98,6 +95,32 @@ export default function editingExtension(pi: ExtensionAPI): void {
       }
     }
   });
+}
+
+function editingGuideline(writers: readonly string[], model: string, grep: boolean): string {
+  const replace = writers.includes("replace_text");
+  const gemini = replace && /(?:^|\/)gemini(?:(?:-live)?-4(?:$|[.-])|-helium$)/i.test(model);
+  const choices = [];
+  if (writers.includes("apply_patch")) {
+    choices.push(
+      gemini
+        ? "apply_patch for moves/deletes"
+        : "apply_patch for focused edits and moves (keep a move and its edits in one section)",
+    );
+  }
+  if (gemini) {
+    choices.unshift("replace_text for targeted edits");
+  } else if (replace) {
+    choices.push("replace_text for repeats or ranges");
+  }
+  if (writers.includes("write_files")) {
+    choices.push("write_files for whole files");
+  }
+  const locate = grep ? "Locate edits with grep context before full reads. " : "";
+  const lead = gemini
+    ? `${locate}When sites are specified, leave related code alone even for consistency. Include distinctive text for repeats. Prefer`
+    : "Use";
+  return `${lead} ${choices.join(", ")}. Preview only when needed.`;
 }
 
 function registerCallTracking(

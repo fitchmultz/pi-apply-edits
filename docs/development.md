@@ -25,13 +25,19 @@ Platform skips are not platform qualification. The `@earendil-works/pi-coding-ag
 
 ## A/B evaluation harness
 
-Run `node scripts/eval/ab-harness.ts --dry-run` to validate all eight fixtures without model calls, or compare two checkouts:
+Run `node scripts/eval/ab-harness.ts --dry-run` to validate fixtures without model calls, or compare two checkouts:
 
 ```sh
 node scripts/eval/ab-harness.ts --baseline ../before/extensions/apply-edits.ts --candidate ../after/extensions/apply-edits.ts
 ```
 
-Live runs write `results.json` and `report.md` under `.dogfood/eval-ab/`.
+Run with `--help` for model, repeat, timeout, and gate flags. The default suite runs 8 synthetic fixtures; `--tasks history` selects 15 development cases from public commits, `--tasks all` runs both, and `--tasks heldout` selects 4 held-out public-commit cases (individual task IDs also work). History and held-out suites require a checkout with full Git history, not a shallow clone. Live runs write `results.json` and `report.md` under `.dogfood/eval-ab/` and fail if any model breaches the regression gate. See [editing evaluation](editing-evaluation.md) for the primary evidence and field methodology.
+
+- **First mutation vs. staged completion:** **First turn correct** grades the first non-preview mutation turn independently of later work. It requires a correct workspace and no edit failures or shell changes that turn. **No edit failures** counts verified editor-only completions, including staged work.
+- **Retries and collateral:** **Retries** count later-turn attempts to recover previously failed files, even across tool switches or unrelated edits. Same-turn siblings cannot respond to one another’s outcomes. **Wrong-file runs** flag unexpected mutations on either the first mutation snapshot or the final workspace.
+- **Tokens per verified task:** **Tokens/success** divides all reported tokens—including failed, timed-out, and abandoned runs—by verified passing tasks. Incomplete provider usage yields `n/a` and fails the gate.
+- **Shell attribution:** Each Bash call compares the workspace before and after execution, ignoring `.git`. Changes overlapping an editor call are unattributed. Shell-assisted and unattributed completions count toward verified tasks, not clean editor completions or recoveries. A command that leaves no change does not affect attribution.
+- **Limitations:** Runs invoke the `pi` CLI with `--no-extensions`, so live runs rely on Pi's built-in credentials unless an arm supplies its own. Workspace comparisons are not a shell sandbox.
 
 ## Quality exceptions
 

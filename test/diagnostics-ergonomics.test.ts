@@ -408,7 +408,10 @@ nodeTest(
       type: "grammar",
       variants: { openai_lark: PATCH_GRAMMAR },
     });
-    assert.match(patch.description, /chunk 2\+/);
+    assert.match(patch.description, /EACH @@ unique/);
+    assert.match(patch.description, /BEFORE the next unique context line/);
+    assert.match(patch.description, /bare @@ then \+lines only/);
+    assert.deepEqual(Object.keys(patch.parameters.properties), ["input", "preview"]);
     assert.doesNotMatch(patch.description, /tools\.apply_patch/);
     assert.deepEqual(replace.parameters.properties.files.items.properties.edits.items.required, [
       "oldText",

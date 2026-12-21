@@ -45,6 +45,13 @@ function combineMetrics(
   return {
     editCalls: count("editCalls"),
     editFailures: count("editFailures"),
+    partialFailures: count("partialFailures"),
+    unfinishedEdits: count("unfinishedEdits"),
+    toolFailures: count("toolFailures"),
+    assistantMessages: count("assistantMessages"),
+    assistantErrors: count("assistantErrors"),
+    missingUsage: count("missingUsage"),
+    cacheWriteTokens: count("cacheWriteTokens"),
     firstTryEditCalls: count("firstTryEditCalls"),
     firstTryEditSuccesses: count("firstTryEditSuccesses"),
     retryCount: count("retryCount"),
@@ -61,16 +68,70 @@ function combineMetrics(
   };
 }
 
+function bypassed(run: RunResult): boolean {
+  return (run.observation?.bypassTurns ?? run.metrics.bashEditFallbacks) > 0;
+}
+
+function editorOnly(run: RunResult): boolean {
+  return !bypassed(run) && (run.observation?.unattributedTurns ?? 0) === 0;
+}
+
+function acceptedFirstTurn(run: RunResult): boolean {
+  const firstEditorOnly =
+    run.observation === undefined ? !bypassed(run) : run.observation.firstMutationShell === "none";
+  return run.metrics.firstEditFailures === 0 && run.metrics.editCalls > 0 && firstEditorOnly;
+}
+
+function cleanEdits(run: RunResult): boolean {
+  return run.metrics.editCalls > 0 && run.metrics.editFailures === 0 && editorOnly(run);
+}
+
+function wrongFile(run: RunResult): boolean {
+  return (
+    run.verification.unexpectedFiles.length > 0 ||
+    (run.firstMutation?.unexpectedFiles.length ?? 0) > 0
+  );
+}
+
 function summarize(runs: readonly RunResult[]): ArmAggregate {
   const passes = runs.filter((run) => run.passed).length;
+  const unattributed = runs.filter((run) => (run.observation?.unattributedTurns ?? 0) > 0);
   const metrics = combineMetrics(runs);
-  const { firstTryEditCalls, firstTryEditSuccesses } = metrics;
+  const firstPasses = runs.filter(
+    (run) => run.firstMutation?.passed === true && acceptedFirstTurn(run),
+  ).length;
+  const incompleteUsageRuns = runs.filter((run) => !run.metrics.usageComplete).length;
+  const observedTokensPerSuccess = passes > 0 ? metrics.totalTokens / passes : null;
   return {
     runs: runs.length,
     passes,
     passRate: runs.length === 0 ? 0 : passes / runs.length,
-    firstTryAcceptance: firstTryEditCalls === 0 ? null : firstTryEditSuccesses / firstTryEditCalls,
-    wrongFileRuns: runs.filter((run) => run.verification.unexpectedFiles.length > 0).length,
+    firstPasses,
+    firstPassRate: runs.length === 0 ? null : firstPasses / runs.length,
+    noRecoveryPasses: runs.filter((run) => run.passed && cleanEdits(run)).length,
+    recovered: runs.filter((run) => run.passed && editorOnly(run) && run.metrics.editFailures > 0)
+      .length,
+    recoveredPartial: runs.filter(
+      (run) => run.passed && editorOnly(run) && run.metrics.partialFailures > 0,
+    ).length,
+    bypassRuns: runs.filter(bypassed).length,
+    shellAssistedPasses: runs.filter((run) => run.passed && bypassed(run)).length,
+    unattributedRuns: unattributed.length,
+    unattributedPasses: unattributed.filter((run) => run.passed).length,
+    acceptedButIncorrect: runs.filter(
+      (run) => run.processError === undefined && !run.verification.passed && cleanEdits(run),
+    ).length,
+    acceptedThenCompleted: runs.filter(
+      (run) =>
+        run.passed &&
+        editorOnly(run) &&
+        run.firstMutation?.passed === false &&
+        acceptedFirstTurn(run),
+    ).length,
+    incompleteUsageRuns,
+    tokensPerSuccess: incompleteUsageRuns === 0 ? observedTokensPerSuccess : null,
+    observedTokensPerSuccess,
+    wrongFileRuns: runs.filter(wrongFile).length,
     processErrors: runs.filter((run) => run.processError !== undefined).length,
     wallTimeMs: sum(runs, (run) => run.wallTimeMs),
     metrics,
@@ -85,10 +146,14 @@ function compare(runs: readonly RunResult[]): Comparison {
     candidate,
     delta: {
       passRate: candidate.passRate - baseline.passRate,
-      firstTryAcceptance:
-        candidate.firstTryAcceptance === null || baseline.firstTryAcceptance === null
+      firstPassRate:
+        candidate.firstPassRate === null || baseline.firstPassRate === null
           ? null
-          : candidate.firstTryAcceptance - baseline.firstTryAcceptance,
+          : candidate.firstPassRate - baseline.firstPassRate,
+      tokensPerSuccess:
+        candidate.tokensPerSuccess === null || baseline.tokensPerSuccess === null
+          ? null
+          : candidate.tokensPerSuccess - baseline.tokensPerSuccess,
       wrongFileRuns: candidate.wrongFileRuns - baseline.wrongFileRuns,
       wallTimeMs: candidate.wallTimeMs - baseline.wallTimeMs,
       metrics: combineMetrics(runs, (run) => (run.arm === "baseline" ? -1 : 1)),
@@ -149,16 +214,8 @@ function resourceRegression(
 
 function firstTryRegressions(model: ModelAggregate, allowed: number): string[] {
   const { baseline, candidate } = model;
-  if (baseline.firstTryAcceptance === null) {
-    return [];
-  }
-  if (candidate.firstTryAcceptance === null) {
-    return ["No candidate edit attempts to compare with baseline first-try acceptance."];
-  }
-  const { firstTryEditCalls: beforeCalls, firstTryEditSuccesses: beforeSuccesses } =
-    baseline.metrics;
-  const { firstTryEditCalls: afterCalls, firstTryEditSuccesses: afterSuccesses } =
-    candidate.metrics;
+  const { runs: beforeCalls, firstPasses: beforeSuccesses } = baseline;
+  const { runs: afterCalls, firstPasses: afterSuccesses } = candidate;
   const scaledDrop = 100 * (beforeSuccesses * afterCalls - afterSuccesses * beforeCalls);
   if (scaledDrop <= 0) {
     return [];
@@ -168,7 +225,7 @@ function firstTryRegressions(model: ModelAggregate, allowed: number): string[] {
     return [];
   }
   return [
-    `First-try edit acceptance fell from ${percent(baseline.firstTryAcceptance)} to ${percent(candidate.firstTryAcceptance)} (allowed drop: ${allowed} pp).`,
+    `First mutation turn pass rate fell from ${percent(baseline.firstPassRate)} to ${percent(candidate.firstPassRate)} (allowed drop: ${allowed} pp).`,
   ];
 }
 
@@ -208,6 +265,17 @@ function checkModel(
       thresholds.tokenIncreasePct,
     ),
   ];
+  if (baseline.incompleteUsageRuns + candidate.incompleteUsageRuns > 0) {
+    reasons.push("Incomplete provider usage; measured tokens are a lower bound.");
+  }
+  const contexts = new Set(
+    runs.map(({ observation }) =>
+      JSON.stringify([observation?.host, observation?.model, observation?.thinking]),
+    ),
+  );
+  if (contexts.size > 1) {
+    reasons.push("Pi host, selected model or thinking level differs across runs.");
+  }
   if (!isPaired(runs, model)) {
     reasons.push("Baseline and candidate lack matching, unique task runs.");
   }
@@ -250,12 +318,32 @@ export function buildReport(
   };
 }
 
+function tokens(value: number | null): string {
+  return value === null ? "n/a" : value.toFixed(1);
+}
+
 function scoreboardRow(
   label: string,
   { baseline, candidate }: Comparison,
   passed: boolean,
 ): string {
-  return `| ${label.replaceAll("|", "\\|")} | ${baseline.passes}/${baseline.runs} → ${candidate.passes}/${candidate.runs} | ${percent(baseline.firstTryAcceptance)} → ${percent(candidate.firstTryAcceptance)} | ${baseline.wrongFileRuns} → ${candidate.wrongFileRuns} | ${baseline.wallTimeMs} → ${candidate.wallTimeMs} | ${baseline.metrics.totalTokens} → ${candidate.metrics.totalTokens} | ${baseline.metrics.costUsd.toFixed(4)} → ${candidate.metrics.costUsd.toFixed(4)} | ${passed ? "PASS" : "FAIL"} |`;
+  const pair = (value: (arm: ArmAggregate) => string | number) =>
+    `${value(baseline)} → ${value(candidate)}`;
+  return [
+    `| ${label.replaceAll("|", "\\|")}`,
+    pair((arm) => `${arm.passes}/${arm.runs}`),
+    pair((arm) => percent(arm.firstPassRate)),
+    pair((arm) => arm.noRecoveryPasses),
+    pair((arm) => arm.shellAssistedPasses),
+    pair((arm) => `${arm.unattributedPasses}/${arm.unattributedRuns}`),
+    pair((arm) => arm.metrics.retryCount),
+    pair((arm) => tokens(arm.tokensPerSuccess)),
+    pair((arm) => arm.wrongFileRuns),
+    pair((arm) => arm.wallTimeMs),
+    pair((arm) => arm.metrics.totalTokens),
+    pair((arm) => arm.metrics.costUsd.toFixed(4)),
+    passed ? "PASS |" : "FAIL |",
+  ].join(" | ");
 }
 
 export function formatScoreboard(report: EvalReport): string {
@@ -263,8 +351,8 @@ export function formatScoreboard(report: EvalReport): string {
     report.gate.models.filter((gate) => !gate.passed).map((gate) => gate.model),
   );
   return [
-    "| Model | Tasks passed | First-try edits accepted | Wrong-file runs | Total wall time (ms) | Total tokens | Cost (USD) | Gate |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    "| Model | Tasks passed | First turn correct | No edit failures | Shell-assisted passes | Unattributed passed/total | Retries | Tokens/success | Wrong-file runs | Total wall time (ms) | Total tokens | Cost (USD) | Gate |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ...report.models.map((model) => scoreboardRow(model.model, model, !failed.has(model.model))),
     scoreboardRow("**Overall**", report.overall, report.gate.passed),
   ].join("\n");
@@ -279,14 +367,16 @@ export function formatMarkdown(report: EvalReport): string {
     "# Pi editing tools A/B evaluation",
     "",
     "Scores show baseline → candidate. The overall gate requires every model to pass.",
-    "First-try acceptance counts non-preview edit calls before a failure on the target. Shell edits are counted separately.",
+    "First turn correct grades only the first mutation turn: the workspace must pass without failed edits or shell changes. No edit failures counts completed editor-only tasks, including staged work.",
+    "Shell changes overlapping an editor are unattributed. Tasks passed includes shell-assisted and unattributed completions.",
+    "Tokens/success divides all reported tokens (including failures and cache) by completed tasks. Missing usage or zero completions gives n/a.",
     "",
     formatScoreboard(report),
     "",
     "## Regression gate",
     "",
     "Both arms must make editing tool calls, and at least one arm must pass a task on each model.",
-    `Allowed per model: no pass-rate drop or unexpected file mutations, at most ${firstTryDropPp} percentage points of first-try acceptance loss, ${wallTimeIncreasePct}% more wall time, and ${tokenIncreasePct}% more tokens.`,
+    `Allowed per model: no pass-rate drop or unexpected file mutations, at most ${firstTryDropPp} percentage points of first-turn pass-rate loss, ${wallTimeIncreasePct}% more wall time, and ${tokenIncreasePct}% more tokens.`,
     "",
     report.gate.passed
       ? "All tested models passed."
@@ -301,5 +391,15 @@ export function formatJson(
   runs: readonly RunResult[],
   metadata: EvalRunMetadata,
 ): string {
-  return `${JSON.stringify({ metadata, ...report, runs }, null, 2)}\n`;
+  // Keep the oracle's mismatch details alongside CLI and provider diagnostics.
+  function reportField(key: string, value: unknown): unknown {
+    if (key.endsWith("Error") && typeof value === "string") {
+      return value.replaceAll(
+        /(?:\bBearer\s+\S+|\bsk-[\w-]+|\bAIza[\w-]+|(?:api[_ -]?key|access[_ -]?token|authorization|password)["']?\s*[:=].*)/giu,
+        "[redacted]",
+      );
+    }
+    return value;
+  }
+  return `${JSON.stringify({ metadata, ...report, runs }, reportField, 2)}\n`;
 }

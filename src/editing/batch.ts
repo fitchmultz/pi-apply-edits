@@ -34,6 +34,7 @@ import {
   describeBatch,
   failedExecution,
   displayPathFor,
+  stripNoWritesSuffix,
   unreachedMutations,
 } from "./receipts.ts";
 import {
@@ -93,7 +94,7 @@ function outcomeError(error: unknown): Error {
 interface PlannedBatch {
   readonly plans: ReadonlyMap<number, PlannedEntry>;
   readonly contentFailures: readonly ContentFailure[];
-  readonly totalContentFailures: number;
+  readonly omittedFailureIndices: readonly number[];
 }
 interface CreateGroup {
   readonly root: string;
@@ -140,7 +141,7 @@ async function resolveMoveDestination(
 }
 function formatFailures(
   failures: readonly ContentFailure[],
-  total: number,
+  omittedIndices: readonly number[],
   noWrites: boolean,
 ): string {
   const messages = failures.map(({ index, error }) => {
@@ -149,9 +150,11 @@ function formatFailures(
     }
     return `files[${index}]: ${noWrites ? error.message : stripNoWritesSuffix(error.message)}`;
   });
-  const extra = total - failures.length;
+  const extra = omittedIndices.length;
   const suffix =
-    extra > 0 ? `\n\n(${extra} additional failing file${extra === 1 ? "" : "s"} omitted.)` : "";
+    extra > 0
+      ? `\n\n(${extra} additional failing file${extra === 1 ? "" : "s"} omitted: ${omittedIndices.map((index) => `files[${index}]`).join(", ")}.)`
+      : "";
   const hint = failures.some(({ error }) => error.cause instanceof AmbiguousPatchError)
     ? `\n${AmbiguousPatchError.advice}${noWrites ? " No changes were written." : ""}`
     : "";
@@ -162,14 +165,11 @@ function appliedSummaryList(plans: readonly PlannedMutation[]): string {
   const listed = names.slice(0, 8).join(", ");
   return names.length > 8 ? `${listed}, … ${names.length - 8} more` : listed;
 }
-function stripNoWritesSuffix(message: string): string {
-  return message.replace(/(?:\n| )No changes were written\./g, "");
-}
 function formatPartialPlanningError(
   plans: ReadonlyMap<number, PlannedEntry>,
   totalFiles: number,
   failures: readonly ContentFailure[],
-  totalFailures: number,
+  omittedIndices: readonly number[],
   warnings: readonly string[],
 ): string {
   const mutating = [...plans.values()]
@@ -177,13 +177,14 @@ function formatPartialPlanningError(
     .filter((plan) => plan.operation !== "no_change");
   const unchanged = plans.size - mutating.length;
   const unchangedNote = unchanged > 0 ? `, ${unchanged} unchanged` : "";
+  const totalFailures = failures.length + omittedIndices.length;
   const failedNoun = totalFailures === 1 ? "file" : "files";
   const warningNote =
     warnings.length > 0 ? `\n\nWarnings from completed files: ${warnings.join(" ")}` : "";
   return (
     `Applied ${mutating.length}/${totalFiles} file${totalFiles === 1 ? "" : "s"} (${appliedSummaryList(mutating)})${unchangedNote}; ` +
     `${totalFailures} ${failedNoun} failed and ${totalFailures === 1 ? "was" : "were"} not modified. ` +
-    `Retry only the failed ${failedNoun}:\n\n${formatFailures(failures, totalFailures, false)}${warningNote}`
+    `Retry only the failed ${failedNoun}:\n\n${formatFailures(failures, omittedIndices, false)}${warningNote}`
   );
 }
 function planMutations(
@@ -310,7 +311,7 @@ class EditingBatch {
   private async planFiles(): Promise<PlannedBatch> {
     const plans = new Map<number, PlannedEntry>();
     const contentFailures: ContentFailure[] = [];
-    let totalContentFailures = 0;
+    const omittedFailureIndices: number[] = [];
     const { resolved } = this.resolved;
     for (let start = 0; start < resolved.length; start += FILE_IO_CONCURRENCY) {
       const window = resolved.slice(start, start + FILE_IO_CONCURRENCY);
@@ -320,13 +321,14 @@ class EditingBatch {
         if (failure === undefined) {
           continue;
         }
-        totalContentFailures++;
         if (contentFailures.length < MAX_REPORTED_FAILURES) {
           contentFailures.push(failure);
+        } else {
+          omittedFailureIndices.push(failure.index);
         }
       }
     }
-    return { plans, contentFailures, totalContentFailures };
+    return { plans, contentFailures, omittedFailureIndices };
   }
   /** Identical pairs are skipped beside an edit that changes a file, never on their own. */
   private assertSomeEditChanges(plans: ReadonlyMap<number, PlannedEntry>): void {
@@ -612,7 +614,8 @@ class EditingBatch {
     }
   }
   private async execute(): Promise<EditingExecution> {
-    const { plans, contentFailures, totalContentFailures } = await this.planFiles();
+    const { plans, contentFailures, omittedFailureIndices } = await this.planFiles();
+    const totalContentFailures = contentFailures.length + omittedFailureIndices.length;
     if (totalContentFailures === 0) {
       this.assertSomeEditChanges(plans);
     }
@@ -621,13 +624,13 @@ class EditingBatch {
     const hasMutatingPlan = [...plans.values()].some(({ plan }) => plan.operation !== "no_change");
     if (totalContentFailures > 0) {
       if (this.options.preview || !hasMutatingPlan) {
-        throw this.receipts.failure(formatFailures(contentFailures, totalContentFailures, true));
+        throw this.receipts.failure(formatFailures(contentFailures, omittedFailureIndices, true));
       }
       try {
         await this.publish(plans);
       } catch (error) {
         throw this.receipts.failure(
-          `${errorMessage(error)}\n\nEarlier planning failures (not attempted):\n\n${formatFailures(contentFailures, totalContentFailures, false)}`,
+          `${errorMessage(error)}\n\nEarlier planning failures (not attempted):\n\n${formatFailures(contentFailures, omittedFailureIndices, false)}`,
         );
       }
       throw this.receipts.failure(
@@ -635,7 +638,7 @@ class EditingBatch {
           plans,
           this.files.length,
           contentFailures,
-          totalContentFailures,
+          omittedFailureIndices,
           this.receipts.completedWarnings(),
         ),
       );

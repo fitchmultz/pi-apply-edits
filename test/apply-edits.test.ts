@@ -12,6 +12,7 @@ import {
   type EditingExecution,
   type TargetedEdit,
 } from "../src/apply-edits.ts";
+import { FUZZY_CONTENT_LINES } from "../src/editing/contracts.ts";
 
 import { execFile, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
 
@@ -84,6 +85,14 @@ nodeTest("range ends are searched and made unique only after oldText", () => {
         "file.txt",
       ),
     /endText matched 2 locations in file\.txt \(lines 4, 6\)/,
+  );
+  assert.equal(
+    applyTargetedEdits(
+      "START\nEND\nmore\nEND\nafter\n",
+      [{ oldText: "START\nEND", endText: "END", newText: "DONE" }],
+      "file.txt",
+    ).text,
+    "DONE\nafter\n",
   );
 });
 
@@ -165,6 +174,15 @@ nodeTest("range edits reject ambiguous, missing, reversed, and incompatible anch
         "file.txt",
       ),
     /endText must match after oldText in file\.txt \(oldText line 3, endText line 1\)/,
+  );
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        "START\nbody\nEND\nafter\n",
+        [{ oldText: "START\nbody\nEND", endText: "END", newText: "DONE" }],
+        "file.txt",
+      ),
+    /endText already matches the end of oldText in file\.txt \(oldText line 1, endText line 3\), with no match after oldText\. Omit endText to replace oldText alone, or use a distinct endText after it\. No changes were written\./,
   );
   assert.throws(
     () =>
@@ -333,6 +351,39 @@ nodeTest(
     });
   },
 );
+
+nodeTest("a final terminator does not consume another correction line", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const prefix = "pad\n".repeat(FUZZY_CONTENT_LINES - 1);
+    const literal = "const label = “ready”;";
+    const edit = { oldText: 'const label = "ready";', newText: 'const label = "done";' };
+    const endings = ["", "\n", "\r\n", "\r"];
+    const over = `${prefix}pad\n${literal}`;
+    const contents = [...endings.map((eol) => prefix + literal + eol), over];
+    const files = await Promise.all(
+      contents.map(async (content, i) => {
+        const path = join(directory, `${i}.ts`);
+        await writeFile(path, content);
+        return { path, edits: [edit] };
+      }),
+    );
+
+    const { details } = await replaceTextInFiles({ files }, directory);
+    assert.match(details.error ?? "", /corrected matching was skipped.*budget/i);
+    assert.deepEqual(
+      details.files.map((file) => file.status),
+      [...endings.map(() => "applied"), "failed"],
+    );
+    assert.deepEqual(
+      details.modifiedFiles,
+      await Promise.all(files.slice(0, -1).map(({ path }) => realpath(path))),
+    );
+    assert.deepEqual(await Promise.all(files.map(({ path }) => readFile(path, "utf8"))), [
+      ...endings.map((eol) => prefix + edit.newText + eol),
+      over,
+    ]);
+  });
+});
 
 nodeTest("failed-match diagnostics stay bounded under a 64 MB heap", () => {
   const moduleUrl = new URL("../src/apply-edits.ts", import.meta.url).href;

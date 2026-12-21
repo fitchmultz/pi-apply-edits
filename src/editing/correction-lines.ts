@@ -33,7 +33,7 @@ export class CorrectionLines {
   }
 
   get overBudget(): boolean {
-    return this.starts.length > FUZZY_CONTENT_LINES;
+    return this.length > FUZZY_CONTENT_LINES;
   }
 
   get length(): number {

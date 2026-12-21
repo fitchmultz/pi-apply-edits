@@ -300,6 +300,9 @@ nodeTest("Pi NDJSON counts one successful edit and only finalized usage", () => 
   };
   const message = {
     role: "assistant",
+    provider: "test",
+    model: "example",
+    responseModel: "example-1",
     stopReason: "stop",
     usage,
     content: [{ type: "text", text: "one\u2028two" }],
@@ -322,6 +325,18 @@ nodeTest("Pi NDJSON counts one successful edit and only finalized usage", () => 
   assert.deepEqual(parser.finish(), {
     editCalls: 1,
     editFailures: 0,
+    partialFailures: 0,
+    unfinishedEdits: 0,
+    toolFailures: 0,
+    firstEditFailures: 0,
+    firstEditTurn: 1,
+    assistantMessages: 1,
+    assistantErrors: 0,
+    models: ["test/example"],
+    responseModels: ["example-1"],
+    missingUsage: 0,
+    usageComplete: true,
+    cacheWriteTokens: 8,
     firstTryEditCalls: 1,
     firstTryEditSuccesses: 1,
     retryCount: 0,
@@ -343,6 +358,7 @@ nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
     stream(
       start("ed1", "replace_text", { files: [{ path: "./src/index.ts" }] }),
       end("ed1", "replace_text", true, "Ambiguous chunk: matches at lines 7, 12."),
+      { type: "turn_end" },
       start("read1", "read", { path: "src/helper.ts" }),
       start("preview", "apply_patch", { preview: true, input: "*** Update File: src/index.ts" }),
       end("preview", "apply_patch"),
@@ -351,6 +367,7 @@ nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
         input: "*** Begin Patch\n*** Update File: src/index.ts\n@@\n-before\n+after\n*** End Patch",
       }),
       end("ed2", "apply_patch"),
+      { type: "turn_end" },
       start("read3", "read", { path: "src/index.ts" }),
     ),
   );
@@ -362,6 +379,54 @@ nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
   assert.equal(metrics.postErrorReads, 1);
   assert.deepEqual(metrics.toolBreakdown, { replace_text: 1, apply_patch: 2, read: 3 });
   assert.deepEqual(metrics.errorCategories, { ambiguity: 1 });
+});
+
+nodeTest("sibling calls cannot recover a failure until the next assistant turn", () => {
+  const edit = (id: string) => start(id, "replace_text", { files: [{ path: "a" }] });
+  const metrics = parseMetrics(
+    stream(
+      { type: "turn_start" },
+      edit("bad"),
+      edit("sibling"),
+      end("bad", "replace_text", true),
+      end("sibling", "replace_text"),
+      { type: "turn_end" },
+      { type: "turn_start" },
+      start("check", "read", { path: "a" }),
+      edit("retry"),
+      end("retry", "replace_text"),
+      edit("second"),
+      end("second", "replace_text"),
+      { type: "turn_end" },
+      start("after", "read", { path: "a" }),
+    ),
+  );
+  assert.equal(metrics.retryCount, 2);
+  assert.equal(metrics.firstTryEditSuccesses, 1);
+  assert.equal(metrics.postErrorReads, 1);
+});
+
+nodeTest("replace_text diagnostics classify the cause before quoted source", () => {
+  const context = "\nAbove line 354 (line 353):\nconst timeout = budget;";
+  const metrics = parseMetrics(
+    stream(
+      start("a", "replace_text", {}),
+      end(
+        "a",
+        "replace_text",
+        true,
+        `files[0]: edits[0].oldText matched 2 locations in src/a.ts (lines 354, 420). Add enough surrounding text to make it unique.${context}`,
+      ),
+      start("b", "replace_text", {}),
+      end(
+        "b",
+        "replace_text",
+        true,
+        `files[0]: Could not find edits[0].oldText in src/b.ts.${context}`,
+      ),
+    ),
+  );
+  assert.deepEqual(metrics.errorCategories, { ambiguity: 1, "missing-match": 1 });
 });
 
 nodeTest("a failed move receipt tracks moveTo for destination-side recovery", () => {
@@ -383,6 +448,7 @@ nodeTest("a failed move receipt tracks moveTo for destination-side recovery", ()
           },
         },
       },
+      { type: "turn_end" },
       start("read-dest", "read", { path: "src/text/slug.ts" }),
       start("write-dest", "write_files", { files: [{ path: "src/text/slug.ts" }] }),
       end("write-dest", "write_files"),
@@ -415,6 +481,7 @@ nodeTest("a partial batch failure marks only non-applied files for recovery", ()
           },
         },
       },
+      { type: "turn_end" },
       start("read-a", "read", { path: "src/a.ts" }),
       start("edit-a", "replace_text", { files: [{ path: "src/a.ts" }] }),
       end("edit-a", "replace_text"),
@@ -423,6 +490,7 @@ nodeTest("a partial batch failure marks only non-applied files for recovery", ()
       end("retry-b", "replace_text"),
     ),
   );
+  assert.equal(metrics.partialFailures, 1);
   assert.equal(metrics.postErrorReads, 1);
   assert.equal(metrics.retryCount, 1);
   assert.equal(metrics.firstTryEditCalls, 2);
@@ -434,12 +502,14 @@ nodeTest("a successful edit on B does not close the recovery window for A", () =
     stream(
       start("a", "edit", { path: "src/a.ts" }),
       end("a", "edit", true, "Could not find the old text"),
+      { type: "turn_end" },
       start("b", "edit", { path: "src/b.ts" }),
       end("b", "edit"),
       start("read-b", "read", { path: "src/b.ts" }),
       start("read-a", "read", { path: "./src/a.ts" }),
       start("retry-a", "replace_text", { files: [{ path: "src/a.ts" }] }),
       end("retry-a", "replace_text"),
+      { type: "turn_end" },
       start("read-a-after-success", "read", { path: "src/a.ts" }),
     ),
   );
@@ -453,11 +523,14 @@ nodeTest("recovery reads fall back when either tool call has no usable path", ()
     stream(
       start("unknown-edit", "edit", {}),
       end("unknown-edit", "edit", true),
+      { type: "turn_end" },
       start("read-a", "read", { path: "src/a.ts" }),
       start("retry", "edit", { path: "src/a.ts" }),
       end("retry", "edit"),
+      { type: "turn_end" },
       start("edit-b", "edit", { path: "src/b.ts" }),
       end("edit-b", "edit", true),
+      { type: "turn_end" },
       start("read-unknown", "read", {}),
     ),
   );
@@ -509,10 +582,42 @@ nodeTest("Pi NDJSON ignores malformed and unknown lines and records final assist
   assert.equal(metrics.assistantError, "provider unavailable");
 });
 
+nodeTest("unfinished turns retain partial usage, botched calls and prior provider failures", () => {
+  const metrics = parseMetrics(
+    stream(
+      { type: "turn_start" },
+      {
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", usage: { totalTokens: 0 } },
+      },
+      { type: "turn_end" },
+      { type: "turn_start" },
+      {
+        type: "message_end",
+        message: { role: "assistant", stopReason: "toolUse", usage: { totalTokens: 15 } },
+      },
+      start("botched", "replace_text", {}),
+      { type: "turn_end" },
+      { type: "turn_start" },
+      { type: "message_update", usage: { totalTokens: 2 } },
+      { type: "message_update", usage: { totalTokens: 5 } },
+    ),
+  );
+  assert.equal(metrics.assistantErrors, 1);
+  assert.equal(metrics.assistantError, undefined);
+  assert.equal(metrics.usageComplete, false);
+  assert.equal(metrics.missingUsage, 2);
+  assert.equal(metrics.totalTokens, 20);
+  assert.equal(metrics.firstEditTurn, 2);
+  assert.equal(metrics.firstEditFailures, 1);
+  assert.equal(metrics.unfinishedEdits, 1);
+});
+
 const fiveModels = ["neon", "carbon", "hydrogen", "sol", "terra"];
 const emptyMetrics = parseMetrics("");
 
 function run(model: string, arm: ArmName, runIndex: number, passed: boolean): RunResult {
+  const verification = { passed, behaviorPassed: passed, unexpectedFiles: [], missingEdits: [] };
   return {
     model,
     arm,
@@ -520,9 +625,11 @@ function run(model: string, arm: ArmName, runIndex: number, passed: boolean): Ru
     task: "single-file-multi-hunk",
     passed,
     wallTimeMs: 100,
-    verification: { passed, behaviorPassed: passed, unexpectedFiles: [], missingEdits: [] },
+    verification,
+    firstMutation: verification,
     metrics: {
       ...emptyMetrics,
+      usageComplete: true,
       editCalls: 1,
       firstTryEditCalls: 1,
       firstTryEditSuccesses: passed ? 1 : 0,
@@ -550,6 +657,54 @@ nodeTest("all five models may improve or hold steady", () => {
     report.gate.models.map((gate) => gate.passed),
     [true, true, true, true, true],
   );
+});
+
+nodeTest("cost per completion includes misses, abandoned work and partial recoveries", () => {
+  const failed = run("test", "candidate", 1, false);
+  const clean = run("test", "candidate", 2, true);
+  const recovered = {
+    ...run("test", "candidate", 3, true),
+    firstMutation: failed.verification,
+    metrics: {
+      ...clean.metrics,
+      editCalls: 2,
+      editFailures: 1,
+      partialFailures: 1,
+      retryCount: 1,
+      totalTokens: 100,
+    },
+  };
+  const timedOut = {
+    ...run("test", "candidate", 4, false),
+    processError: "Pi exceeded the timeout.",
+    metrics: { ...emptyMetrics, totalTokens: 10 },
+  };
+  const complete = buildReport([failed, clean, recovered]).overall.candidate;
+  assert.equal(complete.passes, 2);
+  assert.equal(complete.firstPasses, 1);
+  assert.equal(complete.noRecoveryPasses, 1);
+  assert.equal(complete.acceptedButIncorrect, 1);
+  assert.equal(complete.recoveredPartial, 1);
+  assert.equal(complete.tokensPerSuccess, 100);
+  const partial = buildReport([failed, clean, recovered, timedOut]).overall.candidate;
+  assert.equal(partial.incompleteUsageRuns, 1);
+  assert.equal(partial.tokensPerSuccess, null);
+  assert.equal(partial.observedTokensPerSuccess, 105);
+  assert.equal(buildReport([failed]).overall.candidate.tokensPerSuccess, null);
+});
+
+nodeTest("a bypass or collateral on the first turn stays visible after a clean final check", () => {
+  const clean = run("test", "candidate", 1, true);
+  const bypass = { ...clean, metrics: { ...clean.metrics, bashEditFallbacks: 1 } };
+  const collateral = {
+    ...run("test", "candidate", 2, true),
+    firstMutation: { ...clean.verification, passed: false, unexpectedFiles: ["other.ts"] },
+  };
+  const results = buildReport([bypass, collateral]).overall.candidate;
+  assert.equal(results.passes, 2);
+  assert.equal(results.bypassRuns, 1);
+  assert.equal(results.wrongFileRuns, 1);
+  assert.equal(results.firstPasses, 0);
 });
 
 nodeTest("an overall improvement cannot hide a regression on the fifth model", () => {
@@ -584,20 +739,25 @@ nodeTest("the gate flags candidate wrong-file mutations and per-model resource i
   assert.match(withWrongFile.gate.models[0]?.reasons.join(" ") ?? "", /Unexpected file mutations/u);
 });
 
-nodeTest("first-try acceptance can regress while every task still passes", () => {
-  const before = run("neon", "baseline", 1, true);
-  const after: RunResult = {
-    ...run("neon", "candidate", 1, true),
-    metrics: { ...before.metrics, editCalls: 10, firstTryEditCalls: 10, firstTryEditSuccesses: 9 },
-  };
-  const report = buildReport([before, after]);
+nodeTest("first-turn correctness can regress despite accepted calls and eventual success", () => {
+  const cases = Array.from({ length: 10 }, (_, i) => [
+    run("neon", "baseline", i, true),
+    {
+      ...run("neon", "candidate", i, true),
+      firstMutation: run("neon", "candidate", i, i !== 0).verification,
+    },
+  ]).flat();
+  const report = buildReport(cases);
   assert.equal(report.overall.delta.passRate, 0);
+  assert.equal(report.overall.candidate.acceptedThenCompleted, 1);
+  assert.equal(report.overall.candidate.firstPasses, 9);
+  assert.equal(report.overall.candidate.noRecoveryPasses, 10);
   assert.equal(report.gate.passed, false);
-  assert.match(report.gate.models[0]?.reasons.join(" ") ?? "", /First-try edit acceptance fell/u);
-  assert.equal(
-    buildReport([before, after], { ...defaultThresholds, firstTryDropPp: 10 }).gate.passed,
-    true,
+  assert.match(
+    report.gate.models[0]?.reasons.join(" ") ?? "",
+    /First mutation turn pass rate fell/u,
   );
+  assert.equal(buildReport(cases, { ...defaultThresholds, firstTryDropPp: 10 }).gate.passed, true);
 });
 
 nodeTest("exact fractional resource tolerances do not suffer binary float rounding", () => {
@@ -619,13 +779,16 @@ nodeTest("exact fractional resource tolerances do not suffer binary float roundi
 });
 
 nodeTest("an exact 5 percentage-point first-try drop passes a 5pp threshold", () => {
-  const baseline = run("neon", "baseline", 1, true);
-  const candidate = run("neon", "candidate", 1, true);
-  const counts = { ...baseline.metrics, editCalls: 20, firstTryEditCalls: 20 };
-  const runs: RunResult[] = [
-    { ...baseline, metrics: { ...counts, firstTryEditSuccesses: 8 } },
-    { ...candidate, metrics: { ...counts, firstTryEditSuccesses: 7 } },
-  ];
+  const runs = Array.from({ length: 20 }, (_, i) => [
+    {
+      ...run("neon", "baseline", i, true),
+      firstMutation: run("neon", "baseline", i, i < 8).verification,
+    },
+    {
+      ...run("neon", "candidate", i, true),
+      firstMutation: run("neon", "candidate", i, i < 7).verification,
+    },
+  ]).flat();
   assert.equal(buildReport(runs, { ...defaultThresholds, firstTryDropPp: 5 }).gate.passed, true);
   assert.equal(
     buildReport(runs, { ...defaultThresholds, firstTryDropPp: 4.99 }).gate.passed,
@@ -723,6 +886,133 @@ nodeTest("A/B CLI dry-run plans both arms and checks a fixture offline", async (
   assert.equal(stderr, "");
 });
 
+const scriptedProvider = `  pi.registerProvider("regression-probe", {
+    api: "regression-probe", baseUrl: "http://127.0.0.1:1", apiKey: "offline",
+    streamSimple(model) {
+      const calls = steps.shift();
+      const reason = calls ? "toolUse" : "stop";
+      const message = {role: "assistant", content: calls ?? [{type: "text", text: "done"}],
+        api: model.api, provider: model.provider, model: model.id, stopReason: reason,
+        usage: {input: 8, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 10,
+          cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}},
+        timestamp: Date.now()};
+      const stream = createAssistantMessageEventStream();
+      stream.push({type: "done", reason, message});
+      return stream;
+    },
+    models: [{ id: "scripted", name: "Scripted", input: ["text"], reasoning: false,
+      contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  });`;
+
+nodeTest(
+  "real Pi distinguishes mixed shell writes, later changes and read-only controls",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-mixed-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const extensionPath = join(root, "package");
+    await mkdir(extensionPath);
+    await symlink(process.env.PI_HOST_CLI ?? resolve("node_modules/.bin/pi"), join(root, "pi"));
+    await writeFile(
+      join(extensionPath, "package.json"),
+      JSON.stringify({ pi: { extensions: ["./probe.js"] } }),
+    );
+    await writeFile(
+      join(extensionPath, "probe.js"),
+      `import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import applyEdits from ${JSON.stringify(resolve("extensions/apply-edits.ts"))};
+export default function (pi) {
+  applyEdits(pi);
+  const steps = JSON.parse(process.env.PROBE_STEPS);
+${scriptedProvider}
+}`,
+    );
+    const definition: EvalTask = {
+      id: "two-files",
+      prompt: "Update both files.",
+      createWorkspace: async () => {
+        const workdir = await mkdtemp(join(root, "fixture-"));
+        await writeFile(join(workdir, "a"), "old");
+        await writeFile(join(workdir, "b"), "old");
+        return { workdir, clean: async () => rm(workdir, { recursive: true, force: true }) };
+      },
+      verify: async (dir) => {
+        const passed =
+          (await readFile(join(dir, "a"), "utf8")) === "new" &&
+          (await readFile(join(dir, "b"), "utf8")) === "new";
+        return { passed, behaviorPassed: passed, unexpectedFiles: [], missingEdits: [] };
+      },
+    };
+    const call = (id: string, name: string, args: object) => ({
+      type: "toolCall",
+      id,
+      name,
+      arguments: args,
+    });
+    const edit = (path: string) =>
+      call(path, "replace_text", {
+        files: [{ path, edits: [{ oldText: "old", newText: "new" }] }],
+      });
+    const steps = [
+      [
+        [call("r", "read", { path: "a" }), edit("a"), edit("b")],
+        [call("noop", "bash", { command: "rm -f scratch" })],
+      ],
+      [[call("shell", "bash", { command: "printf new > a" }), edit("b")]],
+      [
+        [edit("a"), edit("b")],
+        [call("late", "bash", { command: "printf old > a" })],
+        [call("restore", "bash", { command: "printf new > a" })],
+      ],
+    ];
+    const plan = steps.map((calls, index) => {
+      const configuration: EvalArm = {
+        name: "candidate",
+        extensionPath,
+        env: {
+          PATH: `${root}${delimiter}${process.env.PATH ?? ""}`,
+          PI_OFFLINE: "1",
+          PI_CODING_AGENT_DIR: join(root, `agent-${index}`),
+          PROBE_STEPS: JSON.stringify(calls),
+        },
+      };
+      return {
+        arm: configuration.name,
+        configuration,
+        definition,
+        task: definition.id,
+        model: "regression-probe/scripted",
+        runIndex: index + 1,
+      };
+    });
+    const results = await runMatrix(plan, "off", 15_000, 3);
+    assert.deepEqual(
+      results.map((row) => [
+        row.processError,
+        row.firstMutation?.passed,
+        row.passed,
+        row.metrics.retryCount,
+      ]),
+      steps.map(() => [undefined, true, true, 0]),
+    );
+    assert.deepEqual(
+      results.map((row) => {
+        const arm = buildReport([row]).overall.candidate;
+        return [arm.firstPasses, arm.noRecoveryPasses];
+      }),
+      [
+        [1, 1],
+        [0, 0],
+        [1, 0],
+      ],
+    );
+    const report = buildReport(results).overall.candidate;
+    assert.equal(report.bypassRuns, 1);
+    assert.equal(report.unattributedRuns, 1);
+    assert.equal(report.unattributedPasses, 1);
+    assert.equal(report.shellAssistedPasses, 1);
+  },
+);
+
 nodeTest(
   "real Pi gets pinned tools, clean prompt inputs, and no Git repository overrides",
   async (context) => {
@@ -774,15 +1064,24 @@ nodeTest(
       extension,
       `import { appendFileSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import applyEdits from ${JSON.stringify(resolve("extensions/apply-edits.ts"))};
 export default function (pi) {
   applyEdits(pi);
-  pi.registerProvider("regression-probe", {
-    api: "openai-completions", baseUrl: "http://127.0.0.1:1", apiKey: "offline",
-    models: [{ id: "scripted", name: "Scripted", input: ["text"], reasoning: false,
-      contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  const edit = (id, edits) => ({
+    id, type: "toolCall", name: "replace_text",
+    arguments: { files: [{path: "src/shipping.ts", edits}] },
   });
-  pi.on("input", () => ({ action: "handled" }));
+  const price = { oldText: "10_000", newText: "7500" };
+  const rest = [
+    {oldText: "pickupDays = 3", newText: "pickupDays = 1"},
+    {oldText: "remoteFeeCents = 375", newText: "remoteFeeCents = 550"},
+    {oldText: "BOX-", newText: "PARCEL-"},
+  ];
+  const steps = process.env.PROBE_RETRY
+    ? [[edit("bad", [])], [edit("retry", [price, ...rest])]]
+    : [[edit("price", [price]), edit("other", rest)]];
+${scriptedProvider}
   pi.on("session_start", (_event, ctx) => {
     const keys = ${JSON.stringify(Object.keys(overrides))};
     appendFileSync(${JSON.stringify(receipt)}, JSON.stringify({
@@ -813,6 +1112,8 @@ export default function (pi) {
           extension,
           "--candidate-env",
           `GIT_WORK_TREE=${caller}`,
+          "--candidate-env",
+          "PROBE_RETRY=1",
           "--models",
           "regression-probe/scripted",
           "--tasks",
@@ -861,6 +1162,26 @@ export default function (pi) {
     const results: unknown = JSON.parse(await readFile(join(out, "results.json"), "utf8"));
     assert.ok(isRecord(results) && isRecord(results.metadata));
     assert.deepEqual(results.metadata.tools, tools);
+    assert.ok(Array.isArray(results.runs));
+    const runs: readonly unknown[] = results.runs;
+    assert.deepEqual(
+      runs.map((row) => {
+        assert.ok(isRecord(row) && isRecord(row.metrics));
+        const first = isRecord(row.firstMutation) && row.firstMutation.passed;
+        return [
+          row.processError,
+          first,
+          row.passed,
+          row.metrics.editFailures,
+          row.metrics.retryCount,
+          row.metrics.totalTokens,
+        ];
+      }),
+      [
+        [undefined, true, true, 0, 0, 20],
+        [undefined, false, true, 1, 1, 30],
+      ],
+    );
     assert.equal((await exec("git", ["rev-parse", "HEAD"], { cwd: caller })).stdout, head.stdout);
     assert.equal((await exec("git", ["status", "--porcelain"], { cwd: caller })).stdout, "");
   },
@@ -881,7 +1202,19 @@ nodeTest(
     );
     await writeFile(
       join(bin, "pi"),
-      `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(ndjson)});\n`,
+      `#!/usr/bin/env node
+const { writeFileSync } = require("node:fs");
+if (process.argv.at(-1) === "cli") {
+  process.stderr.write("Model unavailable");
+  process.exitCode = 2;
+} else {
+  writeFileSync(process.env.PAE_EVAL_OBSERVATION + "/observation.json", JSON.stringify({
+    host: "test", model: "test/local", thinking: "off", toolsMatch: true, extensionMatch: true,
+    mutationTurns: 1, bypassTurns: 0, unattributedTurns: 0, firstMutationShell: "none",
+    firstMutationTurn: process.argv.at(-1) === "missing" ? null : 1,
+  }));
+}
+process.stdout.write(${JSON.stringify(ndjson)});\n`,
       { mode: 0o700 },
     );
     const configuration: EvalArm = {
@@ -896,10 +1229,10 @@ nodeTest(
       unexpectedFiles: [],
       missingEdits: [],
     };
-    const cases = ["setup", "verify", "cleanup", "healthy"];
+    const cases = ["setup", "verify", "missing", "cleanup", "cli", "healthy"];
     const definitions: EvalTask[] = cases.map((stage) => ({
       id: stage,
-      prompt: "Unused by the local NDJSON emitter.",
+      prompt: stage,
       createWorkspace: async () => {
         if (stage === "setup") {
           throw new Error("setup failed");
@@ -914,8 +1247,8 @@ nodeTest(
           },
         };
       },
-      verify: async () => {
-        if (stage === "verify") {
+      verify: async (dir) => {
+        if ((stage === "verify" || stage === "missing") && dir === root) {
           throw new Error("verify failed");
         }
         return passing;
@@ -942,10 +1275,21 @@ nodeTest(
       [
         ["setup", "Workspace creation: setup failed", 0, 0, false, false],
         ["verify", "Verification: verify failed", 70, 1, false, false],
-        ["cleanup", "Workspace cleanup: cleanup failed", 70, 1, false, false],
+        [
+          "missing",
+          "Verification: verify failed\nPi exposure: Missing first mutation snapshot.",
+          70,
+          1,
+          false,
+          false,
+        ],
+        ["cleanup", "Workspace cleanup: cleanup failed", 70, 1, true, false],
+        ["cli", "Pi failed (exit 2): Model unavailable", 70, 1, true, false],
         ["healthy", undefined, 70, 1, true, true],
       ],
     );
-    assert.deepEqual(cleaned.toSorted(), ["cleanup", "healthy", "verify"]);
+    assert.deepEqual(cleaned.toSorted(), ["cleanup", "cli", "healthy", "missing", "verify"]);
+    assert.equal(results.find((row) => row.task === "verify")?.firstMutation?.passed, true);
+    assert.equal(buildReport(results).overall.baseline.acceptedButIncorrect, 0);
   },
 );

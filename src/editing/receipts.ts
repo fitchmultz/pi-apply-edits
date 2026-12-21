@@ -92,6 +92,9 @@ export function displayPathFor(path: string, cwd: string): string {
   const display = path.slice(prefix.length);
   return display.length > 0 ? literalTilde(display) : ".";
 }
+export function stripNoWritesSuffix(message: string): string {
+  return message.replace(/(?:\n| )No changes were written\./g, "");
+}
 const PATCH_OPTIONS = { context: 3, timeout: 100, maxEditLength: 4_000 };
 const OMITTED_DIFF = {
   diff: "",
@@ -529,8 +532,11 @@ export class BatchReceipts {
     const unattempted = [...plans.keys()].filter(
       (item) => !this.hasCompleted(item) && !failed.includes(item),
     );
+    const rawError = errorMessage(error);
+    const reason =
+      verified.length > 0 || uncertain.length > 0 ? stripNoWritesSuffix(rawError) : rawError;
     return this.failure(
-      `Multi-file batch failed while publishing files[${index}] (${required(plans.get(index)).displayPath}) after ${verified.length} verified path change${verified.length === 1 ? "" : "s"}. ${errorMessage(error)}\n` +
+      `Multi-file batch failed while publishing files[${index}] (${required(plans.get(index)).displayPath}) after ${verified.length} verified path change${verified.length === 1 ? "" : "s"}. ${reason}\n` +
         `Verified committed paths: ${verified.length > 0 ? verified.join(", ") : "none"}\nUncertain paths: ${uncertain.length > 0 ? uncertain.join(", ") : "none"}\n` +
         `Completed: ${names(completed.toSorted((a, b) => a - b))}\nFailed or uncertain: ${names(failed)}\nUnattempted: ${names(unattempted)}\n` +
         "Inspect failed/uncertain paths and any retained recovery files before retrying; do not replay the whole batch." +

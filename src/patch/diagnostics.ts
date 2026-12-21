@@ -14,6 +14,8 @@ import { closestPatchWindow } from "./similarity.ts";
 
 const NUMERIC_HEADER_HINT =
   "\nUnified-diff line numbers are not anchors. Use bare @@ with unique context or @@ followed by a literal source line.";
+export const UNIFIED_DIFF_ANCHOR = /^-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@(?:\s+(\S.*)?)?$/;
+const DISTINCTIVE_ANCHOR = /[\p{L}\p{N}]/u;
 
 export interface DiagnosticScope {
   /** Zero-based search start and one-based number of the last consumed line. */
@@ -24,6 +26,7 @@ export interface DiagnosticScope {
   /** One-based chunk number. */
   readonly chunk: number;
   readonly numericHeader?: boolean;
+  readonly anchored?: boolean;
 }
 
 interface MissingEvidence {
@@ -213,26 +216,44 @@ export function chunkFailure(errors: readonly ChunkError[], total: number): Erro
     : new Error(message);
 }
 
+const wantsAnchorHint = (
+  source: readonly string[],
+  scope: DiagnosticScope,
+  last: number,
+  matchLength: number,
+): boolean =>
+  scope.chunk > 1 ||
+  last + matchLength >= source.length ||
+  /^\s*[})\]]/.test(source[last] ?? "") ||
+  source.slice(last, last + matchLength).every((line) => !DISTINCTIVE_ANCHOR.test(line));
+
 /** An @@ header narrows the suffix, so it cannot by itself select an earlier hit. */
 function anchorHint(
   source: readonly string[],
   candidates: readonly number[],
   scope: DiagnosticScope,
+  matchLength: number,
 ): string {
   const last = candidates.at(-1);
-  if (last === undefined || candidates.length > LISTED_MATCHES) {
-    return "";
-  }
-  if (scope.chunk === 1 && last < source.length - 1 && !/^\s*[})\]]/.test(source[last] ?? "")) {
+  if (
+    last === undefined ||
+    candidates.length > LISTED_MATCHES ||
+    !wantsAnchorHint(source, scope, last, matchLength)
+  ) {
     return "";
   }
   // The header must come after the penultimate hit to leave only the last hit in scope.
-  const previous = candidates.at(-2) ?? scope.start - 1;
-  const floor = Math.max(scope.start, previous + 1, last - EXCERPT_LINES);
+  const previous = candidates.at(-2);
+  const floor = Math.max(
+    scope.start,
+    previous === undefined ? scope.start : previous + matchLength,
+    last - EXCERPT_LINES,
+  );
+  const action = scope.anchored === true ? "add after the existing @@ anchor" : "use";
   for (let index = last - 1; index >= floor; index--) {
     const line = source[index];
     if (uniqueAnchor(source, line, scope.start, index)) {
-      return `\nFor line ${last + 1}, use:\n@@ ${line}`;
+      return `\nFor line ${last + 1}, ${action}:\n@@ ${line}`;
     }
   }
   return "";
@@ -245,7 +266,8 @@ function uniqueAnchor(
 ): line is string {
   return (
     line !== undefined &&
-    line.trim().length > 0 &&
+    DISTINCTIVE_ANCHOR.test(line) &&
+    !UNIFIED_DIFF_ANCHOR.test(line.trim()) &&
     Buffer.byteLength(line) <= EXCERPT_BYTES &&
     source.indexOf(line, scopeStart) === index &&
     source.lastIndexOf(line) === index
@@ -258,6 +280,7 @@ export function ambiguousPatchChunk(
   candidates: readonly number[],
   scope: DiagnosticScope,
   normalize: (line: string) => string,
+  matchLength: number,
 ): ChunkError {
   const listed = candidates.slice(0, LISTED_MATCHES);
   const more = candidates.length - listed.length;
@@ -269,6 +292,7 @@ export function ambiguousPatchChunk(
   const context = distinguishingLines({
     source,
     candidates,
+    matchLength,
     start: scope.start,
     scopeDescription: `original source lines ${scope.start + 1}-${source.length}`,
     normalize,
@@ -276,7 +300,7 @@ export function ambiguousPatchChunk(
   const hint =
     scope.kind === "anchor"
       ? "\nUse bare @@ and include the repeated anchor plus a unique adjacent line as chunk context."
-      : anchorHint(source, candidates, scope);
+      : anchorHint(source, candidates, scope, matchLength);
   return {
     chunkNumber,
     message: `${header} Context above:\n${context}${hint}`,

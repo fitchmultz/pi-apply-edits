@@ -3,6 +3,7 @@ import { truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import type { ApplyEditsBatchDetails, EditingExecution } from "./apply-edits.ts";
 import type {
+  ReadonlyApplyEditsBatchDetails,
   ReadonlyEditingExecution,
   ReadonlyFileReceipt,
   ReadonlyAppliedEditDetail,
@@ -112,6 +113,19 @@ function structuredFile(file: ReadonlyFileReceipt): Static<typeof fileReceiptSch
   };
 }
 
+function nestedErrorSummary(details: ReadonlyApplyEditsBatchDetails): string {
+  const verified = details.modifiedFiles.length;
+  const applied = details.files.filter((file) => file.status === "applied").length;
+  const attention = details.files.flatMap((file, index) =>
+    file.status === "applied" || file.status === "unchanged"
+      ? []
+      : [`files[${index}] ${file.status}`],
+  );
+  const outcome = verified > 0 || applied > 0 ? "Editing partially failed" : "Editing failed";
+  const status = attention.length > 0 ? ` ${attention.join("; ")}.` : "";
+  return `${outcome} (${verified} verified committed path${verified === 1 ? "" : "s"}).${status} Inspect error before retrying.`;
+}
+
 export function toolResult(result: EditingExecution): {
   content: { type: "text"; text: string }[];
   details: ApplyEditsBatchDetails;
@@ -130,9 +144,7 @@ export function toolResult(result: EditingExecution): {
   };
   const structuredContent: Static<typeof receiptSchema> = {
     summary:
-      result.details.error === undefined
-        ? result.summary
-        : `Editing failed (${result.details.modifiedFiles.length} verified committed paths). Inspect error and per-file outcomes before retrying.`,
+      result.details.error === undefined ? result.summary : nestedErrorSummary(result.details),
     modifiedFiles: receipt.modifiedFiles,
     ...(result.details.preview === true ? { preview: true } : {}),
     ...(result.details.error === undefined ? {} : { error: result.details.error }),
