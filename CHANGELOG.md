@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prevent multi-file edits from hanging when Pi’s built-in `edit` queues several spellings of the same path on official Pi 1.11.0.
+
 ## 1.1.33 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->

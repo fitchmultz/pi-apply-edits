@@ -223,16 +223,26 @@ async function withOrderedFileLocks<T>(
 ): Promise<T> {
   const byKey = new Map(unordered.map((path) => [hostMutationKey(path), path]));
   const paths = [...byKey.keys()].sort().map((key) => required(byKey.get(key)));
-  // Pi's edit can reserve several spellings at once. Nesting single-key requests
-  // could leave that edit waiting on our first key while we wait on its second.
   if (typeof queues.withFileMutationQueues === "function") {
     return queues.withFileMutationQueues(paths, operation);
   }
-  const run = async (index: number): Promise<T> => {
-    if (index >= paths.length) {
-      return operation();
+  if (paths.length === 1) {
+    return queues.withFileMutationQueue(required(paths[0]), operation);
+  }
+  // Pi registers requests synchronously. Reserve every key before yielding so a
+  // native edit that queues multiple spellings cannot get between our requests.
+  const result: PromiseWithResolvers<T> = Promise.withResolvers();
+  let remaining = paths.length;
+  const hold = (): Promise<T> => {
+    remaining -= 1;
+    if (remaining === 0) {
+      result.resolve(operation());
     }
-    return queues.withFileMutationQueue(required(paths[index]), () => run(index + 1));
+    return result.promise;
   };
-  return run(0);
+  const reservations = paths.map(async (path) => queues.withFileMutationQueue(path, hold));
+  // A failed acquisition never enters hold. Reject the shared result to release
+  // the other keys, including any that are still waiting on an earlier writer.
+  await Promise.all(reservations).catch(result.reject);
+  return result.promise;
 }
