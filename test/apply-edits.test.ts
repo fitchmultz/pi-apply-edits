@@ -86,6 +86,14 @@ nodeTest("range ends are searched and made unique only after oldText", () => {
       ),
     /endText matched 2 locations in file\.txt \(lines 4, 6\)/,
   );
+  assert.equal(
+    applyTargetedEdits(
+      "START\nEND\nmore\nEND\nafter\n",
+      [{ oldText: "START\nEND", endText: "END", newText: "DONE" }],
+      "file.txt",
+    ).text,
+    "DONE\nafter\n",
+  );
 });
 
 nodeTest("range end correction ignores the partial line after an inline start", async () => {
@@ -166,6 +174,15 @@ nodeTest("range edits reject ambiguous, missing, reversed, and incompatible anch
         "file.txt",
       ),
     /endText must match after oldText in file\.txt \(oldText line 3, endText line 1\)/,
+  );
+  assert.throws(
+    () =>
+      applyTargetedEdits(
+        "START\nbody\nEND\nafter\n",
+        [{ oldText: "START\nbody\nEND", endText: "END", newText: "DONE" }],
+        "file.txt",
+      ),
+    /endText already matches the end of oldText in file\.txt \(oldText line 1, endText line 3\), with no match after oldText\. Omit endText to replace oldText alone, or use a distinct endText after it\. No changes were written\./,
   );
   assert.throws(
     () =>

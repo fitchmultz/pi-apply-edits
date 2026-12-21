@@ -102,7 +102,11 @@ function editingGuideline(writers: readonly string[], model: string, grep: boole
   const gemini = replace && /(?:^|\/)gemini(?:(?:-live)?-4(?:$|[.-])|-helium$)/i.test(model);
   const choices = [];
   if (writers.includes("apply_patch")) {
-    choices.push(gemini ? "apply_patch for moves/deletes" : "apply_patch for focused edits");
+    choices.push(
+      gemini
+        ? "apply_patch for moves/deletes"
+        : "apply_patch for focused edits and moves (keep a move and its edits in one section)",
+    );
   }
   if (gemini) {
     choices.unshift("replace_text for targeted edits");
@@ -112,9 +116,9 @@ function editingGuideline(writers: readonly string[], model: string, grep: boole
   if (writers.includes("write_files")) {
     choices.push("write_files for whole files");
   }
-  const locate = grep ? "Prefer grep with context to full reads. " : "";
+  const locate = grep ? "Locate edits with grep context before full reads. " : "";
   const lead = gemini
-    ? `${locate}Change only requested sites. Include distinctive text for repeats. Prefer`
+    ? `${locate}When sites are specified, leave related code alone even for consistency. Include distinctive text for repeats. Prefer`
     : "Use";
   return `${lead} ${choices.join(", ")}. Preview only when needed.`;
 }

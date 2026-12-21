@@ -176,9 +176,9 @@ nodeTest(
     const openaiPrompt = await promptFor(openai.id);
     const geminiPrompt = await promptFor(gemini.id);
     const openaiRule =
-      "- Use apply_patch for focused edits, replace_text for repeats or ranges, write_files for whole files. Preview only when needed.";
+      "- Use apply_patch for focused edits and moves (keep a move and its edits in one section), replace_text for repeats or ranges, write_files for whole files. Preview only when needed.";
     const geminiRule =
-      "- Prefer grep with context to full reads. Change only requested sites. Include distinctive text for repeats. Prefer replace_text for targeted edits, apply_patch for moves/deletes, write_files for whole files. Preview only when needed.";
+      "- Locate edits with grep context before full reads. When sites are specified, leave related code alone even for consistency. Include distinctive text for repeats. Prefer replace_text for targeted edits, apply_patch for moves/deletes, write_files for whole files. Preview only when needed.";
     assert(openaiPrompt.split("\n").includes(openaiRule));
     assert(geminiPrompt.split("\n").includes(geminiRule));
     assert.equal(
@@ -200,15 +200,15 @@ nodeTest(
     assert.equal(await promptFor(openai.id), openaiPrompt);
 
     const noReplace = await promptFor(gemini.id, ["grep", "apply_patch", "write_files"]);
-    assert.match(noReplace, /Use apply_patch for focused edits, write_files/);
-    assert.doesNotMatch(noReplace, /replace_text|Prefer grep/);
+    assert(noReplace.includes(openaiRule.replace(" replace_text for repeats or ranges,", "")));
+    assert.doesNotMatch(noReplace, /replace_text|Locate edits with grep/);
     const noWrite = await promptFor(gemini.id, ["apply_patch", "replace_text"]);
     assert.match(noWrite, /Prefer replace_text.*apply_patch for moves\/deletes/);
-    assert.doesNotMatch(noWrite, /write_files|Prefer grep/);
+    assert.doesNotMatch(noWrite, /write_files|\bgrep\b/);
     const noPatch = await promptFor(gemini.id, ["replace_text"]);
     assert.match(noPatch, /Prefer replace_text.*Preview only when needed/);
     assert.match(noPatch, /Retry failed or unattempted files only/);
-    assert.doesNotMatch(noPatch, /apply_patch|write_files|Prefer grep/);
+    assert.doesNotMatch(noPatch, /apply_patch|write_files|\bgrep\b/);
     const writeOnly = await promptFor(openai.id, ["write_files"]);
     assert.match(writeOnly, /Use write_files.*Preview only when needed/);
     assert.match(writeOnly, /Retry failed or unattempted files only/);
