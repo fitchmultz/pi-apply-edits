@@ -2,9 +2,24 @@
 
 ## Unreleased
 
+## 1.1.33 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+
 - Extend Gemini 4 editing guidance to both `gemini-4-helium` and `gemini-helium`, scope prompt guidance to visible tools owned by this extension, and tighten tool descriptions and nested receipt guidance.
 - Accept a raw patch string or `{ patch, preview? }` in `apply_patch` alongside the canonical `{ input, preview? }` form, while rejecting calls that pass both `input` and `patch`.
 - Improve partial-failure and recovery diagnostics: omit misleading "No changes were written." text after verified or uncertain commits, list omitted failing files and nested per-file failure statuses, fix the 50,000-line correction budget when a file ends with a newline, and refine ambiguous `apply_patch` excerpts and `@@` anchor suggestions.
+
+<!-- npm-release:unreleased:end -->
+
+- ci: unblock official macOS lane from static and enable npm caching (#195) ([3456cd2](https://github.com/fitchmultz/pi-apply-edits/commit/3456cd26fd2cb3e1b11e45634eeb685e923625a8))
+
+### What's Changed
+
+- ci: unblock official macOS lane from static and enable npm caching by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/195
+- Make Gemini and GPT edits easier to target and recover by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/196
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.32...v1.1.33
 
 ## 1.1.32 - 2026-12-20
 
