@@ -36,10 +36,22 @@ jobs:
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
 
-  static:
+  manifest:
     runs-on: ubuntu-latest
     outputs:
       declared: ${{ steps.package.outputs.declared }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: package
+        run: |
+          node -p '"declared=" + require("./package.json").devDependencies["@earendil-works/pi-coding-agent"]' >> "$GITHUB_OUTPUT"
+
+  static:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,24 +60,23 @@ jobs:
         with:
           node-version: '24'
           check-latest: true
-          package-manager-cache: false
-      - id: package
+          cache: npm
+      - name: Use the declared npm version
         run: |
-          node -p '"declared=" + require("./package.json").devDependencies["@earendil-works/pi-coding-agent"]' >> "$GITHUB_OUTPUT"
           PM="$(node -p 'require("./package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check:static
 
   official:
-    needs: [hosts, static]
+    needs: [hosts, manifest]
     name: ${{ matrix.target == 'declared' && 'Official Pi' || 'Latest official Pi' }} / macOS / Node 24
     runs-on: macos-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(needs.static.outputs.declared == needs.hosts.outputs.official-version && '["declared"]' || '["declared","latest"]') }}
+        target: ${{ fromJSON(needs.manifest.outputs.declared == needs.hosts.outputs.official-version && '["declared"]' || '["declared","latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,7 +92,8 @@ jobs:
         with:
           node-version: '24'
           check-latest: true
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
       - name: Use the declared npm version
         run: |
           PM="$(node -p 'require("./extension/package.json").packageManager')"
@@ -90,7 +102,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          OFFICIAL_VERSION: ${{ matrix.target == 'declared' && needs.static.outputs.declared || needs.hosts.outputs.official-version }}
+          OFFICIAL_VERSION: ${{ matrix.target == 'declared' && needs.manifest.outputs.declared || needs.hosts.outputs.official-version }}
         run: |
           GITHUB_STEP_SUMMARY='' node automation/scripts/qualify.mjs --repo pi-apply-edits --runtime-only \
             --source "$GITHUB_WORKSPACE/extension" --host official --target "$OFFICIAL_VERSION" \
@@ -153,7 +165,10 @@ jobs:
         with:
           node-version: '24'
           check-latest: true
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: |
+            extension/package-lock.json
+            fork/package-lock.json
       - name: Use the declared npm version
         run: |
           PM="$(node -p 'require("./extension/package.json").packageManager')"
@@ -195,7 +210,7 @@ jobs:
   compatibility:
     name: compatibility / compatibility
     if: ${{ !cancelled() }}
-    needs: [hosts, static, official, fork]
+    needs: [hosts, manifest, static, official, fork]
     runs-on: ubuntu-latest
     steps:
       - name: Require static checks and every distinct runtime target
