@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Extend Gemini 4 editing guidance to both `gemini-4-helium` and `gemini-helium`, scope prompt guidance to visible tools owned by this extension, and tighten tool descriptions and nested receipt guidance.
+- Accept a raw patch string or `{ patch, preview? }` in `apply_patch` alongside the canonical `{ input, preview? }` form, while rejecting calls that pass both `input` and `patch`.
+- Improve partial-failure and recovery diagnostics: omit misleading "No changes were written." text after verified or uncertain commits, list omitted failing files and nested per-file failure statuses, fix the 50,000-line correction budget when a file ends with a newline, and refine ambiguous `apply_patch` excerpts and `@@` anchor suggestions.
+
 ## 1.1.32 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->

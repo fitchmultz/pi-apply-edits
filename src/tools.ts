@@ -29,7 +29,7 @@ export const patchSchema = Type.Object(
   {
     input: Type.String({
       description:
-        "*** Begin Patch … *** End Patch. *** Add File:, *** Update File: (optional *** Move to:), *** Delete File:. Updates: original order; @@ or @@ <literal line> (no line numbers); space/-/+ (context/remove/add); *** End of File for EOF append. Add File: + on all lines (even blank), no @@.",
+        "Wrap even moves/deletes in one *** Begin Patch … *** End Patch. *** Add File: (+ every line incl blanks, no @@), *** Delete File:, *** Update File: [then *** Move to:]. Source order; @@ or @@ <literal line>, no numbers; space/-/+ context/remove/add; *** End of File pins EOF.",
     }),
     preview: previewSchema,
   },
@@ -46,15 +46,16 @@ export const replaceTextSchema = Type.Object(
               {
                 oldText: Type.String({
                   minLength: 1,
-                  description: "Text to replace, insert anchor, or range start.",
+                  description: "Literal, anchor or range start.",
                 }),
                 newText: Type.String({
-                  description: "New text (include separators; empty deletes).",
+                  description: "Include separators; empty deletes.",
                 }),
                 endText: Type.Optional(
                   Type.String({
                     minLength: 1,
-                    description: "Unique inclusive end after oldText (no all/insert).",
+                    description:
+                      "Unique inclusive end after oldText, not just `}` (no all/insert).",
                   }),
                 ),
                 all: Type.Optional(
@@ -73,7 +74,7 @@ export const replaceTextSchema = Type.Object(
             {
               minItems: 1,
               maxItems: MAX_EDITS_PER_FILE,
-              description: "Ordered; each sees prior edits.",
+              description: "Group all edits per path; each sees prior edits.",
             },
           ),
         },
@@ -93,7 +94,7 @@ export const writeFilesSchema = Type.Object(
           path: pathSchema,
           content: Type.String(),
           mode: StringEnum(["create", "replace"] as const, {
-            description: "create: path must not exist; replace: existing file.",
+            description: "create: absent path; replace: existing file.",
           }),
           preserveFormatting: Type.Optional(
             Type.Boolean({
@@ -224,20 +225,18 @@ function createCwdAdmission(
   };
 }
 
-const nestedReceiptGuideline =
-  "Nested editing calls, such as codemode's, return full receipts (files[].diff). Emit summary and needed fields; on error include error, modifiedFiles, and each file's path and status.";
 const shared: Pick<
   ToolDefinition<TSchema, Details, unknown>,
   "executionMode" | "outputSchema" | "promptGuidelines" | "renderResult"
 > = {
   executionMode: "parallel",
   outputSchema: receiptSchema,
-  promptGuidelines: [nestedReceiptGuideline],
+  promptGuidelines: [
+    "Check file status after errors. Retry failed or unattempted files only, never applied or uncertain.",
+    "Nested edits: check receipt.error, not just .catch(). Emit summary and needed fields, not files[].diff; on error include error, modifiedFiles and each file's path and status.",
+  ],
   renderResult: editingResultRenderer,
 };
-
-export const DEFAULT_EDITING_GUIDELINE =
-  "Use apply_patch for focused edits, replace_text for repeated replacements or large anchored ranges, and write_files for complete files. Preview only when needed.";
 
 export function createEditingTools(
   getCwd?: EditingCwdResolver,
@@ -245,6 +244,21 @@ export function createEditingTools(
 ): EditingTools {
   const admission = createCwdAdmission(getCwd, tracker);
   return [createPatchTool(admission), createReplaceTool(admission), createWriteTool(admission)];
+}
+
+// Nested calls can mirror the freeform patch tool. Keep all other fields for Pi's validation.
+function normalizePatchArguments(raw: unknown): unknown {
+  if (typeof raw === "string") {
+    return { input: raw };
+  }
+  if (!isRecord(raw) || !Object.hasOwn(raw, "patch")) {
+    return raw;
+  }
+  if (Object.hasOwn(raw, "input")) {
+    throw new Error("Send only input, not both input and patch");
+  }
+  const { patch, ...args } = raw;
+  return { ...args, input: patch };
 }
 
 /**
@@ -257,24 +271,20 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     name: "apply_patch",
     label: "apply patch",
     description:
-      "Apply a Codex patch; add/move never overwrite. Per-file atomic; valid files apply if others fail matching. Every chunk (including chunk 2+) must match uniquely in remaining source: never rely on `}`/`});` alone; use 2–3 distinctive lines or `@@ <unique line>`. Keeps BOM, line endings, and untouched bytes; added indent is literal.",
-    promptSnippet: "Focused multi-file patches, creates, deletes, and moves.",
-    promptGuidelines: [
-      DEFAULT_EDITING_GUIDELINE,
-      "After errors, check per-file status; retry only failed or unattempted files, never applied or uncertain.",
-      nestedReceiptGuideline,
-    ],
+      "Codex patch; one section per path. Add/move never overwrite. Atomic per file; matching files apply. Give EACH @@ unique remaining source context, never just `}` or `});`. Insert +lines BEFORE the next unique context line. Append: bare @@ then +lines only. Keeps BOM, EOLs and untouched bytes; added indent is literal.",
+    promptSnippet: "Patch, create, move or delete files",
     parameters: patchSchema,
     constrainedSampling: { type: "grammar", variants: { openai_lark: PATCH_GRAMMAR } },
     prepareArguments(raw) {
       return admission.prepare(raw, (resolveCwd) => {
-        if (!isRecord(raw) || typeof raw.input !== "string") {
+        const args = normalizePatchArguments(raw);
+        if (!isRecord(args) || typeof args.input !== "string") {
           throw new Error("input must be a patch string");
         }
-        optionalType(raw, "preview", "boolean");
+        optionalType(args, "preview", "boolean");
         const cwd = resolveCwd();
-        const input = cwd === undefined ? raw.input : bindPatchPaths(raw.input, cwd);
-        return { ...raw, input };
+        const input = cwd === undefined ? args.input : bindPatchPaths(args.input, cwd);
+        return { ...args, input };
       });
     },
     getLocalEditTargets(params) {
@@ -331,8 +341,8 @@ function createReplaceTool(admission: CwdAdmission): ReplaceTool {
     name: "replace_text",
     label: "replace text",
     description:
-      "Replace text, inclusive ranges, or insert at anchors; unique match unless all:true. Exact first, then unambiguous whole-line typography, trailing-space, or uniform-indent correction. Per-file atomic; match failures skip only that file’s edits.",
-    promptSnippet: "Compact repeated replacements, anchored ranges, and inserts.",
+      "Use short unique literals; insert or endText avoids copying blocks, all:true replaces every match. Exact first, then unambiguous whole-line typography, trailing-space or uniform-indent correction. Match failures skip only that file's edits.",
+    promptSnippet: "Replace text or ranges and insert at anchors",
     parameters: replaceTextSchema,
     getLocalEditTargets: structuredEditTargets,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
@@ -366,8 +376,9 @@ function createWriteTool(admission: CwdAdmission): WriteTool {
     ...shared,
     name: "write_files",
     label: "write files",
-    description: "Write full UTF-8 files; valid files apply if others fail existence checks.",
-    promptSnippet: "Complete file writes with explicit create/replace modes.",
+    description:
+      "Write UTF-8 files; create makes parents. Existence errors skip that file. Wait before dependent commands.",
+    promptSnippet: "Create or replace whole files",
     parameters: writeFilesSchema,
     getLocalEditTargets: structuredEditTargets,
     constrainedSampling: { type: "json_schema", strict: "prefer" },

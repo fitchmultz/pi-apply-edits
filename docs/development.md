@@ -25,13 +25,18 @@ Platform skips are not platform qualification. The `@earendil-works/pi-coding-ag
 
 ## A/B evaluation harness
 
-Run `node scripts/eval/ab-harness.ts --dry-run` to validate all eight fixtures without model calls, or compare two checkouts:
+Run `node scripts/eval/ab-harness.ts --dry-run` to validate fixtures without model calls, or compare two checkouts:
 
 ```sh
 node scripts/eval/ab-harness.ts --baseline ../before/extensions/apply-edits.ts --candidate ../after/extensions/apply-edits.ts
 ```
 
-Live runs write `results.json` and `report.md` under `.dogfood/eval-ab/`.
+Run with `--help` for model, repeat, timeout, and gate flags. The default suite runs 8 synthetic fixtures; `--tasks history` selects 15 development cases from public commits, `--tasks all` runs both, and `--tasks heldout` selects 4 held-out public-commit cases (individual task IDs also work). History and held-out suites require a checkout with full Git history, not a shallow clone. Live runs write `results.json` and `report.md` under `.dogfood/eval-ab/` and fail if any model breaches the regression gate. See [editing evaluation](editing-evaluation.md) for the primary evidence and field methodology.
+
+- **First mutation vs. staged completion:** **First turn correct** grades a workspace snapshot after the first non-preview mutation turn, requiring zero edit failures that turn and no shell bypass. Staged multi-turn completion without edit failures is tracked separately under **No edit failures**.
+- **Retries and collateral:** **Retries** count follow-up edits targeting a previously failed file, even across tool switches or unrelated edits. **Wrong-file runs** flag unexpected mutations on either the first mutation snapshot or the final workspace so reverted collateral edits stay visible.
+- **Tokens per verified task:** **Tokens/success** divides all reported tokens—including failed, timed-out, and abandoned runs—by verified passing tasks. Incomplete provider usage yields `n/a` and fails the gate.
+- **Limitations:** Runs invoke the `pi` CLI with `--no-extensions`, so live runs rely on Pi's built-in credentials unless an arm supplies its own. Shell-bypass detection combines workspace fingerprinting (ignoring `.git`; mixed edit/shell turns count as edit turns) with a heuristic command check—useful telemetry, not a shell sandbox.
 
 ## Quality exceptions
 

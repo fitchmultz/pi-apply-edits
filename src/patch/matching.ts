@@ -189,8 +189,9 @@ export class PatchMatcher {
     indices: readonly number[],
     scope: MatchScope,
     normalize: (text: string) => string,
+    matchLength = 1,
   ): ChunkError {
-    return ambiguousPatchChunk(this.#source, indices, scope, normalize);
+    return ambiguousPatchChunk(this.#source, indices, scope, normalize, matchLength);
   }
 
   missing(pattern: readonly string[], scope: MatchScope): () => string {

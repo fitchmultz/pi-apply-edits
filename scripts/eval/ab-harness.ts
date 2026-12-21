@@ -3,6 +3,8 @@ import { access, mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { errorMessage } from "../../src/fs/errors.ts";
+import { pinnedTools } from "./environment.ts";
+import { historyTasks } from "./history.ts";
 import {
   buildReport,
   defaultThresholds,
@@ -10,7 +12,7 @@ import {
   formatMarkdown,
   formatScoreboard,
 } from "./report.ts";
-import { pinnedTools, runMatrix, type PlannedCell } from "./run.ts";
+import { runMatrix, type PlannedCell } from "./run.ts";
 import { evalTasks } from "./tasks.ts";
 import {
   DEFAULT_TIMEOUT_MS,
@@ -41,12 +43,14 @@ Compare Pi editing extensions with deterministic task checks. Live runs use your
   --candidate-env <KEY=VAL>    Candidate-only environment override (repeatable)
   --models <csv>               Pi model IDs (default ${defaultModels.join(",")})
   --thinking <level>           Pi thinking level (default medium)
-  --tasks <csv>                Task IDs (default all: ${evalTasks.map((task) => task.id).join(",")})
+  --tasks <csv>                Task IDs or history, all (default + history), heldout
+                               Default: ${evalTasks.map((task) => task.id).join(",")}
+                               History: ${historyTasks.map((task) => task.id).join(",")}
   --runs <n>                   Repeats per arm/model/task (default 1)
   --concurrency <n>            Concurrent Pi runs (default 3)
   --timeout-ms <ms>            Timeout per Pi process (default ${DEFAULT_TIMEOUT_MS})
   --out <dir>                  Report directory (default .dogfood/eval-ab/<iso-timestamp>)
-  --first-try-drop-pp <n>      Maximum first-try acceptance drop in percentage points (default ${defaultThresholds.firstTryDropPp})
+  --first-try-drop-pp <n>      Maximum first mutation turn pass-rate drop in percentage points (default ${defaultThresholds.firstTryDropPp})
   --wall-time-increase-pct <n> Maximum wall time increase in percent (default ${defaultThresholds.wallTimeIncreasePct})
   --token-increase-pct <n>     Maximum total token increase in percent (default ${defaultThresholds.tokenIncreasePct})
   --dry-run                    List cells and verify untouched fixtures without invoking Pi
@@ -107,8 +111,18 @@ function selectTasks(raw: string | undefined): readonly EvalTask[] {
   if (raw === undefined) {
     return evalTasks;
   }
+  const history = historyTasks.filter((task) => task.id.startsWith("history-"));
+  if (raw === "history") {
+    return history;
+  }
+  if (raw === "all") {
+    return [...evalTasks, ...history];
+  }
+  if (raw === "heldout") {
+    return historyTasks.filter((task) => task.id.startsWith("heldout-"));
+  }
   return csv("tasks", raw).map((id) => {
-    const task = evalTasks.find((item) => item.id === id);
+    const task = [...evalTasks, ...historyTasks].find((item) => item.id === id);
     if (task === undefined) {
       throw new Error(`Unknown task: ${id}. Run with --help for task IDs.`);
     }
@@ -137,10 +151,12 @@ function makePlan(
   runs: number,
 ): readonly PlannedCell[] {
   return Array.from({ length: runs }, (_, index) => index + 1).flatMap((runIndex) =>
-    tasks.flatMap((definition, taskIndex) =>
-      models.flatMap((model, modelIndex) => {
-        // Alternate arm order across cases so one arm doesn't always run first in each pair.
-        const pair = (runIndex + taskIndex + modelIndex) % 2 === 1 ? arms : arms.toReversed();
+    tasks.flatMap((definition, taskIndex) => {
+      // Rotate the first model, but alternate arm order for each model independently.
+      const offset = (taskIndex + runIndex - 1) % models.length;
+      return [...models.slice(offset), ...models.slice(0, offset)].flatMap((model) => {
+        const pair =
+          (runIndex + taskIndex + models.indexOf(model)) % 2 === 1 ? arms : arms.toReversed();
         return pair.map((configuration) => ({
           arm: configuration.name,
           model,
@@ -149,8 +165,8 @@ function makePlan(
           definition,
           configuration,
         }));
-      }),
-    ),
+      });
+    }),
   );
 }
 

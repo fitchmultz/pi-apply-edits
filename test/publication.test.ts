@@ -392,7 +392,7 @@ nodeTest("snapshot validation detects stale no-change plans", async () => {
         }
       },
     );
-    assert.match(result.details.error ?? "", /changed before commit/);
+    assert.match(result.details.error ?? "", /changed before commit.*No changes were written\./);
     assert.deepEqual(result.details.modifiedFiles, []);
     assert.deepEqual(
       result.details.files.map((file) => [file.status, file.editsApplied]),
@@ -410,6 +410,77 @@ nodeTest("snapshot validation detects stale no-change plans", async () => {
     await assert.rejects(lstat(join(directory, "last.txt")), /ENOENT/);
   });
 });
+
+nodeTest(
+  "partial multi-file publication failure strips misleading no-writes text after verified commit",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      for (const name of ["first.txt", "second.txt", "third.txt"]) {
+        await writeFile(join(directory, name), `old-${name}\n`);
+      }
+      const second = join(directory, "second.txt");
+      let raced = false;
+      const replaced = await writeFiles(
+        {
+          files: ["first.txt", "second.txt", "third.txt"].map((path) => ({
+            path,
+            content: `new-${path}\n`,
+            mode: "replace",
+          })),
+        },
+        directory,
+        undefined,
+        (progress) => {
+          if (!raced && progress.startsWith("Completed 1/3")) {
+            raced = true;
+            nodeFs.writeFileSync(second, "external\n");
+          }
+        },
+      );
+      assert.equal(raced, true);
+      assert(replaced.details.error !== undefined);
+      assert.match(replaced.summary, /files\[1\] \(second\.txt\) after 1 verified path change/);
+      assert.match(replaced.summary, /File (?:content )?changed before commit:/);
+      assert.doesNotMatch(replaced.summary, /No changes were written/);
+      assert.deepEqual(replaced.details.modifiedFiles, [
+        await realpath(join(directory, "first.txt")),
+      ]);
+      assert.deepEqual(
+        replaced.details.files.map((file) => file.status),
+        ["applied", "failed", "unattempted"],
+      );
+      assert.equal(await readFile(join(directory, "first.txt"), "utf8"), "new-first.txt\n");
+      assert.equal(await readFile(second, "utf8"), "external\n");
+      assert.equal(await readFile(join(directory, "third.txt"), "utf8"), "old-third.txt\n");
+
+      let createRaced = false;
+      const created = await writeFiles(
+        {
+          files: ["c1.txt", "c2.txt", "c3.txt"].map((path) => ({
+            path,
+            content: `${path}\n`,
+            mode: "create",
+          })),
+        },
+        directory,
+        undefined,
+        (progress) => {
+          if (!createRaced && progress.startsWith("Completed 1/3")) {
+            createRaced = true;
+            nodeFs.writeFileSync(join(directory, "c2.txt"), "appeared\n");
+          }
+        },
+      );
+      assert.equal(createRaced, true);
+      assert.match(created.summary, /File appeared before create:/);
+      assert.doesNotMatch(created.summary, /No changes were written/);
+      assert.deepEqual(
+        created.details.files.map((file) => file.status),
+        ["applied", "failed", "unattempted"],
+      );
+    });
+  },
+);
 
 nodeTest("aborted creates remove parent directories created by the call", async () => {
   await inTemporaryDirectory(async (directory) => {

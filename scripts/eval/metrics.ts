@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
-import { EDITING_TOOL_NAMES, isRecord } from "../../src/editing/contracts.ts";
+import { isRecord } from "../../src/editing/contracts.ts";
+import { isMutationAttempt } from "./environment.ts";
 import type { RunMetrics } from "./types.ts";
 
 type Event = Readonly<Record<string, unknown>>;
@@ -8,9 +9,11 @@ interface EditAttempt {
   readonly targets: readonly string[];
 }
 
-const editTools = new Set(["edit", "write", ...EDITING_TOOL_NAMES]);
 const errorPatterns: ReadonlyArray<readonly [string, RegExp]> = [
-  ["ambiguity", /ambiguous|not unique|matches at lines|multiple matches|matches exactly once/iu],
+  [
+    "ambiguity",
+    /ambiguous|not unique|matched \d+ locations\b|matches at lines|multiple matches|matches exactly once/iu,
+  ],
   ["budget", /budget|too (?:large|many)|exceeds? (?:the )?(?:maximum|limit)|token limit/iu],
   ["missing-match", /could not find|not found|no (?:exact )?match/iu],
   ["missing-file", /does not exist|no such file|\bENOENT\b/iu],
@@ -59,7 +62,13 @@ function editErrorCategory(result: unknown): string {
     isRecord(details) && typeof details.error === "string"
       ? details.error
       : contentText(result.content);
-  return errorPatterns.find(([, pattern]) => pattern.test(message))?.[0] ?? "other";
+  for (const line of message.split("\n")) {
+    const match = errorPatterns.find(([, pattern]) => pattern.test(line));
+    if (match !== undefined) {
+      return match[0];
+    }
+  }
+  return "other";
 }
 
 function patchTargets(input: string): readonly string[] {
@@ -100,7 +109,7 @@ function isBashEdit(command: string): boolean {
 
 function assistantError(message: Event): string | undefined {
   const reason = message.stopReason;
-  if (reason !== "error" && reason !== "aborted") {
+  if (reason !== "error" && reason !== "aborted" && reason !== "length") {
     return undefined;
   }
   return typeof message.errorMessage === "string" ? message.errorMessage : `Assistant ${reason}`;
@@ -114,6 +123,19 @@ export class PiMetrics {
   readonly #errors = new Map<string, number>();
   #editCalls = 0;
   #editFailures = 0;
+  readonly #models = new Set<string>();
+  readonly #responseModels = new Set<string>();
+  #firstEditTurn: number | undefined;
+  #firstEditFailures = 0;
+  #partialFailures = 0;
+  #unfinishedEdits = 0;
+  #toolFailures = 0;
+  #assistantMessages = 0;
+  #assistantErrors = 0;
+  #missingUsage = 0;
+  #streamUsage: unknown;
+  #awaitingAssistant = false;
+  #cacheWriteTokens = 0;
   #firstTryEditCalls = 0;
   #firstTryEditSuccesses = 0;
   #retryCount = 0;
@@ -143,10 +165,23 @@ export class PiMetrics {
 
   finish(): RunMetrics {
     this.#accept(this.#partialLine);
+    this.#closeTurn();
     this.#partialLine = "";
     return {
       editCalls: this.#editCalls,
       editFailures: this.#editFailures,
+      partialFailures: this.#partialFailures,
+      unfinishedEdits: this.#unfinishedEdits,
+      toolFailures: this.#toolFailures,
+      firstEditFailures: this.#firstEditFailures,
+      ...(this.#firstEditTurn === undefined ? {} : { firstEditTurn: this.#firstEditTurn }),
+      assistantMessages: this.#assistantMessages,
+      assistantErrors: this.#assistantErrors,
+      models: [...this.#models],
+      responseModels: [...this.#responseModels],
+      missingUsage: this.#missingUsage,
+      usageComplete: this.#missingUsage === 0 && this.#assistantMessages > 0,
+      cacheWriteTokens: this.#cacheWriteTokens,
       firstTryEditCalls: this.#firstTryEditCalls,
       firstTryEditSuccesses: this.#firstTryEditSuccesses,
       retryCount: this.#retryCount,
@@ -168,7 +203,15 @@ export class PiMetrics {
     const event = parseLine(line);
     switch (event?.type) {
       case "turn_start":
+        this.#closeTurn();
+        this.#awaitingAssistant = true;
         this.#turns++;
+        break;
+      case "turn_end":
+        this.#closeTurn();
+        break;
+      case "message_update":
+        this.#streamUsage = event.usage;
         break;
       case "message_end":
         this.#recordMessage(event.message);
@@ -182,26 +225,62 @@ export class PiMetrics {
     }
   }
 
+  #closeTurn(): void {
+    if (this.#awaitingAssistant) {
+      this.#missingUsage++;
+      this.#recordUsage(this.#streamUsage);
+      this.#streamUsage = undefined;
+      this.#awaitingAssistant = false;
+    }
+    for (const edit of this.#activeEdits.values()) {
+      this.#unfinishedEdits++;
+      this.#recordEditFailure(edit, undefined);
+    }
+    this.#activeEdits.clear();
+  }
+
   #recordMessage(message: unknown): void {
     if (!isRecord(message) || message.role !== "assistant") {
       return;
     }
+    this.#awaitingAssistant = false;
+    this.#assistantMessages++;
+    if (typeof message.provider === "string" && typeof message.model === "string") {
+      this.#models.add(`${message.provider}/${message.model}`);
+    }
+    if (typeof message.responseModel === "string") {
+      this.#responseModels.add(message.responseModel);
+    }
     this.#assistantError = assistantError(message);
-    const usage = message.usage;
+    if (this.#assistantError !== undefined) {
+      this.#assistantErrors++;
+    }
+    if (this.#recordUsage(message.usage) === 0) {
+      this.#missingUsage++;
+      this.#recordUsage(this.#streamUsage);
+    }
+    this.#streamUsage = undefined;
+  }
+
+  #recordUsage(usage: unknown): number {
     if (!isRecord(usage)) {
-      return;
+      return 0;
     }
     this.#inputTokens += number(usage.input);
     this.#outputTokens += number(usage.output);
     this.#cacheReadTokens += number(usage.cacheRead);
-    this.#totalTokens +=
-      typeof usage.totalTokens === "number"
-        ? number(usage.totalTokens)
+    this.#cacheWriteTokens += number(usage.cacheWrite);
+    const reported = number(usage.totalTokens);
+    const total =
+      reported > 0
+        ? reported
         : number(usage.input) +
           number(usage.output) +
           number(usage.cacheRead) +
           number(usage.cacheWrite);
+    this.#totalTokens += total;
     this.#costUsd += isRecord(usage.cost) ? number(usage.cost.total) : 0;
+    return total;
   }
 
   #startTool(event: Event): void {
@@ -211,7 +290,7 @@ export class PiMetrics {
     }
     increment(this.#tools, toolName);
     const args = isRecord(event.args) ? event.args : undefined;
-    if (editTools.has(toolName) && args?.preview !== true) {
+    if (isMutationAttempt(toolName, args)) {
       this.#startEdit(toolCallId, editTargets(args, this.#cwd));
     } else {
       this.#recordOtherTool(toolName, args);
@@ -242,6 +321,7 @@ export class PiMetrics {
       (targets.length === 0 && this.#failedTargets.size > 0) ||
       this.#failedTargets.has("");
     this.#editCalls++;
+    this.#firstEditTurn ??= this.#turns;
     if (retry) {
       this.#retryCount++;
     } else {
@@ -254,13 +334,17 @@ export class PiMetrics {
     if (typeof event.toolCallId !== "string" || typeof event.isError !== "boolean") {
       return;
     }
+    if (event.isError) {
+      this.#toolFailures++;
+    }
     const edit = this.#activeEdits.get(event.toolCallId);
     if (edit === undefined) {
       return;
     }
     this.#activeEdits.delete(event.toolCallId);
-    if (event.isError) {
-      this.#recordEditFailure(edit, event.result);
+    const receipt = receiptTargetOutcomes(event.result, this.#cwd);
+    if (event.isError || hasReceiptFailure(event.result, receipt)) {
+      this.#recordEditFailure(edit, event.result, receipt);
     } else {
       for (const path of edit.targets) {
         this.#failedTargets.delete(path);
@@ -273,11 +357,16 @@ export class PiMetrics {
     }
   }
 
-  #recordEditFailure(edit: EditAttempt, result: unknown): void {
+  #recordEditFailure(edit: EditAttempt, result: unknown, receipt?: ReceiptTargetOutcomes): void {
     this.#editFailures++;
+    if (this.#turns === this.#firstEditTurn) {
+      this.#firstEditFailures++;
+    }
     increment(this.#errors, editErrorCategory(result));
-    const receipt = receiptTargetOutcomes(result, this.#cwd);
     if (receipt !== undefined) {
+      if (receipt.applied && receipt.failed.length > 0) {
+        this.#partialFailures++;
+      }
       for (const path of receipt.succeeded) {
         this.#failedTargets.delete(path);
       }
@@ -292,7 +381,15 @@ export class PiMetrics {
   }
 }
 
+function hasReceiptFailure(result: unknown, receipt: ReceiptTargetOutcomes | undefined): boolean {
+  return (
+    (receipt?.failed.length ?? 0) > 0 ||
+    (isRecord(result) && isRecord(result.details) && typeof result.details.error === "string")
+  );
+}
+
 interface ReceiptTargetOutcomes {
+  readonly applied: boolean;
   readonly succeeded: readonly string[];
   readonly failed: readonly string[];
 }
@@ -322,13 +419,15 @@ function receiptTargetOutcomes(result: unknown, cwd: string): ReceiptTargetOutco
   }
   const succeeded: string[] = [];
   const failed: string[] = [];
+  let applied = false;
   for (const entry of files) {
     if (isRecord(entry) && typeof entry.status === "string") {
+      applied ||= entry.status === "applied";
       const bucket = succeededStatuses.has(entry.status) ? succeeded : failed;
       bucket.push(...entryPaths(entry, cwd));
     }
   }
-  return succeeded.length > 0 || failed.length > 0 ? { succeeded, failed } : undefined;
+  return succeeded.length > 0 || failed.length > 0 ? { applied, succeeded, failed } : undefined;
 }
 
 export function parseMetrics(ndjson: string): RunMetrics {

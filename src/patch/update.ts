@@ -23,7 +23,7 @@ import {
   type SourceLine,
 } from "./source.ts";
 
-import { chunkFailure, type ChunkError } from "./diagnostics.ts";
+import { chunkFailure, UNIFIED_DIFF_ANCHOR, type ChunkError } from "./diagnostics.ts";
 import {
   SequencePlanner,
   chunkCursorDelta,
@@ -41,7 +41,6 @@ import {
   type PlannedStep,
 } from "./sequence.ts";
 
-const UNIFIED_DIFF_ANCHOR = /^-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@(?:\s+(\S.*)?)?$/;
 interface Replacement {
   readonly start: number;
   readonly end: number;
@@ -554,14 +553,18 @@ class PatchUpdater {
       if (errors.length < MAX_REPORTED_FAILURES) {
         const previous = steps[index - 1];
         const start = previous === undefined ? step.scope.start : minNextCursor(previous);
-        const narrowed = this.scope(
-          step.scope.kind,
-          step.scope.eof,
-          step.chunkNumber,
-          start,
-          step.scope.numericHeader,
-        );
-        errors.push(this.#matcher.ambiguous(step.indices, narrowed, step.normalize));
+        const matchLength = step.kind === "anchor" ? 1 : Math.max(1, oldSide(step.lines).length);
+        const narrowed = {
+          ...this.scope(
+            step.scope.kind,
+            step.scope.eof,
+            step.chunkNumber,
+            start,
+            step.scope.numericHeader,
+          ),
+          ...(previous?.chunkNumber === step.chunkNumber ? { anchored: true } : {}),
+        };
+        errors.push(this.#matcher.ambiguous(step.indices, narrowed, step.normalize, matchLength));
       }
     }
     return { errors, total };

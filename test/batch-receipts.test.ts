@@ -27,6 +27,7 @@ import {
 } from "../src/apply-edits.ts";
 import type { ReadonlyApplyEditsBatchDetails } from "../src/editing/contracts.ts";
 import { createEditingTools } from "../src/tools.ts";
+import { toolResult } from "../src/tool-results.ts";
 
 import { withRacingFileSystem, withRacingEditing } from "./racing.ts";
 import { filePath, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
@@ -1608,3 +1609,77 @@ nodeTest(
     });
   },
 );
+
+nodeTest(
+  "partial planning failures beyond caps identify omitted indices and nested summary names attention indices",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const okFiles = Array.from({ length: 9 }, (_, index) => `ok-${index}.txt`);
+      const badFiles = Array.from({ length: 6 }, (_, index) => `bad-${index}.txt`);
+      await Promise.all([
+        ...okFiles.map((name) => writeFile(join(directory, name), "before\n")),
+        ...badFiles.map((name) => writeFile(join(directory, name), "actual\n")),
+      ]);
+      const result = await replaceTextInFiles(
+        {
+          files: [
+            ...okFiles.map((path) => ({ path, edits: [{ oldText: "before", newText: "after" }] })),
+            ...badFiles.map((path) => ({ path, edits: [{ oldText: "missing", newText: "x" }] })),
+          ],
+        },
+        directory,
+      );
+      assert(result.details.error !== undefined);
+      assert.match(result.summary, /^Applied 9\/15 files \(.*… 1 more\); 6 files failed/);
+      assert.equal((result.summary.match(/Could not find edits\[0\]\.oldText/g) ?? []).length, 4);
+      assert.match(
+        result.summary,
+        /\(2 additional failing files omitted: files\[13\], files\[14\]\.\)/,
+      );
+      assert.doesNotMatch(result.summary, /No changes were written/);
+      assert.partialDeepStrictEqual(toolResult(result).structuredContent, {
+        summary:
+          "Editing partially failed (9 verified committed paths). files[9] failed; files[10] failed; files[11] failed; files[12] failed; files[13] failed; files[14] failed. Inspect error before retrying.",
+        error: result.details.error,
+      });
+    });
+  },
+);
+
+nodeTest("nested error summary retains uncertain status without implying no writes", () => {
+  const receipt = toolResult({
+    summary: "Multi-file batch failed",
+    details: {
+      error: "Commit status is uncertain",
+      modifiedFiles: [],
+      files: [
+        {
+          path: "/tmp/uncertain.txt",
+          operation: "create",
+          status: "uncertain",
+          editsRequested: 1,
+          editsApplied: 0,
+          matches: [],
+          diff: "",
+          diffTruncated: false,
+          warnings: [],
+        },
+        {
+          path: "/tmp/unattempted.txt",
+          operation: "create",
+          status: "unattempted",
+          editsRequested: 1,
+          editsApplied: 0,
+          matches: [],
+          diff: "",
+          diffTruncated: false,
+          warnings: [],
+        },
+      ],
+    },
+  }).structuredContent;
+  assert.partialDeepStrictEqual(receipt, {
+    summary:
+      "Editing failed (0 verified committed paths). files[0] uncertain; files[1] unattempted. Inspect error before retrying.",
+  });
+});

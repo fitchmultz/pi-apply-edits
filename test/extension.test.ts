@@ -196,6 +196,37 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "editing guidance skips hidden and foreign tools and leaves base rules intact",
+  async (t) => {
+    const fixture = await harness(t);
+    const registered = fixture.tools.get("apply_patch");
+    assert(registered);
+    fixture.tools.set("apply_patch", { ...registered, parameters: {} });
+    const runner = fixture.session.extensionRunner;
+    const options = {
+      cwd: runner.createContext().cwd,
+      selectedTools: [...EDITING_TOOL_NAMES],
+      hiddenTools: ["write_files"],
+      toolGuidelines: { apply_patch: ["foreign rule"], replace_text: ["existing rule"] },
+    };
+    for (const prompt of ["first", "second"]) {
+      const { systemPromptOptions } = await runner.emitBeforeAgentStart(
+        { messageType: "user", prompt },
+        options,
+      );
+      const { toolGuidelines } = systemPromptOptions;
+      assert.deepEqual(toolGuidelines.apply_patch, ["foreign rule"]);
+      assert.equal(toolGuidelines.write_files, undefined);
+      assert.deepEqual(toolGuidelines.replace_text, [
+        "Use replace_text for repeats or ranges. Preview only when needed.",
+        "existing rule",
+      ]);
+    }
+    assert.deepEqual(options.toolGuidelines.replace_text, ["existing rule"]);
+  },
+);
+
 nodeTest("environment opt-in and later manual selection survive the first turn", async (t) => {
   const previous = process.env.PI_APPLY_EDITS_KEEP_BUILTINS;
   process.env.PI_APPLY_EDITS_KEEP_BUILTINS = " YES ";
@@ -282,6 +313,22 @@ nodeTest(
     assert.throws(() => prepareApply({ input: "not a patch" }), /patch/i);
   },
 );
+
+nodeTest("nested patch forms bind once and reject ambiguous or mistyped input", () => {
+  const [apply] = createEditingTools(() => "/work");
+  const prepare = apply.prepareArguments;
+  assert(prepare);
+  const input = patch("old", "before", "after");
+  const canonical = prepare({ input });
+  assert.deepEqual(prepare(input), canonical);
+  assert.deepEqual(prepare({ patch: input, preview: null }), { ...canonical, preview: null });
+  for (const invalid of [false, 1, [input], { patch: 1 }, { input: [input] }, { patch: null }]) {
+    assert.throws(() => prepare(invalid), /input must be a patch string/);
+  }
+  assert.throws(() => prepare({ patch: input, input }), /both input and patch/);
+  assert.throws(() => prepare({ patch: input, input: null }), /both input and patch/);
+  assert.throws(() => prepare({ patch: input, preview: "false" }), /preview must be a boolean/);
+});
 
 nodeTest("local edit targets follow prepared paths and preview flags after approval hooks", () => {
   let cwd = "/work";
@@ -684,7 +731,7 @@ for (const name of ["replace_text", "apply_patch"]) {
       assert.deepEqual(result.content, [{ type: "text", text: error }]);
       assert.partialDeepStrictEqual(result.structuredContent, {
         summary:
-          "Editing failed (1 verified committed paths). Inspect error and per-file outcomes before retrying.",
+          "Editing partially failed (1 verified committed path). files[1] failed. Inspect error before retrying.",
         error,
         modifiedFiles: [changed],
         files: [
@@ -868,7 +915,7 @@ nodeTest(
     assert.equal(failed.isError, true);
     assert.partialDeepStrictEqual(failed.structuredContent, {
       summary:
-        "Editing failed (0 verified committed paths). Inspect error and per-file outcomes before retrying.",
+        "Editing failed (0 verified committed paths). files[0] failed. Inspect error before retrying.",
       error: failed.details.error,
       modifiedFiles: [],
       files: [{ path: join(directory, "file"), status: "failed" }],
