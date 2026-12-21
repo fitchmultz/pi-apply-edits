@@ -2,7 +2,22 @@
 
 ## Unreleased
 
+## 1.1.34 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+
 - Prevent multi-file edits from hanging when Pi’s built-in `edit` queues several spellings of the same path on official Pi 1.11.0.
+
+<!-- npm-release:unreleased:end -->
+
+- Clarify file-content checks and tracked macOS add-on rebuilds (#197) ([11d3921](https://github.com/fitchmultz/pi-apply-edits/commit/11d392137b74fe03254ee05d8820084325871895))
+
+### What's Changed
+
+- Clarify file-content checks and tracked macOS add-on rebuilds by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/197
+- Avoid deadlock with native edits on official Pi 1.11.0 by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/198
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.33...v1.1.34
 
 ## 1.1.33 - 2026-12-21
 
