@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 1.1.35 - 2026-12-22
+
+<!-- npm-release:unreleased:start -->
+
 - Suggest an `@@` anchor for an ambiguous `apply_patch` chunk only when replaying it uniquely selects the indicated source span.
+
+<!-- npm-release:unreleased:end -->
+
+- Verify apply_patch retry hints against the original file and hunks (#199) ([0ec5913](https://github.com/fitchmultz/pi-apply-edits/commit/0ec5913cc3db188470b9d94a8d30dc43132f05d1))
+
+### What's Changed
+
+- Verify apply_patch retry hints against the original file and hunks by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/199
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.34...v1.1.35
 
 ## 1.1.34 - 2026-12-21
 
