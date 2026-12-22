@@ -597,7 +597,7 @@ class PatchUpdater {
       return this.#matcher.ambiguous(step.indices, scope, step.normalize);
     }
     const matchLength = oldSide(step.lines).length;
-    // The hint must resolve the prefix without breaking a previously working later chunk.
+    // The hint must resolve the prefix without redirecting an already resolved edit.
     const resolved = resolvedContexts(steps);
     const anchorHint = {
       stacked: chunk.anchors.length > 0,
@@ -607,15 +607,23 @@ class PatchUpdater {
         const replay = resolvedContexts(
           this.planSteps(chunks.with(step.chunkNumber - 1, retry)).steps,
         );
-        const candidate = replay.get(step.chunkNumber);
-        return (
-          candidate?.indices[0] === target &&
-          oldSide(candidate.lines).length === matchLength &&
-          chunks.every(
-            (_, index) =>
-              replay.has(index + 1) || (index + 1 > step.chunkNumber && !resolved.has(index + 1)),
-          )
-        );
+        return chunks.every((_, index) => {
+          const number = index + 1;
+          const candidate = replay.get(number);
+          if (number === step.chunkNumber) {
+            return (
+              candidate?.indices[0] === target && oldSide(candidate.lines).length === matchLength
+            );
+          }
+          const original = resolved.get(number);
+          if (original === undefined) {
+            return number > step.chunkNumber || candidate !== undefined;
+          }
+          // A neighbor can match more trailing context without consuming any more source.
+          return (
+            candidate?.indices[0] === original.indices[0] && candidate.delta === original.delta
+          );
+        });
       },
     };
     return this.#matcher.ambiguous(

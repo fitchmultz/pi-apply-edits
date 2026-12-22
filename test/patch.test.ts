@@ -542,6 +542,22 @@ for (const fixture of [
     forbidden: [/^@@ /m],
   },
   {
+    name: "no anchor hint when narrowing would redirect the next chunk from line 2 to line 5",
+    original: "#\nS\nA\n#\n S\n",
+    body: "@@\n-#\n+Z\n@@\n-S\n+T",
+    preview: false,
+    expected: [/Ambiguous context in chunk 1: matches at lines 1, 4/],
+    forbidden: [/^@@ [AS]$/m],
+  },
+  {
+    name: "no anchor hint when the next chunk would also delete the space-only line",
+    original: "#\nA\n#\nS\n \n" + "x\n".repeat(49_997),
+    body: "@@\n-#\n+Z\n@@\n-S\n+T\n-",
+    preview: false,
+    expected: [/Ambiguous context in chunk 1: matches at lines 1, 3/],
+    forbidden: [/^@@ A$/m],
+  },
+  {
     name: "no anchor hint when narrowing would make the next chunk ambiguous",
     original: "#\nS\nA\n#\n S\n S\n",
     body: "@@\n-#\n+Z\n@@\n-S\n+T",
@@ -1477,6 +1493,16 @@ for (const fixture of [
     lines: [2, 3, 4],
     expected: "#\nA\nZ\nT\n#",
   },
+  {
+    name: "preserves the next edit when correction only adds trailing context",
+    original: "#\nA\n#\nS\n \n" + "x\n".repeat(49_997),
+    prefix: "",
+    hunk: "-#\n+Z\n@@\n-S\n+T\n ",
+    targetLine: 3,
+    lines: [2, 3, 4],
+    strategies: ["exact", "exact", "whitespace"],
+    expected: "#\nA\nZ\nT\n \n" + "x\n".repeat(49_997),
+  },
 ]) {
   nodeTest(`suggested @@ anchor ${fixture.name}`, async (t) => {
     const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-anchor-replay-")));
@@ -1505,7 +1531,10 @@ for (const fixture of [
     assert.equal(retried.details.files[0]?.status, "applied");
     assert.deepEqual(
       retried.details.files[0].matches.map(({ strategy, lines }) => ({ strategy, lines })),
-      fixture.lines.map((line) => ({ strategy: "exact", lines: [line] })),
+      fixture.lines.map((line, index) => ({
+        strategy: fixture.strategies?.[index] ?? "exact",
+        lines: [line],
+      })),
     );
     assert.equal(await readFile(path, "utf8"), fixture.expected);
   });
