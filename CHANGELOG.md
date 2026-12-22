@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Suggest an `@@` anchor for an ambiguous `apply_patch` chunk only when replaying it uniquely selects the indicated source span.
+
 ## 1.1.34 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->
