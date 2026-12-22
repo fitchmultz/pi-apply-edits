@@ -508,6 +508,75 @@ for (const fixture of [
     forbidden: [/head/, /lines shown|each match that make it unique/i],
   },
   {
+    // Narrowing re-enables correction of the full hunk before the trailing-empty-line retry.
+    name: "no anchor hint when correction would redirect the edit to line 49999",
+    original: "\n".repeat(49_996) + "#\nA\n #\n\n#",
+    body: "@@\n-#\n-\n+Z",
+    preview: false,
+    expected: [/Ambiguous context in chunk 1: matches at lines 49997, 50001/],
+    forbidden: [/^@@ /m],
+  },
+  {
+    name: "no anchor hint when correction would also delete the next space-only line",
+    original: "\n".repeat(49_997) + "#\nA\n#\n \nend",
+    body: "@@\n-#\n-\n+Z",
+    preview: false,
+    expected: [/Ambiguous context in chunk 1: matches at lines 49998, 50000/],
+    forbidden: [/^@@ /m],
+  },
+  {
+    // After @@ A the full hunk matches overlapping pairs at lines 49999 and 50000.
+    name: "no anchor hint when correction would introduce overlapping whitespace matches",
+    original: "\n".repeat(49_996) + " \nA\n \n\t\n\t\nend",
+    body: "@@\n- \n-\n+Z",
+    preview: false,
+    expected: [/Ambiguous context in chunk 1: matches at lines 49997, 49999/],
+    forbidden: [/^@@ /m],
+  },
+  {
+    name: "no anchor hint when an interior BOM also matches the first line",
+    original: "\uFEFFA\n;\n\uFEFFA\n;\nz",
+    body: "@@\n-;",
+    preview: false,
+    expected: [/Ambiguous context in chunk 1: matches at lines 2, 4/],
+    forbidden: [/^@@ /m],
+  },
+  {
+    name: "no anchor hint when narrowing would redirect the next chunk from line 2 to line 5",
+    original: "#\nS\nA\n#\n S\n",
+    body: "@@\n-#\n+Z\n@@\n-S\n+T",
+    preview: false,
+    expected: [/Ambiguous context in chunk 1: matches at lines 1, 4/],
+    forbidden: [/^@@ [AS]$/m],
+  },
+  {
+    name: "no anchor hint when the next chunk would also delete the space-only line",
+    original: "#\nA\n#\nS\n \n" + "x\n".repeat(49_997),
+    body: "@@\n-#\n+Z\n@@\n-S\n+T\n-",
+    preview: false,
+    expected: [/Ambiguous context in chunk 1: matches at lines 1, 3/],
+    forbidden: [/^@@ A$/m],
+  },
+  {
+    name: "no anchor hint when narrowing would make the next chunk ambiguous",
+    original: "#\nS\nA\n#\n S\n S\n",
+    body: "@@\n-#\n+Z\n@@\n-S\n+T",
+    preview: false,
+    expected: [/Ambiguous context in chunk 1: matches at lines 1, 4/],
+    forbidden: [/^@@ A$/m],
+  },
+  {
+    name: "no anchor hint when stacking would leave an earlier anchor ambiguous",
+    original: "R\nR\nT\n#\nB\n#",
+    body: "@@ R\n@@ T\n-#\n+Z",
+    preview: false,
+    expected: [
+      /Ambiguous anchor in chunk 1: matches at lines 1, 2/,
+      /Ambiguous context in chunk 1: matches at lines 4, 6/,
+    ],
+    forbidden: [/^@@ /m],
+  },
+  {
     // Lines 1 and 3 differ only in spacing, which the matching pass ignores.
     name: "ambiguous corrected context compares the lines above as the match did",
     original: "a\n old\n a \n old\n",
@@ -1380,6 +1449,96 @@ nodeTest(
     );
   },
 );
+
+for (const fixture of [
+  {
+    name: "retains the trailing-empty-line retry after narrowing",
+    original: "\n".repeat(49_996) + "#\nA\n #\n:\n#",
+    prefix: "",
+    hunk: "-#\n-\n+Z",
+    lines: [49_998, 50_001],
+    expected: "\n".repeat(49_996) + "#\nA\n #\n:\nZ",
+  },
+  {
+    name: "falls back past an anchor that aliases the first-line BOM",
+    original: "\uFEFFA\n;\nmid\n\uFEFFA\n;\nz",
+    prefix: "",
+    hunk: "-;",
+    lines: [3, 5],
+    expected: "\uFEFFA\n;\nmid\n\uFEFFA\nz",
+  },
+  {
+    name: "also disambiguates the previous chunk",
+    original: "P\n#\nA\nP\n#\n",
+    prefix: "@@\n-P\n+Q\n",
+    hunk: "-#\n+Z",
+    lines: [1, 4, 5],
+    expected: "Q\n#\nA\nP\nZ\n",
+  },
+  {
+    // @@ A leaves both P lines feasible for chunk 1. Only @@ P pins it to line 1.
+    name: "falls back past an anchor that leaves the previous chunk ambiguous",
+    original: "P\n#\nP\nA\n#\n",
+    prefix: "@@\n-P\n+Q\n",
+    hunk: "-#\n+Z",
+    lines: [1, 3, 5],
+    expected: "Q\n#\nP\nA\nZ\n",
+  },
+  {
+    name: "keeps a match that only the next chunk disambiguates",
+    original: "#\nA\n#\nS\n#",
+    prefix: "",
+    hunk: "-#\n+Z\n@@\n-S\n+T",
+    targetLine: 3,
+    lines: [2, 3, 4],
+    expected: "#\nA\nZ\nT\n#",
+  },
+  {
+    name: "preserves the next edit when correction only adds trailing context",
+    original: "#\nA\n#\nS\n \n" + "x\n".repeat(49_997),
+    prefix: "",
+    hunk: "-#\n+Z\n@@\n-S\n+T\n ",
+    targetLine: 3,
+    lines: [2, 3, 4],
+    strategies: ["exact", "exact", "whitespace"],
+    expected: "#\nA\nZ\nT\n \n" + "x\n".repeat(49_997),
+  },
+]) {
+  nodeTest(`suggested @@ anchor ${fixture.name}`, async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-anchor-replay-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const path = join(cwd, "file.txt");
+    await writeFile(path, fixture.original);
+    const run = (header: string) =>
+      applyPatchToFiles(
+        wrap(`*** Update File: file.txt\n${fixture.prefix}${header}\n${fixture.hunk}`),
+        cwd,
+      );
+
+    const refused = await run("@@");
+    const message = refused.details.error ?? "";
+    assert.match(message, /Ambiguous context/);
+    assert.deepEqual(refused.details.modifiedFiles, []);
+    assert.equal(refused.details.files[0]?.status, "failed");
+    assert.equal(await readFile(path, "utf8"), fixture.original);
+
+    const hint = /^For line (\d+), use:\n(@@ .+)$/m.exec(message);
+    assert(hint?.[2] !== undefined, message);
+    assert.equal(Number(hint[1]), fixture.targetLine ?? fixture.lines.at(-1));
+    const retried = await run(hint[2]);
+    assert.equal(retried.details.error, undefined);
+    assert.deepEqual(retried.details.modifiedFiles, [path]);
+    assert.equal(retried.details.files[0]?.status, "applied");
+    assert.deepEqual(
+      retried.details.files[0].matches.map(({ strategy, lines }) => ({ strategy, lines })),
+      fixture.lines.map((line, index) => ({
+        strategy: fixture.strategies?.[index] ?? "exact",
+        lines: [line],
+      })),
+    );
+    assert.equal(await readFile(path, "utf8"), fixture.expected);
+  });
+}
 
 nodeTest(
   "suggested @@ anchors skip bare delimiters and numeric headers and stack after existing anchors",

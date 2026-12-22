@@ -26,7 +26,10 @@ export interface DiagnosticScope {
   /** One-based chunk number. */
   readonly chunk: number;
   readonly numericHeader?: boolean;
-  readonly anchored?: boolean;
+  readonly anchorHint?: {
+    readonly stacked: boolean;
+    readonly selects: (line: string, target: number) => boolean;
+  };
 }
 
 interface MissingEvidence {
@@ -235,7 +238,9 @@ function anchorHint(
   matchLength: number,
 ): string {
   const last = candidates.at(-1);
+  const hint = scope.anchorHint;
   if (
+    hint === undefined ||
     last === undefined ||
     candidates.length > LISTED_MATCHES ||
     !wantsAnchorHint(source, scope, last, matchLength)
@@ -249,10 +254,10 @@ function anchorHint(
     previous === undefined ? scope.start : previous + matchLength,
     last - EXCERPT_LINES,
   );
-  const action = scope.anchored === true ? "add after the existing @@ anchor" : "use";
+  const action = hint.stacked ? "add after the existing @@ anchor" : "use";
   for (let index = last - 1; index >= floor; index--) {
     const line = source[index];
-    if (uniqueAnchor(source, line, scope.start, index)) {
+    if (uniqueAnchor(source, line, scope.start, index) && hint.selects(line, last)) {
       return `\nFor line ${last + 1}, ${action}:\n@@ ${line}`;
     }
   }

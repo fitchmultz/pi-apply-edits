@@ -52,6 +52,10 @@ interface ReplacementRun {
   readonly added: readonly string[];
   readonly includesBom: boolean;
 }
+interface MissingChunk {
+  readonly chunkNumber: number;
+  readonly message: () => string;
+}
 type AnchorPlanResult =
   | {
       readonly kind: "matched";
@@ -107,6 +111,20 @@ function contextRetry(
     : { kind: "empty-addition", placement: additionPlacement(chunk, previousAnchor) };
 }
 
+/** A chunk needs one context and a unique match for every non-discarded anchor. */
+function resolvedContexts(steps: readonly PlannedStep[]): Map<number, PlannedContextStep> {
+  const resolved = new Map<number, PlannedContextStep>();
+  let ambiguous: number | undefined;
+  for (const step of steps) {
+    if (step.indices.length > 1) {
+      ambiguous = step.chunkNumber;
+    } else if (step.kind === "context" && step.chunkNumber !== ambiguous) {
+      resolved.set(step.chunkNumber, step);
+    }
+  }
+  return resolved;
+}
+
 /** Plans against original bytes; only this owner advances scope and expansion accounting. */
 class PatchUpdater {
   readonly #bom: string;
@@ -141,19 +159,15 @@ class PatchUpdater {
     if (operation.chunks.length > MAX_CHUNKS) {
       throw new Error(`update cannot contain more than ${MAX_CHUNKS} chunks`);
     }
-    const {
-      steps: planned,
-      errors: missingErrors,
-      totalErrors: totalMissing,
-    } = this.planSteps(operation.chunks);
-    if (totalMissing > 0) {
-      const narrowed = this.#sequence.pruneBestEffort(planned);
-      const ambiguity = this.collectAmbiguousSteps(narrowed);
-      const combined = [...missingErrors, ...ambiguity.errors];
-      throw chunkFailure(combined, totalMissing + ambiguity.total);
+    const { steps, errors, totalErrors } = this.planSteps(operation.chunks);
+    const ambiguity = this.collectAmbiguousSteps(steps, operation.chunks);
+    if (totalErrors + ambiguity.total > 0) {
+      const missing = errors.map(({ chunkNumber, message }) => ({
+        chunkNumber,
+        message: message(),
+      }));
+      throw chunkFailure([...missing, ...ambiguity.errors], totalErrors + ambiguity.total);
     }
-    const steps = this.#sequence.prune(planned);
-    this.assertUniqueSteps(steps);
     this.commitSteps(steps);
     return { text: this.reconstruct(), matches: this.#matches };
   }
@@ -496,17 +510,17 @@ class PatchUpdater {
 
   private planSteps(chunks: readonly ReadonlyPatchChunk[]): {
     readonly steps: PlannedStep[];
-    readonly errors: readonly ChunkError[];
+    readonly errors: readonly MissingChunk[];
     readonly totalErrors: number;
   } {
     const steps: PlannedStep[] = [];
-    const errors: ChunkError[] = [];
+    const errors: MissingChunk[] = [];
     let totalErrors = 0;
     let minStart = 0;
     const recordError = (chunkNumber: number, message: () => string): void => {
       totalErrors++;
       if (errors.length < MAX_REPORTED_FAILURES) {
-        errors.push({ chunkNumber, message: message() });
+        errors.push({ chunkNumber, message });
       }
     };
     for (const [index, chunk] of chunks.entries()) {
@@ -536,10 +550,17 @@ class PatchUpdater {
       steps.push(plannedContext.step);
       minStart = minNextCursor(plannedContext.step);
     }
-    return { steps, errors, totalErrors };
+    return {
+      steps: totalErrors > 0 ? this.#sequence.pruneBestEffort(steps) : this.#sequence.prune(steps),
+      errors,
+      totalErrors,
+    };
   }
 
-  private collectAmbiguousSteps(steps: readonly PlannedStep[]): {
+  private collectAmbiguousSteps(
+    steps: readonly PlannedStep[],
+    chunks: readonly ReadonlyPatchChunk[],
+  ): {
     readonly errors: readonly ChunkError[];
     readonly total: number;
   } {
@@ -551,30 +572,66 @@ class PatchUpdater {
       }
       total++;
       if (errors.length < MAX_REPORTED_FAILURES) {
-        const previous = steps[index - 1];
-        const start = previous === undefined ? step.scope.start : minNextCursor(previous);
-        const matchLength = step.kind === "anchor" ? 1 : Math.max(1, oldSide(step.lines).length);
-        const narrowed = {
-          ...this.scope(
-            step.scope.kind,
-            step.scope.eof,
-            step.chunkNumber,
-            start,
-            step.scope.numericHeader,
-          ),
-          ...(previous?.chunkNumber === step.chunkNumber ? { anchored: true } : {}),
-        };
-        errors.push(this.#matcher.ambiguous(step.indices, narrowed, step.normalize, matchLength));
+        errors.push(this.ambiguity(step, steps[index - 1], chunks, steps));
       }
     }
     return { errors, total };
   }
 
-  private assertUniqueSteps(steps: readonly PlannedStep[]): void {
-    const ambiguity = this.collectAmbiguousSteps(steps);
-    if (ambiguity.total > 0) {
-      throw chunkFailure(ambiguity.errors, ambiguity.total);
+  private ambiguity(
+    step: PlannedStep,
+    previous: PlannedStep | undefined,
+    chunks: readonly ReadonlyPatchChunk[],
+    steps: readonly PlannedStep[],
+  ): ChunkError {
+    const start = previous === undefined ? step.scope.start : minNextCursor(previous);
+    const scope = this.scope(
+      step.kind,
+      step.scope.eof,
+      step.chunkNumber,
+      start,
+      step.scope.numericHeader,
+    );
+    const chunk = chunks[step.chunkNumber - 1];
+    if (step.kind === "anchor" || chunk === undefined) {
+      return this.#matcher.ambiguous(step.indices, scope, step.normalize);
     }
+    const matchLength = oldSide(step.lines).length;
+    // The hint must resolve the prefix without redirecting an already resolved edit.
+    const resolved = resolvedContexts(steps);
+    const anchorHint = {
+      stacked: chunk.anchors.length > 0,
+      selects: (line: string, target: number) => {
+        // Narrowing can enable correction of the original hunk before its newline retry.
+        const retry = { ...chunk, anchors: [...chunk.anchors, line] };
+        const replay = resolvedContexts(
+          this.planSteps(chunks.with(step.chunkNumber - 1, retry)).steps,
+        );
+        return chunks.every((_, index) => {
+          const number = index + 1;
+          const candidate = replay.get(number);
+          if (number === step.chunkNumber) {
+            return (
+              candidate?.indices[0] === target && oldSide(candidate.lines).length === matchLength
+            );
+          }
+          const original = resolved.get(number);
+          if (original === undefined) {
+            return number > step.chunkNumber || candidate !== undefined;
+          }
+          // A neighbor can match more trailing context without consuming any more source.
+          return (
+            candidate?.indices[0] === original.indices[0] && candidate.delta === original.delta
+          );
+        });
+      },
+    };
+    return this.#matcher.ambiguous(
+      step.indices,
+      { ...scope, anchorHint },
+      step.normalize,
+      matchLength,
+    );
   }
 
   private commitSteps(steps: readonly PlannedStep[]): void {
