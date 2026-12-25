@@ -26,12 +26,14 @@ import {
 const defaultModels: readonly ModelId[] = [
   "google/gemini-4-neon",
   "google/gemini-4-carbon",
-  "google/gemini-4-hydrogen",
+  "google/gemini-helium",
   "openai-codex/gpt-6.2-sol",
-  "openai-codex/gpt-6.1-terra",
+  "openai-codex/gpt-6.3-astra",
 ];
 const defaultExtension = "./extensions/apply-edits.ts";
 const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const developmentHistoryTasks = historyTasks.filter((task) => task.id.startsWith("history-"));
+const heldOutTasks = historyTasks.filter((task) => task.id.startsWith("heldout-"));
 
 const help = `Usage: node scripts/eval/ab-harness.ts [options]
 
@@ -45,7 +47,8 @@ Compare Pi editing extensions with deterministic task checks. Live runs use your
   --thinking <level>           Pi thinking level (default medium)
   --tasks <csv>                Task IDs or history, all (default + history), heldout
                                Default: ${evalTasks.map((task) => task.id).join(",")}
-                               History: ${historyTasks.map((task) => task.id).join(",")}
+                               History: ${developmentHistoryTasks.map((task) => task.id).join(",")}
+                               Held out: ${heldOutTasks.map((task) => task.id).join(",")}
   --runs <n>                   Repeats per arm/model/task (default 1)
   --concurrency <n>            Concurrent Pi runs (default 3)
   --timeout-ms <ms>            Timeout per Pi process (default ${DEFAULT_TIMEOUT_MS})
@@ -111,15 +114,14 @@ function selectTasks(raw: string | undefined): readonly EvalTask[] {
   if (raw === undefined) {
     return evalTasks;
   }
-  const history = historyTasks.filter((task) => task.id.startsWith("history-"));
   if (raw === "history") {
-    return history;
+    return developmentHistoryTasks;
   }
   if (raw === "all") {
-    return [...evalTasks, ...history];
+    return [...evalTasks, ...developmentHistoryTasks];
   }
   if (raw === "heldout") {
-    return historyTasks.filter((task) => task.id.startsWith("heldout-"));
+    return heldOutTasks;
   }
   return csv("tasks", raw).map((id) => {
     const task = [...evalTasks, ...historyTasks].find((item) => item.id === id);
