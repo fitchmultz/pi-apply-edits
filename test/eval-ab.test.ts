@@ -863,6 +863,16 @@ nodeTest("create-and-wire rejects progressLabel duplicating percentage math", as
 nodeTest("A/B CLI exposes help without starting Pi", async () => {
   const { stdout, stderr } = await exec(process.execPath, ["scripts/eval/ab-harness.ts", "--help"]);
   assert.match(stdout, /Usage: node scripts\/eval\/ab-harness\.ts/u);
+  assert.match(
+    stdout,
+    /--models <csv>\s+Pi model IDs \(default google\/gemini-4-neon,google\/gemini-4-carbon,google\/gemini-helium,openai-codex\/gpt-6\.2-sol,openai-codex\/gpt-6\.3-astra\)/u,
+  );
+  const historyIds = (/^ +History: (.+)$/mu.exec(stdout)?.[1] ?? "").split(",");
+  const heldOutIds = (/^ +Held out: (.+)$/mu.exec(stdout)?.[1] ?? "").split(",");
+  assert.equal(historyIds.length, 15);
+  assert.ok(historyIds.every((id) => id.startsWith("history-")));
+  assert.equal(heldOutIds.length, 4);
+  assert.ok(heldOutIds.every((id) => id.startsWith("heldout-")));
   assert.match(stdout, /--baseline-env.*--candidate-env/su);
   assert.match(stdout, /--dry-run/u);
   assert.equal(stderr, "");
