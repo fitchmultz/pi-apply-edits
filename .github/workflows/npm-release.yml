@@ -91,14 +91,15 @@ jobs:
         with:
           name: npm-fork-host-${{ needs.plan.outputs.source }}
           path: ${{ runner.temp }}/fork-package
-      - name: Check the shipped macOS addon and bind qualification to the retained candidate
+      - name: Check shipped native addons and bind qualification to the retained candidate
         env:
           SOURCE_REF: ${{ needs.plan.outputs.source }}
           RELEASE_SOURCE: ${{ needs.plan.outputs.release-source }}
           OFFICIAL_VERSION: ${{ needs.plan.outputs.official-version }}
           FORK_REF: ${{ needs.plan.outputs.fork-ref }}
         run: |
-          tar -tzf "$RUNNER_TEMP"/npm-candidate/*.tgz package/native/darwin-arm64.node
+          tar -tzf "$RUNNER_TEMP"/npm-candidate/*.tgz \
+            package/native/darwin-arm64.node package/native/linux-x64.node package/native/android-arm64.node
           node automation/scripts/npm-release.mjs qualify \
             --artifact "$RUNNER_TEMP/npm-candidate" --fork "$RUNNER_TEMP/fork-package" \
             --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" \

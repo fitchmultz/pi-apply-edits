@@ -21,6 +21,17 @@ PI_OFFLINE=1 npm run check:compat
 - **Linux:** Metadata tests require GNU `cp`, `attr`, `acl`, `libcap` (`getcap`), and a C compiler for `test/fixtures/reject-xattr.c`.
 - **Android/Termux:** Requires `coreutils` (GNU `mv --exchange` and `--no-clobber`), `attr`, and `libacl`.
 
+After changing `native/linux-fs.c`, `native/linux-fs.h`, or `scripts/build-linux-addon.mjs`, run `npm run build:linux` on both glibc Linux x64 and Android arm64 with Clang supporting `-std=c23` and the running Node's headers. Commit both `.node` files. `test/linux-fs.test.ts` checks their embedded source digest, and CI checks the Linux binary's glibc requirements against 2.35. Consumers do not compile addons.
+
+Run the syscall harness from the repository root on each target:
+
+```sh
+clang -std=c23 -Wall -Wextra -Werror -Wpedantic -O1 -g -fsanitize=address,undefined \
+  -fno-sanitize-recover=all -fno-omit-frame-pointer test/fixtures/linux-fs.c -o check-linux
+LD_LIBRARY_PATH="$(clang -print-resource-dir)/lib/linux:${LD_LIBRARY_PATH:-}" ./check-linux
+rm check-linux
+```
+
 Platform skips are not platform qualification. The `@earendil-works/pi-coding-agent` dev dependency sets the local development version and the declared official Pi target in CI. CI also tests the latest official release and `fitchmultz/pi`. See the [host requirements](reference.md#requirements) for the supported runtime floor.
 
 ## A/B evaluation harness

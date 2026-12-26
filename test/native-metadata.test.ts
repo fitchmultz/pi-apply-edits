@@ -139,8 +139,13 @@ nodeTest(
       try {
         await execFile(setcap, ["cap_net_bind_service=ep", path]);
       } catch {
-        t.skip("the test user cannot set file capabilities");
-        return;
+        try {
+          // An unprivileged user namespace can set a namespaced v3 capability.
+          await execFile("unshare", ["-Ur", setcap, "cap_net_bind_service=ep", path]);
+        } catch {
+          t.skip("the test user cannot set file capabilities");
+          return;
+        }
       }
 
       await assertFailure(

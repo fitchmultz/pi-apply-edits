@@ -26,6 +26,8 @@
   "files": [
     "dist",
     "native/darwin-arm64.node",
+    "native/linux-x64.node",
+    "native/android-arm64.node",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
@@ -41,6 +43,7 @@
     "test": "npm run build && node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "build:macos": "node scripts/build-macos-addon.mjs",
+    "build:linux": "node scripts/build-linux-addon.mjs",
     "pack:check": "npm pack --dry-run",
     "lint": "oxlint --deny-warnings .",
     "lint:agent": "oxlint --deny-warnings --format=agent .",

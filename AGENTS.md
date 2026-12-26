@@ -24,6 +24,7 @@ Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is 
 - Keep text-matching tables in `test/apply-edits.test.ts` and patch grammar/context tables in `test/patch.test.ts`. Filesystem race tests may intercept syscalls to reach nondeterministic publication, metadata, and cleanup boundaries.
 - Editing functions return error receipts rather than rejecting. Assert `details.error`, the `applied`, `failed`, `unattempted`, and `uncertain` file outcomes, and actual file contents—including unchanged spans and neighboring content inside intentionally modified files; a fulfilled promise alone never proves publication.
 - `native/darwin-arm64.node` is a tracked binary that `npm run build` and `check:compat` do not regenerate. After editing `native/macos-acl.c` or `scripts/build-macos-addon.mjs`, rebuild it on Apple Silicon with `npm run build:macos` (verified by `test/macos-acl.test.ts`).
+- Rebuild both optional Linux x64 and Termux arm64 binaries after `native/linux-fs.[ch]` or `scripts/build-linux-addon.mjs` changes. See `docs/development.md` for build and sanitizer commands.
 - Preserve native filesystem, queue, metadata, work-budget, lifecycle, and transport guards. Platform skips are not platform qualification.
 - Do not edit source or tests while `npm run check:compat` is running in the same checkout.
 

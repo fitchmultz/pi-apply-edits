@@ -1,4 +1,5 @@
 import type { BigIntStats } from "node:fs";
+import type { LinuxAddon } from "./linux-fs.ts";
 
 // Match libuv's default pool of four workers for asynchronous filesystem operations.
 // https://nodejs.org/api/cli.html#uv_threadpool_sizesize
@@ -192,7 +193,7 @@ export type ReplacementSupport =
       readonly strategy: "hard-link";
       readonly copy: "cp";
       readonly cp: string;
-      readonly getcap: string;
+      readonly capabilities: string | LinuxAddon;
     }
   | {
       readonly supported: true;
@@ -200,8 +201,7 @@ export type ReplacementSupport =
       readonly copy: "cp";
       readonly cp: string;
       readonly mv: string;
-      readonly getfacl: string;
-      readonly getfattr: string;
+      readonly metadata: LinuxAddon | { readonly getfacl: string; readonly getfattr: string };
     }
   | { readonly supported: false; readonly reason: string };
 

@@ -11,6 +11,13 @@ import {
   throwIfAborted,
 } from "./errors.ts";
 import { copyMacosFile, macosAddon, macosSystemError, transferMacosAcl } from "./macos-acl.ts";
+import {
+  androidMetadata,
+  assertAndroidAttributes,
+  hasCapabilities,
+  linuxAddon,
+  tryAndroidMove,
+} from "./linux-fs.ts";
 import { lstatIfExists, sameIdentity, sameSnapshotStats } from "./observation.ts";
 import { notifyUnsupportedFilesystem } from "./support.ts";
 
@@ -105,13 +112,10 @@ async function detectReplacementSupport(): Promise<ReplacementSupport> {
 }
 
 async function detectLinuxReplacementSupport(): Promise<ReplacementSupport> {
-  const getcap = await firstExecutable([
-    "/usr/sbin/getcap",
-    "/sbin/getcap",
-    "/usr/bin/getcap",
-    "/bin/getcap",
-  ]);
-  if (getcap === undefined) {
+  const capabilities =
+    linuxAddon() ??
+    (await firstExecutable(["/usr/sbin/getcap", "/sbin/getcap", "/usr/bin/getcap", "/bin/getcap"]));
+  if (capabilities === undefined) {
     return {
       supported: false,
       reason: "Cannot verify Linux file capabilities because getcap is unavailable",
@@ -125,7 +129,7 @@ async function detectLinuxReplacementSupport(): Promise<ReplacementSupport> {
   } catch {
     return { supported: false, reason: "Atomic replacement on Linux requires GNU cp" };
   }
-  return { supported: true, strategy: "hard-link", copy: "cp", cp: "/bin/cp", getcap };
+  return { supported: true, strategy: "hard-link", copy: "cp", cp: "/bin/cp", capabilities };
 }
 
 function androidToolDirectories(): readonly string[] {
@@ -149,20 +153,21 @@ async function androidExecutable(bins: readonly string[], name: string): Promise
 async function detectAndroidReplacementSupport(): Promise<ReplacementSupport> {
   const bins = androidToolDirectories();
   try {
-    const [cp, mv, getfacl, getfattr] = await Promise.all([
+    const [cp, mv] = await Promise.all([
       androidExecutable(bins, "cp"),
       androidExecutable(bins, "mv"),
-      androidExecutable(bins, "getfacl"),
-      androidExecutable(bins, "getfattr"),
     ]);
+    const metadata = linuxAddon() ?? {
+      getfacl: await androidExecutable(bins, "getfacl"),
+      getfattr: await androidExecutable(bins, "getfattr"),
+    };
     return await qualifyAndroidTools({
       supported: true,
       strategy: "exchange",
       copy: "cp",
       cp,
       mv,
-      getfacl,
-      getfattr,
+      metadata,
     });
   } catch (error) {
     return { supported: false, reason: errorMessage(error) };
@@ -179,7 +184,7 @@ async function qualifyAndroidTools(tools: AndroidReplacementSupport): Promise<Re
     if (!cpVersion.includes("GNU coreutils") || !mvVersion.includes("GNU coreutils")) {
       throw new Error("GNU coreutils cp and mv are required");
     }
-    await probeAndroidAtomicMoves(mv);
+    await probeAndroidAtomicMoves(tools);
   } catch (error) {
     return {
       supported: false,
@@ -189,29 +194,52 @@ async function qualifyAndroidTools(tools: AndroidReplacementSupport): Promise<Re
   return tools;
 }
 
-async function probeAndroidAtomicMoves(mv: string): Promise<void> {
+async function androidMove(
+  support: AndroidReplacementSupport,
+  operation: "exchange" | "noReplace",
+  source: string,
+  target: string,
+): Promise<void> {
+  if (
+    "exchange" in support.metadata &&
+    (await tryAndroidMove(support.metadata, operation, source, target))
+  ) {
+    return;
+  }
+  await execText(support.mv, [
+    operation === "exchange" ? "--exchange" : "--no-clobber",
+    "--",
+    source,
+    target,
+  ]);
+}
+
+async function probeAndroidAtomicMoves(tools: AndroidReplacementSupport): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "pi-apply-edits-mv-"));
   try {
     const left = join(directory, "left");
     const right = join(directory, "right");
     await writeFile(left, "left");
     await writeFile(right, "right");
-    await execText(mv, ["--exchange", "--", left, right]);
+    await androidMove(tools, "exchange", left, right);
     if ((await readFile(left, "utf8")) !== "right" || (await readFile(right, "utf8")) !== "left") {
       throw new Error("mv --exchange did not exchange files");
     }
-    await probeAndroidNoClobber(mv, directory);
+    await probeAndroidNoClobber(tools, directory);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 }
 
-async function probeAndroidNoClobber(mv: string, directory: string): Promise<void> {
+async function probeAndroidNoClobber(
+  tools: AndroidReplacementSupport,
+  directory: string,
+): Promise<void> {
   const source = join(directory, "source");
   const target = join(directory, "target");
   await writeFile(source, "source");
   await writeFile(target, "target");
-  await execText(mv, ["--no-clobber", "--", source, target]);
+  await androidMove(tools, "noReplace", source, target);
   if (
     (await readFile(source, "utf8")) !== "source" ||
     (await readFile(target, "utf8")) !== "target"
@@ -219,7 +247,7 @@ async function probeAndroidNoClobber(mv: string, directory: string): Promise<voi
     throw new Error("mv --no-clobber replaced an existing file");
   }
   await unlink(target);
-  await execText(mv, ["--no-clobber", "--", source, target]);
+  await androidMove(tools, "noReplace", source, target);
   if ((await readFile(target, "utf8")) !== "source" || (await lstatIfExists(source))) {
     throw new Error("mv --no-clobber did not publish a missing file");
   }
@@ -229,26 +257,27 @@ export async function readPreservableAndroidMetadata(
   path: string,
   support: AndroidReplacementSupport,
   signal?: AbortSignal,
+  pinned?: { readonly fd: number; readonly mode: bigint },
 ): Promise<string> {
+  if ("getXattr" in support.metadata) {
+    return androidMetadata(support.metadata, path, signal, pinned);
+  }
   const [xattrOutput, aclOutput] = await Promise.all([
     execText(
-      support.getfattr,
+      support.metadata.getfattr,
       ["--absolute-names", "--dump", "--encoding=hex", "-m", ".", "--", path],
       signal,
     ),
-    execText(support.getfacl, ["--absolute-names", "--omit-header", "--", path], signal),
+    execText(support.metadata.getfacl, ["--absolute-names", "--omit-header", "--", path], signal),
   ]);
   const xattrs = xattrOutput
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith("#"));
-  const unsupportedXattrs = xattrs.filter((line) => !line.startsWith("security.selinux="));
-  if (unsupportedXattrs.length > 0) {
-    throw new Error(
-      `Refusing to replace ${path}: Termux cp cannot preserve extended attribute${unsupportedXattrs.length === 1 ? "" : "s"} ` +
-        unsupportedXattrs.map((line) => line.slice(0, line.indexOf("="))).join(", "),
-    );
-  }
+  assertAndroidAttributes(
+    path,
+    xattrs.map((line) => line.slice(0, line.indexOf("="))),
+  );
   const acl = aclOutput
     .split("\n")
     .map((line) => line.trim())
@@ -304,20 +333,23 @@ interface CopiedFile {
   readonly source: string;
   readonly target: string;
   readonly targetFd: number;
+  readonly mode: bigint;
   readonly expectedAndroidMetadata?: string | undefined;
 }
 
 async function preserveCopiedMetadata(
   support: SupportedReplacement,
-  { source, target, targetFd, expectedAndroidMetadata }: CopiedFile,
+  { source, target, targetFd, mode, expectedAndroidMetadata }: CopiedFile,
   signal?: AbortSignal,
 ): Promise<void> {
   await transferMacosAcl(source, targetFd, signal);
   if (support.strategy === "exchange") {
-    const [sourceMetadata, targetMetadata] = await Promise.all([
-      expectedAndroidMetadata ?? readPreservableAndroidMetadata(source, support, signal),
-      readPreservableAndroidMetadata(target, support, signal),
-    ]);
+    const sourceMetadata =
+      expectedAndroidMetadata ?? (await readPreservableAndroidMetadata(source, support, signal));
+    const targetMetadata = await readPreservableAndroidMetadata(target, support, signal, {
+      fd: targetFd,
+      mode,
+    });
     if (sourceMetadata !== targetMetadata) {
       throw new Error(`Termux could not preserve ACL or SELinux metadata for ${source}`);
     }
@@ -366,7 +398,13 @@ export async function clonePrivateFile(
     }
     await preserveCopiedMetadata(
       support,
-      { source, target: target.path, targetFd: handle.fd, expectedAndroidMetadata },
+      {
+        source,
+        target: target.path,
+        targetFd: handle.fd,
+        mode: copied.mode,
+        expectedAndroidMetadata,
+      },
       signal,
     );
     return created;
@@ -378,13 +416,20 @@ export async function clonePrivateFile(
   }
 }
 
-export async function assertNoLinuxCapabilities(path: string, signal?: AbortSignal): Promise<void> {
+export async function assertNoLinuxCapabilities(
+  path: string,
+  signal?: AbortSignal,
+  fd?: number,
+): Promise<void> {
   const support = await replacementSupportInfo();
   if (!support.supported || support.strategy !== "hard-link" || support.copy !== "cp") {
     throw new Error("Cannot verify Linux file capabilities because getcap is unavailable");
   }
-  const output = await execText(support.getcap, ["-n", path], signal);
-  if (output.trim().length > 0) {
+  const present =
+    typeof support.capabilities === "string"
+      ? (await execText(support.capabilities, ["-n", path], signal)).trim().length > 0
+      : await hasCapabilities(support.capabilities, path, signal, fd);
+  if (present) {
     throw new Error(`Refusing to replace capability-bearing Linux file ${path}`);
   }
 }
@@ -466,7 +511,7 @@ export async function exchangePreparedFiles(
   }
   let commandError: Error | undefined;
   try {
-    await execText(support.mv, ["--exchange", "--", source, target]);
+    await androidMove(support, "exchange", source, target);
   } catch (error) {
     commandError =
       error instanceof Error ? error : new Error(errorMessage(error), { cause: error });
@@ -501,7 +546,7 @@ export async function movePreparedFileNoReplace(
   }
   let commandError: Error | undefined;
   try {
-    await execText(support.mv, ["--no-clobber", "--", source, target]);
+    await androidMove(support, "noReplace", source, target);
   } catch (error) {
     commandError =
       error instanceof Error ? error : new Error(errorMessage(error), { cause: error });
