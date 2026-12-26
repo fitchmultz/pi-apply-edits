@@ -66,6 +66,11 @@ jobs:
           PM="$(node -p 'require("./package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check the shipped Linux addon requires no symbols newer than glibc 2.35
+        shell: bash
+        run: |
+          max=$(readelf --version-info native/linux-x64.node | grep -oE 'GLIBC_[0-9.]+' | sort -V | tail -1)
+          printf '%s\n' "$max" GLIBC_2.35 | sort -Vc
       - run: npm run check:static
 
   official:
@@ -193,6 +198,7 @@ jobs:
       - name: Qualify fork and Git consumer
         env:
           GH_TOKEN: ${{ github.token }}
+          PI_APPLY_EDITS_REQUIRE_NATIVE: '1'
           PI_COMPAT_FORK_REF: ${{ needs.hosts.outputs.fork-ref }}
         run: |
           GITHUB_STEP_SUMMARY='' node automation/scripts/qualify.mjs --repo pi-apply-edits --runtime-only \

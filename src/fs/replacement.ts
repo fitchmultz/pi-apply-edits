@@ -275,7 +275,7 @@ class ReplacementPublication {
       );
     }
     if (process.platform === "linux") {
-      await assertNoLinuxCapabilities(this.temporary, this.signal);
+      await assertNoLinuxCapabilities(this.temporary, this.signal, this.handle.fd);
     }
     await this.handle.close();
     this.handle = undefined;

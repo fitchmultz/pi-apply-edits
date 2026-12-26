@@ -62,7 +62,7 @@ export async function prepareMoveReplacement(
       throw new Error(`Move metadata changed: ${snapshot.inputPath}`);
     }
     if (process.platform === "linux") {
-      await assertNoLinuxCapabilities(target.path, signal);
+      await assertNoLinuxCapabilities(target.path, signal, handle.fd);
     }
     return prepared;
   } finally {
