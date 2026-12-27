@@ -6,21 +6,37 @@ import { countTextLines } from "./text.ts";
 class DiffWorker {
   private readonly worker: Worker;
   private readonly pending: PromiseWithResolvers<BoundedPatch | undefined>[] = [];
+  private readonly evict: (worker: DiffWorker) => void;
   private stopped = false;
+  private closing: Promise<number> | undefined;
 
-  constructor() {
+  constructor(evict: (worker: DiffWorker) => void) {
+    this.evict = evict;
     const entry = import.meta.url.endsWith(".ts") ? "./diff-worker.ts" : "./diff-worker.js";
     this.worker = new Worker(new URL(entry, import.meta.url), { execArgv: [] });
     this.worker.on("message", (patch: BoundedPatch) => this.pending.shift()?.resolve(patch));
+    this.worker.on("messageerror", () => this.fail());
     this.worker.on("error", () => this.stop());
     this.worker.on("exit", () => this.stop());
   }
 
   private stop(): void {
+    if (this.stopped) {
+      return;
+    }
     this.stopped = true;
+    this.evict(this);
     for (const request of this.pending.splice(0)) {
       request.resolve(undefined);
     }
+  }
+
+  private fail(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.stop();
+    this.closing = this.worker.terminate();
   }
 
   async run(input: DiffInput): Promise<BoundedPatch> {
@@ -34,18 +50,21 @@ class DiffWorker {
   }
 
   async close(): Promise<void> {
-    await this.worker.terminate();
+    this.closing ??= this.worker.terminate();
+    await this.closing;
   }
 }
 
 // Share the limit across simultaneous calls. No idle workers survive the last planning window.
-const workers: DiffWorker[] = [];
+const workers: (DiffWorker | undefined)[] = [];
 let users = 0;
 let next = 0;
 let shutdown = Promise.resolve();
 
 async function closeWorkers(): Promise<void> {
-  await Promise.all(workers.map((worker) => worker.close()));
+  await Promise.all(
+    workers.filter((worker) => worker !== undefined).map((worker) => worker.close()),
+  );
   workers.length = 0;
   next = 0;
 }
@@ -76,7 +95,13 @@ export class BatchDiffs {
       // A new batch can start while the previous pair of workers is still exiting.
       await shutdown;
       const slot = next++ % 2;
-      const worker = workers[slot] ?? new DiffWorker();
+      const worker =
+        workers[slot] ??
+        new DiffWorker((stopped) => {
+          if (workers[slot] === stopped) {
+            workers[slot] = undefined;
+          }
+        });
       workers[slot] = worker;
       return await worker.run(input);
     } catch {
@@ -86,7 +111,11 @@ export class BatchDiffs {
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
-    if (this.active && --users === 0) {
+    if (!this.active) {
+      return;
+    }
+    this.active = false;
+    if (--users === 0) {
       shutdown = closeWorkers();
       await shutdown;
     }
