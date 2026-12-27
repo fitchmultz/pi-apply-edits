@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test as nodeTest, type MockTracker, type TestContext } from "node:test";
+import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Worker } from "node:worker_threads";
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
@@ -25,6 +26,18 @@ import { withRacingEditing } from "./racing.ts";
 const execFile = promisify(execFileCallback);
 const originalOpen = nodeFs.promises.open;
 const originalRename = nodeFs.promises.rename;
+
+async function withTimeout<T>(promise: Promise<T>, message: string, ms = 1000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function fixture(t: TestContext, count: number, parentCount = 1) {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-batch-")));
@@ -137,6 +150,375 @@ nodeTest(
     );
   },
 );
+
+nodeTest(
+  "disposing a diff batch twice is idempotent across active windows and later workers",
+  async (t) => {
+    const spawned: Worker[] = [];
+    const observe = (worker: Worker) => {
+      spawned.push(worker);
+    };
+    process.on("worker", observe);
+    t.after(async () => {
+      process.off("worker", observe);
+      await Promise.all(spawned.map((worker) => worker.terminate()));
+    });
+    const oldText = "same\n".repeat(1000);
+    const newText = oldText + "new\n";
+    const input = { path: "a", oldText, newText };
+    const bytes = oldText.length + newText.length;
+    const first = new BatchDiffs();
+    const second = new BatchDiffs();
+    const third = new BatchDiffs();
+    const fourth = new BatchDiffs();
+    try {
+      await first.patch(input, bytes);
+      await second.patch(input, bytes);
+      assert.equal(spawned.length, 2);
+      await Promise.all([first[Symbol.asyncDispose](), first[Symbol.asyncDispose]()]);
+      await second.patch(input, bytes);
+      assert.equal(spawned.length, 2);
+      await second[Symbol.asyncDispose]();
+      assert.deepEqual(
+        spawned.map((worker) => worker.threadId),
+        [-1, -1],
+      );
+      await third.patch(input, bytes);
+      const thirdWorker = spawned[2];
+      assert(thirdWorker !== undefined);
+      await Promise.all([third[Symbol.asyncDispose](), third[Symbol.asyncDispose]()]);
+      assert.equal(thirdWorker.threadId, -1);
+      await fourth.patch(input, bytes);
+      assert.equal(spawned.length, 4);
+      await fourth[Symbol.asyncDispose]();
+      assert.deepEqual(
+        spawned.map((worker) => worker.threadId),
+        [-1, -1, -1, -1],
+      );
+    } finally {
+      await Promise.allSettled([
+        first[Symbol.asyncDispose](),
+        second[Symbol.asyncDispose](),
+        third[Symbol.asyncDispose](),
+        fourth[Symbol.asyncDispose](),
+      ]);
+      await Promise.allSettled(spawned.map((worker) => worker.terminate()));
+    }
+  },
+);
+
+nodeTest(
+  "stopped and crashed diff workers are evicted and replaced on their next slot",
+  async (t) => {
+    const spawned: Worker[] = [];
+    const observe = (worker: Worker) => {
+      spawned.push(worker);
+    };
+    process.on("worker", observe);
+    t.after(async () => {
+      process.off("worker", observe);
+      await Promise.all(spawned.map((worker) => worker.terminate()));
+    });
+    const oldText = "same\n".repeat(1000);
+    const newText = oldText + "new\n";
+    const input = { path: "a", oldText, newText };
+    const bytes = oldText.length + newText.length;
+    const batch = new BatchDiffs();
+    try {
+      const expected = await batch.patch(input, bytes);
+      await batch.patch(input, bytes);
+      assert.equal(spawned.length, 2);
+      const [terminated, crashed] = spawned;
+      assert(terminated && crashed);
+      const exited: PromiseWithResolvers<void> = Promise.withResolvers();
+      terminated.once("exit", () => exited.resolve());
+      await terminated.terminate();
+      await exited.promise;
+      const crashedExit: PromiseWithResolvers<void> = Promise.withResolvers();
+      crashed.once("exit", () => crashedExit.resolve());
+      crashed.postMessage(null, []);
+      await crashedExit.promise;
+      const afterExit = await batch.patch(input, bytes);
+      assert.deepEqual(afterExit, expected);
+      assert.equal(spawned.length, 3);
+      const afterCrash = await batch.patch(input, bytes);
+      assert.deepEqual(afterCrash, expected);
+      assert.equal(spawned.length, 4);
+      const [replacement, crashReplacement] = spawned.slice(2);
+      assert(replacement && crashReplacement);
+      assert.notEqual(replacement.threadId, -1);
+      assert.notEqual(crashReplacement.threadId, -1);
+      await batch[Symbol.asyncDispose]();
+      assert.deepEqual(
+        spawned.map((worker) => worker.threadId),
+        [-1, -1, -1, -1],
+      );
+    } finally {
+      await Promise.allSettled([batch[Symbol.asyncDispose]()]);
+      await Promise.allSettled(spawned.map((worker) => worker.terminate()));
+    }
+  },
+);
+
+nodeTest(
+  "a worker messageerror settles pending diffs, serializes replacement, and delays disposal until exit",
+  async (t) => {
+    const spawned: Worker[] = [];
+    let peak = 0;
+    const observed: PromiseWithResolvers<void> = Promise.withResolvers();
+    const replacementObserved: PromiseWithResolvers<void> = Promise.withResolvers();
+    const observe = (worker: Worker) => {
+      spawned.push(worker);
+      peak = Math.max(peak, spawned.filter((item) => item.threadId !== -1).length);
+      if (spawned.length === 2) {
+        observed.resolve();
+      }
+      if (spawned.length === 3) {
+        replacementObserved.resolve();
+      }
+    };
+    process.on("worker", observe);
+    t.after(async () => {
+      process.off("worker", observe);
+      await Promise.all(spawned.map((worker) => worker.terminate()));
+    });
+    const oldText = "same\n".repeat(1000);
+    const newText = oldText + "new\n";
+    const input = { path: "a", oldText, newText };
+    const bytes = oldText.length + newText.length;
+    const batch = new BatchDiffs();
+    const allowTargetExit: PromiseWithResolvers<void> = Promise.withResolvers();
+    const allowReplacementExit: PromiseWithResolvers<void> = Promise.withResolvers();
+    const allowRetiringExit: PromiseWithResolvers<void> = Promise.withResolvers();
+    let targetExited = false;
+    let retiringExited = false;
+    let replacementTerminateCalls = 0;
+    let retiringTerminateCalls = 0;
+    try {
+      const expected = await batch.patch(input, bytes);
+      await batch.patch(input, bytes);
+      await withTimeout(observed.promise, "both diff workers must start", 500);
+      const target = spawned[0];
+      assert(target !== undefined);
+      const sent: PromiseWithResolvers<void> = Promise.withResolvers();
+      t.mock.method(target, "postMessage", () => {
+        sent.resolve();
+      });
+      let targetTerminateCalls = 0;
+      const originalTargetTerminate = target.terminate.bind(target);
+      t.mock.method(target, "terminate", async () => {
+        targetTerminateCalls++;
+        await allowTargetExit.promise;
+        return originalTargetTerminate();
+      });
+      target.once("exit", () => {
+        targetExited = true;
+      });
+      const pending = batch.patch(input, bytes);
+      await sent.promise;
+      target.emit("messageerror", new Error("injected deserialization failure"));
+      assert.equal(targetTerminateCalls, 1);
+      const settled = await withTimeout(pending, "messageerror must settle the pending diff");
+      assert.deepEqual(settled, expected);
+      const healthy = await withTimeout(batch.patch(input, bytes), "healthy slot must progress");
+      assert.deepEqual(healthy, expected);
+      const replacement = batch.patch(input, bytes);
+      await yieldImmediate();
+      assert.equal(spawned.length, 2);
+      assert.equal(peak, 2);
+      assert.equal(targetExited, false);
+      allowTargetExit.resolve();
+      const replacementResult = await withTimeout(
+        replacement,
+        "failed slot must spawn a replacement after termination",
+      );
+      assert.deepEqual(replacementResult, expected);
+      await withTimeout(
+        replacementObserved.promise,
+        "failed slot must spawn a replacement worker",
+        500,
+      );
+      assert.equal(spawned.length, 3);
+      const replacementWorker = spawned[2];
+      assert(replacementWorker !== undefined);
+      assert.notEqual(replacementWorker.threadId, -1);
+      assert.equal(peak, 2);
+      const healthyWorker = spawned[1];
+      assert(healthyWorker !== undefined);
+      const originalHealthyTerminate = healthyWorker.terminate.bind(healthyWorker);
+      t.mock.method(healthyWorker, "terminate", async () => {
+        retiringTerminateCalls++;
+        await allowRetiringExit.promise;
+        return originalHealthyTerminate();
+      });
+      healthyWorker.once("exit", () => {
+        retiringExited = true;
+      });
+      healthyWorker.emit("messageerror", new Error("injected deserialization failure"));
+      assert.equal(retiringTerminateCalls, 1);
+      assert.notEqual(healthyWorker.threadId, -1);
+      const replacementExit: PromiseWithResolvers<void> = Promise.withResolvers();
+      replacementWorker.once("exit", () => replacementExit.resolve());
+      const originalReplacementTerminate = replacementWorker.terminate.bind(replacementWorker);
+      t.mock.method(replacementWorker, "terminate", async () => {
+        replacementTerminateCalls++;
+        await allowReplacementExit.promise;
+        return originalReplacementTerminate();
+      });
+      const disposing = batch[Symbol.asyncDispose]();
+      allowReplacementExit.resolve();
+      await withTimeout(replacementExit.promise, "active worker must exit during disposal");
+      assert.equal(replacementWorker.threadId, -1);
+      assert.equal(retiringExited, false);
+      const outcome = await Promise.race([
+        disposing.then(() => "disposed"),
+        yieldImmediate("pending"),
+      ]);
+      assert.equal(outcome, "pending");
+      assert.equal(peak, 2);
+      allowRetiringExit.resolve();
+      await withTimeout(disposing, "asyncDispose must wait for every worker to exit");
+      assert.equal(retiringTerminateCalls, 1);
+      assert.equal(replacementTerminateCalls, 1);
+      assert.equal(retiringExited, true);
+      assert.deepEqual(
+        spawned.map((worker) => worker.threadId),
+        [-1, -1, -1],
+      );
+      assert.equal(peak, 2);
+    } finally {
+      allowTargetExit.resolve();
+      allowReplacementExit.resolve();
+      allowRetiringExit.resolve();
+      await Promise.allSettled([batch[Symbol.asyncDispose]()]);
+      await Promise.allSettled(spawned.map((worker) => worker.terminate()));
+    }
+  },
+);
+
+nodeTest("concurrent patch and disposal across shutdown never spawn or leak workers", async (t) => {
+  const release: PromiseWithResolvers<void> = Promise.withResolvers();
+  const spawned: Worker[] = [];
+  let peak = 0;
+  const observedThird: PromiseWithResolvers<void> = Promise.withResolvers();
+  const observe = (worker: Worker) => {
+    spawned.push(worker);
+    peak = Math.max(peak, spawned.filter((item) => item.threadId !== -1).length);
+    if (spawned.length === 3) {
+      observedThird.resolve();
+    }
+    const terminate = worker.terminate.bind(worker);
+    t.mock.method(worker, "terminate", async () => {
+      await release.promise;
+      return terminate();
+    });
+  };
+  process.on("worker", observe);
+  t.after(async () => {
+    process.off("worker", observe);
+    release.resolve();
+    await Promise.all(spawned.map((worker) => worker.terminate()));
+  });
+  const oldText = "same\n".repeat(1000);
+  const newText = oldText + "new\n";
+  const input = { path: "a", oldText, newText };
+  const bytes = oldText.length + newText.length;
+  const first = new BatchDiffs();
+  const second = new BatchDiffs();
+  const third = new BatchDiffs();
+  try {
+    const expected = await first.patch(input, bytes);
+    await first.patch(input, bytes);
+    assert.equal(spawned.length, 2);
+    const closingFirst = first[Symbol.asyncDispose]();
+    const patchingSecond = second.patch(input, bytes);
+    const closingSecond = second[Symbol.asyncDispose]();
+    release.resolve();
+    const [patched] = await Promise.all([patchingSecond, closingFirst, closingSecond]);
+    assert.deepEqual(patched, expected);
+    assert.equal(spawned.length, 2);
+    assert.equal(peak, 2);
+    assert.deepEqual(
+      spawned.map((worker) => worker.threadId),
+      [-1, -1],
+    );
+    const after = await third.patch(input, bytes);
+    assert.deepEqual(after, expected);
+    await observedThird.promise;
+    assert.equal(spawned.length, 3);
+    await withTimeout(third[Symbol.asyncDispose](), "disposal must release the replacement");
+    assert.deepEqual(
+      spawned.map((worker) => worker.threadId),
+      [-1, -1, -1],
+    );
+    assert.equal(peak, 2);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([
+      first[Symbol.asyncDispose](),
+      second[Symbol.asyncDispose](),
+      third[Symbol.asyncDispose](),
+    ]);
+    await Promise.allSettled(spawned.map((worker) => worker.terminate()));
+  }
+});
+
+nodeTest("reusing a disposed batch instance cannot revive an older queued patch", async (t) => {
+  const release: PromiseWithResolvers<void> = Promise.withResolvers();
+  const spawned: Worker[] = [];
+  let peak = 0;
+  const observe = (worker: Worker) => {
+    spawned.push(worker);
+    peak = Math.max(peak, spawned.filter((item) => item.threadId !== -1).length);
+    const terminate = worker.terminate.bind(worker);
+    t.mock.method(worker, "terminate", async () => {
+      await release.promise;
+      return terminate();
+    });
+  };
+  process.on("worker", observe);
+  t.after(async () => {
+    process.off("worker", observe);
+    release.resolve();
+    await Promise.all(spawned.map((worker) => worker.terminate()));
+  });
+  const oldText = "same\n".repeat(1000);
+  const newText = oldText + "new\n";
+  const input = { path: "a", oldText, newText };
+  const bytes = oldText.length + newText.length;
+  const blocker = new BatchDiffs();
+  const batch = new BatchDiffs();
+  try {
+    const expected = await blocker.patch(input, bytes);
+    await blocker.patch(input, bytes);
+    assert.equal(spawned.length, 2);
+    const blockingClose = blocker[Symbol.asyncDispose]();
+    const oldPatch = batch.patch(input, bytes);
+    const firstClose = batch[Symbol.asyncDispose]();
+    const freshPatch = batch.patch(input, bytes);
+    release.resolve();
+    const [oldResult, freshResult] = await Promise.all([
+      oldPatch,
+      freshPatch,
+      blockingClose,
+      firstClose,
+    ]);
+    assert.deepEqual(oldResult, expected);
+    assert.deepEqual(freshResult, expected);
+    assert.equal(spawned.length, 3);
+    assert.equal(peak, 2);
+    await withTimeout(batch[Symbol.asyncDispose](), "disposal must release the reusable worker");
+    assert.deepEqual(
+      spawned.map((worker) => worker.threadId),
+      [-1, -1, -1],
+    );
+    assert.equal(peak, 2);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([blocker[Symbol.asyncDispose](), batch[Symbol.asyncDispose]()]);
+    await Promise.allSettled(spawned.map((worker) => worker.terminate()));
+  }
+});
 
 nodeTest(
   "a failed planning window releases workers and retains omitted-diff receipts",
