@@ -4,19 +4,10 @@ import { countTextLines } from "./text.ts";
 
 // Share the limit across simultaneous calls. No idle workers survive the last planning window.
 const workers: (DiffWorker | undefined)[] = [];
-const retiring = new Set<Promise<void>>();
 const retiringSlots: (Promise<void> | undefined)[] = [];
 let users = 0;
 let next = 0;
 let shutdown = Promise.resolve();
-
-function trackRetiring(closing: Promise<void>): Promise<void> {
-  const tracked = closing.finally(() => {
-    retiring.delete(tracked);
-  });
-  retiring.add(tracked);
-  return tracked;
-}
 
 /** One synchronous computation per message, so responses arrive in submission order. */
 class DiffWorker {
@@ -56,11 +47,9 @@ class DiffWorker {
   }
 
   private terminate(): Promise<void> {
-    this.closing ??= trackRetiring(
-      this.worker.terminate().then(
-        () => undefined,
-        () => undefined,
-      ),
+    this.closing ??= this.worker.terminate().then(
+      () => undefined,
+      () => undefined,
     );
     return this.closing;
   }
@@ -77,12 +66,6 @@ class DiffWorker {
 
   async close(): Promise<void> {
     await this.terminate();
-  }
-}
-
-async function drainRetiring(): Promise<void> {
-  while (retiring.size > 0) {
-    await Promise.all(retiring);
   }
 }
 
@@ -124,12 +107,14 @@ async function acquireSlotWorker(
 
 function closeWorkers(): Promise<void> {
   const toClose = workers.splice(0);
+  const toDrain = retiringSlots.splice(0);
   next = 0;
   const prev = shutdown;
-  const closing = Promise.all(
-    toClose.filter((worker) => worker !== undefined).map((worker) => worker.close()),
-  );
-  shutdown = prev.then(() => closing).then(drainRetiring);
+  const closing = Promise.all([
+    ...toDrain.filter((pending) => pending !== undefined),
+    ...toClose.filter((worker) => worker !== undefined).map((worker) => worker.close()),
+  ]);
+  shutdown = Promise.all([prev, closing]).then(() => undefined);
   return shutdown;
 }
 
