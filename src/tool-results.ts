@@ -1,9 +1,5 @@
 import { StringEnum, type JsonValue } from "@earendil-works/pi-ai";
-import {
-  DEFAULT_MAX_BYTES,
-  DEFAULT_MAX_LINES,
-  truncateHead,
-} from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import type { ApplyEditsBatchDetails, EditingExecution } from "./apply-edits.ts";
 import type {
@@ -71,33 +67,19 @@ export const receiptSchema = Type.Object({
   previewDiffTruncated: Type.Optional(Type.Literal(true)),
 });
 
-/** Keep one character past the limit so Pi still decides exactly which complete lines fit. */
+/** UTF-8 needs at least one byte per UTF-16 unit. Keep one extra so Pi detects overflow. */
 function previewPrefix(files: readonly ReadonlyFileReceipt[]): string {
-  let remaining = DEFAULT_MAX_BYTES;
-  let lines = DEFAULT_MAX_LINES;
+  let remaining = DEFAULT_MAX_BYTES + 1;
   const parts: string[] = [];
   for (const file of files) {
     if (file.diff.length === 0) {
       continue;
     }
     for (const part of [parts.length === 0 ? "" : "\n", file.path, "\n", file.diff]) {
-      const prefix = part.slice(0, remaining + 1);
-      let start = 0;
-      for (
-        let newline = prefix.indexOf("\n");
-        lines > 0 && newline !== -1;
-        newline = prefix.indexOf("\n", start)
-      ) {
-        lines--;
-        start = newline + 1;
-      }
-      if (lines === 0 && start < prefix.length) {
-        parts.push(prefix.slice(0, start + 1));
-        return parts.join("");
-      }
-      parts.push(prefix);
-      remaining -= Buffer.byteLength(prefix);
-      if (remaining < 0) {
+      const chunk = part.slice(0, remaining);
+      parts.push(chunk);
+      remaining -= chunk.length;
+      if (remaining <= 0) {
         return parts.join("");
       }
     }
