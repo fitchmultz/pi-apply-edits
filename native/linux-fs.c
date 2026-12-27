@@ -47,9 +47,14 @@ static void complete(napi_env env, napi_status status, void *data) {
           ? napi_create_buffer_copy(env, job->attribute.length,
                                     job->attribute.data, nullptr, &result)
           : napi_create_int32(env, job->error, &result);
-  if (created != napi_ok ||
-      napi_resolve_deferred(env, job->promise, result) != napi_ok)
+  // A pending exception must be cleared before rejecting the deferred.
+  if (created != napi_ok) {
+    if (napi_get_and_clear_last_exception(env, &result) != napi_ok ||
+        napi_reject_deferred(env, job->promise, result) != napi_ok)
+      napi_throw_error(env, nullptr, "Could not reject Linux filesystem work");
+  } else if (napi_resolve_deferred(env, job->promise, result) != napi_ok) {
     napi_throw_error(env, nullptr, "Could not deliver Linux filesystem result");
+  }
   napi_delete_async_work(env, job->work);
   free(job->attribute.data);
   free(job);

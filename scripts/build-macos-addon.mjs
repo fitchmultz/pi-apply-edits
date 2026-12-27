@@ -24,10 +24,11 @@ if (import.meta.main) {
   execFileSync(
     "cc",
     [
-      "-std=c11",
+      "-std=c23",
       "-Wall",
       "-Wextra",
       "-Werror",
+      "-Wpedantic",
       "-O2",
       "-bundle",
       "-undefined",
@@ -36,7 +37,7 @@ if (import.meta.main) {
       "arm64",
       "-mmacosx-version-min=11.0",
       `-DPI_APPLY_EDITS_SOURCE_DIGEST="${sourceDigest()}"`,
-      "-I",
+      "-isystem",
       resolve(dirname(process.execPath), "../include/node"),
       source,
       "-o",

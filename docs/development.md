@@ -23,7 +23,7 @@ PI_OFFLINE=1 npm run check:compat
 
 After changing `native/linux-fs.c`, `native/linux-fs.h`, or `scripts/build-linux-addon.mjs`, run `npm run build:linux` on both glibc Linux x64 and Android arm64 with Clang supporting `-std=c23` and the running Node's headers. Commit both `.node` files. `test/linux-fs.test.ts` checks their embedded source digest, and CI checks the Linux binary's glibc requirements against 2.35. Consumers do not compile addons.
 
-Run the syscall harness from the repository root on each target:
+On Linux `npm run check:static` uses `readelf` to enforce the glibc 2.35 ceiling. `npm run check:runtime` builds and runs the platform's C23 syscall harness with ASan and UBSan in a disposable directory on macOS and on Linux with a C23 compiler (`CC`, `clang`, `cc`, or `gcc`). On Termux run the harness manually from the repository root:
 
 ```sh
 clang -std=c23 -Wall -Wextra -Werror -Wpedantic -O1 -g -fsanitize=address,undefined \
