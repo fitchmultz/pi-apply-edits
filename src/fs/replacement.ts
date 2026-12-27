@@ -461,6 +461,12 @@ class ReplacementPublication {
         this.temporaryDirectoryStats && {
           path: this.temporaryDirectory,
           stats: this.temporaryDirectoryStats,
+          onRejected: (reason) => {
+            this.temporaryDirectoryStats = undefined;
+            this.warnings.push(
+              `The edit was committed, but the temporary directory was left untouched: ${reason}`,
+            );
+          },
         },
       );
       if (outcome.kind !== "unlinked") {

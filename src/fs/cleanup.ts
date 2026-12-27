@@ -72,10 +72,13 @@ interface PrivateDirectory {
   readonly stats: BigIntStats;
 }
 
+interface ReusableDirectory extends PrivateDirectory {
+  readonly onRejected: (reason: string) => void;
+}
+
 interface QuarantinedPath {
   readonly path: string;
-  readonly directory: string;
-  readonly directoryStats: BigIntStats;
+  readonly directory: PrivateDirectory;
   readonly beforeStats: BigIntStats;
   readonly stats: BigIntStats;
 }
@@ -93,43 +96,50 @@ type QuarantineOutcome =
 
 async function prepareQuarantine(
   path: string,
-  reuse?: PrivateDirectory,
+  reuse?: ReusableDirectory,
 ): Promise<PrivateDirectory> {
-  const directory = reuse?.path ?? temporaryDirectoryPath(path);
-  if (!reuse) {
-    await mkdir(directory, { mode: 0o700 });
+  if (reuse) {
+    try {
+      const current = await lstat(reuse.path, { bigint: true });
+      assertCreatedDirectoryOwner(current, reuse.path);
+      if (
+        !sameIdentity(reuse.stats, current) ||
+        !current.isDirectory() ||
+        current.mode !== reuse.stats.mode
+      ) {
+        throw new Error(`Cleanup quarantine changed identity at ${reuse.path}`);
+      }
+      return reuse;
+    } catch (error) {
+      // Only directory selection may fall back. Never retry a move or a failed file check.
+      reuse.onRejected(errorMessage(error));
+    }
   }
-  const directoryStats = await lstat(directory, { bigint: true });
-  assertCreatedDirectoryOwner(directoryStats, directory);
-  if (
-    reuse &&
-    (!sameIdentity(reuse.stats, directoryStats) ||
-      !directoryStats.isDirectory() ||
-      directoryStats.mode !== reuse.stats.mode)
-  ) {
-    throw new Error(`Cleanup quarantine changed identity at ${directory}`);
-  }
-  return { path: directory, stats: directoryStats };
+  const directory = temporaryDirectoryPath(path);
+  await mkdir(directory, { mode: 0o700 });
+  const stats = await lstat(directory, { bigint: true });
+  assertCreatedDirectoryOwner(stats, directory);
+  return { path: directory, stats };
 }
 
 async function quarantineOwnedPath(
   path: string,
   expected: BigIntStats | undefined,
   label: string,
-  reuse?: PrivateDirectory,
+  reuse?: ReusableDirectory,
 ): Promise<QuarantineOutcome> {
   const beforeStats = await currentOwnedPath(path, expected, label);
   if (!beforeStats) {
     return { kind: "absent" };
   }
-  const { path: directory, stats: directoryStats } = await prepareQuarantine(path, reuse);
+  const directory = await prepareQuarantine(path, reuse);
   // Only a newly created directory can assume that a fixed name is free.
-  const quarantined = join(directory, reuse ? randomUUID() : "entry");
+  const quarantined = join(directory.path, directory === reuse ? randomUUID() : "entry");
   try {
     await rename(path, quarantined);
   } catch (error) {
-    if (!reuse) {
-      await removeEmptyOwnedDirectory(directory, directoryStats, "Cleanup quarantine");
+    if (directory !== reuse) {
+      await removeEmptyOwnedDirectory(directory.path, directory.stats, "Cleanup quarantine");
     }
     if (isCode(error, "ENOENT")) {
       return { kind: "moved-elsewhere" };
@@ -152,7 +162,7 @@ async function quarantineOwnedPath(
   }
   return {
     kind: "quarantined",
-    entry: { path: quarantined, directory, directoryStats, beforeStats, stats },
+    entry: { path: quarantined, directory, beforeStats, stats },
   };
 }
 
@@ -171,7 +181,7 @@ export async function unlinkOwnedPath(
   expected: BigIntStats | undefined,
   label: string,
   expectedFile?: FileState,
-  reuse?: PrivateDirectory,
+  reuse?: ReusableDirectory,
 ): Promise<CleanupOutcome> {
   const quarantine = await quarantineOwnedPath(path, expected, label, reuse);
   if (quarantine.kind !== "quarantined") {
@@ -192,8 +202,12 @@ export async function unlinkOwnedPath(
     }
   }
   await unlink(entry.path);
-  if (!reuse) {
-    await removeEmptyOwnedDirectory(entry.directory, entry.directoryStats, "Cleanup quarantine");
+  if (entry.directory !== reuse) {
+    await removeEmptyOwnedDirectory(
+      entry.directory.path,
+      entry.directory.stats,
+      "Cleanup quarantine",
+    );
   }
   return { kind: "unlinked" };
 }
