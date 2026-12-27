@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Keep Pi responsive during large edit batches by running expensive diffs off the main thread. Preview text, expanded edit cards, patch parsing and replacement cleanup do less repeated work.
+- Keep Pi responsive during large edit batches by running expensive diffs off the main thread. Preview text, expanded edit cards and patch parsing do less repeated work.
 
 ## 1.1.35 - 2026-12-22
 
