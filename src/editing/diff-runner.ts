@@ -135,6 +135,7 @@ function closeWorkers(): Promise<void> {
 
 export class BatchDiffs {
   private active = false;
+  private activation = 0;
 
   private activate(): void {
     if (!this.active) {
@@ -143,9 +144,16 @@ export class BatchDiffs {
     }
   }
 
-  private async runInSlot(input: DiffInput, slot: number): Promise<BoundedPatch> {
-    const worker = await acquireSlotWorker(slot, () => this.active);
-    if (worker === undefined) {
+  private async runInSlot(
+    input: DiffInput,
+    slot: number,
+    activation: number,
+  ): Promise<BoundedPatch> {
+    const worker = await acquireSlotWorker(
+      slot,
+      () => this.active && this.activation === activation,
+    );
+    if (worker === undefined || !this.active || this.activation !== activation) {
       return computeDiff(input);
     }
     return worker.run(input);
@@ -167,14 +175,15 @@ export class BatchDiffs {
       return computeDiff(input);
     }
     this.activate();
+    const activation = this.activation;
     try {
       // A new batch can start while the previous pair of workers is still exiting.
       await shutdown;
-      if (!this.active) {
+      if (!this.active || this.activation !== activation) {
         return computeDiff(input);
       }
       const slot = next++ % 2;
-      return await this.runInSlot(input, slot);
+      return await this.runInSlot(input, slot, activation);
     } catch {
       // Hosts that prohibit worker creation still get the same bounded receipt.
       return computeDiff(input);
@@ -186,6 +195,7 @@ export class BatchDiffs {
       return;
     }
     this.active = false;
+    this.activation++;
     if (--users === 0) {
       await closeWorkers();
     }
