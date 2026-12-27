@@ -1,9 +1,9 @@
-import { sep } from "node:path";
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch, type StructuredPatch } from "diff";
 import { PublicationError } from "../file-system.ts";
 import { countTextLines } from "./text.ts";
-import { resolveInputPath } from "../native-path.ts";
+import { displayPathFor, resolveInputPath } from "../native-path.ts";
 import {
+  diffTotals,
   errorMessage,
   required,
   type ReadonlyApplyEditsDetails as ApplyEditsDetails,
@@ -79,18 +79,6 @@ function unchangedEditWarnings(plan: PlannedMutation): string[] {
   }
   const names = unchanged.map((match) => `edits[${match.index}]`).join(", ");
   return [`${names} in ${plan.displayPath} made no change: oldText and newText are identical.`];
-}
-/** Leading `~` and `~/` expand to home, so a literal cwd-relative `~` keeps `./` in receipts. */
-function literalTilde(display: string): string {
-  return display === "~" || display.startsWith("~/") ? `./${display}` : display;
-}
-export function displayPathFor(path: string, cwd: string): string {
-  const prefix = cwd.endsWith(sep) ? cwd : `${cwd}${sep}`;
-  if (!path.startsWith(prefix)) {
-    return path;
-  }
-  const display = path.slice(prefix.length);
-  return display.length > 0 ? literalTilde(display) : ".";
 }
 export function stripNoWritesSuffix(message: string): string {
   return message.replace(/(?:\n| )No changes were written\./g, "");
@@ -327,12 +315,8 @@ function changedDescription(files: readonly FileReceipt[], preview: boolean): st
     ? first.operation
     : undefined;
   const verb = operation === undefined ? "update" : verbs[operation];
-  const countsKnown = files.every(
-    (item) => item.addedLines !== undefined && item.deletedLines !== undefined,
-  );
-  const added = files.reduce((sum, item) => sum + (item.addedLines ?? 0), 0);
-  const deleted = files.reduce((sum, item) => sum + (item.deletedLines ?? 0), 0);
-  const counts = countsKnown && added + deleted > 0 ? ` (+${added}/-${deleted})` : "";
+  const totals = diffTotals(files);
+  const counts = totals === undefined ? "" : ` ${totals.label}`;
   const names = files
     .slice(0, 8)
     .map((item) => {

@@ -553,6 +553,12 @@ nodeTest(
     assert.equal(Object.hasOwn(halted.details.files[2], "bytesAfter"), false);
     initTheme("dark", false);
     const theme = fixture.session.extensionRunner.getUIContext().theme;
+    const writeTool = fixture.tools.get("write_files");
+    assert(writeTool);
+    assert.equal(
+      resultCard(writeTool, mixed, { expanded: false, theme, cwd: directory }),
+      `◇ Would rewrite 1 file +1 -1: planned. No files written.\n${EXPAND_HINT}`,
+    );
     const cases: readonly {
       readonly tool: typeof write | typeof apply;
       readonly result: typeof mixed;
@@ -562,7 +568,7 @@ nodeTest(
       {
         tool: write,
         result: mixed,
-        labels: ["same (no_change; unchanged)", "planned (rewrite; planned preview)"],
+        labels: ["same (no_change; unchanged)", "planned (rewrite; planned preview) +1 -1"],
         forbidden: [],
       },
       {
@@ -689,7 +695,7 @@ for (const name of ["replace_text", "apply_patch"]) {
   nodeTest(
     `${name} reports a committed correction once even when another file fails`,
     async (t) => {
-      const { session } = await harness(t);
+      const { session, tools } = await harness(t);
       const ctx = session.extensionRunner.createToolContext(
         "partial",
         session.extensionRunner.createContext().signal,
@@ -729,6 +735,14 @@ for (const name of ["replace_text", "apply_patch"]) {
       assert(error !== undefined);
       assert.match(error, /^Applied 1\/2 files \(changed\.txt\).*Retry only the failed file:/);
       assert.deepEqual(result.content, [{ type: "text", text: error }]);
+      const tool = tools.get(name);
+      assert(tool);
+      initTheme("dark", false);
+      const { theme } = session.extensionRunner.getUIContext();
+      assert.match(
+        resultCard(tool, result, { expanded: false, theme, cwd: ctx.cwd }),
+        /^✗ \+1 -1 Applied 1\/2 files \(changed\.txt\)/,
+      );
       assert.partialDeepStrictEqual(result.structuredContent, {
         summary:
           "Editing partially failed (1 verified committed path). files[1] failed. Inspect error before retrying.",
@@ -1031,11 +1045,52 @@ nodeTest("a collapsed card names the expand key when expanding shows more", asyn
     const [firstLine = ""] = message.text.split("\n");
     const collapsed = resultCard(tool, result, { expanded: false, theme, cwd: directory });
     const expanded = resultCard(tool, result, { expanded: true, theme, cwd: directory });
-    assert.equal(collapsed, `${symbol} ${firstLine}\n${EXPAND_HINT}`);
+    assert.equal(collapsed, `${symbol} ${firstLine.replace("(+1/-0)", "+1 -0")}\n${EXPAND_HINT}`);
     assert(expanded.includes(hidden), expanded);
     assert(!expanded.includes(EXPAND_HINT), expanded);
   }
 });
+
+nodeTest(
+  "edit cards show one batch total and separate file counts without changing receipts",
+  async (t) => {
+    const { tools, session } = await harness(t);
+    const replace = tools.get("replace_text");
+    assert(replace);
+    const ctx = session.extensionRunner.createToolContext(
+      "counts",
+      session.extensionRunner.createContext().signal,
+    );
+    const { cwd } = ctx;
+    initTheme("dark", false);
+    const { theme } = session.extensionRunner.getUIContext();
+    await writeFile(join(cwd, "a"), "one\nkeep\n");
+    await writeFile(join(cwd, "b"), "two\nthree\nkeep\n");
+    const result = await replace.execute(
+      "counts",
+      {
+        files: [
+          { path: "a", edits: [{ oldText: "one", newText: "first\nsecond" }] },
+          { path: "b", edits: [{ oldText: "two\nthree\n", newText: "" }] },
+        ],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(result.isError, false);
+    assert.deepEqual(result.content, [{ type: "text", text: "Updated 2 files (+2/-3): a, b." }]);
+    assert.equal(
+      resultCard(replace, result, { expanded: false, theme, cwd }),
+      `✓ Updated 2 files +2 -3: a, b.\n${EXPAND_HINT}`,
+    );
+    const expanded = resultCard(replace, result, { expanded: true, theme, cwd });
+    assert.match(expanded, /^a \(edit; applied\) \+2 -1$/m);
+    assert.match(expanded, /^b \(edit; applied\) \+0 -2$/m);
+    assert.equal(await readFile(join(cwd, "a"), "utf8"), "first\nsecond\nkeep\n");
+    assert.equal(await readFile(join(cwd, "b"), "utf8"), "keep\n");
+  },
+);
 
 nodeTest("a collapsed card has no expand hint when expanding shows nothing more", async (t) => {
   const { tools, session } = await harness(t);

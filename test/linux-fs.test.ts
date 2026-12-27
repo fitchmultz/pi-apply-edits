@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHook } from "node:async_hooks";
+import { spawnSync } from "node:child_process";
 import { open, readFile, rename, writeFile } from "node:fs/promises";
 import { constants } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,19 @@ const addon = linuxAddon();
 const skip =
   !targets.includes(`${process.platform}-${process.arch}`) ||
   (addon === undefined && process.env.PI_APPLY_EDITS_REQUIRE_NATIVE !== "1");
+
+nodeTest(
+  "the Linux sanitizer check fails without a C23 compiler",
+  { skip: process.platform !== "linux" },
+  () => {
+    const result = spawnSync(process.execPath, ["scripts/check.ts", "native"], {
+      env: { PATH: "" },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /C23 compiler/);
+  },
+);
 
 for (const target of targets) {
   nodeTest(`shipped ${target} addon embeds the source and recipe digest`, async () => {

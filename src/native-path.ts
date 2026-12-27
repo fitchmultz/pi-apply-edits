@@ -20,6 +20,20 @@ export function relativePath(input: string, directory: string): string {
   return isAbsolute(input) ? input : `${prefix}${input}`;
 }
 
+/** Leading `~` and `~/` expand to home, so a literal cwd-relative `~` keeps `./` in receipts. */
+function literalTilde(display: string): string {
+  return display === "~" || display.startsWith("~/") ? `./${display}` : display;
+}
+
+export function displayPathFor(path: string, cwd: string): string {
+  const prefix = cwd.endsWith(sep) ? cwd : `${cwd}${sep}`;
+  if (!path.startsWith(prefix)) {
+    return path;
+  }
+  const display = path.slice(prefix.length);
+  return display.length > 0 ? literalTilde(display) : ".";
+}
+
 export function resolveInputPath(input: string, cwd: string): string {
   if (typeof input !== "string" || input.length === 0) {
     throw new Error("path must be a non-empty string");

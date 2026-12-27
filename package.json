@@ -52,6 +52,7 @@
     "format:check": "oxfmt --check .",
     "policy:check": "node scripts/check-policy.ts",
     "quality:probes": "node --test test/quality*.test.ts",
+    "check:native": "node scripts/check.ts native",
     "check:static": "node scripts/check.ts static",
     "check:runtime": "node scripts/check.ts runtime",
     "check": "node scripts/check.ts",

@@ -17,6 +17,7 @@ import {
 } from "../fs/contracts.ts";
 import { isMissingPathError } from "../fs/errors.ts";
 import { ReplacementPublicationError } from "../fs/replacement.ts";
+import { displayPathFor } from "../native-path.ts";
 import {
   registerMutation,
   withMutationLocks,
@@ -33,7 +34,6 @@ import {
   BatchPublicationError,
   describeBatch,
   failedExecution,
-  displayPathFor,
   stripNoWritesSuffix,
   unreachedMutations,
 } from "./receipts.ts";

@@ -174,7 +174,7 @@ export async function changedLinkInPath(
   };
   return walk(path);
 }
-function registrationSettled(): void {
+function ignoreSettlement(): void {
   // Settlement advances ordering; the returned operation owns the actual failure.
 }
 let canonicalLockRegistration = Promise.resolve();
@@ -183,7 +183,7 @@ export function registerMutation<T>(
 ): Promise<T> {
   // Discovery/reservation is ordered, but publication does not block unrelated discovery.
   const registration = canonicalLockRegistration.then(discover);
-  canonicalLockRegistration = registration.then(registrationSettled, registrationSettled);
+  canonicalLockRegistration = registration.then(ignoreSettlement, ignoreSettlement);
   return registration.then(({ operation }) => operation);
 }
 const createMutationKey = Symbol("create");
@@ -231,18 +231,40 @@ async function withOrderedFileLocks<T>(
   }
   // Pi registers requests synchronously. Reserve every key before yielding so a
   // native edit that queues multiple spellings cannot get between our requests.
-  const result: PromiseWithResolvers<T> = Promise.withResolvers();
+  const ready: PromiseWithResolvers<void> = Promise.withResolvers();
+  const result = ready.promise.then(operation);
+  // A reservation can fail before any hold subscribes. The caller still gets the original result.
+  result.catch(ignoreSettlement);
   let remaining = paths.length;
+  let failed = false;
   const hold = (): Promise<T> => {
+    if (failed) {
+      return result;
+    }
     remaining -= 1;
     if (remaining === 0) {
-      result.resolve(operation());
+      ready.resolve();
     }
-    return result.promise;
+    return result;
   };
-  const reservations = paths.map(async (path) => queues.withFileMutationQueue(path, hold));
-  // A failed acquisition never enters hold. Reject the shared result to release
-  // the other keys, including any that are still waiting on an earlier writer.
-  await Promise.all(reservations).catch(result.reject);
-  return result.promise;
+  const fail = (error: unknown): void => {
+    failed = true;
+    ready.reject(error);
+  };
+  const reservations: Promise<T>[] = [];
+  try {
+    for (const path of paths) {
+      const reservation = queues.withFileMutationQueue(path, hold);
+      // Subscribe directly: adopting a host promise via await can let a queued hold run first.
+      reservation.catch(fail);
+      reservations.push(reservation);
+    }
+  } catch (error) {
+    // Registration threw before returning a promise. Release any earlier holds.
+    fail(error);
+    throw error;
+  }
+  // A host may also fail while releasing a key, after the gate has already opened.
+  await Promise.all(reservations);
+  return result;
 }

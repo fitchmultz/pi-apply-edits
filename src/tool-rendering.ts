@@ -2,7 +2,8 @@ import type { Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text } from "@earendil-works/pi-tui";
 import type { TSchema } from "typebox";
 import type { ApplyEditsBatchDetails } from "./apply-edits.ts";
-import { isRecord } from "./editing/contracts.ts";
+import { diffTotals, isRecord, type DiffTotals } from "./editing/contracts.ts";
+import { displayPathFor } from "./native-path.ts";
 
 /**
  * `details` as Pi hands it to the result renderer. Only a result returned by `execute` carries a
@@ -18,6 +19,8 @@ interface RenderedFile {
   readonly operation: string;
   readonly status: string;
   readonly diff: string;
+  readonly addedLines: number | undefined;
+  readonly deletedLines: number | undefined;
   readonly preview: true | undefined;
   readonly hasWarnings: boolean;
 }
@@ -28,6 +31,10 @@ interface CardReceipt {
   readonly error: string | undefined;
 }
 
+function lineCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 function normalizeRenderedFile(file: Readonly<Record<string, unknown>>): RenderedFile {
   return {
     path: typeof file.path === "string" ? file.path : "unknown path",
@@ -35,6 +42,8 @@ function normalizeRenderedFile(file: Readonly<Record<string, unknown>>): Rendere
     operation: typeof file.operation === "string" ? file.operation : "edit",
     status: typeof file.status === "string" ? file.status : "unknown",
     diff: typeof file.diff === "string" ? file.diff : "",
+    addedLines: lineCount(file.addedLines),
+    deletedLines: lineCount(file.deletedLines),
     preview: file.preview === true ? true : undefined,
     hasWarnings: Array.isArray(file.warnings) && file.warnings.length > 0,
   };
@@ -61,7 +70,7 @@ function outcomeStyle(
   readonly color: "error" | "warning" | "accent" | "success";
   readonly symbol: string;
 } {
-  if (isError || receipt.error !== undefined) {
+  if (isError) {
     return { color: "error", symbol: "✗" };
   }
   if (receipt.files.some((file) => file.hasWarnings)) {
@@ -104,13 +113,35 @@ function renderFileStatus(file: RenderedFile, preview: boolean): string {
   return `${file.status} preview`;
 }
 
-function renderFile(file: RenderedFile, preview: boolean, theme: Theme): string {
-  const path = replaceControlCharacters(file.path);
+function renderCounts({ added, deleted }: DiffTotals, theme: Theme): string {
+  return `${theme.fg("toolDiffAdded", `+${added}`)} ${theme.fg("toolDiffRemoved", `-${deleted}`)}`;
+}
+
+function batchCounts(receipt: CardReceipt, failed: boolean): DiffTotals | undefined {
+  if (receipt.preview === true) {
+    if (failed) {
+      return;
+    }
+    return diffTotals(
+      receipt.files.filter((file) => file.preview === true && file.status === "unattempted"),
+    );
+  }
+  return diffTotals(receipt.files.filter((file) => file.status === "applied"));
+}
+
+function renderFile(file: RenderedFile, preview: boolean, theme: Theme, cwd: string): string {
+  const path = replaceControlCharacters(displayPathFor(file.path, cwd));
   const destination =
-    file.moveTo === undefined ? "" : ` → ${replaceControlCharacters(file.moveTo)}`;
+    file.moveTo === undefined
+      ? ""
+      : ` → ${replaceControlCharacters(displayPathFor(file.moveTo, cwd))}`;
   const operation = replaceControlCharacters(file.operation);
   const status = replaceControlCharacters(renderFileStatus(file, preview));
   let text = `\n${theme.fg("muted", `${path}${destination} (${operation}; ${status})`)}`;
+  const counts = diffTotals([file]);
+  if (counts !== undefined) {
+    text += ` ${renderCounts(counts, theme)}`;
+  }
   // Failed/unattempted diffs are plans, never evidence that those bytes were published.
   if (
     !preview &&
@@ -152,12 +183,28 @@ export const editingResultRenderer: NonNullable<
   }
   const rawDetails: unknown = result.details;
   const receipt = cardReceipt(rawDetails);
-  const style = outcomeStyle(receipt, context.isError);
-  const summary = (text: string): string => theme.fg(style.color, `${style.symbol} ${text}`);
+  const failed = context.isError || receipt.error !== undefined;
+  const style = outcomeStyle(receipt, failed);
+  const summary = (text: string, counts?: DiffTotals): string => {
+    const prefix = `${style.symbol} `;
+    if (counts === undefined) {
+      return theme.fg(style.color, prefix + text);
+    }
+    // Keep the summary's cwd-relative paths and warnings. Partial failures lack a total.
+    const index = failed ? -1 : text.indexOf(counts.label);
+    const before = index === -1 ? "" : text.slice(0, index);
+    const after = index === -1 ? ` ${text}` : text.slice(index + counts.label.length);
+    return (
+      theme.fg(style.color, prefix + before) +
+      renderCounts(counts, theme) +
+      theme.fg(style.color, after)
+    );
+  };
   if (options.expanded) {
     const preview = receipt.preview === true;
     return new Text(
-      summary(message) + receipt.files.map((file) => renderFile(file, preview, theme)).join(""),
+      summary(message) +
+        receipt.files.map((file) => renderFile(file, preview, theme, context.cwd)).join(""),
       0,
       0,
     );
@@ -166,12 +213,9 @@ export const editingResultRenderer: NonNullable<
   if (laterLines.length === 0 && receipt.files.length === 0) {
     return new Text(summary(firstLine), 0, 0);
   }
+  const headline = summary(firstLine, batchCounts(receipt, failed));
   // The expanded card adds the rest of the message and every file's outcome and diff. The hint
   // has its own row, as in Pi's own cards: appended to a long summary, it breaks across rows.
   const hint = context.keyHint("app.tools.expand", "to expand");
-  return new Text(
-    `${summary(firstLine)}\n${theme.fg("muted", "(")}${hint}${theme.fg("muted", ")")}`,
-    0,
-    0,
-  );
+  return new Text(`${headline}\n${theme.fg("muted", "(")}${hint}${theme.fg("muted", ")")}`, 0, 0);
 };

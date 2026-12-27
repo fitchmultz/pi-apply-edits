@@ -72,6 +72,29 @@ export interface FileReceipt extends ApplyEditsDetails {
   status: FileStatus;
   moveTo?: string | undefined;
 }
+
+export interface DiffTotals {
+  readonly added: number;
+  readonly deleted: number;
+  readonly label: string;
+}
+
+/** An omitted diff has unknown counts, not zero changed lines. */
+export function diffTotals(
+  files: readonly Pick<Readonly<FileReceipt>, "addedLines" | "deletedLines">[],
+): DiffTotals | undefined {
+  let added = 0;
+  let deleted = 0;
+  for (const file of files) {
+    if (file.addedLines === undefined || file.deletedLines === undefined) {
+      return;
+    }
+    added += file.addedLines;
+    deleted += file.deletedLines;
+  }
+  return added + deleted > 0 ? { added, deleted, label: `(+${added}/-${deleted})` } : undefined;
+}
+
 export interface ApplyEditsBatchDetails {
   preview?: true | undefined;
   modifiedFiles: string[];
