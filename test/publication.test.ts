@@ -4,6 +4,7 @@ import {
   chmod,
   lstat,
   mkdir,
+  open,
   readFile,
   readdir,
   realpath,
@@ -12,6 +13,7 @@ import {
   stat,
   symlink,
   unlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -347,6 +349,101 @@ nodeTest("recovery cleanup leaves a swapped-in file untouched", async () => {
     assert.match(warnings.join(" "), /changed identity and was left untouched/);
     await unlink(recovery);
     await unlink(saved);
+  });
+});
+
+nodeTest(
+  "no-hook recovery cleanup rechecks bytes inside the original private directory",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const target = join(directory, "file");
+      await writeFile(target, "before\n");
+      const time = new Date("2020-01-01T00:00:00Z");
+      await utimes(target, time, time);
+      const writer = await open(target, "r+");
+      const originalRename = nodeFs.promises.rename;
+      let staging = "";
+      let retained = "";
+      try {
+        await withRacingEditing(
+          (mock) => {
+            mock.method(
+              nodeFs.promises,
+              "rename",
+              async (...args: Readonly<Parameters<typeof originalRename>>) => {
+                const source = filePath(args[0]);
+                const destination = filePath(args[1]);
+                if (source.endsWith(".tmp") && basename(dirname(destination)).endsWith(".tmpdir")) {
+                  retained = destination;
+                  // The quarantine rename changes ctime. A descriptor write that restores
+                  // mtime here is distinguishable only by comparing the actual bytes.
+                  await writer.write("writer\n", 0, "utf8");
+                  await writer.utimes(time, time);
+                }
+                return originalRename(...args);
+              },
+            );
+            const originalMkdir = nodeFs.promises.mkdir;
+            mock.method(
+              nodeFs.promises,
+              "mkdir",
+              async (...args: Readonly<Parameters<typeof originalMkdir>>) => {
+                const path = filePath(args[0]);
+                if (staging === "" && path.endsWith(".tmpdir")) {
+                  staging = path;
+                }
+                return originalMkdir(...args);
+              },
+            );
+          },
+          async (editing) => {
+            const result = await editing.writeFiles(
+              { files: [{ path: target, mode: "replace", content: "after\n" }] },
+              directory,
+            );
+            assert.equal(result.details.error, undefined);
+            assert.equal(result.details.files[0]?.status, "applied");
+            assert.equal(result.details.modifiedFiles.length, 1);
+            assert.match(
+              result.details.files[0].warnings.join(" "),
+              /changed after verification and was preserved at/,
+            );
+          },
+        );
+        assert.notEqual(staging, "");
+        assert.equal(dirname(retained), staging);
+        assert.equal(await readFile(retained, "utf8"), "writer\n");
+        assert.equal(await readFile(target, "utf8"), "after\n");
+      } finally {
+        await writer.close();
+      }
+    });
+  },
+);
+
+nodeTest("recovery cleanup refuses a substituted private directory", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const target = join(directory, "target");
+    await writeFile(target, "before\n");
+    const snapshot = await captureSnapshot(target);
+    assert(snapshot);
+    let staging = "";
+    let recovery = "";
+    const warnings = await publishReplacement(snapshot, Buffer.from("after\n"), undefined, {
+      beforeRename: ({ temporary }) => {
+        staging = dirname(temporary);
+      },
+      beforeRecoveryCleanup: async (paths) => {
+        recovery = paths.recovery;
+        await rename(staging, `${staging}.moved`);
+        await mkdir(staging, { mode: 0o700 });
+        await writeFile(join(staging, "entry"), "KEEP\n");
+      },
+    });
+    assert.match(warnings.join(" "), /Cleanup quarantine changed identity/);
+    assert.equal(await readFile(target, "utf8"), "after\n");
+    assert.equal(await readFile(recovery, "utf8"), "before\n");
+    assert.equal(await readFile(join(staging, "entry"), "utf8"), "KEEP\n");
   });
 });
 

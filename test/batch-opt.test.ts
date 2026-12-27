@@ -16,6 +16,8 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test as nodeTest, type MockTracker, type TestContext } from "node:test";
 import { promisify } from "node:util";
+import type { Worker } from "node:worker_threads";
+import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import { writeFiles } from "../src/apply-edits.ts";
 import { withRacingEditing } from "./racing.ts";
 
@@ -37,6 +39,103 @@ async function fixture(t: TestContext, count: number, parentCount = 1) {
   await Promise.all(paths.map((path, index) => writeFile(path, `before ${index}\n`)));
   return { cwd, files, paths, parents };
 }
+
+nodeTest(
+  "large diffs share bounded workers, preserve jsdiff output and exit before returning",
+  async (t) => {
+    const { cwd, files, paths } = await fixture(t, 6);
+    const workers: Worker[] = [];
+    const replies: unknown[] = [];
+    const observe = (worker: Worker) => {
+      workers.push(worker);
+      worker.on("message", (reply: unknown) => replies.push(reply));
+    };
+    process.on("worker", observe);
+    t.after(() => {
+      process.off("worker", observe);
+    });
+    const tiny = await writeFiles({ files, preview: true }, cwd);
+    assert.equal(tiny.details.error, undefined);
+    assert.deepEqual(tiny.details.modifiedFiles, []);
+    assert.equal(workers.length, 0);
+    const oldText = Array.from({ length: 1300 }, (_, i) => `before ${i}\r\n`).join("");
+    await Promise.all(paths.map((path) => writeFile(path, oldText)));
+    const updates = files.map((file, i) => ({
+      ...file,
+      content: oldText.replaceAll(/before (\d*7)\r\n/g, `after ${i} $1\r\n`),
+    }));
+    const preview = await writeFiles({ files: updates, preview: true }, cwd);
+    assert.equal(preview.details.error, undefined);
+    assert.deepEqual(preview.details.modifiedFiles, []);
+    assert.equal(workers.length, 2);
+    assert.equal(replies.length, files.length);
+    assert.deepEqual(
+      workers.map((worker) => worker.threadId),
+      [-1, -1],
+    );
+    for (const [index, { path, content }] of updates.entries()) {
+      const name = path.slice(cwd.length + 1);
+      const expected = structuredPatch(name, name, oldText, content, undefined, undefined, {
+        context: 3,
+        timeout: 100,
+        maxEditLength: 4000,
+      });
+      assert(expected);
+      const receipt = preview.details.files[index];
+      assert.equal(receipt?.status, "unattempted");
+      assert.equal(receipt.diff, formatPatch(expected, FILE_HEADERS_ONLY));
+      assert.equal(receipt.addedLines, 130);
+      assert.equal(receipt.deletedLines, 130);
+      assert.equal(await readFile(path, "utf8"), oldText);
+    }
+  },
+);
+
+nodeTest(
+  "a failed planning window releases workers and retains omitted-diff receipts",
+  async (t) => {
+    const { cwd, files, paths } = await fixture(t, 2);
+    const [first, second] = files;
+    assert(first && second);
+    const workers: Worker[] = [];
+    const observe = (worker: Worker) => {
+      workers.push(worker);
+    };
+    process.on("worker", observe);
+    t.after(() => {
+      process.off("worker", observe);
+    });
+    const result = await writeFiles(
+      {
+        files: [
+          { ...first, content: "large\n".repeat(5000) },
+          { ...second, path: "missing" },
+        ],
+        preview: true,
+      },
+      cwd,
+    );
+    assert.match(result.details.error ?? "", /does not exist/);
+    assert.deepEqual(result.details.modifiedFiles, []);
+    assert.deepEqual(
+      result.details.files.map((file) => file.status),
+      ["unattempted", "failed"],
+    );
+    assert.equal(result.details.files[0]?.diffTruncated, true);
+    assert.equal(
+      result.details.files[0].diff,
+      "[Diff omitted: input size or diff work exceeded the bounded budget.]",
+    );
+    assert.deepEqual(
+      workers.map((worker) => worker.threadId),
+      [-1],
+    );
+    assert.deepEqual(await Promise.all(paths.map((path) => readFile(path, "utf8"))), [
+      "before 0\n",
+      "before 1\n",
+    ]);
+  },
+);
 
 function observeSyncs(
   mock: MockTracker,

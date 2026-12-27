@@ -3,7 +3,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, rename, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { FileState } from "./contracts.ts";
-import { errorMessage, isCode } from "./errors.ts";
+import { errorMessage, isCode, PrivateEntryChangedError } from "./errors.ts";
 import {
   readStableFile,
   sameIdentity,
@@ -67,6 +67,11 @@ export async function currentOwnedPath(
   return current;
 }
 
+interface PrivateDirectory {
+  readonly path: string;
+  readonly stats: BigIntStats;
+}
+
 interface QuarantinedPath {
   readonly path: string;
   readonly directory: string;
@@ -86,24 +91,46 @@ type QuarantineOutcome =
   | { readonly kind: "moved-elsewhere" }
   | { readonly kind: "quarantined"; readonly entry: QuarantinedPath };
 
+async function prepareQuarantine(
+  path: string,
+  reuse?: PrivateDirectory,
+): Promise<PrivateDirectory> {
+  const directory = reuse?.path ?? temporaryDirectoryPath(path);
+  if (!reuse) {
+    await mkdir(directory, { mode: 0o700 });
+  }
+  const directoryStats = await lstat(directory, { bigint: true });
+  assertCreatedDirectoryOwner(directoryStats, directory);
+  if (
+    reuse &&
+    (!sameIdentity(reuse.stats, directoryStats) ||
+      !directoryStats.isDirectory() ||
+      directoryStats.mode !== reuse.stats.mode)
+  ) {
+    throw new Error(`Cleanup quarantine changed identity at ${directory}`);
+  }
+  return { path: directory, stats: directoryStats };
+}
+
 async function quarantineOwnedPath(
   path: string,
   expected: BigIntStats | undefined,
   label: string,
+  reuse?: PrivateDirectory,
 ): Promise<QuarantineOutcome> {
   const beforeStats = await currentOwnedPath(path, expected, label);
   if (!beforeStats) {
     return { kind: "absent" };
   }
-  const directory = temporaryDirectoryPath(path);
-  await mkdir(directory, { mode: 0o700 });
-  const directoryStats = await lstat(directory, { bigint: true });
-  assertCreatedDirectoryOwner(directoryStats, directory);
-  const quarantined = join(directory, "entry");
+  const { path: directory, stats: directoryStats } = await prepareQuarantine(path, reuse);
+  // Only a newly created directory can assume that a fixed name is free.
+  const quarantined = join(directory, reuse ? randomUUID() : "entry");
   try {
     await rename(path, quarantined);
   } catch (error) {
-    await removeEmptyOwnedDirectory(directory, directoryStats, "Cleanup quarantine");
+    if (!reuse) {
+      await removeEmptyOwnedDirectory(directory, directoryStats, "Cleanup quarantine");
+    }
     if (isCode(error, "ENOENT")) {
       return { kind: "moved-elsewhere" };
     }
@@ -119,7 +146,9 @@ async function quarantineOwnedPath(
     throw error;
   }
   if (!expected || !sameIdentity(expected, stats)) {
-    throw new Error(`${label} changed after validation and was preserved at ${quarantined}`);
+    throw new PrivateEntryChangedError(
+      `${label} changed after validation and was preserved at ${quarantined}`,
+    );
   }
   return {
     kind: "quarantined",
@@ -142,8 +171,9 @@ export async function unlinkOwnedPath(
   expected: BigIntStats | undefined,
   label: string,
   expectedFile?: FileState,
+  reuse?: PrivateDirectory,
 ): Promise<CleanupOutcome> {
-  const quarantine = await quarantineOwnedPath(path, expected, label);
+  const quarantine = await quarantineOwnedPath(path, expected, label, reuse);
   if (quarantine.kind !== "quarantined") {
     return quarantine;
   }
@@ -156,11 +186,15 @@ export async function unlinkOwnedPath(
       !sameSnapshotStats(entry.stats, current.stats) ||
       !expectedFile.bytes.equals(current.bytes)
     ) {
-      throw new Error(`${label} changed after verification and was preserved at ${entry.path}`);
+      throw new PrivateEntryChangedError(
+        `${label} changed after verification and was preserved at ${entry.path}`,
+      );
     }
   }
   await unlink(entry.path);
-  await removeEmptyOwnedDirectory(entry.directory, entry.directoryStats, "Cleanup quarantine");
+  if (!reuse) {
+    await removeEmptyOwnedDirectory(entry.directory, entry.directoryStats, "Cleanup quarantine");
+  }
   return { kind: "unlinked" };
 }
 

@@ -1,12 +1,12 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters, Text } from "@earendil-works/pi-tui";
+import { replaceControlCharacters, type Component, type Text } from "@earendil-works/pi-tui";
 import { Type, type Static, type TSchema } from "typebox";
 import type * as Editing from "./apply-edits.ts";
 import { isRecord, MAX_BATCH_FILES, MAX_EDITS_PER_FILE } from "./editing/contracts.ts";
 import { resolveInputPath } from "./native-path.ts";
-import { bindPatchPaths, parsePatch, PATCH_GRAMMAR } from "./patch/parser.ts";
-import { editingResultRenderer } from "./tool-rendering.ts";
+import { bindPatchPaths, readPatch, PATCH_GRAMMAR } from "./patch/parser.ts";
+import { editingResultRenderer, updateText } from "./tool-rendering.ts";
 import { receiptSchema, toolResult } from "./tool-results.ts";
 
 export { EDITING_TOOL_NAMES } from "./editing/contracts.ts";
@@ -289,7 +289,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     },
     getLocalEditTargets(params) {
       return {
-        paths: parsePatch(params.input).paths.map(({ path }) => path),
+        paths: readPatch(params.input).paths.map(({ path }) => path),
         preview: params.preview === true,
       };
     },
@@ -308,7 +308,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
       const rawArgs: unknown = args;
       if (isRecord(rawArgs) && typeof rawArgs.input === "string") {
         try {
-          const operations = parsePatch(rawArgs.input).operations;
+          const operations = readPatch(rawArgs.input).operations;
           if (operations.length > 0) {
             paths = operations
               .map((operation) => replaceControlCharacters(operation.path))
@@ -321,11 +321,10 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
       }
       const previewPrefix = isRecord(rawArgs) && rawArgs.preview === true ? "preview; " : "";
       const color = parsed || context.argsComplete ? "accent" : "muted";
-      return new Text(
+      return updateText(
+        context.lastComponent,
         theme.fg("toolTitle", theme.bold("apply_patch ")) +
           theme.fg(color, `${previewPrefix}${paths}`),
-        0,
-        0,
       );
     },
   };
@@ -509,13 +508,16 @@ function renderStructuredCall(
   toolName: string,
   args: unknown,
   theme: Theme,
-  context: { readonly argsComplete: boolean },
+  context: { readonly argsComplete: boolean; readonly lastComponent: Component | undefined },
 ): Text {
   const title = theme.fg("toolTitle", theme.bold(`${toolName} `));
   const { label, hasPaths } = structuredCallLabel(args);
   if (!hasPaths) {
     const fallback = context.argsComplete || label.endsWith("…") ? label : `${label}…`;
-    return new Text(fallback.length > 0 ? `${title}${theme.fg("muted", fallback)}` : title, 0, 0);
+    return updateText(
+      context.lastComponent,
+      fallback.length > 0 ? `${title}${theme.fg("muted", fallback)}` : title,
+    );
   }
-  return new Text(`${title}${theme.fg("accent", label)}`, 0, 0);
+  return updateText(context.lastComponent, `${title}${theme.fg("accent", label)}`);
 }

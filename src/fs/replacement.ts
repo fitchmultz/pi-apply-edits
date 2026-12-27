@@ -458,6 +458,10 @@ class ReplacementPublication {
         retained.stats,
         "Recovery link",
         retained,
+        this.temporaryDirectoryStats && {
+          path: this.temporaryDirectory,
+          stats: this.temporaryDirectoryStats,
+        },
       );
       if (outcome.kind !== "unlinked") {
         this.warnings.push(
@@ -465,6 +469,8 @@ class ReplacementPublication {
         );
       }
     } catch (error) {
+      // A deliberately preserved recovery file owns its container now.
+      this.temporaryCleanupFailed = error instanceof PrivateEntryChangedError;
       this.warnings.push(
         `The edit was committed, but recovery cleanup failed and its final state is unknown; the previous content may remain at ${this.recovery} or elsewhere, or only leftover temporary directories may remain: ${errorMessage(error)}`,
       );

@@ -59,6 +59,11 @@ function asContentPlanError(error: unknown): FileContentPlanError {
     : new FileContentPlanError(errorMessage(error), { cause: error });
 }
 
+type Draft = PlannedMutation & {
+  readonly originalText: string;
+  readonly nextText: string;
+};
+
 type EntryMutationInput = Extract<MutationInput, { readonly kind: "delete" | "patch" }>;
 type ContentMutationInput = Exclude<MutationInput, { readonly kind: "delete" }>;
 
@@ -104,7 +109,7 @@ async function planEntry(
   inputPath: string,
   options: ExecutionOptions,
   recordSize: (bytes: number) => void,
-): Promise<PlannedMutation> {
+): Promise<Draft> {
   const displayPath = displayPathFor(inputPath, options.cwd);
   const entry = await captureEntrySnapshot(inputPath, !options.preview);
   if (entry === undefined) {
@@ -293,7 +298,7 @@ async function planContent(
   inputPath: string,
   options: ExecutionOptions,
   recordSize: (bytes: number) => void,
-): Promise<PlannedMutation> {
+): Promise<Draft> {
   const displayPath = displayPathFor(inputPath, options.cwd);
   const snapshot = await captureSnapshot(inputPath, !options.preview);
   if (snapshot !== undefined) {
@@ -364,7 +369,7 @@ export async function planFile(
   inputPath: string,
   options: ExecutionOptions,
   recordSize: (bytes: number) => void,
-): Promise<PlannedMutation> {
+): Promise<Draft> {
   throwIfAborted(options.signal);
   assertPlannedPathBudget(displayPathFor(inputPath, options.cwd), [inputPath]);
   const plan = isEntryMutation(input)

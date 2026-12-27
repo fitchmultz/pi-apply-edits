@@ -11,10 +11,7 @@ import type {
 } from "../src/fs/contracts.ts";
 import type { ReadonlyPatchUpdate } from "../src/patch/source.ts";
 
-declare const content: Pick<
-  PlannedMutation,
-  "inputPath" | "displayPath" | "nextBytes" | "originalText" | "nextText" | "matches"
->;
+declare const content: Pick<PlannedMutation, "inputPath" | "displayPath" | "nextBytes" | "matches">;
 declare const snapshot: ReadonlyFileSnapshot;
 declare const entry: ReadonlyEntrySnapshot;
 declare const movePlan: ReadonlyEntryMovePlan;

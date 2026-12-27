@@ -9,6 +9,7 @@ import { test as nodeTest } from "node:test";
 import { promisify } from "node:util";
 import {
   initTheme,
+  truncateHead,
   type AgentToolResult,
   type BuildSystemPromptOptions,
   type Theme,
@@ -17,6 +18,7 @@ import {
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { TSchema } from "typebox";
 import { createEditingTools, EDITING_TOOL_NAMES } from "../src/tools.ts";
+import { toolResult } from "../src/tool-results.ts";
 import {
   maySupportExistingFileReplacement,
   supportsExistingFileReplacement,
@@ -374,6 +376,151 @@ nodeTest("local edit targets follow prepared paths and preview flags after appro
   });
   assert.throws(() => apply.getLocalEditTargets({ input: "malformed" }), /patch/i);
 });
+
+nodeTest(
+  "binding, preflight, execution and display share one parse of the same patch",
+  async (t) => {
+    const { session } = await harness(t);
+    const ctx = session.extensionRunner.createToolContext("parse", undefined);
+    const [apply] = createEditingTools(() => ctx.cwd);
+    assert(apply.prepareArguments && apply.renderCall && apply.renderResult);
+    const path = join(ctx.cwd, "parsed");
+    const input = `*** Begin Patch\n*** Add File: ${path}\n+${"word ".repeat(15000)}\n*** End Patch`;
+    const scans = t.mock.method(String.prototype, "matchAll");
+    const prepared = apply.prepareArguments({ input, preview: true });
+    assert.deepEqual(apply.getLocalEditTargets(prepared), { paths: [path], preview: true });
+    const result = await apply.execute("parse", prepared, undefined, undefined, ctx);
+    assert.equal(result.details?.error, undefined);
+    assert.deepEqual(result.details?.modifiedFiles, []);
+    assert.equal(result.details.files[0]?.status, "unattempted");
+    assert.match(result.details.files[0].diff, /\+word /);
+    await assert.rejects(readFile(path), { code: "ENOENT" });
+    initTheme("dark", false);
+    const { theme } = session.extensionRunner.getUIContext();
+    const context = renderContext(ctx.cwd);
+    const header = apply.renderCall(prepared, theme, context);
+    assert.match(header.render(200).join(""), /parsed/);
+    assert.equal(scans.mock.calls.filter((call) => call.this === input).length, 1);
+    assert.equal(apply.renderCall(prepared, theme, { ...context, lastComponent: header }), header);
+    assert.deepEqual(
+      apply.getLocalEditTargets({ input: input.replace(path, `${path}-other`) }).paths,
+      [`${path}-other`],
+    );
+  },
+);
+
+nodeTest(
+  "result cards reuse wrapping, refresh in-place receipt edits and reset after progress",
+  async (t) => {
+    const { session } = await harness(t);
+    const ctx = session.extensionRunner.createToolContext("draw", undefined);
+    const [, , write] = createEditingTools(() => ctx.cwd);
+    const result = await write.execute(
+      "draw",
+      {
+        files: [{ path: "card", mode: "create", content: "before\n" }],
+        preview: true,
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(result.details?.error, undefined);
+    assert.deepEqual(result.details?.modifiedFiles, []);
+    const file = result.details.files[0];
+    assert(file && write.renderResult);
+    initTheme("dark", false);
+    const { theme } = session.extensionRunner.getUIContext();
+    const options = { expanded: true, isPartial: false };
+    const lastComponent = write.renderResult(result, options, theme, renderContext(ctx.cwd));
+    const context = { ...renderContext(ctx.cwd), lastComponent };
+    const lines = lastComponent.render(100);
+    assert.match(lines.join(""), /\+before/);
+    const redraw = write.renderResult(result, options, theme, context);
+    assert.equal(redraw, lastComponent);
+    assert.equal(redraw.render(100), lines);
+    file.diff = "@@ -1 +1 @@\n+after\n";
+    const updated = write.renderResult(result, options, theme, context);
+    assert.equal(updated, lastComponent);
+    assert.match(updated.render(100).join(""), /\+after/);
+    const collapsed = write.renderResult(result, { ...options, expanded: false }, theme, {
+      ...context,
+      keyHint: () => "Alt-V",
+    });
+    assert.equal(collapsed, lastComponent);
+    assert.match(collapsed.render(100).join(""), /Alt-V/);
+    const progress = write.renderResult(
+      { content: [], details: undefined },
+      { ...options, isPartial: true },
+      theme,
+      context,
+    );
+    assert.equal(progress, lastComponent);
+    assert.match(progress.render(100).join(""), /Planning changes/);
+    assert.match(
+      write.renderResult(result, options, theme, context).render(100).join(""),
+      /\+after/,
+    );
+  },
+);
+
+nodeTest(
+  "bounded preview is byte-for-byte Pi truncateHead across file, line and UTF-8 boundaries",
+  () => {
+    const limit = 50 * 1024;
+    const cases = [
+      ["", ""],
+      ["path", ""],
+      ["a", "one\n", "b", "two\n"],
+      ["a", "x\n\n", "b", "y"],
+      ["a".repeat(limit + 1), "tail"],
+      ["a".repeat(limit), "tail"],
+      ["a", "🌵".repeat(limit)],
+      ...[-2, -1, 0, 1, 2].flatMap((offset) => [
+        ["p", "x".repeat(limit - 2 + offset)],
+        ["p", "x".repeat(limit - 3 + offset) + "\n", "q", "tail"],
+        ["p", "🌵".repeat(12799) + "x".repeat(2 + offset)],
+        ["p", "row\n".repeat(1999 + offset)],
+        ["p", "row\n".repeat(1999 + offset), "q", "tail"],
+        ["p", "\n".repeat(1999 + offset) + "tail"],
+      ]),
+    ];
+    const previews = cases.map((parts) => {
+      const files = [];
+      for (let i = 0; i < parts.length; i += 2) {
+        files.push({
+          path: parts[i] ?? "",
+          diff: parts[i + 1] ?? "",
+          diffTruncated: false,
+          operation: "edit" as const,
+          status: "unattempted" as const,
+          editsRequested: 1,
+          editsApplied: 0,
+          warnings: [],
+          matches: [],
+        });
+      }
+      const expected = truncateHead(
+        files
+          .filter((f) => f.diff !== "")
+          .map((f) => `${f.path}\n${f.diff}`)
+          .join("\n"),
+      );
+      const actual = toolResult({
+        summary: "ok",
+        details: { preview: true, modifiedFiles: [], files },
+      });
+      const suffix = expected.truncated
+        ? "\n[Preview truncated. Inspect per-file generated diffs in direct details or nested receipts; diffTruncated marks omitted diffs.]"
+        : "";
+      return { actual: actual.content[1]?.text ?? "", expected: expected.content + suffix };
+    });
+    assert.deepEqual(
+      previews.map((p) => p.actual),
+      previews.map((p) => p.expected),
+    );
+  },
+);
 
 nodeTest(
   "preflight and execution agree on a redirected move after the directory changes",

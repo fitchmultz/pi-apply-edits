@@ -1,6 +1,6 @@
-import { FILE_HEADERS_ONLY, formatPatch, structuredPatch, type StructuredPatch } from "diff";
+import type { BatchDiffs } from "./diff-runner.ts";
+import type { BoundedPatch } from "./diff.ts";
 import { PublicationError } from "../file-system.ts";
-import { countTextLines } from "./text.ts";
 import { displayPathFor, resolveInputPath } from "../native-path.ts";
 import {
   diffTotals,
@@ -24,7 +24,7 @@ export class BatchPublicationError extends Error {
     this.details = details;
   }
 }
-type ReceiptEvidence = Omit<FileReceipt, "status" | "editsApplied">;
+export type ReceiptEvidence = Omit<FileReceipt, "status" | "editsApplied">;
 type FileProgress = { readonly evidence: ReceiptEvidence } & (
   | { readonly stage: "unreached" | "planned" }
   | {
@@ -83,54 +83,12 @@ function unchangedEditWarnings(plan: PlannedMutation): string[] {
 export function stripNoWritesSuffix(message: string): string {
   return message.replace(/(?:\n| )No changes were written\./g, "");
 }
-const PATCH_OPTIONS = { context: 3, timeout: 100, maxEditLength: 4_000 };
-const OMITTED_DIFF = {
-  diff: "",
-  diffTruncated: true,
-  addedLines: undefined,
-  deletedLines: undefined,
-};
-
-type BoundedPatch = Pick<
-  ApplyEditsDetails,
-  "diff" | "diffTruncated" | "addedLines" | "deletedLines"
->;
-function boundedPatch(path: string, oldText: string, newText: string, bytes: number): BoundedPatch {
-  if (oldText === newText) {
-    return { diff: "", diffTruncated: false, addedLines: 0, deletedLines: 0 };
-  }
-  if (bytes > 1024 * 1024 || countTextLines(oldText) + countTextLines(newText) > 20_000) {
-    return OMITTED_DIFF;
-  }
-  const patch = structuredPatch(path, path, oldText, newText, undefined, undefined, PATCH_OPTIONS);
-  if (patch === undefined) {
-    return OMITTED_DIFF;
-  }
-  return formatBoundedPatch(patch);
-}
-
-function formatBoundedPatch(patch: StructuredPatch): BoundedPatch {
-  let addedLines = 0;
-  let deletedLines = 0;
-  for (const hunk of patch.hunks) {
-    for (const line of hunk.lines) {
-      if (line.startsWith("+")) {
-        addedLines++;
-      } else if (line.startsWith("-")) {
-        deletedLines++;
-      }
-    }
-  }
-  return {
-    diff: formatPatch(patch, FILE_HEADERS_ONLY),
-    diffTruncated: false,
-    addedLines,
-    deletedLines,
-  };
-}
-function receiptContent(
+async function receiptContent(
   plan: PlannedMutation,
-): BoundedPatch & Required<Pick<ApplyEditsDetails, "bytesBefore" | "bytesAfter">> {
+  oldText: string,
+  newText: string,
+  diffs: BatchDiffs,
+): Promise<BoundedPatch & Required<Pick<ApplyEditsDetails, "bytesBefore" | "bytesAfter">>> {
   if (plan.operation === "delete" || (plan.operation === "move" && plan.snapshot === undefined)) {
     const entry = plan.operation === "delete" ? plan.entry : plan.movePlan.entry;
     const bytesBefore = Number(entry.stats.size);
@@ -148,15 +106,15 @@ function receiptContent(
   return {
     bytesBefore,
     bytesAfter,
-    ...boundedPatch(plan.displayPath, plan.originalText, plan.nextText, bytesBefore + bytesAfter),
+    ...(await diffs.patch({ path: plan.displayPath, oldText, newText }, bytesBefore + bytesAfter)),
   };
 }
 function receiptForPlan(
   plan: PlannedMutation,
   preview: boolean,
   editsRequested: number,
+  content: Awaited<ReturnType<typeof receiptContent>>,
 ): ReceiptEvidence {
-  const content = receiptContent(plan);
   return {
     path: plan.inputPath,
     operation: plan.operation,
@@ -402,11 +360,21 @@ export class BatchReceipts {
     const file = required(this.files[index]);
     this.files[index] = { ...file, evidence: { ...file.evidence, bytesBefore } };
   }
-  plan(index: number, plan: PlannedMutation): void {
+  async prepare(
+    index: number,
+    plan: PlannedMutation,
+    oldText: string,
+    newText: string,
+    diffs: BatchDiffs,
+  ): Promise<ReceiptEvidence> {
     const { editsRequested } = required(this.files[index]).evidence;
+    const content = await receiptContent(plan, oldText, newText, diffs);
+    return receiptForPlan(plan, this.preview, editsRequested, content);
+  }
+  plan(index: number, evidence: ReceiptEvidence): void {
     this.files[index] = {
       stage: "planned",
-      evidence: receiptForPlan(plan, this.preview, editsRequested),
+      evidence,
     };
   }
   hasCompleted(index: number): boolean {

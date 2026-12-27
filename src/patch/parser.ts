@@ -11,6 +11,7 @@ import {
   validateText,
   type PatchChunk,
   type PatchOperation,
+  type ReadonlyPatchOperation,
   type SourceLine,
 } from "./source.ts";
 
@@ -237,9 +238,26 @@ export function parsePatch(input: string): ParsedPatch {
   return new PatchParser(input).parse();
 }
 
+interface PatchView {
+  readonly operations: readonly ReadonlyPatchOperation[];
+  readonly paths: readonly Readonly<PathSpan>[];
+}
+
+let lastPatch: { readonly input: string; readonly parsed: PatchView } | undefined;
+
+/** Only internal read-only consumers share a parse. Public parsePatch callers own their result. */
+export function readPatch(input: string): PatchView {
+  if (lastPatch && lastPatch.input === input) {
+    return lastPatch.parsed;
+  }
+  const parsed = parsePatch(input);
+  lastPatch = { input, parsed };
+  return parsed;
+}
+
 /** Bind only parsed headers; body text and absolute path spellings are unchanged. */
 export function bindPatchPaths(input: string, cwd: string): string {
-  const { paths } = parsePatch(input);
+  const { paths } = readPatch(input);
   validateText(cwd, "cwd");
   if (!isAbsolute(cwd)) {
     throw new Error("cwd must be absolute");

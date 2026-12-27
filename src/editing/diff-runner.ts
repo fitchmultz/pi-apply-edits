@@ -1,0 +1,85 @@
+import { Worker } from "node:worker_threads";
+import { computeDiff, OMITTED_DIFF, type BoundedPatch, type DiffInput } from "./diff.ts";
+import { countTextLines } from "./text.ts";
+
+/** One synchronous computation per message, so responses arrive in submission order. */
+class DiffWorker {
+  private readonly worker: Worker;
+  private readonly pending: PromiseWithResolvers<BoundedPatch | undefined>[] = [];
+  private stopped = false;
+
+  constructor() {
+    const entry = import.meta.url.endsWith(".ts") ? "./diff-worker.ts" : "./diff-worker.js";
+    this.worker = new Worker(new URL(entry, import.meta.url), { execArgv: [] });
+    this.worker.on("message", (patch: BoundedPatch) => this.pending.shift()?.resolve(patch));
+    this.worker.on("error", () => this.stop());
+    this.worker.on("exit", () => this.stop());
+  }
+
+  private stop(): void {
+    this.stopped = true;
+    for (const request of this.pending.splice(0)) {
+      request.resolve(undefined);
+    }
+  }
+
+  async run(input: DiffInput): Promise<BoundedPatch> {
+    if (this.stopped) {
+      return computeDiff(input);
+    }
+    const request = Promise.withResolvers<BoundedPatch | undefined>();
+    this.worker.postMessage(input, []);
+    this.pending.push(request);
+    return (await request.promise) ?? computeDiff(input);
+  }
+
+  async close(): Promise<void> {
+    await this.worker.terminate();
+  }
+}
+
+// Share the limit across simultaneous calls. No idle workers survive the last planning window.
+const workers: DiffWorker[] = [];
+let users = 0;
+let next = 0;
+
+export class BatchDiffs {
+  private active = false;
+
+  async patch(input: DiffInput, bytes: number): Promise<BoundedPatch> {
+    const { oldText, newText } = input;
+    if (oldText === newText) {
+      return { diff: "", diffTruncated: false, addedLines: 0, deletedLines: 0 };
+    }
+    if (bytes > 1024 * 1024) {
+      return OMITTED_DIFF;
+    }
+    const lines = countTextLines(oldText) + countTextLines(newText);
+    if (lines > 20_000) {
+      return OMITTED_DIFF;
+    }
+    if (lines < 1000 && bytes < 64 * 1024) {
+      return computeDiff(input);
+    }
+    if (!this.active) {
+      this.active = true;
+      users++;
+    }
+    try {
+      const slot = next++ % 2;
+      const worker = workers[slot] ?? new DiffWorker();
+      workers[slot] = worker;
+      return await worker.run(input);
+    } catch {
+      // Hosts that prohibit worker creation still get the same bounded receipt.
+      return computeDiff(input);
+    }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    if (this.active && --users === 0) {
+      next = 0;
+      await Promise.all(workers.splice(0).map((worker) => worker.close()));
+    }
+  }
+}

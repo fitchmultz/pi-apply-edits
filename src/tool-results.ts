@@ -1,5 +1,9 @@
 import { StringEnum, type JsonValue } from "@earendil-works/pi-ai";
-import { truncateHead } from "@earendil-works/pi-coding-agent";
+import {
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_LINES,
+  truncateHead,
+} from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import type { ApplyEditsBatchDetails, EditingExecution } from "./apply-edits.ts";
 import type {
@@ -67,16 +71,47 @@ export const receiptSchema = Type.Object({
   previewDiffTruncated: Type.Optional(Type.Literal(true)),
 });
 
+/** Keep one character past the limit so Pi still decides exactly which complete lines fit. */
+function previewPrefix(files: readonly ReadonlyFileReceipt[]): string {
+  let remaining = DEFAULT_MAX_BYTES;
+  let lines = DEFAULT_MAX_LINES;
+  const parts: string[] = [];
+  for (const file of files) {
+    if (file.diff.length === 0) {
+      continue;
+    }
+    for (const part of [parts.length === 0 ? "" : "\n", file.path, "\n", file.diff]) {
+      const prefix = part.slice(0, remaining + 1);
+      let start = 0;
+      for (
+        let newline = prefix.indexOf("\n");
+        lines > 0 && newline !== -1;
+        newline = prefix.indexOf("\n", start)
+      ) {
+        lines--;
+        start = newline + 1;
+      }
+      if (lines === 0 && start < prefix.length) {
+        parts.push(prefix.slice(0, start + 1));
+        return parts.join("");
+      }
+      parts.push(prefix);
+      remaining -= Buffer.byteLength(prefix);
+      if (remaining < 0) {
+        return parts.join("");
+      }
+    }
+  }
+  return parts.join("");
+}
+
 function previewDiff(
   result: ReadonlyEditingExecution,
 ): { readonly text: string; readonly truncated: boolean } | undefined {
   if (result.details.preview !== true) {
     return;
   }
-  const diffs = result.details.files
-    .filter((file) => file.diff.length > 0)
-    .map((file) => `${file.path}\n${file.diff}`)
-    .join("\n");
+  const diffs = previewPrefix(result.details.files);
   if (diffs.length === 0) {
     return;
   }
