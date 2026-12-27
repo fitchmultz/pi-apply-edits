@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { applyPatchToFiles } from "../src/apply-edits.ts";
 import { applyPatchUpdate, bindPatchPaths, parsePatch, type PatchOperation } from "../src/patch.ts";
+import { readPatch } from "../src/patch/parser.ts";
 
 const wrap = (body: string) => `*** Begin Patch\n${body}\n*** End Patch`;
 function update(body: string): Extract<PatchOperation, { kind: "update" }> {
@@ -256,6 +257,8 @@ nodeTest("binds original UTF-16 header spans only, expanding leading ~/", () => 
   const cwd = resolve("/tmp", "literal-cwd");
   const bound = bindPatchPaths(input, cwd);
   const rebound = parsePatch(bound);
+  assert.deepEqual(readPatch(bound), rebound);
+  assert.deepEqual(readPatch(input), parsed);
   const home = homedir();
   const homePrefix = home.endsWith("/") ? home : `${home}/`;
   assert.deepEqual(

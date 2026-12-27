@@ -1,4 +1,4 @@
-import { parsePatch } from "./patch.ts";
+import { readPatch } from "./patch/parser.ts";
 import type { ReadonlyPatchOperation } from "./patch/source.ts";
 import { executeFileBatch } from "./editing/batch.ts";
 import { snapshotEdits } from "./editing/validation.ts";
@@ -169,7 +169,7 @@ export async function applyPatchToFiles(
   onProgress?: (summary: string) => void,
 ): Promise<EditingExecution> {
   try {
-    return await executeFileBatch(parsePatch(input).operations.map(patchMutation), {
+    return await executeFileBatch(readPatch(input).operations.map(patchMutation), {
       cwd,
       preview,
       signal,

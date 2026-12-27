@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters, Text } from "@earendil-works/pi-tui";
+import { replaceControlCharacters, Text, type Component } from "@earendil-works/pi-tui";
 import type { TSchema } from "typebox";
 import type { ApplyEditsBatchDetails } from "./apply-edits.ts";
 import { diffTotals, isRecord, type DiffTotals } from "./editing/contracts.ts";
@@ -173,17 +174,38 @@ function extractTextMessage(content: unknown): string {
   return "";
 }
 
-export const editingResultRenderer: NonNullable<
-  ToolDefinition<TSchema, RenderedDetails, unknown>["renderResult"]
-> = (result, options, theme, context) => {
-  const rawContent: unknown = result.content;
-  const message = extractTextMessage(rawContent);
-  if (options.isPartial) {
-    return new Text(theme.fg("muted", message.length > 0 ? message : "Planning changes…"), 0, 0);
+interface Card {
+  readonly receipt: CardReceipt;
+  readonly message: string;
+  readonly expanded: boolean;
+  readonly isError: boolean;
+  readonly cwd: string;
+  readonly hint: string | undefined;
+  readonly theme: Theme;
+  readonly colors: Theme["colors"];
+}
+
+const cards = new WeakMap<Text, Card>();
+
+function matchesCard(previous: Text, card: Card): boolean {
+  const cached = cards.get(previous);
+  // Hooks can edit details in place, and Pi's theme proxy survives theme changes.
+  return (
+    cached?.theme === card.theme && cached.colors === card.colors && isDeepStrictEqual(cached, card)
+  );
+}
+
+export function updateText(previous: Component | undefined, text: string): Text {
+  if (previous instanceof Text) {
+    previous.setText(text);
+    cards.delete(previous);
+    return previous;
   }
-  const rawDetails: unknown = result.details;
-  const receipt = cardReceipt(rawDetails);
-  const failed = context.isError || receipt.error !== undefined;
+  return new Text(text, 0, 0);
+}
+
+function formatCard({ message, receipt, isError, expanded, cwd, theme, hint }: Card): string {
+  const failed = isError || receipt.error !== undefined;
   const style = outcomeStyle(receipt, failed);
   const summary = (text: string, counts?: DiffTotals): string => {
     const prefix = `${style.symbol} `;
@@ -200,22 +222,51 @@ export const editingResultRenderer: NonNullable<
       theme.fg(style.color, after)
     );
   };
-  if (options.expanded) {
+  if (expanded) {
     const preview = receipt.preview === true;
-    return new Text(
-      summary(message) +
-        receipt.files.map((file) => renderFile(file, preview, theme, context.cwd)).join(""),
-      0,
-      0,
+    return (
+      summary(message) + receipt.files.map((file) => renderFile(file, preview, theme, cwd)).join("")
     );
   }
-  const [firstLine = "", ...laterLines] = message.split("\n");
-  if (laterLines.length === 0 && receipt.files.length === 0) {
-    return new Text(summary(firstLine), 0, 0);
+  const [firstLine = ""] = message.split("\n", 1);
+  if (hint === undefined) {
+    return summary(firstLine);
   }
   const headline = summary(firstLine, batchCounts(receipt, failed));
   // The expanded card adds the rest of the message and every file's outcome and diff. The hint
   // has its own row, as in Pi's own cards: appended to a long summary, it breaks across rows.
-  const hint = context.keyHint("app.tools.expand", "to expand");
-  return new Text(`${headline}\n${theme.fg("muted", "(")}${hint}${theme.fg("muted", ")")}`, 0, 0);
+  return `${headline}\n${theme.fg("muted", "(")}${hint}${theme.fg("muted", ")")}`;
+}
+
+export const editingResultRenderer: NonNullable<
+  ToolDefinition<TSchema, RenderedDetails, unknown>["renderResult"]
+> = (result, options, theme, context) => {
+  const previous = context.lastComponent;
+  const message = extractTextMessage(result.content);
+  if (options.isPartial) {
+    return updateText(
+      previous,
+      theme.fg("muted", message.length > 0 ? message : "Planning changes…"),
+    );
+  }
+  const receipt = cardReceipt(result.details);
+  const card: Card = {
+    message,
+    receipt,
+    expanded: options.expanded,
+    isError: context.isError,
+    cwd: context.cwd,
+    theme,
+    colors: theme.colors,
+    hint:
+      !options.expanded && (message.includes("\n") || receipt.files.length > 0)
+        ? context.keyHint("app.tools.expand", "to expand")
+        : undefined,
+  };
+  if (previous instanceof Text && matchesCard(previous, card)) {
+    return previous;
+  }
+  const component = updateText(previous, formatCard(card));
+  cards.set(component, card);
+  return component;
 };

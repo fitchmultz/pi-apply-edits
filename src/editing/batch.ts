@@ -36,7 +36,9 @@ import {
   failedExecution,
   stripNoWritesSuffix,
   unreachedMutations,
+  type ReceiptEvidence,
 } from "./receipts.ts";
+import { BatchDiffs } from "./diff-runner.ts";
 import {
   FileContentPlanError,
   isEntryMutation,
@@ -85,7 +87,10 @@ interface ContentFailure {
 type PlanningOutcome = {
   readonly item: ResolvedMutation;
   readonly bytesBefore: number | undefined;
-} & ({ readonly plan: PlannedMutation } | { readonly error: Error });
+} & (
+  | { readonly plan: PlannedMutation; readonly evidence: ReceiptEvidence }
+  | { readonly error: Error }
+);
 type PreparationOutcome = { readonly prepared: PreparedReplacement } | { readonly error: Error };
 
 function outcomeError(error: unknown): Error {
@@ -264,23 +269,30 @@ class EditingBatch {
     plans: Map<number, PlannedEntry>,
     item: ResolvedMutation,
     plan: PlannedMutation,
+    evidence: ReceiptEvidence,
   ): void {
     plans.set(item.index, {
       plan,
       stagedRoot: rootKey(plan, item.destination?.targetKey ?? item.targetKey),
     });
-    this.receipts.plan(item.index, plan);
+    this.receipts.plan(item.index, evidence);
     this.options.onProgress?.(
       `${this.options.preview ? "Previewed" : "Planned"} ${plans.size}/${this.files.length}: ${plan.displayPath}. ${this.options.preview ? "No files written." : "No targets published."}`,
     );
   }
-  private async planOne(item: ResolvedMutation): Promise<PlanningOutcome> {
+  private async planOne(item: ResolvedMutation, diffs: BatchDiffs): Promise<PlanningOutcome> {
     let bytesBefore: number | undefined;
     try {
-      const plan = await planFile(item.file, item.inputPath, this.options, (bytes) => {
-        bytesBefore = bytes;
-      });
-      return { item, bytesBefore, plan };
+      const { originalText, nextText, ...plan } = await planFile(
+        item.file,
+        item.inputPath,
+        this.options,
+        (bytes) => {
+          bytesBefore = bytes;
+        },
+      );
+      const evidence = await this.receipts.prepare(item.index, plan, originalText, nextText, diffs);
+      return { item, bytesBefore, plan, evidence };
     } catch (error) {
       return { item, bytesBefore, error: outcomeError(error) };
     }
@@ -298,7 +310,7 @@ class EditingBatch {
       if ("error" in outcome) {
         throw outcome.error;
       }
-      this.recordPlannedFile(plans, item, outcome.plan);
+      this.recordPlannedFile(plans, item, outcome.plan, outcome.evidence);
       return;
     } catch (error) {
       this.receipts.fail([item.index]);
@@ -309,13 +321,14 @@ class EditingBatch {
     }
   }
   private async planFiles(): Promise<PlannedBatch> {
+    await using diffs = new BatchDiffs();
     const plans = new Map<number, PlannedEntry>();
     const contentFailures: ContentFailure[] = [];
     const omittedFailureIndices: number[] = [];
     const { resolved } = this.resolved;
     for (let start = 0; start < resolved.length; start += FILE_IO_CONCURRENCY) {
       const window = resolved.slice(start, start + FILE_IO_CONCURRENCY);
-      const outcomes = await Promise.all(window.map((item) => this.planOne(item)));
+      const outcomes = await Promise.all(window.map((item) => this.planOne(item, diffs)));
       for (const outcome of outcomes) {
         const failure = this.recordOutcome(plans, outcome);
         if (failure === undefined) {

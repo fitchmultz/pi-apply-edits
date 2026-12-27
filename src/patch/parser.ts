@@ -11,6 +11,7 @@ import {
   validateText,
   type PatchChunk,
   type PatchOperation,
+  type ReadonlyPatchOperation,
   type SourceLine,
 } from "./source.ts";
 
@@ -237,27 +238,71 @@ export function parsePatch(input: string): ParsedPatch {
   return new PatchParser(input).parse();
 }
 
+interface PatchView {
+  readonly operations: readonly ReadonlyPatchOperation[];
+  readonly paths: readonly Readonly<PathSpan>[];
+}
+
+// Keep just the raw and cwd-bound spellings of the latest patch. Pi renders the
+// former even after preflight and execution have consumed the latter.
+const patchViews = new Map<string, PatchView>();
+
+/** Only internal read-only consumers share a parse. Public parsePatch callers own their result. */
+export function readPatch(input: string): PatchView {
+  const cached = patchViews.get(input);
+  if (cached) {
+    return cached;
+  }
+  const parsed = parsePatch(input);
+  patchViews.clear();
+  patchViews.set(input, parsed);
+  return parsed;
+}
+
 /** Bind only parsed headers; body text and absolute path spellings are unchanged. */
 export function bindPatchPaths(input: string, cwd: string): string {
-  const { paths } = parsePatch(input);
+  const parsed = readPatch(input);
   validateText(cwd, "cwd");
   if (!isAbsolute(cwd)) {
     throw new Error("cwd must be absolute");
   }
-  let result = input;
-  for (const span of paths.toReversed()) {
-    if (result.slice(span.start, span.end) !== span.text) {
+  const names = new Map<string, string>();
+  const parts: string[] = [];
+  let cursor = 0;
+  let shift = 0;
+  const paths = parsed.paths.map((span) => {
+    if (input.slice(span.start, span.end) !== span.text) {
       throw new Error(
         "Patch path offsets changed after parsing; refusing to bind a different path",
       );
     }
-    if (!isAbsolute(span.path)) {
-      const bound = operationPath(span.path, cwd);
-      if (/[\r\n]/.test(bound)) {
-        throw new Error("Patch path contains a line break after working-directory binding");
-      }
-      result = result.slice(0, span.start) + bound + result.slice(span.end);
+    const path = isAbsolute(span.path) ? span.path : operationPath(span.path, cwd);
+    if (/[\r\n]/.test(path)) {
+      throw new Error("Patch path contains a line break after working-directory binding");
     }
+    const start = span.start + shift;
+    if (path !== span.path) {
+      names.set(span.path, path);
+      parts.push(input.slice(cursor, span.start), path);
+      cursor = span.end;
+      shift += path.length - span.text.length;
+    }
+    return { start, end: start + path.length, path, text: path };
+  });
+  if (names.size === 0) {
+    return input;
   }
+  parts.push(input.slice(cursor));
+  const result = parts.join("");
+  const operations = parsed.operations.map((operation) => {
+    const path = names.get(operation.path) ?? operation.path;
+    if (operation.kind === "update" && operation.moveTo !== undefined) {
+      return { ...operation, path, moveTo: names.get(operation.moveTo) ?? operation.moveTo };
+    }
+    return { ...operation, path };
+  });
+  patchViews.clear();
+  patchViews.set(input, parsed);
+  patchViews.set(result, { paths, operations });
   return result;
 }

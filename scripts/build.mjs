@@ -3,7 +3,10 @@ import { build } from "esbuild";
 
 await rm("dist", { recursive: true, force: true });
 await build({
-  entryPoints: ["extensions/apply-edits.ts"],
+  entryPoints: {
+    "apply-edits": "extensions/apply-edits.ts",
+    "diff-worker": "src/editing/diff-worker.ts",
+  },
   outdir: "dist/extensions",
   bundle: true,
   format: "esm",

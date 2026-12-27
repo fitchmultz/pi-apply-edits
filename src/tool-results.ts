@@ -1,5 +1,5 @@
 import { StringEnum, type JsonValue } from "@earendil-works/pi-ai";
-import { truncateHead } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import type { ApplyEditsBatchDetails, EditingExecution } from "./apply-edits.ts";
 import type {
@@ -67,16 +67,33 @@ export const receiptSchema = Type.Object({
   previewDiffTruncated: Type.Optional(Type.Literal(true)),
 });
 
+/** UTF-8 needs at least one byte per UTF-16 unit. Keep one extra so Pi detects overflow. */
+function previewPrefix(files: readonly ReadonlyFileReceipt[]): string {
+  let remaining = DEFAULT_MAX_BYTES + 1;
+  const parts: string[] = [];
+  for (const file of files) {
+    if (file.diff.length === 0) {
+      continue;
+    }
+    for (const part of [parts.length === 0 ? "" : "\n", file.path, "\n", file.diff]) {
+      const chunk = part.slice(0, remaining);
+      parts.push(chunk);
+      remaining -= chunk.length;
+      if (remaining <= 0) {
+        return parts.join("");
+      }
+    }
+  }
+  return parts.join("");
+}
+
 function previewDiff(
   result: ReadonlyEditingExecution,
 ): { readonly text: string; readonly truncated: boolean } | undefined {
   if (result.details.preview !== true) {
     return;
   }
-  const diffs = result.details.files
-    .filter((file) => file.diff.length > 0)
-    .map((file) => `${file.path}\n${file.diff}`)
-    .join("\n");
+  const diffs = previewPrefix(result.details.files);
   if (diffs.length === 0) {
     return;
   }

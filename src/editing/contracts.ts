@@ -183,8 +183,6 @@ interface PlannedContent {
   readonly inputPath: string;
   readonly displayPath: string;
   readonly nextBytes: Buffer;
-  readonly originalText: string;
-  readonly nextText: string;
   readonly matches: readonly ReadonlyAppliedEditDetail[];
 }
 export type PlannedMutation = PlannedContent &
