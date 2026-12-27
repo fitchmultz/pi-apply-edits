@@ -2,21 +2,37 @@ import { Worker } from "node:worker_threads";
 import { computeDiff, OMITTED_DIFF, type BoundedPatch, type DiffInput } from "./diff.ts";
 import { countTextLines } from "./text.ts";
 
+// Share the limit across simultaneous calls. No idle workers survive the last planning window.
+const workers: (DiffWorker | undefined)[] = [];
+const retiring = new Set<Promise<void>>();
+const retiringSlots: (Promise<void> | undefined)[] = [];
+let users = 0;
+let next = 0;
+let shutdown = Promise.resolve();
+
+function trackRetiring(closing: Promise<void>): Promise<void> {
+  const tracked = closing.finally(() => {
+    retiring.delete(tracked);
+  });
+  retiring.add(tracked);
+  return tracked;
+}
+
 /** One synchronous computation per message, so responses arrive in submission order. */
 class DiffWorker {
   private readonly worker: Worker;
   private readonly pending: PromiseWithResolvers<BoundedPatch | undefined>[] = [];
-  private readonly evict: (worker: DiffWorker) => void;
+  private readonly evict: (worker: DiffWorker, closing: Promise<void> | undefined) => void;
   private stopped = false;
-  private closing: Promise<number> | undefined;
+  private closing: Promise<void> | undefined;
 
-  constructor(evict: (worker: DiffWorker) => void) {
+  constructor(evict: (worker: DiffWorker, closing: Promise<void> | undefined) => void) {
     this.evict = evict;
     const entry = import.meta.url.endsWith(".ts") ? "./diff-worker.ts" : "./diff-worker.js";
     this.worker = new Worker(new URL(entry, import.meta.url), { execArgv: [] });
     this.worker.on("message", (patch: BoundedPatch) => this.pending.shift()?.resolve(patch));
     this.worker.on("messageerror", () => this.fail());
-    this.worker.on("error", () => this.stop());
+    this.worker.on("error", () => this.fail());
     this.worker.on("exit", () => this.stop());
   }
 
@@ -25,7 +41,7 @@ class DiffWorker {
       return;
     }
     this.stopped = true;
-    this.evict(this);
+    this.evict(this, this.closing);
     for (const request of this.pending.splice(0)) {
       request.resolve(undefined);
     }
@@ -35,8 +51,18 @@ class DiffWorker {
     if (this.stopped) {
       return;
     }
+    this.closing = this.terminate();
     this.stop();
-    this.closing = this.worker.terminate();
+  }
+
+  private terminate(): Promise<void> {
+    this.closing ??= trackRetiring(
+      this.worker.terminate().then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return this.closing;
   }
 
   async run(input: DiffInput): Promise<BoundedPatch> {
@@ -50,27 +76,80 @@ class DiffWorker {
   }
 
   async close(): Promise<void> {
-    this.closing ??= this.worker.terminate();
-    await this.closing;
+    await this.terminate();
   }
 }
 
-// Share the limit across simultaneous calls. No idle workers survive the last planning window.
-const workers: (DiffWorker | undefined)[] = [];
-let users = 0;
-let next = 0;
-let shutdown = Promise.resolve();
+async function drainRetiring(): Promise<void> {
+  while (retiring.size > 0) {
+    await Promise.all(retiring);
+  }
+}
 
-async function closeWorkers(): Promise<void> {
-  await Promise.all(
-    workers.filter((worker) => worker !== undefined).map((worker) => worker.close()),
-  );
-  workers.length = 0;
+function createSlotWorker(slot: number): DiffWorker {
+  const created = new DiffWorker((stopped, closing) => {
+    if (workers[slot] !== stopped) {
+      return;
+    }
+    workers[slot] = undefined;
+    if (closing !== undefined) {
+      retiringSlots[slot] = closing;
+    }
+  });
+  workers[slot] = created;
+  return created;
+}
+
+async function acquireSlotWorker(
+  slot: number,
+  active: () => boolean,
+): Promise<DiffWorker | undefined> {
+  while (active()) {
+    const worker = workers[slot];
+    if (worker !== undefined) {
+      return worker;
+    }
+    const retiringSlot = retiringSlots[slot];
+    if (retiringSlot !== undefined) {
+      await retiringSlot;
+      if (retiringSlots[slot] === retiringSlot) {
+        retiringSlots[slot] = undefined;
+      }
+      continue;
+    }
+    return createSlotWorker(slot);
+  }
+  return undefined;
+}
+
+function closeWorkers(): Promise<void> {
+  const toClose = workers.splice(0);
   next = 0;
+  const prev = shutdown;
+  const closing = Promise.all(
+    toClose.filter((worker) => worker !== undefined).map((worker) => worker.close()),
+  );
+  shutdown = prev.then(() => closing).then(drainRetiring);
+  return shutdown;
 }
 
 export class BatchDiffs {
   private active = false;
+
+  private activate(): void {
+    if (!this.active) {
+      this.active = true;
+      users++;
+    }
+  }
+
+  private async runInSlot(input: DiffInput, slot: number): Promise<BoundedPatch> {
+    const worker = await acquireSlotWorker(slot, () => this.active);
+    if (worker === undefined) {
+      return computeDiff(input);
+    }
+    return worker.run(input);
+  }
 
   async patch(input: DiffInput, bytes: number): Promise<BoundedPatch> {
     const { oldText, newText } = input;
@@ -87,23 +166,15 @@ export class BatchDiffs {
     if (lines < 1000 && bytes < 64 * 1024) {
       return computeDiff(input);
     }
-    if (!this.active) {
-      this.active = true;
-      users++;
-    }
+    this.activate();
     try {
       // A new batch can start while the previous pair of workers is still exiting.
       await shutdown;
+      if (!this.active) {
+        return computeDiff(input);
+      }
       const slot = next++ % 2;
-      const worker =
-        workers[slot] ??
-        new DiffWorker((stopped) => {
-          if (workers[slot] === stopped) {
-            workers[slot] = undefined;
-          }
-        });
-      workers[slot] = worker;
-      return await worker.run(input);
+      return await this.runInSlot(input, slot);
     } catch {
       // Hosts that prohibit worker creation still get the same bounded receipt.
       return computeDiff(input);
@@ -116,8 +187,7 @@ export class BatchDiffs {
     }
     this.active = false;
     if (--users === 0) {
-      shutdown = closeWorkers();
-      await shutdown;
+      await closeWorkers();
     }
   }
 }
