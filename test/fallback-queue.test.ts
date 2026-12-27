@@ -4,14 +4,20 @@ import { test as nodeTest } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
 const failure = new Error("first reservation cancelled");
+const registrationFailure = new Error("second registration failed");
 let writer: PromiseWithResolvers<void>;
 let drained: PromiseWithResolvers<void>;
 
 // A distinct host Promise constructor makes await adopt the reservation via an extra job.
 class HostPromise<T> extends Promise<T> {}
 
-// The single-key host fails the first reservation while an earlier writer holds the second.
 export function withFileMutationQueue<T>(path: string, hold: () => Promise<T>): Promise<T> {
+  if (path === "a-held") {
+    return hold().finally(drained.resolve);
+  }
+  if (path === "b-throw") {
+    throw registrationFailure;
+  }
   if (path === "a-before") {
     return Promise.reject(failure);
   }
@@ -48,11 +54,11 @@ async function loadFallbackQueue() {
   }
 }
 
-async function reservePair(first: string, operation: () => Promise<void>) {
+async function reservePair(first: string, operation: () => Promise<void>, second = "b") {
   writer = Promise.withResolvers();
   drained = Promise.withResolvers();
   const { withMutationLocks } = await loadFallbackQueue();
-  const targets = [first, "b"].map((path, index) => ({
+  const targets = [first, second].map((path, index) => ({
     inputPath: path,
     targetKey: path,
     queueKeys: [path],
@@ -61,6 +67,13 @@ async function reservePair(first: string, operation: () => Promise<void>) {
   }));
   return withMutationLocks(targets, operation, () => Promise.resolve([]));
 }
+
+nodeTest("a synchronous registration failure releases an earlier fallback hold", async (t) => {
+  const operation = t.mock.fn(() => Promise.resolve());
+  await assert.rejects(reservePair("a-held", operation, "b-throw"), registrationFailure);
+  assert.equal(await Promise.race([drained.promise, setImmediate("still held")]), undefined);
+  assert.equal(operation.mock.callCount(), 0);
+});
 
 for (const when of ["before", "after"]) {
   nodeTest(`late fallback key cannot start a write if the first fails ${when} hold`, async (t) => {

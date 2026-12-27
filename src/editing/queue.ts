@@ -247,15 +247,23 @@ async function withOrderedFileLocks<T>(
     }
     return result;
   };
-  const reservations = paths.map((path) => {
-    const reservation = queues.withFileMutationQueue(path, hold);
-    // Subscribe directly: adopting a host promise via await can let a queued hold run first.
-    reservation.catch((error: unknown) => {
-      failed = true;
-      ready.reject(error);
-    });
-    return reservation;
-  });
+  const fail = (error: unknown): void => {
+    failed = true;
+    ready.reject(error);
+  };
+  const reservations: Promise<T>[] = [];
+  try {
+    for (const path of paths) {
+      const reservation = queues.withFileMutationQueue(path, hold);
+      // Subscribe directly: adopting a host promise via await can let a queued hold run first.
+      reservation.catch(fail);
+      reservations.push(reservation);
+    }
+  } catch (error) {
+    // Registration threw before returning a promise. Release any earlier holds.
+    fail(error);
+    throw error;
+  }
   // A host may also fail while releasing a key, after the gate has already opened.
   await Promise.all(reservations);
   return result;
