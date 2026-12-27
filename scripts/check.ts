@@ -19,8 +19,10 @@ if (phase === undefined || phase === "runtime") {
   }
   gates.push("build", "typecheck");
 }
-if (gates.length === 0) {
-  throw new Error("Expected static or runtime");
+if (phase === "native") {
+  checkNative();
+} else if (gates.length === 0) {
+  throw new Error("Expected static, runtime or native");
 }
 
 function checkGlibc(): void {
@@ -50,8 +52,7 @@ function checkNative(): void {
           }).status === 0,
       );
   if (compiler === undefined) {
-    process.stdout.write("Skipping Linux syscall harness: no C23 compiler\n");
-    return;
+    throw new Error("Linux ASan + UBSan requires a C23 compiler. Set CC to a compatible compiler.");
   }
   using directory = mkdtempDisposableSync(join(tmpdir(), "pi-apply-edits-native-"));
   const executable = join(directory.path, "check");

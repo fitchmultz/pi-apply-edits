@@ -20,8 +20,7 @@ import {
 } from "../path-budget.ts";
 import { applyPatchUpdate } from "../patch.ts";
 import type { ReadonlyPatchUpdate } from "../patch/source.ts";
-import { resolveInputPath } from "../native-path.ts";
-import { displayPathFor } from "./receipts.ts";
+import { displayPathFor, resolveInputPath } from "../native-path.ts";
 import {
   decodeText,
   countLeadingBomCharacters,

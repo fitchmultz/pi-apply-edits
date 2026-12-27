@@ -174,7 +174,7 @@ export async function changedLinkInPath(
   };
   return walk(path);
 }
-function registrationSettled(): void {
+function ignoreSettlement(): void {
   // Settlement advances ordering; the returned operation owns the actual failure.
 }
 let canonicalLockRegistration = Promise.resolve();
@@ -183,7 +183,7 @@ export function registerMutation<T>(
 ): Promise<T> {
   // Discovery/reservation is ordered, but publication does not block unrelated discovery.
   const registration = canonicalLockRegistration.then(discover);
-  canonicalLockRegistration = registration.then(registrationSettled, registrationSettled);
+  canonicalLockRegistration = registration.then(ignoreSettlement, ignoreSettlement);
   return registration.then(({ operation }) => operation);
 }
 const createMutationKey = Symbol("create");
@@ -231,18 +231,20 @@ async function withOrderedFileLocks<T>(
   }
   // Pi registers requests synchronously. Reserve every key before yielding so a
   // native edit that queues multiple spellings cannot get between our requests.
-  const result: PromiseWithResolvers<T> = Promise.withResolvers();
+  const ready: PromiseWithResolvers<void> = Promise.withResolvers();
+  const result = ready.promise.then(operation);
+  // A reservation can fail before any hold subscribes. The caller still gets the original result.
+  result.catch(ignoreSettlement);
   let remaining = paths.length;
   const hold = (): Promise<T> => {
     remaining -= 1;
     if (remaining === 0) {
-      result.resolve(operation());
+      ready.resolve();
     }
-    return result.promise;
+    return result;
   };
   const reservations = paths.map(async (path) => queues.withFileMutationQueue(path, hold));
-  // A failed acquisition never enters hold. Reject the shared result to release
-  // the other keys, including any that are still waiting on an earlier writer.
-  await Promise.all(reservations).catch(result.reject);
-  return result.promise;
+  // Once a reservation fails, late arrivals cannot reopen the gate and start a write.
+  await Promise.all(reservations).catch(ready.reject);
+  return result;
 }
