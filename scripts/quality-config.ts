@@ -1,3 +1,4 @@
+import assert, { AssertionError } from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -6,6 +7,59 @@ import type { PolicyFinding } from "./suppression-policy.ts";
 const formatCoverage = Type.Object({
   ignorePatterns: Type.Optional(Type.Array(Type.Literal("package-lock.json"))),
 });
+
+const testLimits = {
+  "no-empty-function": "off",
+  complexity: ["error", { max: 20, variant: "modified" }],
+  "max-depth": ["error", { max: 5 }],
+  "max-params": ["error", { max: 8 }],
+  "max-lines": "off",
+};
+
+export function checkLintProfiles(source: string): readonly PolicyFinding[] {
+  const config: unknown = JSON.parse(source);
+  try {
+    assert.partialDeepStrictEqual(config, {
+      plugins: ["node"],
+      jsPlugins: [{ name: "node-test", specifier: "./scripts/node-test-plugin.ts" }],
+      rules: {
+        "typescript/no-explicit-any": "error",
+        "no-param-reassign": ["error", { props: false }],
+        "import/no-cycle": ["error", { ignoreTypes: true }],
+        "unicorn/require-post-message-target-origin": "off",
+        "no-empty-function": "error",
+        complexity: ["error", { max: 15, variant: "modified" }],
+        "max-depth": ["error", { max: 4 }],
+        "max-params": ["error", { max: 7 }],
+        "max-lines": ["error", { max: 1000, skipBlankLines: true, skipComments: true }],
+      },
+      overrides: [
+        {
+          files: ["**/test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"],
+          rules: {
+            ...testLimits,
+            "node-test/expect-assertions": "error",
+            "node-test/valid-exceptions": "error",
+            "node-test/no-conditional-assertions": "error",
+          },
+        },
+        { files: ["**/*.test-d.{ts,mts,cts}", "**/*.spec-d.{ts,mts,cts}"], rules: testLimits },
+      ],
+    });
+    return [];
+  } catch (error) {
+    if (!(error instanceof AssertionError)) {
+      throw error;
+    }
+    return [
+      {
+        path: ".oxlintrc.json",
+        line: 1,
+        message: `Restore the v6.2 lint profiles: ${error.message}`,
+      },
+    ];
+  }
+}
 
 export function checkQualityConfig(files: readonly string[]): readonly PolicyFinding[] {
   const findings: PolicyFinding[] = [];

@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import { checkSuppressions, checkExceptionInventory } from "./suppression-policy.ts";
 import { checkLanguageScope, checkSourceProfiles } from "./language-policy.ts";
 import { compilerProject } from "./compiler-projects.ts";
-import { checkQualityConfig } from "./quality-config.ts";
+import { checkLintProfiles, checkQualityConfig } from "./quality-config.ts";
 
 const help = `Usage: node scripts/check-policy.ts [--help]\n\nAudit maintained source for approved suppressions and effective lint and compiler scope.\nExample: npm run policy:check\nExits 1 for violations; 0 when the policy is satisfied.\n`;
 const { values } = parseArgs({ options: { help: { type: "boolean", short: "h" } } });
@@ -56,7 +56,11 @@ if (values.help === true) {
   for (const path of ignored.filter((entry) => files.includes(entry))) {
     findings.push({ path, line: 1, message: "Tracked files must remain visible to quality tools" });
   }
-  findings.push(...checkQualityConfig(files), ...checkExceptionInventory(files));
+  findings.push(
+    ...checkLintProfiles(readFileSync(".oxlintrc.json", "utf8")),
+    ...checkQualityConfig(files),
+    ...checkExceptionInventory(files),
+  );
   for (const finding of findings) {
     process.stderr.write(`${finding.path}:${finding.line}: ${finding.message}\n`);
   }

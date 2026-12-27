@@ -3,7 +3,21 @@ import { readFileSync } from "node:fs";
 import { test as nodeTest } from "node:test";
 import { checkSuppressions } from "../scripts/suppression-policy.ts";
 import { checkLanguageScope, checkSourceProfiles } from "../scripts/language-policy.ts";
+import { checkLintProfiles } from "../scripts/quality-config.ts";
 import { lintProbes } from "./quality-probe-support.ts";
+
+nodeTest("profile policy distinguishes production, test, and negative type limits", () => {
+  const source = readFileSync(new URL("../.oxlintrc.json", import.meta.url), "utf8");
+  assert.deepEqual(checkLintProfiles(source), []);
+  for (const change of [
+    source.replace('"max": 1000', '"max": 1001'),
+    source.replace('"max": 20', '"max": 21'),
+    source.replace('"**/*.spec-d.{ts,mts,cts}"', '"**/*.d.ts"'),
+    source.replace('"node-test/valid-exceptions": "error"', '"node-test/valid-exceptions": "off"'),
+  ]) {
+    assert.equal(checkLintProfiles(change).length, 1);
+  }
+});
 
 const unauthorized = "Unauthorized directive: use a recorded QX ID at its exact file and operation";
 const compilerSuppression = "Compiler suppression is forbidden in maintained source";

@@ -48,6 +48,7 @@ jobs:
           persist-credentials: false
       - id: package
         run: |
+          set -euo pipefail
           node -p '"declared=" + require("./package.json").devDependencies["@earendil-works/pi-coding-agent"]' >> "$GITHUB_OUTPUT"
 
   static:
@@ -56,6 +57,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Lint workflows and embedded Bash
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum -c -
+          tar xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          shellcheck --version
+          "$RUNNER_TEMP/actionlint" -shellcheck "$(command -v shellcheck)" \
+            -ignore 'unexpected key "queue" for "concurrency" section' .github/workflows/*.yml
+      - name: Install the native formatter
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/format"
+          "$RUNNER_TEMP/format/bin/pip" install --only-binary=:all: --require-hashes -r /dev/stdin <<'EOF'
+          clang-format==23.1.8 --hash=sha256:c19d177badee30701cdfc7d943102a806bf8455bd5061efda2082f68752ef843
+          EOF
+          echo "$RUNNER_TEMP/format/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -63,6 +83,7 @@ jobs:
           cache: npm
       - name: Use the declared npm version
         run: |
+          set -euo pipefail
           PM="$(node -p 'require("./package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
       - run: npm ci --ignore-scripts --no-audit --no-fund
@@ -96,6 +117,7 @@ jobs:
           cache-dependency-path: extension/package-lock.json
       - name: Use the declared npm version
         run: |
+          set -euo pipefail
           PM="$(node -p 'require("./extension/package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
       - name: Qualify official Pi and Git consumer
@@ -104,6 +126,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OFFICIAL_VERSION: ${{ matrix.target == 'declared' && needs.manifest.outputs.declared || needs.hosts.outputs.official-version }}
         run: |
+          set -euo pipefail
           GITHUB_STEP_SUMMARY='' node automation/scripts/qualify.mjs --repo pi-apply-edits --runtime-only \
             --source "$GITHUB_WORKSPACE/extension" --host official --target "$OFFICIAL_VERSION" \
             --output "$RUNNER_TEMP/qualification"
@@ -111,6 +134,7 @@ jobs:
         if: matrix.target == 'declared'
         working-directory: extension
         run: |
+          set -euo pipefail
           npm run build:macos -- --out "$RUNNER_TEMP/darwin-arm64.node"
           fixture="$RUNNER_TEMP/addon-test"
           mkdir "$fixture"
@@ -171,19 +195,22 @@ jobs:
             fork/package-lock.json
       - name: Use the declared npm version
         run: |
+          set -euo pipefail
           PM="$(node -p 'require("./extension/package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
       - name: Install Linux metadata tools
         timeout-minutes: 5
         run: |
+          set -euo pipefail
           bash automation/scripts/apt-install.sh attr acl libcap2-bin
-          command -v cc
+          clang --version
       - name: Build the checked-out fork
         if: inputs.fork-artifact == '' && steps.fork-cache.outputs.cache-hit != 'true'
         working-directory: fork
         env:
           FORK_REF: ${{ needs.hosts.outputs.fork-ref }}
         run: |
+          set -euo pipefail
           npm ci --ignore-scripts --no-audit --no-fund
           npm run hydrate:model-data
           git diff --exit-code
@@ -196,6 +223,7 @@ jobs:
           PI_APPLY_EDITS_REQUIRE_NATIVE: '1'
           PI_COMPAT_FORK_REF: ${{ needs.hosts.outputs.fork-ref }}
         run: |
+          set -euo pipefail
           GITHUB_STEP_SUMMARY='' node automation/scripts/qualify.mjs --repo pi-apply-edits --runtime-only \
             --source "$GITHUB_WORKSPACE/extension" --host fork \
             --target "$RUNNER_TEMP/fork-package" --output "$RUNNER_TEMP/qualification"
@@ -229,6 +257,7 @@ jobs:
           FORK_REF: ${{ needs.hosts.outputs.fork-ref }}
           AUTOMATION_REF: ${{ needs.hosts.outputs.automation-ref }}
         run: |
+          set -euo pipefail
           jq -n --arg tree "$(git rev-parse 'HEAD^{tree}')" '{
             testedSha: env.GITHUB_SHA, testedTree: $tree, prHead: env.PR_HEAD, prBase: env.PR_BASE,
             officialVersion: env.OFFICIAL_VERSION, forkRef: env.FORK_REF, automationRef: env.AUTOMATION_REF,

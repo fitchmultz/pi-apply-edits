@@ -9,7 +9,7 @@ npm ci
 PI_OFFLINE=1 npm run check:compat
 ```
 
-`npm ci` installs the pinned `pi-change-working-dir` Git companion using `.npmrc` (`allow-git=root`; transitive Git dependencies remain blocked). `npm run check:compat` runs both phases of `scripts/check.ts`. `npm run check:static` runs policy, lint, formatting, quality probes and `npm pack --dry-run` once. `npm run check:runtime` runs typechecking and the remaining tests against each distinct host, starting the longest suites first. Use `npm run lint:agent`, `npm run lint:fix`, and `npm run format` during iteration.
+`npm ci` installs the published `@fitchmultz/pi-change-working-dir` companion under the `pi-change-working-dir` alias. `npm run check:compat` runs both phases of `scripts/check.ts`. `npm run check:static` runs policy, lint, formatting, quality probes and `npm pack --dry-run` once. `npm run check:runtime` runs typechecking and the remaining tests against each distinct host, starting the longest suites first. Use `npm run lint:agent`, `npm run lint:fix`, and `npm run format` during iteration.
 
 `tsconfig.json` maps `@earendil-works/pi-ai` to `pi-coding-agent/dist/core/extensions/pi-ai-extension-view.d.ts`, matching the view Pi's loader provides to extensions.
 
@@ -17,19 +17,19 @@ PI_OFFLINE=1 npm run check:compat
 
 ## Platform and host prerequisites
 
-- **Apple Silicon macOS:** Uses shipped `native/darwin-arm64.node` (`clonefile(2)` with a `copyfile(3)` fallback; `test/macos-acl.test.ts` verifies its embedded SHA-256 against `native/macos-acl.c` and `scripts/build-macos-addon.mjs`). Rebuild after C or build-script edits with `npm run build:macos`. Temp directories inherited from `/tmp` may need the user's primary group for permission-bit tests.
-- **Linux:** Metadata tests require GNU `cp`, `attr`, `acl`, `libcap` (`getcap`), and a C compiler for `test/fixtures/reject-xattr.c`.
+- **Apple Silicon macOS:** Uses `native/darwin-arm64.node` (`clonefile(2)` with a `copyfile(3)` fallback). Rebuild with Apple Clang 21 or newer and `npm run build:macos`. Temp directories inherited from `/tmp` may need the user's primary group for permission-bit tests.
+- **Linux:** Metadata tests require GNU `cp`, `attr`, `acl`, `libcap` (`getcap`), and a C23 compiler for `test/fixtures/reject-xattr.c`. Use Clang 19+ with compiler-rt or GCC 14+ and install binutils for `readelf`.
 - **Android/Termux:** Requires `coreutils` (GNU `mv --exchange` and `--no-clobber`), `attr`, and `libacl`.
 
-After changing `native/linux-fs.c`, `native/linux-fs.h`, or `scripts/build-linux-addon.mjs`, run `npm run build:linux` on both glibc Linux x64 and Android arm64 with Clang supporting `-std=c23` and the running Node's headers. Commit both `.node` files. `test/linux-fs.test.ts` checks their embedded source digest, and CI checks the Linux binary's glibc requirements against 2.35. Consumers do not compile addons.
+For Linux x64 (glibc 2.35) and Android arm64 (Bionic API 24), run `npm run build:linux` on each target with Clang and the running Node's headers, or cross-compile with the matching sysroot and target Node headers. Use the flags and `sourceDigest()` from the [build recipe](../scripts/build-linux-addon.mjs). Commit the affected binaries together. The digest covers each platform's C source, private headers, builder, and shared `scripts/native.mjs`. Consumers do not compile addons.
 
-On Linux `npm run check:static` uses `readelf` to enforce the glibc 2.35 ceiling. `npm run check:runtime` builds and runs the platform's C23 syscall harness with ASan and UBSan in a disposable directory on macOS and Linux. Run just the harness with `npm run check:native`. Linux requires a C23 compiler (`CC`, `clang`, `cc`, or `gcc`); the check fails if none is available. On Termux run the harness manually from the repository root:
+`npm run check:static` requires clang-format 23.1.8 and checks the Linux prebuild with `readelf` on Linux. `npm run check:runtime` analyzes the C sources with the Node headers, then runs fatal sanitizer, forced compatibility fallback, and optimized fixtures on macOS and Linux. `npm run check:native` combines these native checks. Set `CC` to select another supported compiler. On Termux, include the Clang runtime in `LD_LIBRARY_PATH` when running native checks.
 
 ```sh
-clang -std=c23 -Wall -Wextra -Werror -Wpedantic -O1 -g -fsanitize=address,undefined \
-  -fno-sanitize-recover=all -fno-omit-frame-pointer test/fixtures/linux-fs.c -o check-linux
-LD_LIBRARY_PATH="$(clang -print-resource-dir)/lib/linux:${LD_LIBRARY_PATH:-}" ./check-linux
-rm check-linux
+npm run check:native
+node --test test/macos-acl.test.ts test/linux-fs.test.ts test/native-metadata.test.ts
+actionlint -shellcheck "$(command -v shellcheck)" \
+  -ignore 'unexpected key "queue" for "concurrency" section' .github/workflows/*.yml
 ```
 
 Platform skips are not platform qualification. The `@earendil-works/pi-coding-agent` dev dependency sets the local development version and the declared official Pi target in CI. CI also tests the latest official release and `fitchmultz/pi`. See the [host requirements](reference.md#requirements) for the supported runtime floor.

@@ -5,23 +5,46 @@
 #include <sys/types.h>
 #include <sys/xattr.h>
 
-extern char *program_invocation_short_name;
-static int reject(const char *name) {
-  if (!strcmp(program_invocation_short_name, "cp") && !strcmp(name, "user.pi-apply-edits-test")) {
-    errno = EOPNOTSUPP;
-    return 1;
-  }
-  return 0;
+static bool reject(const char *name) {
+    if (!strcmp(program_invocation_short_name, "cp") && !strcmp(name, "user.pi-apply-edits-test")) {
+        errno = EOPNOTSUPP;
+        return true;
+    }
+    return false;
 }
+
+// POSIX dlsym returns the function address as void *. Copy its representation
+// into the exact libc prototype without aliasing through a void **.
+static bool resolve(const char *symbol, void *destination) {
+    void *address = dlsym(RTLD_NEXT, symbol);
+    if (address == nullptr) {
+        errno = ENOSYS;
+        return false;
+    }
+    memcpy(destination, &address, sizeof(address));
+    return true;
+}
+
 int fsetxattr(int fd, const char *name, const void *value, size_t size, int flags) {
-  if (reject(name)) return -1;
-  return ((int (*)(int, const char *, const void *, size_t, int))dlsym(RTLD_NEXT, "fsetxattr"))(fd, name, value, size, flags);
+    typeof(&fsetxattr) next;
+    static_assert(sizeof(next) == sizeof(void *));
+    if (reject(name) || !resolve("fsetxattr", &next))
+        return -1;
+    return next(fd, name, value, size, flags);
 }
+
 int setxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
-  if (reject(name)) return -1;
-  return ((int (*)(const char *, const char *, const void *, size_t, int))dlsym(RTLD_NEXT, "setxattr"))(path, name, value, size, flags);
+    typeof(&setxattr) next;
+    static_assert(sizeof(next) == sizeof(void *));
+    if (reject(name) || !resolve("setxattr", &next))
+        return -1;
+    return next(path, name, value, size, flags);
 }
+
 int lsetxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
-  if (reject(name)) return -1;
-  return ((int (*)(const char *, const char *, const void *, size_t, int))dlsym(RTLD_NEXT, "lsetxattr"))(path, name, value, size, flags);
+    typeof(&lsetxattr) next;
+    static_assert(sizeof(next) == sizeof(void *));
+    if (reject(name) || !resolve("lsetxattr", &next))
+        return -1;
+    return next(path, name, value, size, flags);
 }

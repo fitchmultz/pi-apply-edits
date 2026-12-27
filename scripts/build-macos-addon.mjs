@@ -1,19 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { cFlags, nativeDigest, nodeHeaders } from "./native.mjs";
 
 const native = resolve(import.meta.dirname, "../native");
 const source = resolve(native, "macos-acl.c");
 
-/** @returns {string} SHA-256 of the C source and build recipe, separated by NUL. */
+/** @returns {string} SHA-256 of the C source and build recipe. */
 export function sourceDigest() {
-  return createHash("sha256")
-    .update(readFileSync(source))
-    .update("\0")
-    .update(readFileSync(import.meta.filename))
-    .digest("hex");
+  return nativeDigest(source, import.meta.filename);
 }
 
 if (import.meta.main) {
@@ -24,11 +19,7 @@ if (import.meta.main) {
   execFileSync(
     "cc",
     [
-      "-std=c23",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      "-Wpedantic",
+      ...cFlags,
       "-O2",
       "-bundle",
       "-undefined",
@@ -38,7 +29,7 @@ if (import.meta.main) {
       "-mmacosx-version-min=11.0",
       `-DPI_APPLY_EDITS_SOURCE_DIGEST="${sourceDigest()}"`,
       "-isystem",
-      resolve(dirname(process.execPath), "../include/node"),
+      nodeHeaders,
       source,
       "-o",
       values.out ?? resolve(native, "darwin-arm64.node"),
