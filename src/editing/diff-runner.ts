@@ -42,6 +42,13 @@ class DiffWorker {
 const workers: DiffWorker[] = [];
 let users = 0;
 let next = 0;
+let shutdown = Promise.resolve();
+
+async function closeWorkers(): Promise<void> {
+  await Promise.all(workers.map((worker) => worker.close()));
+  workers.length = 0;
+  next = 0;
+}
 
 export class BatchDiffs {
   private active = false;
@@ -66,6 +73,8 @@ export class BatchDiffs {
       users++;
     }
     try {
+      // A new batch can start while the previous pair of workers is still exiting.
+      await shutdown;
       const slot = next++ % 2;
       const worker = workers[slot] ?? new DiffWorker();
       workers[slot] = worker;
@@ -78,8 +87,8 @@ export class BatchDiffs {
 
   async [Symbol.asyncDispose](): Promise<void> {
     if (this.active && --users === 0) {
-      next = 0;
-      await Promise.all(workers.splice(0).map((worker) => worker.close()));
+      shutdown = closeWorkers();
+      await shutdown;
     }
   }
 }

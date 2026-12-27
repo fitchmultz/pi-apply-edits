@@ -385,9 +385,10 @@ nodeTest(
     const [apply] = createEditingTools(() => ctx.cwd);
     assert(apply.prepareArguments && apply.renderCall && apply.renderResult);
     const path = join(ctx.cwd, "parsed");
-    const input = `*** Begin Patch\n*** Add File: ${path}\n+${"word ".repeat(15000)}\n*** End Patch`;
+    const input = `*** Begin Patch\n*** Add File: parsed\n+${"word ".repeat(15000)}\n*** End Patch`;
     const scans = t.mock.method(String.prototype, "matchAll");
     const prepared = apply.prepareArguments({ input, preview: true });
+    assert.equal(prepared.input, input.replace("File: parsed", `File: ${path}`));
     assert.deepEqual(apply.getLocalEditTargets(prepared), { paths: [path], preview: true });
     const result = await apply.execute("parse", prepared, undefined, undefined, ctx);
     assert.equal(result.details?.error, undefined);
@@ -398,12 +399,16 @@ nodeTest(
     initTheme("dark", false);
     const { theme } = session.extensionRunner.getUIContext();
     const context = renderContext(ctx.cwd);
-    const header = apply.renderCall(prepared, theme, context);
+    const header = apply.renderCall({ input }, theme, context);
     assert.match(header.render(200).join(""), /parsed/);
-    assert.equal(scans.mock.calls.filter((call) => call.this === input).length, 1);
+    assert(!header.render(200).join("").includes(ctx.cwd));
     assert.equal(apply.renderCall(prepared, theme, { ...context, lastComponent: header }), header);
+    assert.equal(
+      scans.mock.calls.filter((call) => call.this === input || call.this === prepared.input).length,
+      1,
+    );
     assert.deepEqual(
-      apply.getLocalEditTargets({ input: input.replace(path, `${path}-other`) }).paths,
+      apply.getLocalEditTargets({ input: prepared.input.replace(path, `${path}-other`) }).paths,
       [`${path}-other`],
     );
   },

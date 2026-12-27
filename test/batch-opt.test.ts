@@ -19,6 +19,7 @@ import { promisify } from "node:util";
 import type { Worker } from "node:worker_threads";
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import { writeFiles } from "../src/apply-edits.ts";
+import { BatchDiffs } from "../src/editing/diff-runner.ts";
 import { withRacingEditing } from "./racing.ts";
 
 const execFile = promisify(execFileCallback);
@@ -88,6 +89,52 @@ nodeTest(
       assert.equal(receipt.deletedLines, 130);
       assert.equal(await readFile(path, "utf8"), oldText);
     }
+  },
+);
+
+nodeTest(
+  "worker slots remain occupied until the previous batch finishes terminating",
+  async (t) => {
+    const release: PromiseWithResolvers<void> = Promise.withResolvers();
+    const workers: Worker[] = [];
+    let peak = 0;
+    const observe = (worker: Worker) => {
+      workers.push(worker);
+      peak = Math.max(peak, workers.filter((item) => item.threadId !== -1).length);
+      const terminate = worker.terminate.bind(worker);
+      t.mock.method(worker, "terminate", async () => {
+        await release.promise;
+        return terminate();
+      });
+    };
+    process.on("worker", observe);
+    t.after(() => {
+      process.off("worker", observe);
+    });
+    const oldText = "same\n".repeat(1000);
+    const newText = oldText + "new\n";
+    const run = (batch: BatchDiffs) =>
+      Promise.all(
+        ["a", "b"].map((path) =>
+          batch.patch({ path, oldText, newText }, oldText.length + newText.length),
+        ),
+      );
+    const first = new BatchDiffs();
+    const expected = await run(first);
+    const closing = first[Symbol.asyncDispose]();
+    const second = new BatchDiffs();
+    const pending = run(second);
+    release.resolve();
+    await closing;
+    const actual = await pending;
+    await second[Symbol.asyncDispose]();
+    assert.deepEqual(actual, expected);
+    assert.equal(workers.length, 4);
+    assert.equal(peak, 2);
+    assert.deepEqual(
+      workers.map((worker) => worker.threadId),
+      [-1, -1, -1, -1],
+    );
   },
 );
 
