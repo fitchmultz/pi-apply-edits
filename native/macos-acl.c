@@ -65,7 +65,9 @@
 }
 
 [[nodiscard]] static int copy_file(const char *source, const char *target) {
-  const int src_fd = open(source, O_RDONLY | O_NOFOLLOW);
+  // A FIFO substituted since observation must not block the worker in open.
+  constexpr int source_flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW;
+  const int src_fd = open(source, source_flags);
   if (src_fd < 0)
     return errno;
 
@@ -74,6 +76,14 @@
   struct stat created = {};
   struct stat current = {};
   bool identified = false;
+  if (fstat(src_fd, &current) != 0) {
+    error = errno;
+    goto cleanup;
+  }
+  if (!S_ISREG(current.st_mode)) {
+    error = EINVAL;
+    goto cleanup;
+  }
   const bool cloned = fclonefileat(src_fd, AT_FDCWD, target, CLONE_ACL) == 0;
   if (cloned) {
     // fclonefileat returns no descriptor. A replacement before this open

@@ -13,6 +13,7 @@
 
 // Use real files and descriptors, intercepting only the failure boundaries.
 enum scenario : uint8_t {
+  REJECT_SOURCE,
   FALLBACK,
   REPLACE_SOURCE,
   FAIL_CLOSE,
@@ -21,7 +22,7 @@ enum scenario : uint8_t {
   FAIL_STAT,
 };
 static enum scenario scenario;
-static int destination = -1;
+static int copy_source = -1;
 
 static void replace(const char *path) {
   assert(rename(path, "original") == 0);
@@ -30,6 +31,8 @@ static void replace(const char *path) {
 }
 
 static int clone_source(int fd, int dir, const char *path, uint32_t flags) {
+  assert(scenario != REJECT_SOURCE);
+  copy_source = fd;
   if (scenario == FAIL_OPEN || scenario == FAIL_STAT) {
     assert(fclonefileat(fd, dir, path, flags) == 0);
     if (scenario == FAIL_OPEN) {
@@ -43,8 +46,7 @@ static int clone_source(int fd, int dir, const char *path, uint32_t flags) {
 }
 
 static int stat_file(int fd, struct stat *info) {
-  destination = fd;
-  if (scenario == FAIL_STAT) {
+  if (scenario == FAIL_STAT && copy_source >= 0 && fd != copy_source) {
     replace("target");
     errno = EIO;
     return -1;
@@ -62,8 +64,9 @@ static int copy_data(int src, int dst, copyfile_state_t state,
 
 static int close_file(int fd) {
   assert(close(fd) == 0);
-  if (fd == destination) {
-    destination = -1;
+  if (fd == copy_source) {
+    copy_source = -1;
+  } else if (copy_source >= 0) {
     if (scenario == REPLACE_ON_CLOSE)
       replace("target");
     if (scenario == FAIL_CLOSE || scenario == REPLACE_ON_CLOSE) {
@@ -119,6 +122,18 @@ int main(void) {
   assert(source >= 0 && write(source, "body", 4) == 4);
   set_acl(source, "!#acl 1\nuser::_www:70:allow:read\n");
 
+  // A FIFO substituted before open has no writer. Bound a blocking regression.
+  scenario = REJECT_SOURCE;
+  assert(mkfifo("fifo", 0600) == 0);
+  alarm(5);
+  assert(copy_file("fifo", "target") == EINVAL);
+  alarm(0);
+  assert(access("target", F_OK) == -1 && errno == ENOENT);
+  assert(unlink("fifo") == 0);
+  assert(symlink("source", "alias") == 0);
+  assert(copy_file("alias", "target") == ELOOP);
+  assert(unlink("alias") == 0);
+
   scenario = REPLACE_SOURCE;
   assert(copy_file("source", "target") == 0);
   check_contents("target", "body");
@@ -162,6 +177,6 @@ int main(void) {
   }
   assert(unlink("source") == 0);
   assert(chdir("..") == 0 && rmdir(directory) == 0);
-  puts("PASS: fallback copy, pinned ACL, replace/clear, collision, close "
-       "errors and identity-checked clone cleanup");
+  puts("PASS: FIFO and symlink rejection, fallback copy, pinned ACL, "
+       "replace/clear, collision, close errors and identity-checked cleanup");
 }
