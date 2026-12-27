@@ -30,6 +30,7 @@ Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is 
 
 ## Verification
 
+- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) for native C23 code and verification.
 - Docs: `npm run format:check`. Full gate: `PI_OFFLINE=1 npm run check:compat`.
 - Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) and [adoption and exception record](docs/quality-qualification.md). `npm run check:compat` enforces policy, type-aware lint, formatting, compiler, tests, and `npm pack --dry-run`.
 - Reserve `nodeTest` for top-level `node:test` registration in `test/*.test.ts`; await or return nested subtests. Keep negative type cases in `*.test-d.ts` or `*.spec-d.ts`.
