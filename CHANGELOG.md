@@ -2,7 +2,28 @@
 
 ## Unreleased
 
+## 1.1.36 - 2026-12-27
+
+<!-- npm-release:unreleased:start -->
+
 - Keep Pi responsive during large edit batches by running expensive diffs off the main thread. Preview text, expanded edit cards and patch parsing do less repeated work.
+
+<!-- npm-release:unreleased:end -->
+
+- Update A/B harness default models and split held-out help output (#200) ([2271ed0](https://github.com/fitchmultz/pi-apply-edits/commit/2271ed0814e6ae1fb8ec0c598ce9a4e02ab0b993))
+
+### What's Changed
+
+- fix: update A/B harness default models and split held-out tasks in --help by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/200
+- chore: bump Pi development dependencies to 1.12.0 (PIF-447) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/201
+- ci: batch automatic npm versioning daily (PIF-450) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/202
+- feat(native): add ISO C23 Linux and Android Node-API fs leaf (PIF-452) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/203
+- fix(native): upgrade macos-acl.c to ISO C23, fix 4 lifetime/TOCTOU bugs, and enforce sanitizer/GLIBC gates (PIF-453) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/204
+- feat: show +N -M diff stats on edit cards, fix queue fallback rejection, fail-closed Linux C23 sanitizers (PIF-455) by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/205
+- Keep Pi responsive during large edits and repeated diff redraws by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/206
+- fix(diff-runner): harden worker disposal, error recovery, and batch reuse by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/207
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.35...v1.1.36
 
 ## 1.1.35 - 2026-12-22
 
