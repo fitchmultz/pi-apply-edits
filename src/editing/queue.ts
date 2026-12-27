@@ -243,8 +243,16 @@ async function withOrderedFileLocks<T>(
     }
     return result;
   };
-  const reservations = paths.map(async (path) => queues.withFileMutationQueue(path, hold));
-  // Once a reservation fails, late arrivals cannot reopen the gate and start a write.
-  await Promise.all(reservations).catch(ready.reject);
+  const reservations = paths.map(async (path) => {
+    try {
+      return await queues.withFileMutationQueue(path, hold);
+    } catch (error) {
+      // Reject directly on the host promise, before a newly released key can enter hold.
+      ready.reject(error);
+      throw error;
+    }
+  });
+  // A host may also fail while releasing a key, after the gate has already opened.
+  await Promise.all(reservations);
   return result;
 }

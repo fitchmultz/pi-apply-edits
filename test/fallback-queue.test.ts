@@ -8,19 +8,24 @@ let writer: PromiseWithResolvers<void>;
 let drained: PromiseWithResolvers<void>;
 
 // The single-key host fails the first reservation while an earlier writer holds the second.
-export async function withFileMutationQueue<T>(path: string, hold: () => Promise<T>): Promise<T> {
+export function withFileMutationQueue<T>(path: string, hold: () => Promise<T>): Promise<T> {
   if (path === "a-before") {
-    throw failure;
+    return Promise.reject(failure);
   }
-  if (path === "a-after") {
-    return Promise.race([hold(), Promise.reject(failure)]);
+  if (path === "a-cleanup") {
+    return hold().then(() => {
+      throw failure;
+    });
   }
-  await writer.promise;
-  try {
-    return await hold();
-  } finally {
-    drained.resolve();
+  if (path === "b") {
+    return writer.promise.then(hold).finally(drained.resolve);
   }
+  const reservation = Promise.race([hold(), Promise.reject(failure)]);
+  if (path === "a-race") {
+    // Observe the actual host promise, before the caller can install its own handler.
+    reservation.catch(() => writer.resolve());
+  }
+  return reservation;
 }
 
 async function loadFallbackQueue() {
@@ -40,23 +45,24 @@ async function loadFallbackQueue() {
   }
 }
 
+async function reservePair(first: string, operation: () => Promise<void>) {
+  writer = Promise.withResolvers();
+  drained = Promise.withResolvers();
+  const { withMutationLocks } = await loadFallbackQueue();
+  const targets = [first, "b"].map((path, index) => ({
+    inputPath: path,
+    targetKey: path,
+    queueKeys: [path],
+    needsCreateLock: false,
+    index,
+  }));
+  return withMutationLocks(targets, operation, () => Promise.resolve([]));
+}
+
 for (const when of ["before", "after"]) {
   nodeTest(`late fallback key cannot start a write if the first fails ${when} hold`, async (t) => {
-    const { withMutationLocks } = await loadFallbackQueue();
-    writer = Promise.withResolvers();
-    drained = Promise.withResolvers();
     const operation = t.mock.fn(() => Promise.resolve());
-    const targets = [`a-${when}`, "b"].map((path, index) => ({
-      inputPath: path,
-      targetKey: path,
-      queueKeys: [path],
-      needsCreateLock: false,
-      index,
-    }));
-    await assert.rejects(
-      withMutationLocks(targets, operation, () => Promise.resolve([])),
-      failure,
-    );
+    await assert.rejects(reservePair(`a-${when}`, operation), failure);
     // Give Node a turn to report any unhandled rejection before the delayed hold subscribes.
     await setImmediate();
     writer.resolve();
@@ -64,3 +70,22 @@ for (const when of ["before", "after"]) {
     assert.equal(operation.mock.callCount(), 0);
   });
 }
+
+nodeTest(
+  "a rejection observer releasing the last writer cannot start a fallback write",
+  async (t) => {
+    const operation = t.mock.fn(() => Promise.resolve());
+    await assert.rejects(reservePair("a-race", operation), failure);
+    await drained.promise;
+    assert.equal(operation.mock.callCount(), 0);
+  },
+);
+
+nodeTest("a host cleanup failure reaches the caller even after the write completed", async (t) => {
+  const operation = t.mock.fn(() => Promise.resolve());
+  const run = reservePair("a-cleanup", operation);
+  writer.resolve();
+  await assert.rejects(run, failure);
+  await drained.promise;
+  assert.equal(operation.mock.callCount(), 1);
+});
