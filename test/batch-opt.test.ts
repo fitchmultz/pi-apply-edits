@@ -297,7 +297,7 @@ nodeTest(
     try {
       const expected = await batch.patch(input, bytes);
       await batch.patch(input, bytes);
-      await observed.promise;
+      await withTimeout(observed.promise, "both diff workers must start", 500);
       const target = spawned[0];
       assert(target !== undefined);
       const sent: PromiseWithResolvers<void> = Promise.withResolvers();
