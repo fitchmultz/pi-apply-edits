@@ -7,6 +7,9 @@ const failure = new Error("first reservation cancelled");
 let writer: PromiseWithResolvers<void>;
 let drained: PromiseWithResolvers<void>;
 
+// A distinct host Promise constructor makes await adopt the reservation via an extra job.
+class HostPromise<T> extends Promise<T> {}
+
 // The single-key host fails the first reservation while an earlier writer holds the second.
 export function withFileMutationQueue<T>(path: string, hold: () => Promise<T>): Promise<T> {
   if (path === "a-before") {
@@ -20,7 +23,7 @@ export function withFileMutationQueue<T>(path: string, hold: () => Promise<T>): 
   if (path === "b") {
     return writer.promise.then(hold).finally(drained.resolve);
   }
-  const reservation = Promise.race([hold(), Promise.reject(failure)]);
+  const reservation = HostPromise.race([hold(), HostPromise.reject(failure)]);
   if (path === "a-race") {
     // Observe the actual host promise, before the caller can install its own handler.
     reservation.catch(() => writer.resolve());

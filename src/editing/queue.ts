@@ -236,21 +236,25 @@ async function withOrderedFileLocks<T>(
   // A reservation can fail before any hold subscribes. The caller still gets the original result.
   result.catch(ignoreSettlement);
   let remaining = paths.length;
+  let failed = false;
   const hold = (): Promise<T> => {
+    if (failed) {
+      return result;
+    }
     remaining -= 1;
     if (remaining === 0) {
       ready.resolve();
     }
     return result;
   };
-  const reservations = paths.map(async (path) => {
-    try {
-      return await queues.withFileMutationQueue(path, hold);
-    } catch (error) {
-      // Reject directly on the host promise, before a newly released key can enter hold.
+  const reservations = paths.map((path) => {
+    const reservation = queues.withFileMutationQueue(path, hold);
+    // Subscribe directly: adopting a host promise via await can let a queued hold run first.
+    reservation.catch((error: unknown) => {
+      failed = true;
       ready.reject(error);
-      throw error;
-    }
+    });
+    return reservation;
   });
   // A host may also fail while releasing a key, after the gate has already opened.
   await Promise.all(reservations);
