@@ -71,6 +71,7 @@ export interface FlowRegion {
 export interface ReturnSite {
   readonly offset: number;
   readonly segments: readonly string[];
+  readonly targetLoop?: readonly [number, number] | undefined;
 }
 interface FunctionFacts {
   readonly start: number;
@@ -135,6 +136,22 @@ const methods = new Set([
   "match",
   "doesNotMatch",
 ]);
+
+export function regionExits(region: FlowRegion, sites: readonly ReturnSite[]): readonly string[] {
+  return [
+    ...region.exits,
+    ...sites
+      .filter(
+        (site) =>
+          site.offset >= region.start &&
+          site.offset <= region.end &&
+          (site.targetLoop === undefined ||
+            site.targetLoop[0] < region.start ||
+            site.targetLoop[1] > region.end),
+      )
+      .flatMap((site) => site.segments),
+  ];
+}
 
 export function assertionCall(event: CallSite, helpers: readonly AssertionHelper[]): boolean {
   if (event.binding.kind !== "import") {

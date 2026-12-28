@@ -133,6 +133,16 @@ nodeTest("nonempty literal resolution follows immutable const array declarations
         expected: [],
       },
       {
+        name: "single-use saved iterator",
+        body: 'test("asserted", () => { const rows = [1, 2].values(); for (const value of rows) { assert.equal(value > 0, true); } });',
+        expected: [],
+      },
+      {
+        name: "spread consumes a saved iterator",
+        body: 'test("empty", () => { const rows = [1, 2].values(); const copy = [...rows]; for (const value of rows) { assert.equal(value, 1); } });',
+        expected: [[missing, 3]],
+      },
+      {
         name: "empty const table",
         body: 'const table = []; test("empty", () => { for (const value of table) { assert.equal(value, 1); } });',
         expected: [[missing, 3]],

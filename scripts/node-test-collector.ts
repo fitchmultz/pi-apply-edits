@@ -33,6 +33,7 @@ import {
   flowSummaries,
   assertionCall,
   ownsAssertions,
+  regionExits,
   testCall,
   subtestCall,
   type RawCallEvent,
@@ -65,12 +66,8 @@ interface FrameState {
   returns: string[];
   throws: string[];
   readonly regions: Map<number, FlowRegion>;
-  readonly returnSites: FlowReturnSite[];
+  readonly returnSites: ReturnSite[];
   readonly iterations: FlowRegion[];
-}
-
-interface FlowReturnSite extends ReturnSite {
-  readonly targetLoop?: readonly [number, number] | undefined;
 }
 
 export type AssertionRule = "expect-assertions" | "no-conditional-assertions" | "valid-exceptions";
@@ -619,20 +616,4 @@ function jumpTarget(
     }
   }
   return;
-}
-
-function regionExits(region: FlowRegion, sites: readonly FlowReturnSite[]): readonly string[] {
-  return [
-    ...region.exits,
-    ...sites
-      .filter(
-        (site) =>
-          site.offset >= region.start &&
-          site.offset <= region.end &&
-          (site.targetLoop === undefined ||
-            site.targetLoop[0] < region.start ||
-            site.targetLoop[1] > region.end),
-      )
-      .flatMap((site) => site.segments),
-  ];
 }

@@ -361,6 +361,28 @@ nodeTest("Pi NDJSON counts one successful edit and only finalized usage", () => 
   });
 });
 
+nodeTest("a failed string preview does not consume the first mutation attempt", () => {
+  const files = [{ path: "src/a.ts", mode: "create", content: "hello" }];
+  const metrics = parseMetrics(
+    stream(
+      { type: "turn_start" },
+      start("preview", "write_files", { files, preview: "true" }),
+      end("preview", "write_files", true),
+      { type: "turn_end" },
+      { type: "turn_start" },
+      start("write", "write_files", { files, preview: "false" }),
+      end("write", "write_files"),
+      { type: "turn_end" },
+    ),
+  );
+  assert.equal(metrics.toolFailures, 1);
+  assert.equal(metrics.editCalls, 1);
+  assert.equal(metrics.firstEditTurn, 2);
+  assert.equal(metrics.firstEditFailures, 0);
+  assert.equal(metrics.firstTryEditSuccesses, 1);
+  assert.equal(metrics.retryCount, 0);
+});
+
 nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
   const metrics = parseMetrics(
     stream(

@@ -2028,6 +2028,45 @@ nodeTest(
   },
 );
 
+nodeTest("roam cards recognize coerced previews and structured arguments", () => {
+  const write = makeToolCall("write_files", {
+    preview: "true",
+    files: { path: "src/a.ts", mode: "create", content: "hello" },
+  });
+  const writeWords = createEditingCardWords("write_files");
+  assert.equal(writeWords.describe?.(write).verb.key, "cardPreviewedWrite");
+  assert.equal(writeWords.description?.(write), "src/a.ts");
+  const created = reconstructBatchDetails("write_files", write)?.files[0];
+  assert.ok(created);
+  assert.equal(fileStatusKey(created), "wouldCreate");
+  assert.equal(created.content, "hello");
+
+  const replace = makeToolCall("replace_text", {
+    preview: "true",
+    files: JSON.stringify([{ path: "src/a.ts", edits: { oldText: "hello", newText: "world" } }]),
+  });
+  assert.equal(
+    createEditingCardWords("replace_text").describe?.(replace).verb.key,
+    "cardPreviewedEdit",
+  );
+  const edited = reconstructBatchDetails("replace_text", replace)?.files[0];
+  assert.ok(edited);
+  assert.equal(fileStatusKey(edited), "wouldUpdate");
+  assert.equal(edited.diff, "@@\n-hello\n+world");
+
+  const patch = makeToolCall("apply_patch", {
+    preview: "true",
+    input: "*** Begin Patch\n*** Delete File: src/a.ts\n*** End Patch",
+  });
+  assert.equal(
+    createEditingCardWords("apply_patch").describe?.(patch).verb.key,
+    "cardPreviewedPatch",
+  );
+  const deleted = reconstructBatchDetails("apply_patch", patch)?.files[0];
+  assert.ok(deleted);
+  assert.equal(fileStatusKey(deleted), "wouldDelete");
+});
+
 nodeTest(
   "roam web card words resolve file() and description() accurately for committed move, committed delete, preview move, preview delete, and errors",
   () => {
@@ -2957,6 +2996,7 @@ nodeTest(
       ["patch", "unattempted", true, "wouldUpdate", "changes"],
       [undefined, "unattempted", true, "preview", "changes"],
       ["no_change", "unchanged", true, "unchanged", "changes"],
+      ["no_change", "unattempted", false, "unattempted", "plannedChanges"],
       ["patch", "failed", false, "failed", "plannedChanges"],
       ["patch", "unattempted", false, "unattempted", "plannedChanges"],
       ["create", "uncertain", false, "uncertain", "plannedChanges"],

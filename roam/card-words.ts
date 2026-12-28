@@ -7,7 +7,11 @@ import type {
   ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { type FileStatus, isRecord } from "../src/editing/contracts.ts";
-import { normalizePatchArguments } from "../src/editing/schemas.ts";
+import {
+  normalizePatchArguments,
+  normalizeStructuredArray,
+  previewRequested,
+} from "../src/editing/schemas.ts";
 import { readPatch } from "../src/patch/parser.ts";
 import type { ReadonlyPatchChunk } from "../src/patch/source.ts";
 import type { ApplyEditsTool } from "./contract.ts";
@@ -390,32 +394,30 @@ function parsePatchRequest(
         }
       }
     }
-    return { preview: normalized.preview === true, files };
+    return { preview: previewRequested(normalized.preview), files };
   } catch {
     return undefined;
   }
 }
 
-function parseReplaceTextRequest(
-  args: Readonly<Record<string, unknown>>,
+function requestedReplacements(
+  entries: readonly unknown[],
   includeDisplay: boolean,
-): RequestedBatch | undefined {
-  if (!Array.isArray(args.files)) {
-    return undefined;
-  }
+): RequestedFile[] {
   const files: RequestedFile[] = [];
-  for (const entry of args.files) {
+  for (const entry of entries) {
     if (!isRecord(entry)) {
       continue;
     }
     const path = nonEmptyString(entry.path);
-    if (path === undefined || !Array.isArray(entry.edits)) {
+    const edits = normalizeStructuredArray(entry.edits, isRecord);
+    if (path === undefined || edits === undefined) {
       continue;
     }
     let diff = "";
     if (includeDisplay) {
       const diffs: string[] = [];
-      for (const edit of entry.edits) {
+      for (const edit of edits) {
         const editDiff = isRecord(edit) ? requestedEditDiff(edit) : undefined;
         if (editDiff !== undefined) {
           diffs.push(editDiff);
@@ -431,18 +433,12 @@ function parseReplaceTextRequest(
       content: undefined,
     });
   }
-  return { preview: args.preview === true, files };
+  return files;
 }
 
-function parseWriteFilesRequest(
-  args: Readonly<Record<string, unknown>>,
-  includeDisplay: boolean,
-): RequestedBatch | undefined {
-  if (!Array.isArray(args.files)) {
-    return undefined;
-  }
+function requestedWrites(entries: readonly unknown[], includeDisplay: boolean): RequestedFile[] {
   const files: RequestedFile[] = [];
-  for (const entry of args.files) {
+  for (const entry of entries) {
     if (!isRecord(entry)) {
       continue;
     }
@@ -458,7 +454,7 @@ function parseWriteFilesRequest(
       content: includeDisplay ? entry.content : undefined,
     });
   }
-  return { preview: args.preview === true, files };
+  return files;
 }
 
 function parseRequestedBatch(
@@ -466,17 +462,18 @@ function parseRequestedBatch(
   args: Readonly<Record<string, unknown>>,
   includeDisplay: boolean,
 ): RequestedBatch | undefined {
-  switch (tool) {
-    case "apply_patch": {
-      return parsePatchRequest(args, includeDisplay);
-    }
-    case "replace_text": {
-      return parseReplaceTextRequest(args, includeDisplay);
-    }
-    case "write_files": {
-      return parseWriteFilesRequest(args, includeDisplay);
-    }
+  if (tool === "apply_patch") {
+    return parsePatchRequest(args, includeDisplay);
   }
+  const entries = normalizeStructuredArray(args.files, isRecord);
+  if (entries === undefined) {
+    return undefined;
+  }
+  const files =
+    tool === "replace_text"
+      ? requestedReplacements(entries, includeDisplay)
+      : requestedWrites(entries, includeDisplay);
+  return { preview: previewRequested(args.preview), files };
 }
 
 export type FileDisplayPaths = { readonly path: string; readonly moveTo: string | undefined };
@@ -617,7 +614,7 @@ export function fileStatusKey(
   if (file.status === "uncertain") {
     return "uncertain";
   }
-  if (file.status === "unchanged" || file.operation === "no_change") {
+  if (file.status === "unchanged" || (file.preview && file.operation === "no_change")) {
     return "unchanged";
   }
   if (file.preview) {
@@ -732,7 +729,7 @@ function extractTargetInfo(tool: ApplyEditsTool, call: CardCall): TargetInfo {
   return {
     paths,
     count: paths.length,
-    preview: call.args.value.preview === true,
+    preview: previewRequested(call.args.value.preview),
     pathTail: undefined,
   };
 }

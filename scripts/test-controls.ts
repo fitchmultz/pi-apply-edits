@@ -5,6 +5,7 @@ import {
   assertionCall,
   ownsAssertions,
   proves,
+  regionExits,
   type ResolvedCallEvent,
   type FlowSummary,
   type ResolvedFunctionFlow,
@@ -91,6 +92,7 @@ export function nonemptyLiteral(
   context: Rule.RuleContext,
   node: ControlView | undefined,
   seen: ReadonlySet<unknown> = new Set(),
+  shared = false,
 ): boolean {
   if (node === undefined || seen.has(node)) {
     return false;
@@ -98,17 +100,20 @@ export function nonemptyLiteral(
   const visited = new Set(seen).add(node);
   const expression = transparentExpression(node);
   if (expression !== undefined) {
-    return nonemptyLiteral(scope, context, expression, visited);
+    return nonemptyLiteral(scope, context, expression, visited, shared);
   }
   if (node.type === "Identifier" && node.name !== undefined) {
     const declaration = bindingValue(scope, node.name);
-    return (
-      declaration !== undefined &&
-      referencesSafe(declaration.scope, node.name, context, visited) &&
-      nonemptyLiteral(declaration.scope, context, declaration.value, visited)
-    );
+    if (
+      declaration === undefined ||
+      !referencesSafe(declaration.scope, node.name, context, visited)
+    ) {
+      return false;
+    }
+    const reused = shared || hasOtherReads(declaration.scope, node.name, node);
+    return nonemptyLiteral(declaration.scope, context, declaration.value, visited, reused);
   }
-  if (nativeArrayIterator(node)) {
+  if (freshArrayIterator(node, shared)) {
     return nonemptyLiteral(scope, context, node.callee?.object, visited);
   }
   if (node.type !== "ArrayExpression" || node.elements === undefined) {
@@ -122,8 +127,15 @@ export function nonemptyLiteral(
   );
 }
 
-function nativeArrayIterator(node: ControlView): boolean {
+function hasOtherReads(scope: Scope.Scope, name: string, node: ControlView): boolean {
+  const references = scope.set.get(name)?.references;
+  return references?.some((ref) => !ref.init && ref.identifier !== node) === true;
+}
+
+// Another reference can exhaust an iterator (e.g. [...rows]), but not an array.
+function freshArrayIterator(node: ControlView, shared: boolean): boolean {
   return (
+    !shared &&
     node.type === "CallExpression" &&
     node.callee?.type === "MemberExpression" &&
     node.callee.computed !== true &&
@@ -313,22 +325,8 @@ export function exhaustive(
           if (region === undefined) {
             return false;
           }
-          const exits = [
-            ...region.exits,
-            ...flow.returnSites
-              .filter((site) => {
-                if (site.offset < region.start || site.offset > region.end) {
-                  return false;
-                }
-                const target = (
-                  site as typeof site & { readonly targetLoop?: readonly [number, number] }
-                ).targetLoop;
-                return target === undefined || target[0] < region.start || target[1] > region.end;
-              })
-              .flatMap((site) => site.segments),
-          ];
           return proves(
-            { ...flow, returns: exits },
+            { ...flow, returns: regionExits(region, flow.returnSites) },
             (candidate) =>
               candidate.offset >= region.start &&
               candidate.offset <= region.end &&

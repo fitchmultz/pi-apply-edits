@@ -369,10 +369,10 @@ async function runCell(
         ...(await invokePi(cell, executable, workdir, thinking, timeoutMs, dir, context)),
       };
       result = piResult;
-      if (interrupted()) {
-        result = failedCell(result, "Pi execution", new Error("Interrupted."));
-      } else {
+      if (!interrupted()) {
         result = await verifyAndObserve(cell, workdir, dir, piResult, timeoutMs);
+      } else if (result.processError === undefined) {
+        result = failedCell(result, "Pi execution", new Error("Interrupted."));
       }
     }
   } catch (error: unknown) {
