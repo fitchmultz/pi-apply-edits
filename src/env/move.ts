@@ -1,6 +1,6 @@
 import { PublicationError, errorMessage, required } from "../editing/contracts.ts";
 import { bytesEqual, isDefinitePreWriteError, writeAndFlushFile } from "./fs-io.ts";
-import { envBaseName, envParentDir, joinEnvPath } from "./paths.ts";
+import { envBaseName, envParentDir } from "./paths.ts";
 import type { EnvPlannedMutation } from "./planning.ts";
 import { createCleanupContext, type EnvContext, type EnvExecutionEnv } from "./types.ts";
 
@@ -73,7 +73,8 @@ async function verifyMoveRespelling(
   const foldedName = destinationName.normalize("NFC").toLowerCase();
   const kept = listed.value.find((item) => item.name.normalize("NFC").toLowerCase() === foldedName);
   if (kept !== undefined) {
-    const keptPath = await joinEnvPath(env, [directory, kept.name], context);
+    const separator = plan.destinationWindows ? "\\" : "/";
+    const keptPath = `${directory}${directory.endsWith(separator) ? "" : separator}${kept.name}`;
     throw new PublicationError(
       `The filesystem kept the name ${keptPath}; it cannot change only the spelling of a name.${edited ? " The content change was published under the original name." : " No changes were written."}`,
       edited ? [plan.canonicalTarget] : [],

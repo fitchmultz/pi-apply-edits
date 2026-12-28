@@ -384,16 +384,8 @@ for (const phase of ["flush", "failed rename"]) {
           return result;
         };
       } else {
-        const info = local.fileInfo.bind(local);
         local.renameFile = async () => {
-          // The open reader still sees the original inode. Only re-statting the
-          // path observes the replacement, whose bytes happen to be identical.
-          local.fileInfo = async (...args) => {
-            const result = await info(...args);
-            return result.ok && args[0] === src
-              ? { ok: true, value: { ...result.value, mode } }
-              : result;
-          };
+          metadata.mode = mode;
           return { ok: false, error: new FileError("permission_denied", "rename refused") };
         };
       }
@@ -668,17 +660,15 @@ nodeTest(
     const { env, local, cwd, publications } = await setup(t);
     const path = join(cwd, "a");
     await writeFile(path, before);
-    const info = local.fileInfo.bind(local);
     const open = local.openBinaryReader.bind(local);
     const newer = "external version\n";
+    let opens = 0;
     local.openBinaryReader = async (...args) => {
-      const snapshot = await open(...args);
-      local.fileInfo = async (...params) => {
-        local.fileInfo = info;
+      opens += 1;
+      if (opens === 2) {
         await writeFile(path, newer);
-        return info(...params);
-      };
-      return snapshot;
+      }
+      return open(...args);
     };
     receipt(
       await replaceTextInEnv(env, { files: [edit(path)] }),

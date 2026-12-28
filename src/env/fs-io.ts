@@ -331,10 +331,6 @@ export async function assertRegularFileCurrent(
   snapshot: EnvFileSnapshot,
   context: EnvContext,
 ): Promise<void> {
-  const info = await inspectEntryInfo(env, absPath, displayPath, context);
-  if (info === undefined || !sameFileInfo(snapshot.info, info)) {
-    throw new Error(`File changed on disk during edit: ${displayPath}. No changes were written.`);
-  }
   let current: EnvFileSnapshot | undefined;
   try {
     current = await readRegularFileBytes(env, absPath, displayPath, context);

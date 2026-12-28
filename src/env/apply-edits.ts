@@ -640,18 +640,14 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
   ): Promise<Uint8Array> {
     const { env } = this.params;
     const current = await readRegularFileBytes(env, plan.inputPath, plan.displayPath, context);
-    const entry = await inspectEntryInfo(env, plan.inputPath, plan.displayPath, context);
-    if (current === undefined || entry === undefined) {
+    if (current === undefined) {
       throw new Error("Move source changed during publication");
     }
-    if (hasSetIdBits(entry)) {
+    if (hasSetIdBits(current.info)) {
       throw new Error("Move source gained setuid or setgid bits during publication");
     }
-    if (entry.mode !== plan.entry.mode) {
+    if (current.info.mode !== plan.entry.mode) {
       throw new Error("Move source mode changed during publication");
-    }
-    if (!sameFileInfo(current.info, entry)) {
-      throw new Error("Move source changed during publication");
     }
     return current.bytes;
   }
