@@ -2,6 +2,7 @@ import { addAbortListener } from "node:events";
 import type { BigIntStats } from "node:fs";
 import { lstat, opendir, readlink, realpath } from "node:fs/promises";
 import { basename, dirname, join, sep, win32 } from "node:path";
+import { foldName } from "../fs/entry-respelling.ts";
 import { isMissingPathError, throwIfAborted } from "../fs/errors.ts";
 import {
   assertNotDanglingSymbolicLink,
@@ -56,21 +57,6 @@ function hostMutationKey(path: string): string {
   // Pi folds Windows queue keys even when the file does not exist. Use the key only for comparison.
   return process.platform === "win32" ? win32.resolve(path).toLowerCase() : path;
 }
-function foldLockComponent(part: string): string {
-  return Array.from(part.normalize("NFC"))
-    .map((character) => {
-      // APFS distinguishes dotless i; both sharp-S spellings fold to ss.
-      if (character === "ı") {
-        return character;
-      }
-      if (character === "ẞ") {
-        return "ss";
-      }
-      return character.toUpperCase().toLowerCase();
-    })
-    .join("")
-    .normalize("NFC");
-}
 function normalizeLockKeyComponents(fullPath: string): string {
   return fullPath
     .split(sep)
@@ -78,7 +64,7 @@ function normalizeLockKeyComponents(fullPath: string): string {
     .join(sep);
 }
 function foldLockKey(fullPath: string): string {
-  return fullPath.split(sep).map(foldLockComponent).join(sep);
+  return fullPath.split(sep).map(foldName).join(sep);
 }
 function flipComponentCase(name: string): string {
   return name.replace(/[A-Za-z]/u, (character) =>

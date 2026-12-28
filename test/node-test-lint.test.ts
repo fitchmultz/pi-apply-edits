@@ -21,18 +21,18 @@ async function expectLintCases(cases: readonly LintCase[], testImport: string): 
 
 const testImport = 'import test from "node:test";';
 
-nodeTest("stored assertions are deferred instead of credited immediately", async () => {
+nodeTest("assigned and object-stored assertions are credited at their call site", async () => {
   await expectLintCases(
     [
       {
-        name: "object property without consumer",
-        body: 'test("empty", async () => { const box = { pending: assert.rejects(Promise.resolve()) }; console.log(box); });',
-        expected: [[missing, 3]],
+        name: "awaited assignment",
+        body: 'test("asserted", async () => { let pending; pending = assert.rejects(Promise.resolve()); await pending; });',
+        expected: [],
       },
       {
-        name: "assignment without consumer",
-        body: 'test("empty", async () => { let pending; pending = assert.rejects(Promise.resolve()); console.log(pending); });',
-        expected: [[missing, 3]],
+        name: "awaited object property",
+        body: 'test("asserted", async () => { const box = { pending: assert.rejects(Promise.resolve()) }; await box.pending; });',
+        expected: [],
       },
     ],
     testImport,
@@ -186,7 +186,9 @@ nodeTest("pending test registrations without callbacks need no assertions", asyn
       { name: "todo", body: 'nodeTest.todo("later");', expected: [] },
       { name: "skip", body: 'nodeTest.skip("platform");', expected: [] },
       { name: "skip option", body: 'nodeTest("skip me", { skip: true });', expected: [] },
+      { name: "skip reason", body: 'nodeTest("skip me", { skip: "platform" });', expected: [] },
       { name: "todo option", body: 'nodeTest("todo me", { todo: true });', expected: [] },
+      { name: "todo reason", body: 'nodeTest("todo me", { todo: "later" });', expected: [] },
     ],
     'import { test as nodeTest } from "node:test";',
   );

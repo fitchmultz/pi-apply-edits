@@ -21,15 +21,6 @@ interface PromiseView extends ControlView {
   };
 }
 
-interface PropertyNode extends PromiseView {
-  readonly type: "Property";
-  readonly value?: PromiseView | undefined;
-}
-
-function isProperty(node: PromiseView): node is PropertyNode {
-  return node.type === "Property";
-}
-
 interface ScopedCall {
   readonly scope: Scope.Scope;
   readonly node: PromiseView;
@@ -289,14 +280,10 @@ export function savedPromise(
     if (ancestor.type === "ArrayExpression") {
       return true;
     }
-    let stored: PromiseView | undefined;
-    if (ancestor.type === "VariableDeclarator") {
-      stored = ancestor.init ?? undefined;
-    } else if (isProperty(ancestor)) {
-      stored = ancestor.value;
-    } else if (ancestor.type === "AssignmentExpression") {
-      stored = ancestor.right;
+    if (ancestor.type !== "VariableDeclarator") {
+      return false;
     }
+    const stored = ancestor.init ?? undefined;
     return (
       stored !== undefined &&
       callChain(scope, stored).some((call) => call.node.range?.[0] === offset)

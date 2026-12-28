@@ -558,10 +558,13 @@ function pendingProperty(property: ControlView): boolean {
     return false;
   }
   const name = propertyKeyName(property.key);
+  if (name !== "skip" && name !== "todo") {
+    return false;
+  }
+  const value = property.value;
   return (
-    (name === "skip" || name === "todo") &&
-    property.value?.type === "Literal" &&
-    property.value.value === true
+    value?.type === "Literal" &&
+    (value.value === true || (typeof value.value === "string" && value.value.length > 0))
   );
 }
 

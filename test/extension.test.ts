@@ -1321,6 +1321,37 @@ nodeTest(
   },
 );
 
+nodeTest("render headers mirror host preview coercion", async (t) => {
+  const { tools, session } = await harness(t);
+  const apply = tools.get("apply_patch");
+  const replace = tools.get("replace_text");
+  const write = tools.get("write_files");
+  assert(apply && replace && write);
+  const renderApply = apply.renderCall;
+  const renderReplace = replace.renderCall;
+  const renderWrite = write.renderCall;
+  assert(renderApply && renderReplace && renderWrite);
+  initTheme("dark", false);
+  const { theme } = session.extensionRunner.getUIContext();
+  const cwd = session.extensionRunner.createContext().cwd;
+  const context = renderContext(cwd, false, false);
+  const label = (render: typeof renderApply, args: unknown) =>
+    stripTerminalSequences(render(args, theme, context).render(160).join("")).trim();
+  const patchInput = "*** Begin Patch\n*** Update File: a.txt\n@@\n-a\n+b\n*** End Patch";
+  const edits = [{ path: "a.txt", edits: [{ oldText: "a", newText: "b" }] }];
+  const files = [{ path: "a.txt", content: "x", mode: "create" }];
+  for (const preview of [true, "true", "TRUE", "1", 1]) {
+    assert.equal(label(renderApply, { input: patchInput, preview }), "apply_patch preview; a.txt");
+    assert.equal(label(renderReplace, { files: edits, preview }), "replace_text preview; a.txt");
+    assert.equal(label(renderWrite, { files, preview }), "write_files preview; a.txt");
+  }
+  for (const preview of [false, "false", "0", 0, null, undefined]) {
+    assert.equal(label(renderApply, { input: patchInput, preview }), "apply_patch a.txt");
+    assert.equal(label(renderReplace, { files: edits, preview }), "replace_text a.txt");
+    assert.equal(label(renderWrite, { files, preview }), "write_files a.txt");
+  }
+});
+
 nodeTest("a collapsed card names the expand key when expanding shows more", async (t) => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-hint-")));
   t.after(() => rm(directory, { recursive: true, force: true }));

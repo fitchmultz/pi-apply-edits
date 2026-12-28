@@ -14,6 +14,7 @@ import {
 } from "../file-system.ts";
 import type {
   ReadonlyEntryMovePlan,
+  ReadonlyEntryPublishHooks,
   ReadonlyEntrySnapshot,
   ReadonlyFileSnapshot,
   ReadonlyNewFilePlan,
@@ -310,6 +311,7 @@ export async function planFile(
 export async function commitPlannedMutation(
   plan: PlannedMutation,
   signal?: AbortSignal,
+  hooks?: ReadonlyEntryPublishHooks,
 ): Promise<string[]> {
   throwIfAborted(signal);
   switch (plan.operation) {
@@ -323,9 +325,10 @@ export async function commitPlannedMutation(
           ? undefined
           : { snapshot: plan.snapshot, bytes: plan.nextBytes },
         signal,
+        hooks,
       );
     case "delete":
-      return publishEntryDelete(plan.entry, signal);
+      return publishEntryDelete(plan.entry, signal, hooks);
     case "create":
       return publishNewFile(plan.inputPath, plan.nextBytes, signal, plan.createPlan);
     case "edit":

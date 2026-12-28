@@ -275,7 +275,7 @@ async function main(): Promise<void> {
   let interruptedSignal: NodeJS.Signals | undefined;
   const onSignal = (signal: NodeJS.Signals): void => {
     if (interruptedSignal !== undefined) {
-      return;
+      process.exit(signal === "SIGINT" ? 130 : 143);
     }
     interruptedSignal = signal;
     process.stderr.write(`A/B evaluation: received ${signal}; stopping runs and cleaning up.\n`);

@@ -613,7 +613,9 @@ class EditingBatch {
     if (pending === undefined) {
       throwIfAborted(signal);
       this.publicationStarted = true;
-      return commitPlannedMutation(plan, signal);
+      return commitPlannedMutation(plan, signal, {
+        deferParentSync: (directory) => this.parents.register(directory, index),
+      });
     }
     const outcome = await pending;
     this.replacements.delete(index);

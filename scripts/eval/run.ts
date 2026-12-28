@@ -362,8 +362,8 @@ async function runCell(
       result = failedCell(result, "Pi execution", new Error("Interrupted."));
     } else {
       const created = await mkdtemp(join(tmpdir(), "pi-eval-observe-"));
-      context.observations.add(created);
       dir = await realpath(created);
+      context.observations.add(dir);
       const piResult = {
         ...result,
         ...(await invokePi(cell, executable, workdir, thinking, timeoutMs, dir, context)),

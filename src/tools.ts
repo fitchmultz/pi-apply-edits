@@ -262,7 +262,8 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
           // Streaming input can be incomplete.
         }
       }
-      const previewPrefix = isRecord(rawArgs) && rawArgs.preview === true ? "preview; " : "";
+      const previewPrefix =
+        isRecord(rawArgs) && previewRequested(rawArgs.preview) ? "preview; " : "";
       const color = parsed || context.argsComplete ? "accent" : "muted";
       return updateText(
         context.lastComponent,
@@ -368,7 +369,7 @@ function structuredCallLabel(
     return { label: "", hasPaths: false };
   }
   const files = normalizeStructuredArray(args.files, isRecord) ?? [];
-  const previewPrefix = args.preview === true ? "preview; " : "";
+  const previewPrefix = previewRequested(args.preview) ? "preview; " : "";
   if (files.length === 0) {
     return { label: previewPrefix, hasPaths: false };
   }
@@ -385,6 +386,20 @@ function structuredCallLabel(
     .join(", ");
   const overflow = files.length > 3 ? `, … ${files.length - 3} more` : "";
   return { label: `${previewPrefix}${paths}${overflow}`, hasPaths };
+}
+
+/** Match the host's boolean schema coercion used after prepareArguments. */
+function previewRequested(value: unknown): boolean {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    return value === 1;
+  }
+  if (typeof value === "string") {
+    return value.toLowerCase() === "true" || value === "1";
+  }
+  return false;
 }
 
 function renderStructuredCall(

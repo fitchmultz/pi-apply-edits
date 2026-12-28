@@ -1111,6 +1111,32 @@ for (const lifecycle of ["delete", "move", "nested"] as const) {
   });
 }
 
+for (const first of ["delete", "move"] as const) {
+  nodeTest(`multi-file ${first} coalesces parent sync with a sibling`, async (t) => {
+    const { cwd, parents } = await fixture(t, 2);
+    const [parent] = parents;
+    assert(parent !== undefined);
+    const operation =
+      first === "delete"
+        ? "*** Delete File: dir-0/file-0"
+        : "*** Update File: dir-0/file-0\n*** Move to: dir-0/moved";
+    const patch = `*** Begin Patch\n${operation}\n*** Update File: dir-0/file-1\n@@\n-before 1\n+after 1\n*** End Patch`;
+    const syncs: string[] = [];
+    await withRacingEditing(
+      (mock) => observeSyncs(mock, parents, syncs),
+      async (editing) => {
+        const result = await editing.applyPatchToFiles(patch, cwd);
+        assert.equal(result.details.error, undefined, result.summary);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["applied", "applied"],
+        );
+        assert.deepEqual(syncs, [parent]);
+      },
+    );
+  });
+}
+
 for (const change of ["growth", "shrink"] as const) {
   nodeTest(`staging verification rejects ${change} before publication`, async (t) => {
     const { cwd, files, paths } = await fixture(t, 2);
