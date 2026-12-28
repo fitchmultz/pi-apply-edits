@@ -12,7 +12,7 @@ import {
   type EditingExecution,
   type TargetedEdit,
 } from "../src/apply-edits.ts";
-import { matchExcerpt, targetedAmbiguity } from "../src/editing/ambiguity.ts";
+import { matchExcerpt } from "../src/editing/ambiguity.ts";
 import { FUZZY_CONTENT_LINES } from "../src/editing/contracts.ts";
 import { missingEditMessage } from "../src/editing/diagnostics.ts";
 
@@ -2461,22 +2461,6 @@ nodeTest("excerpt diffs point to the first missing line", () => {
   assert.equal(excerpt.complete, true);
 });
 
-nodeTest("endText retries do not validate against the extended anchor line ending", () => {
-  const advice = targetedAmbiguity(
-    "head\nA\nA\n",
-    {
-      strategy: "exact",
-      replacements: [
-        { start: 5, end: 6, matchStart: 5, matchEnd: 6, text: "changed\r\n", line: 2 },
-        { start: 7, end: 8, matchStart: 7, matchEnd: 8, text: "changed\r\n", line: 3 },
-      ],
-    },
-    0,
-    "endText",
-  );
-  assert.match(advice, /Retry for line 3:/);
-});
-
 nodeTest("indent-normalized insert-before suffix retries emit newText", () => {
   const original = [
     "function a() {",
@@ -2525,4 +2509,43 @@ nodeTest("indent-normalized insert-before suffix retries emit newText", () => {
       "// inserted\n    if (ready) {\n      run();\n    }",
     ),
   );
+});
+
+nodeTest("mixed-EOL range endText retries apply through replaceTextInFiles", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "mixed.txt");
+    const original = "heading\ntarget\r\nrange start\r\ntarget\nheading\r\ntarget\r\n";
+    await writeFile(path, original);
+    const refused = await replaceTextInFiles(
+      {
+        files: [
+          {
+            path,
+            edits: [{ oldText: "range start\r\n", endText: "target", newText: "changed" }],
+          },
+        ],
+      },
+      directory,
+    );
+    const error = refused.details.error ?? "";
+    assert.match(error, /Use a retry string as endText without changing newText/);
+    const anchorLine = error.split("\n").find((line) => line.startsWith("Retry for line 6: "));
+    assert(anchorLine !== undefined, error);
+    const anchor: unknown = JSON.parse(anchorLine.slice("Retry for line 6: ".length));
+    assert(typeof anchor === "string");
+    assert.equal(anchor, "heading\r\ntarget");
+    const applied = await replaceTextInFiles(
+      {
+        files: [
+          {
+            path,
+            edits: [{ oldText: "range start\r\n", endText: anchor, newText: "changed" }],
+          },
+        ],
+      },
+      directory,
+    );
+    assert.equal(applied.details.error, undefined, applied.summary);
+    assert.equal(await readFile(path, "utf8"), "heading\ntarget\r\nchanged\r\n");
+  });
 });
