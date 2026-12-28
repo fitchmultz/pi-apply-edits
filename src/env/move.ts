@@ -1,4 +1,5 @@
 import { PublicationError, errorMessage, required } from "../editing/contracts.ts";
+import { foldName } from "../editing/text.ts";
 import { bytesEqual, isDefinitePreWriteError, writeAndFlushFile } from "./fs-io.ts";
 import { envBaseName, envParentDir } from "./paths.ts";
 import type { EnvPlannedMutation } from "./planning.ts";
@@ -70,8 +71,8 @@ async function verifyMoveRespelling(
   if (listed.value.some((item) => item.name === destinationName)) {
     return;
   }
-  const foldedName = destinationName.normalize("NFC").toLowerCase();
-  const kept = listed.value.find((item) => item.name.normalize("NFC").toLowerCase() === foldedName);
+  const foldedName = foldName(destinationName);
+  const kept = listed.value.find((item) => foldName(item.name) === foldedName);
   if (kept !== undefined) {
     const separator = plan.destinationWindows ? "\\" : "/";
     const keptPath = `${directory}${directory.endsWith(separator) ? "" : separator}${kept.name}`;

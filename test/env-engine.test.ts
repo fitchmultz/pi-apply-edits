@@ -1028,53 +1028,58 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "respelling kept-name verification reports edited source committed under the original name",
-  async (t) => {
-    const { env, local, cwd } = await setup(t);
-    const src = join(cwd, "src");
-    const dst = join(cwd, "SRC");
-    await writeFile(src, before);
-    const info = local.fileInfo.bind(local);
-    const canonical = local.canonicalPath.bind(local);
-    const rename = local.renameFile.bind(local);
-    const sourceInfo = await env.fileInfo(src, createDefaultEnvContext());
-    assert(sourceInfo.ok);
-    const canonicalSource = await env.canonicalPath(src, createDefaultEnvContext());
-    assert(canonicalSource.ok);
-    local.fileInfo = async (path, context) => {
-      if (path === dst) {
-        return { ok: true, value: { ...sourceInfo.value, name: "SRC", path: dst } };
-      }
-      return info(path, context);
-    };
-    local.canonicalPath = async (path, context) =>
-      path === dst ? canonical(src, context) : canonical(path, context);
-    local.renameFile = async (source, destination, context) => {
-      if (source === src && destination === dst) {
-        return { ok: true, value: undefined };
-      }
-      return rename(source, destination, context);
-    };
-    local.listDir = async () => ({
-      ok: true,
-      value: [{ ...sourceInfo.value, name: "src", path: src }],
-    });
-    const result = await applyPatchInEnv(
-      env,
-      patch("*** Update File: src\n*** Move to: SRC\n@@\n-old\n+new"),
-    );
-    receipt(
-      result,
-      ["failed"],
-      [canonicalSource.value],
-      /kept the name.*published under the original name/,
-    );
-    assert.equal(result.details.files[0]?.path, canonicalSource.value);
-    assert.deepEqual(await readdir(cwd), ["src"]);
-    assert.equal(await readFile(src, "utf8"), after);
-  },
-);
+for (const [sourceName, destinationName] of [
+  ["src", "SRC"],
+  ["Straße", "STRASSE"],
+] as const) {
+  nodeTest(
+    `respelling kept-name verification reports edited source committed under the original name (${sourceName} -> ${destinationName})`,
+    async (t) => {
+      const { env, local, cwd } = await setup(t);
+      const src = join(cwd, sourceName);
+      const dst = join(cwd, destinationName);
+      await writeFile(src, before);
+      const info = local.fileInfo.bind(local);
+      const canonical = local.canonicalPath.bind(local);
+      const rename = local.renameFile.bind(local);
+      const sourceInfo = await env.fileInfo(src, createDefaultEnvContext());
+      assert(sourceInfo.ok);
+      const canonicalSource = await env.canonicalPath(src, createDefaultEnvContext());
+      assert(canonicalSource.ok);
+      local.fileInfo = async (path, context) => {
+        if (path === dst) {
+          return { ok: true, value: { ...sourceInfo.value, name: destinationName, path: dst } };
+        }
+        return info(path, context);
+      };
+      local.canonicalPath = async (path, context) =>
+        path === dst ? canonical(src, context) : canonical(path, context);
+      local.renameFile = async (source, destination, context) => {
+        if (source === src && destination === dst) {
+          return { ok: true, value: undefined };
+        }
+        return rename(source, destination, context);
+      };
+      local.listDir = async () => ({
+        ok: true,
+        value: [{ ...sourceInfo.value, name: sourceName, path: src }],
+      });
+      const result = await applyPatchInEnv(
+        env,
+        patch(`*** Update File: ${sourceName}\n*** Move to: ${destinationName}\n@@\n-old\n+new`),
+      );
+      receipt(
+        result,
+        ["failed"],
+        [canonicalSource.value],
+        /kept the name.*published under the original name/,
+      );
+      assert.equal(result.details.files[0]?.path, canonicalSource.value);
+      assert.deepEqual(await readdir(cwd), [sourceName]);
+      assert.equal(await readFile(src, "utf8"), after);
+    },
+  );
+}
 
 nodeTest("case-only moves work with and without content changes", async (t) => {
   const { env, cwd } = await setup(t);
