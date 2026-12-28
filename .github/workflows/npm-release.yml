@@ -51,7 +51,9 @@ jobs:
       workflow-path: '.github/workflows/pi-compatibility.yml'
       required-lanes: >-
         [{"os":"macos-latest","host":"official","node":"24"},
-         {"os":"ubuntu-latest","host":"fork","node":"24"}]
+         {"os":"macos-latest","host":"official","node":"26"},
+         {"os":"ubuntu-latest","host":"fork","node":"24"},
+         {"os":"ubuntu-latest","host":"fork","node":"26"}]
 
   checks:
     needs: [plan, prepare, coverage]

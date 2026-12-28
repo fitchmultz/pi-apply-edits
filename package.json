@@ -53,7 +53,10 @@
       "types": "./dist/durable/index.d.ts",
       "import": "./dist/durable/index.js"
     },
-    "./roam/contract": "./roam/contract.ts",
+    "./roam/contract": {
+      "types": "./dist/roam/contract.d.ts",
+      "import": "./dist/roam/contract.js"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {

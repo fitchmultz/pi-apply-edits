@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -139,6 +149,10 @@ function readJsonRecord(text: string, label: string): Record<string, unknown> {
     throw new Error(`${label} must parse to a JSON object`);
   }
   return parsed;
+}
+
+function isMessageCatalog(value: unknown): value is typeof messages {
+  return typeof value === "function" && "namespace" in value;
 }
 
 async function copyRuntimeDiffDependency(pkgDir: string): Promise<void> {
@@ -533,7 +547,10 @@ nodeTest("roam manifest, package metadata, contract export, and README stay alig
   assert.equal(keywords.includes("pi-roam-plugin"), true);
 
   const exportsField = isRecord(pkg.exports) ? pkg.exports : undefined;
-  assert.equal(exportsField?.["./roam/contract"], "./roam/contract.ts");
+  assert.deepEqual(exportsField?.["./roam/contract"], {
+    types: "./dist/roam/contract.d.ts",
+    import: "./dist/roam/contract.js",
+  });
 
   const contractViaExport: unknown = await import("@fitchmultz/pi-apply-edits/roam/contract");
   if (!isRecord(contractViaExport)) {
@@ -542,9 +559,22 @@ nodeTest("roam manifest, package metadata, contract export, and README stay alig
     );
   }
   assert.deepEqual(contractViaExport.APPLY_EDITS_TOOLS, APPLY_EDITS_TOOLS);
-  assert.equal(contractViaExport.ApplyEditsToolsKind, ApplyEditsToolsKind);
-  assert.equal(contractViaExport.ApplyEditsSwitches, ApplyEditsSwitches);
-  assert.equal(contractViaExport.messages, messages);
+  const exportedKind: unknown = contractViaExport.ApplyEditsToolsKind;
+  if (!isRecord(exportedKind) || !isRecord(exportedKind.contract)) {
+    throw new Error("@fitchmultz/pi-apply-edits/roam/contract exported an invalid tools kind");
+  }
+  assert.equal(exportedKind.name, ApplyEditsToolsKind.name);
+  assert.equal(exportedKind.contract.name, ApplyEditsToolsKind.contract.name);
+  const exportedSwitches: unknown = contractViaExport.ApplyEditsSwitches;
+  if (!isRecord(exportedSwitches)) {
+    throw new Error("@fitchmultz/pi-apply-edits/roam/contract exported invalid switches");
+  }
+  assert.equal(exportedSwitches.name, ApplyEditsSwitches.name);
+  const exportedMessages: unknown = contractViaExport.messages;
+  if (!isMessageCatalog(exportedMessages)) {
+    throw new Error("@fitchmultz/pi-apply-edits/roam/contract exported invalid messages");
+  }
+  assert.equal(exportedMessages.namespace, messages.namespace);
 
   const readmeLines = readmeText.split(/\r?\n/u);
   assert.equal(readmeLines[0], "# Apply Edits");
@@ -673,6 +703,108 @@ nodeTest(
       localBuild.compiled.web.cssText,
       "packed tarball web CSS content matches local checkout",
     );
+  },
+);
+
+nodeTest(
+  "packed npm tarball exposes ./roam/contract to standard Node and TypeScript consumers",
+  async (t) => {
+    const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-contract-pack-")));
+    t.after(() => rm(scratch, { recursive: true, force: true }));
+
+    const pkgDir = join(scratch, "node_modules", "@fitchmultz", "pi-apply-edits");
+    await stagePackedTarball(scratch, pkgDir);
+    await mkdir(join(scratch, "node_modules", "@earendil-works"), { recursive: true });
+    await symlink(
+      await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", "pi-roam")),
+      join(scratch, "node_modules", "@earendil-works", "pi-roam"),
+      "junction",
+    );
+
+    const runtimeConsumer = join(scratch, "consumer.mjs");
+    await writeFile(
+      runtimeConsumer,
+      `const contract = await import("@fitchmultz/pi-apply-edits/roam/contract");
+console.log(
+  JSON.stringify({
+    tools: contract.APPLY_EDITS_TOOLS,
+    kind: contract.ApplyEditsToolsKind.name,
+    kindContract: contract.ApplyEditsToolsKind.contract.name,
+    switches: contract.ApplyEditsSwitches.name,
+    messages: contract.messages.namespace,
+  }),
+);
+`,
+    );
+    const nodeImport = spawnSync(process.execPath, [runtimeConsumer], {
+      cwd: scratch,
+      encoding: "utf8",
+      env: { ...process.env, PI_OFFLINE: "1" },
+    });
+    assert.equal(nodeImport.error, undefined);
+    assert.equal(
+      nodeImport.status,
+      0,
+      `stderr:\n${nodeImport.stderr}\nstdout:\n${nodeImport.stdout}`,
+    );
+    assert.deepEqual(readJsonRecord(nodeImport.stdout, "packed contract import"), {
+      tools: ["apply_patch", "replace_text", "write_files"],
+      kind: "fitchmultz.apply-edits.tools",
+      kindContract: "fitchmultz.apply-edits.tools",
+      switches: "fitchmultz.apply-edits.switches",
+      messages: "fitchmultz.apply-edits",
+    });
+
+    const typeConsumer = join(scratch, "consumer.ts");
+    await writeFile(
+      typeConsumer,
+      `import {
+  APPLY_EDITS_TOOLS,
+  ApplyEditsSwitches,
+  ApplyEditsToolsKind,
+  messages,
+  type ApplyEditsSwitchesType,
+  type ApplyEditsTool,
+  type ApplyEditsToolsKindType,
+} from "@fitchmultz/pi-apply-edits/roam/contract";
+import type { ThingKind, ThingValue } from "@earendil-works/pi-roam/v1";
+const tools: readonly ApplyEditsTool[] = APPLY_EDITS_TOOLS;
+// @ts-expect-error not an Apply Edits tool
+const wrongTool: ApplyEditsTool = "not_a_tool";
+const kind: ThingKind = ApplyEditsToolsKind;
+const kindType: ApplyEditsToolsKindType = ApplyEditsToolsKind;
+const switches: ThingValue<typeof ApplyEditsToolsKind, string[]> = ApplyEditsSwitches;
+const switchesType: ApplyEditsSwitchesType = ApplyEditsSwitches;
+export { tools, wrongTool, kind, kindType, switches, switchesType, messages };
+`,
+    );
+    await writeFile(
+      join(scratch, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          target: "ES2024",
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        files: ["consumer.ts"],
+      }),
+    );
+    const typecheck = spawnSync(
+      process.execPath,
+      [
+        join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc"),
+        "-p",
+        join(scratch, "tsconfig.json"),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(typecheck.error, undefined);
+    assert.equal(typecheck.status, 0, `stderr:\n${typecheck.stderr}\nstdout:\n${typecheck.stdout}`);
+    assert.equal(typecheck.stdout.trim(), "");
   },
 );
 
