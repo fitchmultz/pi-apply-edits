@@ -2115,6 +2115,18 @@ nodeTest("plain replace suffix retries keep their suffix in the emitted newText"
   );
 });
 
+nodeTest("oversized retry newText is omitted with preservation guidance", () => {
+  const huge = "X".repeat(2_000);
+  const original = "same\ntarget\nkeep one\nsame\ntarget\nkeep two\n";
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(original, [{ oldText: "target", newText: huge }], "file.txt"),
+  );
+  assert.match(error, /Suffix retry for line 2:/);
+  assert.match(error, /Preserve the suffix in newText\./);
+  assert.doesNotMatch(error, /newText for line 2:/);
+  assert.equal(error.includes(huge), false);
+});
+
 nodeTest("mixed-EOL suffix retries are rejected unless byte-faithful", () => {
   const match = "ALPHA\nBETA";
   const original = `${match}\r\nGAMMA\r\n${match}\r\nDELTA\r\n`;
@@ -2162,7 +2174,7 @@ nodeTest("minified lines produce code-point-safe partial prefix and suffix retri
   const leftB = `${"b".repeat(650)}🙂${"b".repeat(650)}`;
   const prefixSource = `${leftA}TARGET gap ${leftB}TARGET end\n`;
   const prefixError = errorMessageOf(() =>
-    applyTargetedEdits(prefixSource, [{ oldText: "TARGET", newText: "changed" }], "min.txt"),
+    applyTargetedEdits(prefixSource, [{ oldText: "TARGET", newText: "X" }], "min.txt"),
   );
   assert.equal(prefixError.isWellFormed(), true);
   const prefixLines = prefixError.split("\n");
@@ -2177,13 +2189,13 @@ nodeTest("minified lines produce code-point-safe partial prefix and suffix retri
   assert.equal(
     applyTargetedEdits(prefixSource, [{ oldText: prefixAnchor, newText: prefixNewText }], "min.txt")
       .text,
-    prefixSource.replace("TARGET", "changed"),
+    prefixSource.replace("TARGET", "X"),
   );
 
   const shared = `${"a".repeat(700)}${"🙂".repeat(130)}`;
   const suffixSource = `${shared}TARGET ONE${shared}TARGET TWO${"z".repeat(1300)}\n`;
   const suffixError = errorMessageOf(() =>
-    applyTargetedEdits(suffixSource, [{ oldText: "TARGET", newText: "changed" }], "min.txt"),
+    applyTargetedEdits(suffixSource, [{ oldText: "TARGET", newText: "X" }], "min.txt"),
   );
   assert.equal(suffixError.isWellFormed(), true);
   const suffixLines = suffixError.split("\n");
@@ -2199,7 +2211,7 @@ nodeTest("minified lines produce code-point-safe partial prefix and suffix retri
   assert.equal(
     applyTargetedEdits(suffixSource, [{ oldText: suffixAnchor, newText: suffixNewText }], "min.txt")
       .text,
-    suffixSource.replace("TARGET", "changed"),
+    suffixSource.replace("TARGET", "X"),
   );
 });
 

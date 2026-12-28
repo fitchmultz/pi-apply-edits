@@ -465,6 +465,7 @@ function prefixHint(
     if (verified !== undefined && prefixRetryIsFaithful(scope, item, verified)) {
       return formatPrefix(
         scope,
+        match,
         item,
         depth,
         scope.content.slice(verified.start, item.matchStart),
@@ -484,6 +485,7 @@ function prefixHint(
   if (partial !== undefined && prefixRetryIsFaithful(scope, item, partial)) {
     return formatPrefix(
       scope,
+      match,
       item,
       0,
       scope.content.slice(partial.start, item.matchStart),
@@ -493,8 +495,28 @@ function prefixHint(
   return missingPrefix(scope, match, item, starts.length);
 }
 
+function boundedNewTextRecipe(
+  match: MatchResult,
+  line: number,
+  newText: string,
+  side: "prefix" | "suffix" | "insert",
+): string {
+  const guidance =
+    side === "insert"
+      ? "Match the candidate's indentation in newText."
+      : `Preserve the ${side}${match.strategy === "indent-normalized" ? " and match the candidate's indentation" : ""} in newText.`;
+  if (newText.length > EXCERPT_BYTES || utf8ByteLength(newText) > EXCERPT_BYTES) {
+    return guidance;
+  }
+  const encoded = JSON.stringify(newText);
+  return utf8ByteLength(encoded) > EXCERPT_BYTES
+    ? guidance
+    : `newText for line ${line}: ${encoded}`;
+}
+
 function formatPrefix(
   scope: TargetedScope,
+  match: MatchResult,
   item: Replacement,
   depth: number,
   rawPrefix: string,
@@ -512,7 +534,7 @@ function formatPrefix(
   const retry = `Retry for line ${line}: ${anchor}`;
   const recipe =
     scope.mode === "replace"
-      ? `${retry}\nnewText for line ${line}: ${JSON.stringify(rawPrefix + item.text)}`
+      ? `${retry}\n${boundedNewTextRecipe(match, line, rawPrefix + item.text, "prefix")}`
       : retry;
   return depth === 0 || utf8ByteLength(prefix) + utf8ByteLength(anchor) > EXCERPT_BYTES
     ? recipe
@@ -538,7 +560,7 @@ function missingPrefix(
   }
   if (scope.mode === "replace") {
     const newText = item.text + scope.content.slice(item.matchEnd, suffix.end);
-    return `${missing}\nSuffix retry for line ${item.line}: ${suffix.encoded}\nnewText for line ${item.line}: ${JSON.stringify(newText)}`;
+    return `${missing}\nSuffix retry for line ${item.line}: ${suffix.encoded}\n${boundedNewTextRecipe(match, item.line, newText, "suffix")}`;
   }
   // A suffix would shift a range end or an insert-after position.
   return `${missing}\nContext for line ${item.line} (not a retry string): ${suffix.encoded}`;
@@ -560,7 +582,7 @@ function ambiguityGuidance(mode: AmbiguityMode): string {
 function insertBeforeRetry(match: MatchResult, item: Replacement, anchor: VerifiedAnchor): string {
   const retry = `Retry for line ${item.line}: ${anchor.encoded}`;
   return match.strategy === "indent-normalized"
-    ? `${retry}\nnewText for line ${item.line}: ${JSON.stringify(item.text)}`
+    ? `${retry}\n${boundedNewTextRecipe(match, item.line, item.text, "insert")}`
     : retry;
 }
 
