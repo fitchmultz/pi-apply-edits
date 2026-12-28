@@ -1,7 +1,5 @@
-import { createRequire } from "node:module";
-import { getSystemErrorMessage, getSystemErrorName } from "node:util";
 import { throwIfAborted } from "./errors.ts";
-import { nativeAddonSpecifier } from "./support.ts";
+import { hasNativeAddonShape, loadNativeAddon, nativeSystemError } from "./native-addon.ts";
 
 interface MacosAddon {
   readonly sourceDigest: string;
@@ -17,7 +15,7 @@ export function macosAddon(): MacosAddon {
     throw new Error("The macOS filesystem addon requires Apple Silicon Node");
   }
   if (addon === undefined) {
-    const loaded: unknown = createRequire(import.meta.url)(nativeAddonSpecifier(import.meta.url));
+    const loaded = loadNativeAddon(import.meta.url);
     if (!isMacosAddon(loaded)) {
       throw new Error("Invalid macOS filesystem addon");
     }
@@ -29,22 +27,10 @@ export function macosAddon(): MacosAddon {
 const MACOS_ADDON_METHODS = ["copyAcl", "inheritAcl", "linkEntry", "copyFile"] as const;
 
 function isMacosAddon(value: unknown): value is MacosAddon {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "sourceDigest" in value &&
-    typeof value.sourceDigest === "string" &&
-    MACOS_ADDON_METHODS.every((name) => typeof Reflect.get(value, name) === "function")
-  );
+  return hasNativeAddonShape(value, MACOS_ADDON_METHODS);
 }
 
-export function macosSystemError(errno: number, operation: string): Error {
-  const code = getSystemErrorName(-errno);
-  return Object.assign(new Error(`${operation}: ${code}: ${getSystemErrorMessage(-errno)}`), {
-    code,
-    errno: -errno,
-  });
-}
+export const macosSystemError = nativeSystemError;
 
 export async function transferMacosAcl(
   source: string,

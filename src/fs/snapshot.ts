@@ -47,8 +47,15 @@ export async function captureEntrySnapshot(
   }
   const parentPath = await nativeRealpath(dirname(inputPath));
   const parentStats = await stat(parentPath, { bigint: true });
-  const actualPath = join(parentPath, basename(inputPath));
-  const stats = await lstat(actualPath, { bigint: true });
+  const candidate = join(parentPath, basename(inputPath));
+  const candidateStats = await lstat(candidate, { bigint: true });
+  if (!sameSnapshotStats(inputStats, candidateStats)) {
+    throw new Error(`Entry changed while reading ${inputPath}`);
+  }
+  const symbolicLink = candidateStats.isSymbolicLink();
+  const actualPath = symbolicLink ? candidate : await nativeRealpath(candidate);
+  const stats =
+    actualPath === candidate ? candidateStats : await lstat(actualPath, { bigint: true });
   if (!sameSnapshotStats(inputStats, stats)) {
     throw new Error(`Entry changed while reading ${inputPath}`);
   }
@@ -56,7 +63,6 @@ export async function captureEntrySnapshot(
     assertEntryDeletePathBudget(actualPath, inputPath);
     await assertDirectoryWritableForPublish(parentPath, inputPath);
   }
-  const symbolicLink = stats.isSymbolicLink();
   const entry: EntrySnapshot = {
     inputPath,
     actualPath,
@@ -245,6 +251,17 @@ export async function assertSnapshotCurrent(snapshot: ReadonlyFileSnapshot): Pro
         `File content changed before commit: ${snapshot.inputPath}. No changes were written.`,
       );
     }
+    const pathAfter = await lstat(snapshot.actualPath, { bigint: true }).catch(() => undefined);
+    if (
+      !pathAfter ||
+      pathAfter.isSymbolicLink() ||
+      !pathAfter.isFile() ||
+      !sameSnapshotStats(after, pathAfter)
+    ) {
+      throw new Error(
+        `File changed before commit: ${snapshot.inputPath}. No changes were written.`,
+      );
+    }
   } finally {
     await handle.close();
   }
@@ -309,6 +326,17 @@ async function assertLinkedActualCurrent(
     if (!sameSnapshotStats(before, after) || !bytes.equals(snapshot.bytes)) {
       throw new Error(
         `File content changed before commit: ${snapshot.inputPath}. No changes were written.`,
+      );
+    }
+    const pathAfter = await lstat(snapshot.actualPath, { bigint: true }).catch(() => undefined);
+    if (
+      !pathAfter ||
+      pathAfter.isSymbolicLink() ||
+      !pathAfter.isFile() ||
+      !sameSnapshotStats(after, pathAfter)
+    ) {
+      throw new Error(
+        `File path changed before commit: ${snapshot.inputPath}. No changes were written.`,
       );
     }
     return after;

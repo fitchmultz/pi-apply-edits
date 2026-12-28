@@ -128,6 +128,7 @@ export interface EntryMovePlan<Entry extends ReadonlyEntrySnapshot = EntrySnapsh
 }
 
 export interface EntryPublishHooks {
+  deferParentSync?: DeferParentSync | undefined;
   beforeCommit?: (() => void | Promise<void>) | undefined;
   afterCommit?: (() => void | Promise<void>) | undefined;
   beforeSourceDelete?: (() => void | Promise<void>) | undefined;

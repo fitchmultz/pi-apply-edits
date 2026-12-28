@@ -4,6 +4,7 @@ import {
   chmod,
   lstat,
   mkdir,
+  mkdtemp,
   readFile,
   readdir,
   realpath,
@@ -14,6 +15,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { writeFiles } from "../src/apply-edits.ts";
@@ -36,6 +38,81 @@ import {
   assertFailure,
   inTemporaryDirectory,
 } from "./editing-support.ts";
+
+async function withFakeAndroidEnvironment(run: (bin: string) => Promise<void>): Promise<void> {
+  const bin = await mkdtemp(join(tmpdir(), "pi-fake-android-"));
+  const originalPath = process.env.PATH;
+  const originalPrefix = process.env.PREFIX;
+  const originalPlatform = process.platform;
+  const versionScript = `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "GNU coreutils 9.4"
+  exit 0
+fi
+exit 0
+`;
+  const mvScript = `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write("mv (GNU coreutils) 9.4\\n");
+  process.exit(0);
+}
+const operation = args[0];
+const source = args[2];
+const target = args[3];
+if (process.env.FAKE_MV_LOG) fs.appendFileSync(process.env.FAKE_MV_LOG, operation + "\\n");
+if (operation === "--exchange") {
+  const swap = source + ".swap-" + process.pid;
+  fs.renameSync(source, swap);
+  fs.renameSync(target, source);
+  fs.renameSync(swap, target);
+} else if (operation === "--no-clobber") {
+  if (!fs.existsSync(target)) fs.renameSync(source, target);
+}
+if (
+  process.env.FAKE_MV_MARKER &&
+  (!process.env.FAKE_MV_TARGET || target === process.env.FAKE_MV_TARGET)
+) {
+  fs.writeFileSync(process.env.FAKE_MV_MARKER, "moved");
+}
+`;
+  const scripts: readonly [string, string][] = [
+    ["cp", versionScript],
+    ["getfacl", versionScript],
+    ["getfattr", versionScript],
+    ["mv", mvScript],
+  ];
+  try {
+    await Promise.all(
+      scripts.map(async ([name, body]) => {
+        const path = join(bin, name);
+        await writeFile(path, body);
+        await chmod(path, 0o755);
+      }),
+    );
+    process.env.PATH = `${bin}:${originalPath ?? ""}`;
+    delete process.env.PREFIX;
+    Object.defineProperty(process, "platform", { value: "android", configurable: true });
+    await run(bin);
+  } finally {
+    Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+    if (originalPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = originalPath;
+    }
+    if (originalPrefix === undefined) {
+      delete process.env.PREFIX;
+    } else {
+      process.env.PREFIX = originalPrefix;
+    }
+    delete process.env.FAKE_MV_LOG;
+    delete process.env.FAKE_MV_MARKER;
+    delete process.env.FAKE_MV_TARGET;
+    await rm(bin, { recursive: true, force: true });
+  }
+}
 
 nodeTest("replacement rejects a canonical parent alias swapped before rename", async () => {
   await inTemporaryDirectory(async (directory) => {
@@ -482,22 +559,33 @@ nodeTest(
   },
 );
 
-nodeTest("aborted creates remove parent directories created by the call", async () => {
+nodeTest("aborted nested creates remove parent directories created by the call", async () => {
   await inTemporaryDirectory(async (directory) => {
     const firstParent = join(directory, "a");
     const path = join(firstParent, "b", "file.txt");
     const controller = new AbortController();
-    controller.abort();
+    let hookRan = false;
 
     await assert.rejects(
-      publishNewFile(path, Buffer.from("content"), controller.signal),
+      publishNewFile(path, Buffer.from("content"), controller.signal, undefined, {
+        async beforeFilePublish() {
+          hookRan = true;
+          assert.equal((await lstat(firstParent)).isDirectory(), true);
+          controller.abort();
+        },
+      }),
       /aborted/,
     );
+    assert.equal(hookRan, true);
     await assert.rejects(lstat(firstParent), (error: unknown) => {
       return (
         typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT"
       );
     });
+    assert.deepEqual(
+      (await readdir(directory)).filter((name) => name.startsWith(".pi-apply-edits-")),
+      [],
+    );
   });
 });
 
@@ -1021,37 +1109,41 @@ nodeTest("long valid basenames do not overflow temporary names", async () => {
   });
 });
 
-nodeTest("multi-file batch rejects unwritable target directories during plan", async () => {
-  await inTemporaryDirectory(async (directory) => {
-    const first = join(directory, "first.txt");
-    const lockedDir = join(directory, "locked");
-    const second = join(lockedDir, "second.txt");
-    await writeFile(first, "old\n");
-    await mkdir(lockedDir);
-    await writeFile(second, "second\n");
-    await chmod(lockedDir, 0o555);
+nodeTest(
+  "multi-file batch rejects unwritable target directories during plan",
+  { skip: typeof process.geteuid === "function" && process.geteuid() === 0 },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const first = join(directory, "first.txt");
+      const lockedDir = join(directory, "locked");
+      const second = join(lockedDir, "second.txt");
+      await writeFile(first, "old\n");
+      await mkdir(lockedDir);
+      await writeFile(second, "second\n");
+      await chmod(lockedDir, 0o555);
 
-    try {
-      await assertFailure(
-        () =>
-          writeFiles(
-            {
-              files: [
-                { path: "first.txt", content: "new\n", mode: "replace" },
-                { path: "locked/second.txt", content: "changed\n", mode: "replace" },
-              ],
-            },
-            directory,
-          ),
-        /Directory must be writable/,
-      );
-      assert.equal(await readFile(first, "utf8"), "old\n");
-      assert.equal(await readFile(second, "utf8"), "second\n");
-    } finally {
-      await chmod(lockedDir, 0o755);
-    }
-  });
-});
+      try {
+        await assertFailure(
+          () =>
+            writeFiles(
+              {
+                files: [
+                  { path: "first.txt", content: "new\n", mode: "replace" },
+                  { path: "locked/second.txt", content: "changed\n", mode: "replace" },
+                ],
+              },
+              directory,
+            ),
+          /Directory must be writable/,
+        );
+        assert.equal(await readFile(first, "utf8"), "old\n");
+        assert.equal(await readFile(second, "utf8"), "second\n");
+      } finally {
+        await chmod(lockedDir, 0o755);
+      }
+    });
+  },
+);
 
 nodeTest(
   "create rejects a target entry swapped for a symbolic link after publication",
@@ -1162,6 +1254,248 @@ nodeTest(
       assert(statFailed);
       assert.equal((await readFile(target)).length, 0);
       assert.deepEqual(await readdir(directory), ["file"]);
+    });
+  },
+);
+
+nodeTest(
+  "exclusive create preserves a target modified after its payload is written",
+  { skip: process.platform === "android" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const root = await realpath(directory);
+      const target = join(root, "file");
+      const originalLink = nodeFs.promises.link;
+      const originalOpen = nodeFs.promises.open;
+      let fallbackStarted = false;
+      let mutated = false;
+
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "link",
+            async (...args: Readonly<Parameters<typeof originalLink>>) => {
+              if (filePath(args[1]) === target) {
+                fallbackStarted = true;
+                throw Object.assign(new Error("forced link refusal"), { code: "EPERM" });
+              }
+              return originalLink(...args);
+            },
+          );
+          mock.method(
+            nodeFs.promises,
+            "open",
+            async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+              const handle = await originalOpen(...args);
+              if (fallbackStarted && args[1] !== "wx" && !mutated && filePath(args[0]) === target) {
+                mutated = true;
+                await writeFile(target, "external\n");
+              }
+              return handle;
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.writeFiles(
+            { files: [{ path: "file", content: "created\n", mode: "create" }] },
+            root,
+          );
+          assert.match(
+            result.details.error ?? "",
+            /Created file (?:path changed|changed) during publication/,
+          );
+          assert.deepEqual(result.details.modifiedFiles, []);
+          assert.deepEqual(
+            result.details.files.map(({ path, status, editsApplied }) => ({
+              path,
+              status,
+              editsApplied,
+            })),
+            [{ path: target, status: "uncertain", editsApplied: 0 }],
+          );
+        },
+      );
+
+      assert(fallbackStarted);
+      assert(mutated);
+      assert.equal(await readFile(target, "utf8"), "external\n");
+      assert.deepEqual(await readdir(root), ["file"]);
+    });
+  },
+);
+
+nodeTest(
+  "exclusive create removes an incomplete target when writing fails",
+  { skip: process.platform === "android" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const root = await realpath(directory);
+      const target = join(root, "file");
+      const originalLink = nodeFs.promises.link;
+      const originalOpen = nodeFs.promises.open;
+      const failure = new Error("forced payload write failure");
+      let fallbackStarted = false;
+      let writeStarted = false;
+
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "link",
+            async (...args: Readonly<Parameters<typeof originalLink>>) => {
+              if (filePath(args[1]) === target) {
+                fallbackStarted = true;
+                throw Object.assign(new Error("forced link refusal"), { code: "EPERM" });
+              }
+              return originalLink(...args);
+            },
+          );
+          mock.method(
+            nodeFs.promises,
+            "open",
+            async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+              const handle = await originalOpen(...args);
+              if (fallbackStarted && args[1] === "wx" && filePath(args[0]) === target) {
+                mock.method(handle, "writeFile", async () => {
+                  writeStarted = true;
+                  throw failure;
+                });
+              }
+              return handle;
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.writeFiles(
+            { files: [{ path: "file", content: "created\n", mode: "create" }] },
+            root,
+          );
+          assert.match(result.details.error ?? "", /forced payload write failure/);
+          assert.deepEqual(result.details.modifiedFiles, []);
+          assert.deepEqual(
+            result.details.files.map(({ path, status, editsApplied }) => ({
+              path,
+              status,
+              editsApplied,
+            })),
+            [{ path: target, status: "failed", editsApplied: 0 }],
+          );
+        },
+      );
+
+      assert(fallbackStarted);
+      assert(writeStarted);
+      await assert.rejects(lstat(target), /ENOENT/);
+      assert.deepEqual(await readdir(root), []);
+    });
+  },
+);
+
+nodeTest(
+  "Android create reports uncertain when post-move observation fails",
+  { skip: process.platform === "win32" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const root = await realpath(directory);
+      await withFakeAndroidEnvironment(async (bin) => {
+        const target = join(root, "file");
+        const marker = join(bin, "marker");
+        const log = join(bin, "log");
+        await withRacingEditing(
+          (mock) => {
+            process.env.FAKE_MV_MARKER = marker;
+            process.env.FAKE_MV_LOG = log;
+            process.env.FAKE_MV_TARGET = target;
+            const originalLstat = nodeFs.promises.lstat;
+            mock.method(
+              nodeFs.promises,
+              "lstat",
+              async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+                if (filePath(args[0]) === target && nodeFs.existsSync(marker)) {
+                  throw Object.assign(new Error("forced post-move observation failure"), {
+                    code: "EIO",
+                  });
+                }
+                return originalLstat(...args);
+              },
+            );
+          },
+          async (module) => {
+            await rm(marker, { force: true });
+            const result = await module.writeFiles(
+              { files: [{ path: "file", content: "created\n", mode: "create" }] },
+              root,
+            );
+            assert.match(
+              result.details.error ?? "",
+              /Atomic no-clobber publication could not be observed after the move\. Commit status is uncertain/,
+            );
+            assert.deepEqual(result.details.modifiedFiles, []);
+            assert.deepEqual(
+              result.details.files.map(({ path, status, editsApplied }) => ({
+                path,
+                status,
+                editsApplied,
+              })),
+              [{ path: target, status: "uncertain", editsApplied: 0 }],
+            );
+          },
+          { native: false },
+        );
+
+        assert.equal(await readFile(target, "utf8"), "created\n");
+        assert.equal((await readdir(root)).includes("file"), true);
+      });
+    });
+  },
+);
+
+nodeTest(
+  "replacement preserves an externally replaced recovery link",
+  { skip: process.platform === "android" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const path = join(await realpath(directory), "file.txt");
+      await writeFile(path, "before\n");
+      const originalLink = nodeFs.promises.link;
+      let foreignRecovery = "";
+
+      await withRacingFileSystem(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "link",
+            async (...args: Readonly<Parameters<typeof originalLink>>) => {
+              await originalLink(...args);
+              if (foreignRecovery === "" && filePath(args[0]) === path) {
+                foreignRecovery = filePath(args[1]);
+                await unlink(foreignRecovery);
+                await writeFile(foreignRecovery, "foreign\n");
+              }
+              return;
+            },
+          );
+        },
+        async (module) => {
+          const snapshot = await module.captureSnapshot(path);
+          assert.ok(snapshot);
+          await assert.rejects(
+            module.publishReplacement(snapshot, Buffer.from("after\n")),
+            /Recovery path changed after linking:.*No changes were written/,
+          );
+        },
+      );
+
+      assert.notEqual(foreignRecovery, "");
+      assert.equal(await readFile(path, "utf8"), "before\n");
+      assert.equal(await readFile(foreignRecovery, "utf8"), "foreign\n");
+      assert.deepEqual(
+        (await readdir(directory)).filter(
+          (name) => name.startsWith(".pi-apply-edits-") && name !== basename(foreignRecovery),
+        ),
+        [],
+      );
     });
   },
 );
@@ -1340,6 +1674,215 @@ nodeTest(
       // deleted it during cleanup.
       assert.equal((await lstat(victim)).isDirectory(), true);
       assert.deepEqual(await readdir(victim), []);
+    });
+  },
+);
+
+nodeTest(
+  "nested publication recheck failure discards owned staging and preserves unrelated entries",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const keep = join(directory, "keep.txt");
+      await writeFile(keep, "keep\n");
+      const target = join(directory, "missing", "sub", "child.txt");
+      let armed = false;
+
+      await withRacingFileSystem(
+        (mock) => {
+          const access = nodeFs.promises.access;
+          mock.method(
+            nodeFs.promises,
+            "access",
+            async (...args: Readonly<Parameters<typeof access>>) => {
+              if (armed) {
+                throw Object.assign(new Error("forced directory access refusal"), {
+                  code: "EACCES",
+                });
+              }
+              return access(...args);
+            },
+          );
+        },
+        async (module) => {
+          const plan = await module.planNewFile(target);
+          const prepared = await module.preparePlannedNestedFiles([
+            { plan, bytes: Buffer.from("created\n") },
+          ]);
+          assert.equal((await lstat(prepared.container)).isDirectory(), true);
+          armed = true;
+          await assert.rejects(module.publishPreparedNestedFiles(prepared), (error: unknown) => {
+            assert.ok(error instanceof Error);
+            assert.match(error.message, /Directory must be writable/);
+            assert.doesNotMatch(error.message, /Cleanup was incomplete/);
+            return true;
+          });
+          armed = false;
+          await assert.rejects(lstat(plan.targetPath), /ENOENT/);
+        },
+      );
+
+      assert.deepEqual(await readdir(directory), ["keep.txt"]);
+      assert.equal(await readFile(keep, "utf8"), "keep\n");
+    });
+  },
+);
+
+nodeTest(
+  "nested replacement move rollback refreshes staged identity before cleanup",
+  { skip: process.platform === "win32" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const source = join(directory, "source.txt");
+      const target = join(directory, "missing", "sub", "target.txt");
+      let publishRoot = "";
+      await writeFile(source, "before\n");
+      const originalLstat = nodeFs.promises.lstat;
+      let armed = false;
+      let publishRootChecks = 0;
+
+      await withRacingFileSystem(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "lstat",
+            async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+              const stats = await originalLstat(...args);
+              if (armed && filePath(args[0]) === publishRoot) {
+                publishRootChecks += 1;
+                if (publishRootChecks === 3) {
+                  armed = false;
+                  return new Proxy(stats, {
+                    get(value, property, receiver) {
+                      if (property === "ino") {
+                        return typeof value.ino === "bigint" ? value.ino + 1n : value.ino + 1;
+                      }
+                      const entry: unknown = Reflect.get(value, property, receiver);
+                      return entry;
+                    },
+                  });
+                }
+              }
+              return stats;
+            },
+          );
+        },
+        async (module) => {
+          const entry = await module.captureEntrySnapshot(source);
+          const snapshot = await module.captureSnapshot(source);
+          assert.ok(entry && snapshot);
+          const plan = await module.planEntryMove(entry, target);
+          publishRoot = dirname(dirname(plan.destination.targetPath));
+          await assert.rejects(
+            module.publishEntryMove(plan, { snapshot, bytes: Buffer.from("after\n") }, undefined, {
+              beforeCommit() {
+                armed = true;
+              },
+            }),
+            (error: unknown) => {
+              assert.ok(error instanceof Error);
+              assert.match(error.message, /Published create directory changed identity/);
+              assert.doesNotMatch(error.message, /Cleanup was incomplete/);
+              return true;
+            },
+          );
+        },
+      );
+
+      assert.equal(publishRootChecks, 3);
+      assert.equal(await readFile(source, "utf8"), "before\n");
+      assert.deepEqual(await readdir(directory), ["source.txt"]);
+    });
+  },
+);
+
+nodeTest(
+  "Android nested move rollback preserves an externally replaced destination",
+  { skip: process.platform === "win32" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const root = await realpath(directory);
+      const source = join(root, "source.txt");
+      const target = join(root, "missing", "sub", "target.txt");
+      await writeFile(source, "source\n");
+      await withFakeAndroidEnvironment(async (bin) => {
+        const log = join(bin, "log");
+        let publishRoot = "";
+        let armed = false;
+        let rootChecks = 0;
+        let targetChecks = 0;
+        await withRacingFileSystem(
+          (mock) => {
+            const originalLstat = nodeFs.promises.lstat;
+            mock.method(
+              nodeFs.promises,
+              "lstat",
+              async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+                const stats = await originalLstat(...args);
+                const path = filePath(args[0]);
+                if (!armed) {
+                  return stats;
+                }
+                if (path === publishRoot) {
+                  rootChecks += 1;
+                  if (rootChecks === 3) {
+                    return new Proxy(stats, {
+                      get(value, property, receiver) {
+                        if (property === "ino") {
+                          return typeof value.ino === "bigint" ? value.ino + 1n : value.ino + 1;
+                        }
+                        const entry: unknown = Reflect.get(value, property, receiver);
+                        return entry;
+                      },
+                    });
+                  }
+                }
+                if (path === target) {
+                  targetChecks += 1;
+                  if (targetChecks === 3) {
+                    armed = false;
+                    return new Proxy(stats, {
+                      get(value, property, receiver) {
+                        if (property === "ino") {
+                          return typeof value.ino === "bigint" ? value.ino + 1n : value.ino + 1;
+                        }
+                        const entry: unknown = Reflect.get(value, property, receiver);
+                        return entry;
+                      },
+                    });
+                  }
+                }
+                return stats;
+              },
+            );
+          },
+          async (module) => {
+            const entry = await module.captureEntrySnapshot(source);
+            assert.ok(entry);
+            const plan = await module.planEntryMove(entry, target);
+            publishRoot = dirname(dirname(plan.destination.targetPath));
+            await assert.rejects(
+              module.publishEntryMove(plan, undefined, undefined, {
+                beforeCommit() {
+                  process.env.FAKE_MV_LOG = log;
+                  armed = true;
+                },
+              }),
+              (error: unknown) => {
+                assert.ok(error instanceof Error);
+                assert.match(error.message, /Move destination changed before rollback/);
+                return true;
+              },
+            );
+          },
+          { native: false },
+        );
+
+        assert.equal(rootChecks, 3);
+        assert.equal(targetChecks, 3);
+        assert.equal((await readFile(log, "utf8")).trim(), "--no-clobber");
+        assert.equal(await readFile(target, "utf8"), "source\n");
+        await assert.rejects(lstat(source), /ENOENT/);
+      });
     });
   },
 );

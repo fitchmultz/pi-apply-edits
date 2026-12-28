@@ -44,7 +44,6 @@ export async function planNewFile(
   const ancestor = await findCreateAncestor(parent, targetPath);
   if (requireWritable) {
     await assertDirectoryWritableForPublish(ancestor.path, targetPath);
-    await assertPublicationFilesystem(ancestor.path, inputPath, false);
   }
   return {
     inputPath,
@@ -56,6 +55,41 @@ export async function planNewFile(
     traversalDirectories,
     traversalParents,
   };
+}
+
+/** Validate the target's parent writability and publication support after path and planning checks. */
+export async function assertNewFilePublishable(
+  plan: ReadonlyNewFilePlan,
+  requireLinks = false,
+): Promise<void> {
+  await assertDirectoryWritableForPublish(plan.ancestorPath, plan.inputPath);
+  await assertPublicationFilesystem(plan.ancestorPath, plan.inputPath, requireLinks);
+}
+
+export async function assertNewFileTargetAbsent(plan: ReadonlyNewFilePlan): Promise<void> {
+  try {
+    await lstat(plan.targetPath);
+    throw new Error(`File appeared before create: ${plan.targetPath}. No changes were written.`);
+  } catch (error) {
+    if (!isCode(error, "ENOENT")) {
+      throw error;
+    }
+  }
+}
+
+/** Relative path of a planned target inside nested staging, or the target's own basename. */
+export function stagedRelativePath(plan: {
+  readonly targetPath: string;
+  readonly missingDirectories: readonly string[];
+}): string {
+  return join(...plan.missingDirectories.slice(1), basename(plan.targetPath));
+}
+
+export function stagedTargetPath(
+  staging: string,
+  plan: { readonly targetPath: string; readonly missingDirectories: readonly string[] },
+): string {
+  return join(staging, stagedRelativePath(plan));
 }
 
 async function captureTraversalParents(
@@ -194,7 +228,11 @@ export async function assertNewFilePlanCurrent(plan: ReadonlyNewFilePlan): Promi
   }
 }
 
-export function stagedTraversalDirectories(plan: ReadonlyNewFilePlan): string[] {
+export function stagedTraversalDirectories(plan: {
+  readonly ancestorPath: string;
+  readonly missingDirectories: readonly string[];
+  readonly traversalDirectories: readonly string[];
+}): string[] {
   const first = plan.missingDirectories.at(0);
   if (first === undefined) {
     return [];

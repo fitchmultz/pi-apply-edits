@@ -591,6 +591,51 @@ nodeTest("content respelling cancellation retains the earlier committed content"
   });
 });
 
+nodeTest("pure respelling applies APFS sharp-S case folding", async (t) => {
+  await fixture(async (directory) => {
+    const source = join(directory, "straße.md");
+    const target = join(directory, "STRAẞE.md");
+    await writeFile(source, "source\n");
+    const entry = await captureEntrySnapshot(source);
+    assert.ok(entry);
+    const folded = await lstat(target, { bigint: true }).catch(() => undefined);
+    if (!folded || folded.ino !== entry.stats.ino) {
+      t.skip("requires a filesystem that folds sharp-S case like APFS");
+      return;
+    }
+    const plan = await planEntryMove(entry, target);
+    assert.equal(plan.respelling, true);
+    assert.deepEqual(await publishEntryMove(plan), []);
+    assert.deepEqual(await readdir(directory), ["STRAẞE.md"]);
+    assert.equal(await readFile(target, "utf8"), "source\n");
+    assert.equal((await lstat(target, { bigint: true })).ino, entry.stats.ino);
+  });
+});
+
+nodeTest("edited move accepts a case variant of its source path", async (t) => {
+  await fixture(async (directory) => {
+    const canonical = join(directory, "File.txt");
+    const input = join(directory, "file.txt");
+    const target = join(directory, "moved.txt");
+    await writeFile(canonical, "before\n");
+    const canonicalStats = await lstat(canonical, { bigint: true });
+    const folded = await lstat(input, { bigint: true }).catch(() => undefined);
+    if (!folded || folded.dev !== canonicalStats.dev || folded.ino !== canonicalStats.ino) {
+      t.skip("requires a case-insensitive temporary directory");
+      return;
+    }
+    const entry = await captureEntrySnapshot(input);
+    const snapshot = await captureSnapshot(input);
+    assert.ok(entry && snapshot);
+    assert.equal(entry.actualPath, canonical);
+    assert.equal(snapshot.actualPath, canonical);
+    const plan = await planEntryMove(entry, target);
+    assert.deepEqual(await publishEntryMove(plan, { snapshot, bytes: Buffer.from("after\n") }), []);
+    assert.equal(await readFile(target, "utf8"), "after\n");
+    await assert.rejects(lstat(canonical), /ENOENT/);
+  });
+});
+
 nodeTest("move finishes source removal after a post-publication abort", async () => {
   await fixture(async (directory) => {
     const source = join(directory, "source");

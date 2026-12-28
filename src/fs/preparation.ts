@@ -1,14 +1,8 @@
 import { constants, type BigIntStats } from "node:fs";
 import { open } from "node:fs/promises";
 import type { ReadonlyEntrySnapshot, ReadonlyFileSnapshot } from "./contracts.ts";
-import { unlinkOwnedPath } from "./cleanup.ts";
-import { errorMessage, PrivateEntryChangedError } from "./errors.ts";
-import {
-  readStableRegularEntry,
-  sameIdentity,
-  samePreservedMetadata,
-  sameSnapshotStats,
-} from "./observation.ts";
+import { PrivateEntryChangedError } from "./errors.ts";
+import { sameIdentity, samePreservedMetadata, sameSnapshotStats } from "./observation.ts";
 import { assertNoLinuxCapabilities, clonePrivateFile, type PrivateCopyTarget } from "./platform.ts";
 import {
   androidMetadataForSnapshot,
@@ -39,27 +33,49 @@ export async function prepareMoveReplacement(
 ): Promise<BigIntStats> {
   await assertSafeToReplace(snapshot, signal);
   await assertSnapshotCurrent(snapshot);
+  return preparePrivateCopy(target, snapshot, bytes, signal, {
+    identity: `Prepared move file changed identity: ${target.path}`,
+    preserve: `Could not preserve source metadata for move: ${snapshot.inputPath}`,
+    changed: `Move metadata changed: ${snapshot.inputPath}`,
+  });
+}
+
+interface PrivateCopyMessages {
+  readonly identity: string;
+  readonly preserve: string;
+  readonly changed: string;
+}
+
+/** Clone metadata into a private file, then replace its empty payload with verified bytes. */
+export async function preparePrivateCopy(
+  target: PrivateCopyTarget,
+  snapshot: ReadonlyFileSnapshot,
+  bytes: Buffer,
+  signal: AbortSignal | undefined,
+  messages: PrivateCopyMessages,
+): Promise<BigIntStats> {
   const created = await clonePrivateFile(
     snapshot.actualPath,
     target,
     signal,
     androidMetadataForSnapshot(snapshot),
+    true,
   );
   const handle = await open(target.path, constants.O_RDWR | constants.O_NOFOLLOW);
   try {
     const cloned = await handle.stat({ bigint: true });
     if (!sameIdentity(created, cloned)) {
-      throw new PrivateEntryChangedError(`Prepared move file changed identity: ${target.path}`);
+      throw new PrivateEntryChangedError(messages.identity);
     }
     if (!cloned.isFile() || cloned.nlink !== 1n || !samePreservedMetadata(snapshot.stats, cloned)) {
-      throw new Error(`Could not preserve source metadata for move: ${snapshot.inputPath}`);
+      throw new Error(messages.preserve);
     }
     await handle.truncate(0);
     await handle.writeFile(bytes, { signal });
     await handle.sync();
     const prepared = await handle.stat({ bigint: true });
     if (!samePreservedMetadata(snapshot.stats, prepared)) {
-      throw new Error(`Move metadata changed: ${snapshot.inputPath}`);
+      throw new Error(messages.changed);
     }
     if (process.platform === "linux") {
       await assertNoLinuxCapabilities(target.path, signal, handle.fd);
@@ -67,43 +83,5 @@ export async function prepareMoveReplacement(
     return prepared;
   } finally {
     await handle.close();
-  }
-}
-
-export async function preparePrivatePublicationFile(
-  path: string,
-  bytes: Buffer,
-  signal?: AbortSignal,
-): Promise<BigIntStats> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  let identity: BigIntStats | undefined;
-  try {
-    handle = await open(path, "wx", 0o666);
-    identity = await handle.stat({ bigint: true });
-    await handle.writeFile(bytes, { signal });
-    await handle.sync();
-    const stats = await handle.stat({ bigint: true });
-    await handle.close();
-    handle = undefined;
-    const current = await readStableRegularEntry(path);
-    if (!sameSnapshotStats(stats, current.stats) || !current.bytes.equals(bytes)) {
-      throw new Error(`Private publication file changed while preparing ${path}`);
-    }
-    return current.stats;
-  } catch (error) {
-    await handle?.close().catch(() => {
-      // Descriptor-close failure must not replace the publication and identity-cleanup outcome.
-    });
-    if (identity) {
-      try {
-        await unlinkOwnedPath(path, identity, "Private publication file");
-      } catch (cleanupError) {
-        throw new Error(
-          `${errorMessage(error)} Cleanup was incomplete: ${errorMessage(cleanupError)}`,
-          { cause: cleanupError },
-        );
-      }
-    }
-    throw error;
   }
 }

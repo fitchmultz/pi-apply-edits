@@ -1,13 +1,14 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ReadonlyPlannedNewFile } from "./contracts.ts";
 import { readStableFile, sameSnapshotStats } from "./observation.ts";
-import { stagedTraversalDirectories } from "./planning.ts";
+import { stagedRelativePath, stagedTraversalDirectories } from "./planning.ts";
 
 interface StagedTreeView {
   readonly entries: readonly ReadonlyPlannedNewFile[];
   readonly staging: string;
+  readonly consumed?: ReadonlySet<string> | undefined;
 }
 
 export type TreeInspection =
@@ -38,7 +39,13 @@ class StagedTreeInspection {
 
   private planExpectedEntries(): void {
     for (const { plan, bytes } of this.prepared.entries) {
-      const relativePath = join(...plan.missingDirectories.slice(1), basename(plan.targetPath));
+      const relativePath = stagedRelativePath(plan);
+      if (this.prepared.consumed?.has(relativePath) === true) {
+        for (const directory of [dirname(relativePath), ...stagedTraversalDirectories(plan)]) {
+          this.rememberDirectories(directory);
+        }
+        continue;
+      }
       if (this.expected.has(relativePath)) {
         throw new Error(
           `Duplicate staged create target ${plan.inputPath}. No changes were written.`,

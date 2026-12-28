@@ -18,7 +18,22 @@ import {
 import { publishReplacement } from "./replacement.ts";
 import { assertEntryCurrent, assertEntryParentCurrent } from "./snapshot.ts";
 
-const foldName = (name: string): string => name.normalize("NFC").toUpperCase().toLowerCase();
+/** APFS-faithful case folding for respelling checks and mutation queue keys. */
+export function foldName(name: string): string {
+  return Array.from(name.normalize("NFC"))
+    .map((character) => {
+      // APFS distinguishes dotless i; both sharp-S spellings fold to ss.
+      if (character === "ı") {
+        return character;
+      }
+      if (character === "ẞ") {
+        return "ss";
+      }
+      return character.toUpperCase().toLowerCase();
+    })
+    .join("")
+    .normalize("NFC");
+}
 
 /** Some filesystems, such as Linux vfat, treat a respelling as a rename onto itself and keep the old name. */
 class SpellingKeptError extends Error {}
@@ -200,6 +215,6 @@ export async function publishRespelling(
   } catch (error) {
     throw new PublicationError(errorMessage(error), both, [], error);
   }
-  const warning = await syncDirectory(entry.parentPath);
+  const warning = await syncDirectory(entry.parentPath, hooks?.deferParentSync);
   return warning === undefined ? warnings : [...warnings, warning];
 }

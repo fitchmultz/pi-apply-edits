@@ -3,6 +3,12 @@ import { lstat, open, stat, type FileHandle } from "node:fs/promises";
 import { FILE_IO_CONCURRENCY, type DeferParentSync, type FileState } from "./contracts.ts";
 import { errorMessage, isCode } from "./errors.ts";
 
+/** Stable cache key for one mounted device. */
+export async function volumeCacheKey(directory: string): Promise<string> {
+  const { dev } = await stat(directory, { bigint: true });
+  return dev.toString();
+}
+
 export function samePreservedMetadata(left: BigIntStats, right: BigIntStats): boolean {
   return left.mode === right.mode && left.uid === right.uid && left.gid === right.gid;
 }
@@ -143,6 +149,9 @@ export async function syncDirectory(
   directory: string,
   deferParentSync?: DeferParentSync,
 ): Promise<string | undefined> {
+  if (process.platform === "win32") {
+    return;
+  }
   try {
     if (deferParentSync) {
       await deferParentSync(directory);
@@ -165,6 +174,9 @@ export class DirtyParentSyncTracker {
   private readonly parents = new Map<string, DirtyParent>();
 
   async register(directory: string, index: number): Promise<void> {
+    if (process.platform === "win32") {
+      return;
+    }
     const current = await stat(directory, { bigint: true });
     const key = `${current.dev}:${current.ino}`;
     const parent = this.parents.get(key);

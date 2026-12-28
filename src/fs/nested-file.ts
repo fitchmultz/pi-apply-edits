@@ -5,11 +5,7 @@ import type {
   ReadonlyPlannedNewFile,
   ReplacementSupport,
 } from "./contracts.ts";
-import {
-  assertPublishedDirectoriesCurrent,
-  discardAtomicCreateCandidate,
-  unlinkOwnedPath,
-} from "./cleanup.ts";
+import { assertPublishedDirectoriesCurrent, unlinkOwnedPath } from "./cleanup.ts";
 import {
   errorMessage,
   fallbackAllowed,
@@ -23,18 +19,19 @@ import {
   readStableRegularEntry,
   sameIdentity,
   samePublishedState,
+  sameSnapshotStats,
 } from "./observation.ts";
-import { movePreparedFileNoReplace, type PublicationEvidence } from "./platform.ts";
-import { preparePrivatePublicationFile } from "./preparation.ts";
+import { movePreparedCandidate } from "./platform.ts";
 
 export interface NestedFileDestination {
   readonly stagedTarget: string;
   readonly target: string;
-  readonly candidate: string;
   readonly stagedIdentity: BigIntStats | undefined;
   readonly directories: ReadonlyMap<string, BigIntStats>;
   readonly hooks?: ReadonlyNewFilePublishHooks | undefined;
   readonly rememberStaging: (stats: BigIntStats) => void;
+  readonly consumeStaging?: (() => void | Promise<void>) | undefined;
+  readonly refreshStagingDirectory?: (() => Promise<void>) | undefined;
   readonly warn: (message: string) => void;
 }
 
@@ -49,7 +46,7 @@ export async function publishNestedFile(
 
 type NestedFileStrategy =
   | { readonly kind: "link" }
-  | { readonly kind: "move"; readonly identity: BigIntStats }
+  | { readonly kind: "move-from-staged"; readonly identity: BigIntStats }
   | {
       readonly kind: "copy";
       readonly descriptor:
@@ -119,34 +116,24 @@ class NestedFilePublication {
   }
 
   private async publishAtomicMove(): Promise<void> {
-    const identity = await preparePrivatePublicationFile(
-      this.destination.candidate,
-      this.entry.bytes,
-      this.signal,
+    const identity = this.destination.stagedIdentity;
+    if (!identity) {
+      throw new Error(
+        `Staged create file identity was not recorded: ${this.destination.stagedTarget}. No changes were written.`,
+      );
+    }
+    this.strategy = { kind: "move-from-staged", identity };
+    const moved = await movePreparedCandidate(
+      this.destination.stagedTarget,
+      this.destination.target,
+      identity,
     );
-    this.strategy = { kind: "move", identity };
-    await assertPublishedDirectoriesCurrent(this.destination.directories);
-    throwIfAborted(this.signal);
-    let evidence: PublicationEvidence;
-    try {
-      evidence = await movePreparedFileNoReplace(
-        this.destination.candidate,
-        this.destination.target,
-        identity,
-      );
-    } catch (error) {
-      return discardAtomicCreateCandidate(this.destination.candidate, identity, error);
-    }
-    if (evidence.kind === "uncertain") {
+    if (moved.kind === "uncertain") {
       this.evidence = "unverified";
-      throw evidence.error;
+      throw moved.error;
     }
-    if (evidence.kind === "not-published") {
-      return discardAtomicCreateCandidate(
-        this.destination.candidate,
-        identity,
-        evidence.cause ?? new Error(`File appeared before create: ${this.destination.target}.`),
-      );
+    if (moved.kind === "not-published") {
+      throw moved.error;
     }
     this.evidence = "unverified";
   }
@@ -227,15 +214,18 @@ class NestedFilePublication {
     if (!state.bytes.equals(this.entry.bytes)) {
       throw new Error(`Created file changed during publication: ${this.destination.target}.`);
     }
-    if (this.strategy.kind !== "copy") {
-      const staged = await readStableFile(this.destination.stagedTarget);
-      const identity = this.strategy.kind === "link" ? staged.stats : this.strategy.identity;
-      if (!sameIdentity(identity, state.stats) || !staged.bytes.equals(this.entry.bytes)) {
+    if (this.strategy.kind === "link") {
+      const staged = await lstat(this.destination.stagedTarget, { bigint: true });
+      if (!staged.isFile() || staged.isSymbolicLink() || !sameSnapshotStats(state.stats, staged)) {
         throw new Error(
           `Staged create file changed during publication: ${this.destination.stagedTarget}.`,
         );
       }
-      this.destination.rememberStaging(staged.stats);
+      this.destination.rememberStaging(staged);
+    } else if (this.strategy.kind === "move-from-staged") {
+      if (!sameIdentity(this.strategy.identity, state.stats)) {
+        throw new Error(`Created file changed during publication: ${this.destination.target}.`);
+      }
     }
     try {
       await assertPublishedDirectoriesCurrent(this.destination.directories);
@@ -245,28 +235,61 @@ class NestedFilePublication {
       }
       throw error;
     }
+    if (this.strategy.kind === "move-from-staged") {
+      await this.destination.consumeStaging?.();
+    }
     this.evidence = "verified";
   }
 
   private async rollback(stats: BigIntStats, failure: unknown): Promise<void> {
     try {
-      const outcome = await unlinkOwnedPath(this.destination.target, stats, "Escaped create file");
-      if (outcome.kind !== "unlinked") {
-        throw new Error(
-          `Created file location changed before cleanup: ${this.destination.target}.`,
+      if (this.strategy.kind === "move-from-staged") {
+        const currentTarget = await lstat(this.destination.target, { bigint: true });
+        if (!sameIdentity(currentTarget, stats)) {
+          throw new Error(`Created file changed before rollback: ${this.destination.target}.`);
+        }
+        const restoredMove = await movePreparedCandidate(
+          this.destination.target,
+          this.destination.stagedTarget,
+          stats,
         );
-      }
-      const restored = await readStableFile(this.destination.stagedTarget);
-      if (
-        !this.destination.stagedIdentity ||
-        !sameIdentity(this.destination.stagedIdentity, restored.stats) ||
-        !restored.bytes.equals(this.entry.bytes)
-      ) {
-        throw new Error(
-          `Staged create file changed during rollback: ${this.destination.stagedTarget}.`,
+        if (restoredMove.kind === "uncertain") {
+          throw restoredMove.error;
+        }
+        if (restoredMove.kind === "not-published") {
+          throw restoredMove.error;
+        }
+        const restored = await readStableFile(this.destination.stagedTarget);
+        if (!sameIdentity(restored.stats, stats) || !restored.bytes.equals(this.entry.bytes)) {
+          throw new Error(
+            `Staged create file changed during rollback: ${this.destination.stagedTarget}.`,
+          );
+        }
+        this.destination.rememberStaging(restored.stats);
+        await this.destination.refreshStagingDirectory?.();
+      } else {
+        const outcome = await unlinkOwnedPath(
+          this.destination.target,
+          stats,
+          "Escaped create file",
         );
+        if (outcome.kind !== "unlinked") {
+          throw new Error(
+            `Created file location changed before cleanup: ${this.destination.target}.`,
+          );
+        }
+        const restored = await readStableFile(this.destination.stagedTarget);
+        if (
+          !this.destination.stagedIdentity ||
+          !sameIdentity(this.destination.stagedIdentity, restored.stats) ||
+          !restored.bytes.equals(this.entry.bytes)
+        ) {
+          throw new Error(
+            `Staged create file changed during rollback: ${this.destination.stagedTarget}.`,
+          );
+        }
+        this.destination.rememberStaging(restored.stats);
       }
-      this.destination.rememberStaging(restored.stats);
       this.evidence = "unpublished";
     } catch (cleanupError) {
       throw new Error(

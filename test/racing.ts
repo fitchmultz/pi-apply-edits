@@ -13,14 +13,31 @@ import type { registerMutation, setDefaultMutationQueueAdapter } from "../src/ed
 type FileSystemModule = Readonly<
   Pick<
     typeof filesystem,
+    | "captureEntrySnapshot"
     | "captureSnapshot"
+    | "planEntryMove"
     | "planNewFile"
+    | "preparePlannedNestedFiles"
+    | "publishEntryMove"
     | "publishNewFile"
+    | "publishPreparedNestedFiles"
     | "publishReplacement"
     | "supportsExistingFileReplacement"
   >
 >;
 type EditingModule = Readonly<typeof editing>;
+
+interface VolumeSupportModule {
+  readonly assertPublicationFilesystem: (
+    directory: string,
+    label: string,
+    requireLinks: boolean,
+  ) => Promise<void>;
+}
+
+interface PlatformSupportModule {
+  readonly replacementSupportInfo: () => Promise<unknown>;
+}
 
 function isNamespace(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null;
@@ -42,24 +59,40 @@ function isEditingModule(value: unknown): value is EditingModule {
   );
 }
 
+function isVolumeSupportModule(value: unknown): value is VolumeSupportModule {
+  return isNamespace(value) && typeof value.assertPublicationFilesystem === "function";
+}
+
+function isPlatformSupportModule(value: unknown): value is PlatformSupportModule {
+  return isNamespace(value) && typeof value.replacementSupportInfo === "function";
+}
+
 /**
  * Private modules probe each filesystem once, before their first publication there. Probing the
  * temporary filesystem first keeps the probe's private files out of the syscalls a test intercepts.
  */
 async function probeTemporaryFilesystem(source: string): Promise<void> {
-  const loaded: unknown = await import(pathToFileURL(join(source, "file-system.ts")).href);
-  assert(isFileSystemModule(loaded), "private filesystem module exports differ from source");
+  const volume: unknown = await import(pathToFileURL(join(source, "fs", "volume-support.ts")).href);
+  assert(isVolumeSupportModule(volume), "private volume-support module exports differ from source");
+  const platform: unknown = await import(pathToFileURL(join(source, "fs", "platform.ts")).href);
+  assert(isPlatformSupportModule(platform), "private platform module exports differ from source");
   const directory = await mkdtemp(join(tmpdir(), "pi-edit-race-probe-"));
   try {
-    await loaded.planNewFile(join(directory, "probe"));
+    await platform.replacementSupportInfo();
+    await volume.assertPublicationFilesystem(directory, "probe", false);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 }
 
+interface PrivateSourceOptions {
+  readonly native?: boolean | undefined;
+}
+
 async function withPrivateSources(
   patch: (tracker: MockTracker) => void,
   run: (source: string) => Promise<void>,
+  options: PrivateSourceOptions = {},
 ): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "pi-edit-race-modules-"));
   try {
@@ -71,7 +104,7 @@ async function withPrivateSources(
       join(directory, "node_modules"),
       "junction",
     );
-    if (process.platform === "darwin") {
+    if (options.native !== false) {
       await symlink(
         fileURLToPath(new URL("../native", import.meta.url)),
         join(directory, "native"),
@@ -92,29 +125,39 @@ async function withPrivateSources(
 export async function withRacingFileSystem(
   patch: (tracker: MockTracker) => void,
   run: (module: FileSystemModule) => Promise<void>,
+  options: PrivateSourceOptions = {},
 ): Promise<void> {
-  await withPrivateSources(patch, async (source) => {
-    const loaded: unknown = await import(pathToFileURL(join(source, "file-system.ts")).href);
-    assert(isFileSystemModule(loaded), "private filesystem module exports differ from source");
-    await run(loaded);
-  });
+  await withPrivateSources(
+    patch,
+    async (source) => {
+      const loaded: unknown = await import(pathToFileURL(join(source, "file-system.ts")).href);
+      assert(isFileSystemModule(loaded), "private filesystem module exports differ from source");
+      await run(loaded);
+    },
+    options,
+  );
 }
 
 export async function withRacingEditing(
   patch: (tracker: MockTracker) => void,
   run: (module: EditingModule, registered: () => Promise<void>) => Promise<void>,
+  options: PrivateSourceOptions = {},
 ): Promise<void> {
-  await withPrivateSources(patch, async (source) => {
-    const loaded: unknown = await import(pathToFileURL(join(source, "apply-edits.ts")).href);
-    assert(isEditingModule(loaded), "private editing module exports differ from source");
-    const queue: unknown = await import(pathToFileURL(join(source, "editing/queue.ts")).href);
-    assert(isQueue(queue));
-    queue.setDefaultMutationQueueAdapter(pi);
-    await run(loaded, async () => {
-      // Queue a marker behind discovery, without waiting for publication of held keys.
-      await queue.registerMutation(() => Promise.resolve({ operation: Promise.resolve() }));
-    });
-  });
+  await withPrivateSources(
+    patch,
+    async (source) => {
+      const loaded: unknown = await import(pathToFileURL(join(source, "apply-edits.ts")).href);
+      assert(isEditingModule(loaded), "private editing module exports differ from source");
+      const queue: unknown = await import(pathToFileURL(join(source, "editing/queue.ts")).href);
+      assert(isQueue(queue));
+      queue.setDefaultMutationQueueAdapter(pi);
+      await run(loaded, async () => {
+        // Queue a marker behind discovery, without waiting for publication of held keys.
+        await queue.registerMutation(() => Promise.resolve({ operation: Promise.resolve() }));
+      });
+    },
+    options,
+  );
 }
 
 function isQueue(value: unknown): value is {

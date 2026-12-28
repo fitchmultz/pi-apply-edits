@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { constants, type BigIntStats } from "node:fs";
 import { access, mkdtemp, open, readFile, rm, unlink, writeFile, link } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve as resolvePath } from "node:path";
 import type { AndroidReplacementSupport, ReplacementSupport } from "./contracts.ts";
 import {
   AtomicMoveUncertainError,
   errorMessage,
+  isCode,
   PrivateEntryChangedError,
   throwIfAborted,
 } from "./errors.ts";
@@ -18,7 +18,7 @@ import {
   linuxAddon,
   tryAndroidMove,
 } from "./linux-fs.ts";
-import { lstatIfExists, sameIdentity, sameSnapshotStats } from "./observation.ts";
+import { lstatIfExists, sameIdentity, sameSnapshotStats, volumeCacheKey } from "./observation.ts";
 import { notifyUnsupportedFilesystem } from "./support.ts";
 
 type SupportedReplacement = Exclude<ReplacementSupport, { readonly supported: false }>;
@@ -61,10 +61,25 @@ export async function supportsExistingFileReplacement(): Promise<boolean> {
 }
 
 export async function replacementSupportInfo(): Promise<ReplacementSupport> {
-  cachedReplacementSupport ??= detectReplacementSupport();
-  const support = await cachedReplacementSupport;
+  let pending = cachedReplacementSupport;
+  if (pending === undefined) {
+    pending = detectReplacementSupport();
+    cachedReplacementSupport = pending;
+  }
+  let support: ReplacementSupport;
+  try {
+    support = await pending;
+  } catch (error) {
+    if (cachedReplacementSupport === pending) {
+      cachedReplacementSupport = undefined;
+    }
+    throw error;
+  }
   if (!support.supported) {
-    notifyUnsupportedFilesystem("");
+    if (cachedReplacementSupport === pending) {
+      cachedReplacementSupport = undefined;
+    }
+    notifyUnsupportedFilesystem();
   }
   return support;
 }
@@ -184,7 +199,6 @@ async function qualifyAndroidTools(tools: AndroidReplacementSupport): Promise<Re
     if (!cpVersion.includes("GNU coreutils") || !mvVersion.includes("GNU coreutils")) {
       throw new Error("GNU coreutils cp and mv are required");
     }
-    await probeAndroidAtomicMoves(tools);
   } catch (error) {
     return {
       supported: false,
@@ -214,16 +228,75 @@ async function androidMove(
   ]);
 }
 
-async function probeAndroidAtomicMoves(tools: AndroidReplacementSupport): Promise<void> {
-  const directory = await mkdtemp(join(tmpdir(), "pi-apply-edits-mv-"));
+const androidMoveProbes = new Map<string, Promise<void>>();
+
+class AndroidMoveCapabilityError extends Error {}
+
+export async function assertAndroidPublicationSupport(
+  directory: string,
+  label: string,
+): Promise<void> {
+  const support = await replacementSupportInfo();
+  if (!support.supported) {
+    throw new Error(`Cannot publish ${label}: ${support.reason}. No changes were written.`);
+  }
+  if (support.strategy !== "exchange") {
+    throw new Error(
+      `Cannot publish ${label}: atomic replacement on Android/Termux is unavailable. No changes were written.`,
+    );
+  }
+  try {
+    await assertAndroidAtomicMoves(support, directory);
+  } catch (error) {
+    const cause = error instanceof AndroidMoveCapabilityError ? error.cause : undefined;
+    const transient = ["EACCES", "EPERM", "ENOSPC", "EIO", "EDQUOT", "ENOMEM"].some((code) =>
+      isCode(cause, code),
+    );
+    if (error instanceof AndroidMoveCapabilityError && !transient) {
+      notifyUnsupportedFilesystem();
+    }
+    throw new Error(
+      `Cannot publish ${label}: Atomic replacement on Android/Termux is unavailable at ${directory}: ${errorMessage(error)}. No changes were written.`,
+      { cause: error },
+    );
+  }
+}
+
+async function assertAndroidAtomicMoves(
+  support: AndroidReplacementSupport,
+  directory: string,
+): Promise<void> {
+  const key = await volumeCacheKey(directory);
+  const cached = androidMoveProbes.get(key);
+  if (cached !== undefined) {
+    await cached;
+    return;
+  }
+  const probe = probeAndroidAtomicMoves(support, directory);
+  androidMoveProbes.set(key, probe);
+  try {
+    await probe;
+  } catch (error) {
+    if (androidMoveProbes.get(key) === probe) {
+      androidMoveProbes.delete(key);
+    }
+    throw error;
+  }
+}
+
+async function probeAndroidAtomicMoves(
+  tools: AndroidReplacementSupport,
+  parentDirectory: string,
+): Promise<void> {
+  const directory = await mkdtemp(join(parentDirectory, ".pi-apply-edits-mv-"));
   try {
     const left = join(directory, "left");
     const right = join(directory, "right");
     await writeFile(left, "left");
     await writeFile(right, "right");
-    await androidMove(tools, "exchange", left, right);
+    await probeAndroidMove(tools, "exchange", left, right);
     if ((await readFile(left, "utf8")) !== "right" || (await readFile(right, "utf8")) !== "left") {
-      throw new Error("mv --exchange did not exchange files");
+      throw new AndroidMoveCapabilityError("mv --exchange did not exchange files");
     }
     await probeAndroidNoClobber(tools, directory);
   } finally {
@@ -239,17 +312,30 @@ async function probeAndroidNoClobber(
   const target = join(directory, "target");
   await writeFile(source, "source");
   await writeFile(target, "target");
-  await androidMove(tools, "noReplace", source, target);
+  await probeAndroidMove(tools, "noReplace", source, target);
   if (
     (await readFile(source, "utf8")) !== "source" ||
     (await readFile(target, "utf8")) !== "target"
   ) {
-    throw new Error("mv --no-clobber replaced an existing file");
+    throw new AndroidMoveCapabilityError("mv --no-clobber replaced an existing file");
   }
   await unlink(target);
-  await androidMove(tools, "noReplace", source, target);
+  await probeAndroidMove(tools, "noReplace", source, target);
   if ((await readFile(target, "utf8")) !== "source" || (await lstatIfExists(source))) {
-    throw new Error("mv --no-clobber did not publish a missing file");
+    throw new AndroidMoveCapabilityError("mv --no-clobber did not publish a missing file");
+  }
+}
+
+async function probeAndroidMove(
+  tools: AndroidReplacementSupport,
+  operation: "exchange" | "noReplace",
+  source: string,
+  target: string,
+): Promise<void> {
+  try {
+    await androidMove(tools, operation, source, target);
+  } catch (error) {
+    throw new AndroidMoveCapabilityError(errorMessage(error), { cause: error });
   }
 }
 
@@ -300,9 +386,10 @@ async function supportedReplacement(): Promise<SupportedReplacement> {
   return support;
 }
 
-function nativeCopyArguments(source: string, target: string): string[] {
+function nativeCopyArguments(source: string, target: string, metadataOnly = false): string[] {
   // Explicit xattr routes Linux labels through strict native copying, unlike best-effort `all`.
   return [
+    ...(metadataOnly ? ["--attributes-only"] : []),
     process.platform === "linux"
       ? "--preserve=mode,ownership,timestamps,links,xattr"
       : "--preserve=all",
@@ -357,7 +444,8 @@ async function preserveCopiedMetadata(
 }
 
 /**
- * `own` records the created identity before any native copy step can fail, so cleanup can match it.
+ * `own` records the private copy's identity when observed so cleanup can match it; native
+ * copyfile creates the target before completion, so it relies on its own identity-checked cleanup.
  * `ownsPrivateTree` declares that the caller retains and cleans the whole private tree instead.
  */
 export type PrivateCopyTarget =
@@ -374,6 +462,7 @@ export async function clonePrivateFile(
   target: PrivateCopyTarget,
   signal?: AbortSignal,
   expectedAndroidMetadata?: string,
+  metadataOnly = false,
 ): Promise<BigIntStats> {
   const support = await supportedReplacement();
   if (support.copy === "macos-copyfile") {
@@ -389,7 +478,7 @@ export async function clonePrivateFile(
     if ("own" in target) {
       target.own(created);
     }
-    await execText(support.cp, nativeCopyArguments(source, target.path), signal);
+    await execText(support.cp, nativeCopyArguments(source, target.path, metadataOnly), signal);
     const copied = await lstatIfExists(target.path);
     if (!copied || !sameIdentity(created, copied)) {
       throw new PrivateEntryChangedError(
@@ -439,6 +528,39 @@ export type PublicationEvidence =
   | { readonly kind: "committed" }
   | { readonly kind: "not-published"; readonly cause?: Error }
   | { readonly kind: "uncertain"; readonly error: AtomicMoveUncertainError };
+
+export type PreparedMoveOutcome =
+  | { readonly kind: "committed" }
+  | { readonly kind: "not-published"; readonly error: Error }
+  | { readonly kind: "uncertain"; readonly error: AtomicMoveUncertainError };
+
+export async function movePreparedCandidate(
+  source: string,
+  target: string,
+  expectedSource: BigIntStats,
+): Promise<PreparedMoveOutcome> {
+  let evidence: PublicationEvidence;
+  try {
+    evidence = await movePreparedFileNoReplace(source, target, expectedSource);
+  } catch (error) {
+    return {
+      kind: "not-published",
+      error: error instanceof Error ? error : new Error(errorMessage(error), { cause: error }),
+    };
+  }
+  if (evidence.kind === "uncertain") {
+    return { kind: "uncertain", error: evidence.error };
+  }
+  if (evidence.kind === "not-published") {
+    return {
+      kind: "not-published",
+      error:
+        evidence.cause ??
+        new Error(`File appeared before create: ${target}. No changes were written.`),
+    };
+  }
+  return { kind: "committed" };
+}
 
 export async function linkEntry(
   source: string,
@@ -516,10 +638,22 @@ export async function exchangePreparedFiles(
     commandError =
       error instanceof Error ? error : new Error(errorMessage(error), { cause: error });
   }
-  const [currentSource, currentTarget] = await Promise.all([
-    lstatIfExists(source),
-    lstatIfExists(target),
-  ]);
+  let currentSource: BigIntStats | undefined;
+  let currentTarget: BigIntStats | undefined;
+  try {
+    [currentSource, currentTarget] = await Promise.all([
+      lstatIfExists(source),
+      lstatIfExists(target),
+    ]);
+  } catch (error) {
+    return {
+      kind: "uncertain",
+      error: new AtomicMoveUncertainError(
+        `Atomic exchange could not be observed after replacement. Commit status is uncertain; inspect ${source} and ${target}`,
+        { cause: error },
+      ),
+    };
+  }
   if (pairMatches(currentSource, currentTarget, expectedTarget, expectedSource)) {
     return { kind: "committed" };
   }
@@ -551,10 +685,22 @@ export async function movePreparedFileNoReplace(
     commandError =
       error instanceof Error ? error : new Error(errorMessage(error), { cause: error });
   }
-  const [currentSource, currentTarget] = await Promise.all([
-    lstatIfExists(source),
-    lstatIfExists(target),
-  ]);
+  let currentSource: BigIntStats | undefined;
+  let currentTarget: BigIntStats | undefined;
+  try {
+    [currentSource, currentTarget] = await Promise.all([
+      lstatIfExists(source),
+      lstatIfExists(target),
+    ]);
+  } catch (error) {
+    return {
+      kind: "uncertain",
+      error: new AtomicMoveUncertainError(
+        `Atomic no-clobber publication could not be observed after the move. Commit status is uncertain; inspect ${source} and ${target}`,
+        { cause: error },
+      ),
+    };
+  }
   if (moveComplete(currentSource, currentTarget, expectedSource)) {
     return { kind: "committed" };
   }

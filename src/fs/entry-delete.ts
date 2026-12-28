@@ -98,7 +98,7 @@ class EntryDeletion {
         `Deleted entry is no longer at ${this.retained}; cleanup could not be verified.`,
       );
     }
-    const warning = await syncDirectory(this.entry.parentPath);
+    const warning = await syncDirectory(this.entry.parentPath, this.hooks?.deferParentSync);
     if (warning !== undefined) {
       this.warnings.push(warning);
     }
