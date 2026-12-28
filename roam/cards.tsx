@@ -131,9 +131,11 @@ function statusBadgeTone(file: ParsedFileReceipt): BadgeTone {
 function LineCounts({
   addedLines,
   deletedLines,
+  unapplied,
 }: {
   readonly addedLines: number | undefined;
   readonly deletedLines: number | undefined;
+  readonly unapplied?: boolean;
 }): ReactNode {
   const added = addedLines ?? 0;
   const deleted = deletedLines ?? 0;
@@ -141,7 +143,10 @@ function LineCounts({
     return null;
   }
   return (
-    <span className={styles.counts}>
+    <span
+      className={styles.counts}
+      data-apply-edits-unapplied={unapplied === true ? "" : undefined}
+    >
       {added > 0 ? <span className={styles.added}>{`+${formatNumber(added)}`}</span> : null}
       {deleted > 0 ? <span className={styles.removed}>{`−${formatNumber(deleted)}`}</span> : null}
     </span>
@@ -281,11 +286,13 @@ function FileDiffBlock({
   filePath,
   labelKey,
   linkLines,
+  unapplied,
 }: {
   readonly diffText: string;
   readonly filePath: string;
   readonly labelKey: ReturnType<typeof fileSectionLabelKey>;
   readonly linkLines: boolean;
+  readonly unapplied: boolean;
 }): ReactNode {
   const { t } = useMessages(messages);
   const [expanded, setExpanded] = useState(false);
@@ -349,6 +356,7 @@ function FileDiffBlock({
       <CodeSnippet
         className={styles.snippet}
         data-apply-edits-state={snippetState}
+        data-apply-edits-unapplied={unapplied ? "" : undefined}
         data-language="diff"
       >
         <span className={styles.lines} data-apply-edits-lines="">
@@ -416,12 +424,24 @@ function FilePathHeader({
   );
 }
 
+function isUnappliedReceipt(file: ParsedFileReceipt): boolean {
+  return (
+    !file.preview &&
+    !file.requested &&
+    (file.status === "failed" || file.status === "unattempted" || file.status === "uncertain")
+  );
+}
+
 function FileMeta({ file }: { readonly file: ParsedFileReceipt }): ReactNode {
   const { t } = useMessages(messages);
   const outcome = fileStatusKey(file);
   return (
     <div className={styles.metaGroup}>
-      <LineCounts addedLines={file.addedLines} deletedLines={file.deletedLines} />
+      <LineCounts
+        addedLines={file.addedLines}
+        deletedLines={file.deletedLines}
+        unapplied={isUnappliedReceipt(file)}
+      />
       <span className={styles.badge} data-tone={statusBadgeTone(file)}>
         {t(outcome)}
       </span>
@@ -450,6 +470,7 @@ function FileBodyContent({
         filePath={linkTarget}
         labelKey={fileSectionLabelKey(file)}
         linkLines={committed && !file.requested}
+        unapplied={isUnappliedReceipt(file)}
       />
     );
   } else if (file.content !== undefined) {

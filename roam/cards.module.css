@@ -264,6 +264,17 @@
   color: var(--semantic-color-text-on-secondary-fill-negative);
 }
 
+.snippet[data-apply-edits-unapplied] .diffLine[data-diff="add"],
+.snippet[data-apply-edits-unapplied] .diffLine[data-diff="remove"] {
+  background: var(--semantic-color-background-surface);
+  color: var(--semantic-color-text-secondary);
+}
+
+.counts[data-apply-edits-unapplied] .added,
+.counts[data-apply-edits-unapplied] .removed {
+  color: var(--semantic-color-text-secondary);
+}
+
 .diffLine[data-diff="hunk"] {
   color: var(--semantic-color-text-secondary);
 }
@@ -355,9 +366,8 @@
 }
 
 @media (width < 48rem) {
-  .pathLink,
-  .lineLink {
-    min-block-size: var(--semantic-dimension-size-x-large);
+  .pathLink {
+    min-block-size: var(--semantic-dimension-size-medium);
     display: inline-flex;
     align-items: center;
   }
