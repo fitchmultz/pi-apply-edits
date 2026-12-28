@@ -10,25 +10,24 @@ import {
 } from "../editing/ambiguity.ts";
 import { MAX_REPORTED_FAILURES } from "../editing/contracts.ts";
 import { failedMatchPercentage } from "../editing/similarity.ts";
-import { normalizeTypography, utf8ByteLength } from "../editing/text.ts";
+import { utf8ByteLength } from "../editing/text.ts";
 import { closestPatchWindow } from "./similarity.ts";
 
 const NUMERIC_HEADER_HINT =
   "\nUnified-diff line numbers are not anchors. Use bare @@ with unique context or @@ followed by a literal source line.";
 export const UNIFIED_DIFF_ANCHOR = /^-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@(?:\s+(\S.*)?)?$/;
 const DISTINCTIVE_ANCHOR = /[\p{L}\p{N}]/u;
-const trimEnd = (text: string): string => text.replace(/\p{White_Space}+$/u, "");
-const trim = (text: string): string => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
-const eofNormalizers = [trimEnd, trim, (text: string) => trim(normalizeTypography(text))];
 
-function eofLinesAgree(actual: string, requested: string, correctionsEnabled: boolean): boolean {
-  if (actual === requested) {
-    return true;
-  }
-  return (
-    correctionsEnabled &&
-    eofNormalizers.some((normalize) => normalize(actual) === normalize(requested))
-  );
+interface EofNormalizationPass {
+  readonly normalize: (text: string) => string;
+}
+
+function eofLinesAgree(
+  actual: string,
+  requested: string,
+  passes: readonly EofNormalizationPass[],
+): boolean {
+  return passes.some((pass) => pass.normalize(actual) === pass.normalize(requested));
 }
 
 export interface DiagnosticScope {
@@ -50,6 +49,7 @@ interface MissingEvidence {
   readonly patternLimited: boolean;
   readonly scopeLimited: boolean;
   readonly earlierMatch: number | undefined;
+  readonly passes: readonly EofNormalizationPass[];
 }
 
 interface NearestWindow {
@@ -169,12 +169,12 @@ function eofTailContext(
   source: readonly string[],
   pattern: readonly string[],
   start: number,
-  correctionsEnabled: boolean,
+  passes: readonly EofNormalizationPass[],
 ): string {
   const actual = source.slice(start);
   const firstDiff = actual.findIndex((line, index) => {
     const expected = pattern[index];
-    return expected === undefined || !eofLinesAgree(line, expected, correctionsEnabled);
+    return expected === undefined || !eofLinesAgree(line, expected, passes);
   });
   const ended = firstDiff === -1;
   const diff = ended ? actual.length : firstDiff;
@@ -194,7 +194,7 @@ function currentScope(
   pattern: readonly string[],
   scope: DiagnosticScope,
   closest: ClosestHint | undefined,
-  correctionsEnabled: boolean,
+  passes: readonly EofNormalizationPass[],
 ): string {
   const start = effectiveScopeStart(source.length, pattern.length, scope);
   if (start >= source.length) {
@@ -205,7 +205,7 @@ function currentScope(
     return header + closest.text;
   }
   if (scope.eof) {
-    return header + eofTailContext(source, pattern, start, correctionsEnabled);
+    return header + eofTailContext(source, pattern, start, passes);
   }
   return (
     header +
@@ -403,9 +403,8 @@ export function missingPatchMessage(
   source: readonly string[],
   pattern: readonly string[],
   scope: DiagnosticScope,
-  { patternLimited, scopeLimited, earlierMatch }: MissingEvidence,
+  { patternLimited, scopeLimited, earlierMatch, passes }: MissingEvidence,
 ): string {
-  const correctionsEnabled = !patternLimited && !scopeLimited;
   const location = missingLocation(scope);
   const numeric = scope.numericHeader === true ? NUMERIC_HEADER_HINT : "";
   const nearest =
@@ -426,7 +425,7 @@ export function missingPatchMessage(
     orderingHint(scope, earlierMatch, pattern.length) +
     sizeHint(patternLimited, scopeLimited, scanSkipped) +
     `\nRequested text:\n${request.text}` +
-    currentScope(source, pattern, scope, closest, correctionsEnabled) +
+    currentScope(source, pattern, scope, closest, passes) +
     `\n${retry}`
   );
 }

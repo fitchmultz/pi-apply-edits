@@ -206,6 +206,7 @@ export class PatchMatcher {
         patternLimited: limits.pattern,
         scopeLimited: limits.scope,
         earlierMatch: this.earlierMatch(pattern, scope),
+        passes: limits.pattern || limits.scope ? passes.slice(0, 1) : passes,
       });
     };
   }
