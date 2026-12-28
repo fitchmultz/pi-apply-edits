@@ -172,7 +172,7 @@ nodeTest(
       assert.match(result.details.error ?? "", /Fixture retained-entry verification unavailable/);
       assert.deepEqual(result.details.modifiedFiles, []);
       assert.equal(result.details.files[0]?.status, "uncertain");
-      assert(result.summary.includes(`Uncertain paths: ${source}\n`));
+      assert(result.summary.split("\n").includes(`Uncertain paths: ${source}`));
       await assert.rejects(lstat(source), { code: "ENOENT" });
       assert(retained.length > 0);
       assert.equal(await readFile(retained, "utf8"), "retained\n");
@@ -214,7 +214,7 @@ nodeTest(
       assert.match(result.details.error ?? "", /Fixture destination verification unavailable/);
       assert.deepEqual(result.details.modifiedFiles, []);
       assert.equal(result.details.files[0]?.status, "uncertain");
-      assert(result.summary.includes(`Uncertain paths: ${destination}\n`));
+      assert(result.summary.split("\n").includes(`Uncertain paths: ${destination}`));
       assert.equal(await readFile(source, "utf8"), "retained\n");
       assert.equal(await readFile(destination, "utf8"), "retained\n");
     } finally {

@@ -481,7 +481,7 @@ nodeTest("snapshot validation detects stale no-change plans", async () => {
     );
     assert.match(result.summary, /Completed: none\n/);
     assert.match(result.summary, /Failed or uncertain: file\.txt\n/);
-    assert.match(result.summary, /Unattempted: last\.txt, late\.txt\n/);
+    assert.match(result.summary, /Unattempted: last\.txt, late\.txt(?:\n|$)/);
     assert.equal(await readFile(path, "utf8"), "changed\n");
     assert.equal(await readFile(latePath, "utf8"), "steady\n");
     await assert.rejects(lstat(join(directory, "last.txt")), /ENOENT/);

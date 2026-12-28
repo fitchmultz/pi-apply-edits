@@ -264,9 +264,13 @@ export function failedExecution(
     cwd,
     windows,
   );
-  const warnings = [...new Set(details.files.flatMap((file) => file.warnings))].filter(
-    (warning) => !message.includes(warning),
-  );
+  const warnings = [
+    ...new Set(
+      details.files
+        .filter((file) => file.status === "applied" || file.status === "unchanged")
+        .flatMap((file) => file.warnings),
+    ),
+  ].filter((warning) => !message.includes(warning));
   const warningNote = warnings.length > 0 ? `\n\nWarnings: ${joinWarnings(warnings)}` : "";
   const summary = `${message}${corrections === "" ? "" : `\n\nApplied corrections: ${corrections}.`}${warningNote}`;
   return { summary, details: mutableDetails({ ...details, error: summary }) };

@@ -557,7 +557,11 @@ nodeTest("a drive target identifies Windows throughout an OS-less batch", async 
   local.remove = async () => ({ ok: false, error: new FileError("permission_denied", "denied") });
   const failed = await applyPatchInEnv(env, patch(`*** Delete File: /dir\\Missing\n${deletes}`));
   receipt(failed, ["failed", "failed", "unattempted"], [], /denied/);
-  assert.match(failed.summary, /Failed or uncertain: Missing, \.\\~\\note\n/);
+  assert.match(failed.summary, /Failed or uncertain: \.\\~\\note\n/);
+  assert.match(
+    failed.summary,
+    /Earlier planning failures \(not attempted\):\n\nfiles\[0\]: File does not exist: Missing\./,
+  );
   assert.deepEqual(publications(), [["remove", "/dir\\~\\note"]]);
 });
 
