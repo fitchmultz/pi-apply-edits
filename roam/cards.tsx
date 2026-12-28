@@ -21,6 +21,8 @@ import { type ReactNode, useCallback, useMemo, useState } from "react";
 import {
   callErrorText,
   createEditingCardWords,
+  type FileDisplayPaths,
+  fileDisplayPaths,
   filePathRules,
   fileSectionLabelKey,
   fileStatusKey,
@@ -146,22 +148,22 @@ function LineCounts({
   );
 }
 
-function LinkedPath({ path }: { readonly path: string }): ReactNode {
+function LinkedPath({ label, path }: { readonly label: string; readonly path: string }): ReactNode {
   const { t } = useMessages(messages);
   const open = useFileLink(path);
   if (open === undefined) {
-    return <span className={styles.pathText}>{path}</span>;
+    return <span className={styles.pathText}>{label}</span>;
   }
   return (
     <button
-      aria-label={t("openFile", path)}
+      aria-label={t("openFile", label)}
       className={styles.pathLink}
       onClick={(event) => {
         open(undefined, event.currentTarget);
       }}
       type="button"
     >
-      {path}
+      {label}
     </button>
   );
 }
@@ -198,7 +200,6 @@ function DiffGutter({
   }
   return (
     <span className={styles.gutter}>
-      {`${sign}${pad}`}
       <button
         aria-label={t("openLine", line)}
         className={styles.lineLink}
@@ -208,6 +209,7 @@ function DiffGutter({
         }}
         type="button"
       >
+        {`${sign}${pad}`}
         <span className={styles.lineNumber}>{numberText}</span>
       </button>
     </span>
@@ -331,7 +333,7 @@ function FileDiffBlock({
             linkLines={linkLines}
             sign={entry?.sign ?? ""}
           />
-          {content}
+          <span className={styles.diffCode}>{content}</span>
         </span>
       );
     },
@@ -378,27 +380,35 @@ function FileDiffBlock({
   );
 }
 
-function FilePathHeader({ file }: { readonly file: ParsedFileReceipt }): ReactNode {
+function FilePathHeader({
+  file,
+  display,
+}: {
+  readonly file: ParsedFileReceipt;
+  readonly display: FileDisplayPaths | undefined;
+}): ReactNode {
   const { t } = useMessages(messages);
   const rules = filePathRules(file);
   const move = moveHeader(file, t("movedTo"));
+  const displayPath = display?.path ?? file.path;
+  const displayMoveTo = display?.moveTo ?? file.moveTo;
   return (
     <div className={styles.pathGroup}>
       {rules.linkSource ? (
-        <LinkedPath path={file.path} />
+        <LinkedPath label={displayPath} path={file.path} />
       ) : (
-        <span className={styles.pathText}>{file.path}</span>
+        <span className={styles.pathText}>{displayPath}</span>
       )}
-      {move === undefined ? null : (
+      {move === undefined || displayMoveTo === undefined ? null : (
         <>
           <span aria-hidden={move.arrowAriaHidden} className={styles.moveArrow}>
             {move.arrow}
           </span>
           <span className={styles.srOnly}>{move.hiddenLabel}</span>
           {rules.linkTarget ? (
-            <LinkedPath path={move.target} />
+            <LinkedPath label={displayMoveTo} path={move.target} />
           ) : (
-            <span className={styles.pathText}>{move.target}</span>
+            <span className={styles.pathText}>{displayMoveTo}</span>
           )}
         </>
       )}
@@ -422,15 +432,14 @@ function FileMeta({ file }: { readonly file: ParsedFileReceipt }): ReactNode {
 function FileBodyContent({
   file,
   committed,
-  diagnostics,
+  warnings,
 }: {
   readonly file: ParsedFileReceipt;
   readonly committed: boolean;
-  readonly diagnostics: ToolCall["diagnostics"];
+  readonly warnings: readonly string[];
 }): ReactNode {
   const { t } = useMessages(messages);
   const linkTarget = file.moveTo ?? file.path;
-  const warnings = visibleFileWarnings(file, diagnostics);
   let body: ReactNode = null;
   if (file.diffTruncated) {
     body = <p className={styles.note}>{t("diffTruncated")}</p>;
@@ -465,10 +474,12 @@ function FileReceiptItem({
   file,
   single,
   diagnostics,
+  display,
 }: {
   readonly file: ParsedFileReceipt;
   readonly single: boolean;
   readonly diagnostics: ToolCall["diagnostics"];
+  readonly display: FileDisplayPaths | undefined;
 }): ReactNode {
   const committed = file.status === "applied" && !file.preview;
   const warnings = visibleFileWarnings(file, diagnostics);
@@ -479,10 +490,10 @@ function FileReceiptItem({
     return (
       <div className={styles.fileSingle} data-apply-edits-file={file.path}>
         <div className={styles.fileSingleHeader}>
-          <FilePathHeader file={file} />
+          <FilePathHeader display={display} file={file} />
           <FileMeta file={file} />
         </div>
-        <FileBodyContent committed={committed} diagnostics={diagnostics} file={file} />
+        <FileBodyContent committed={committed} file={file} warnings={warnings} />
       </div>
     );
   }
@@ -490,12 +501,12 @@ function FileReceiptItem({
   return (
     <article className={styles.fileCard} data-apply-edits-file={file.path}>
       <div className={styles.fileCardHeader}>
-        <FilePathHeader file={file} />
+        <FilePathHeader display={display} file={file} />
         <FileMeta file={file} />
       </div>
       {hasBody ? (
         <div className={styles.fileCardBody}>
-          <FileBodyContent committed={committed} diagnostics={diagnostics} file={file} />
+          <FileBodyContent committed={committed} file={file} warnings={warnings} />
         </div>
       ) : null}
     </article>
@@ -510,6 +521,10 @@ function EditBatchDetail({ call }: { readonly call: ToolCall }): ReactNode {
       parseBatchDetails(call.details) ??
       (tool === undefined ? undefined : reconstructBatchDetails(tool, call)),
     [call, tool],
+  );
+  const displayPaths = useMemo(
+    () => (tool === undefined || parsed === undefined ? [] : fileDisplayPaths(tool, call, parsed)),
+    [call, parsed, tool],
   );
   const error = callErrorText(call, parsed);
   const hasFiles = parsed !== undefined && parsed.files.length > 0;
@@ -539,6 +554,7 @@ function EditBatchDetail({ call }: { readonly call: ToolCall }): ReactNode {
           ? parsed.files.map((file, index) => (
               <FileReceiptItem
                 diagnostics={call.diagnostics}
+                display={displayPaths[index]}
                 file={file}
                 key={`${file.path}-${index}`}
                 single={singleFile}

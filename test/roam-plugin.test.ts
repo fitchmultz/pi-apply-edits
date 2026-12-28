@@ -75,6 +75,7 @@ import { Value } from "typebox/value";
 import {
   callErrorText,
   createEditingCardWords,
+  fileDisplayPaths,
   filePathRules,
   fileSectionLabelKey,
   fileStatusKey,
@@ -556,6 +557,7 @@ nodeTest("roam manifest, package metadata, contract export, and README stay alig
 
   const exportsField = isRecord(pkg.exports) ? pkg.exports : undefined;
   assert.deepEqual(exportsField?.["./roam/contract"], {
+    source: "./roam/contract.ts",
     types: "./dist/roam/contract.d.ts",
     import: "./dist/roam/contract.js",
   });
@@ -700,6 +702,16 @@ nodeTest(
       localWebCssText.includes("--semantic-color-focus-halo"),
       true,
       "web facet CSS uses Elanor focus halo color token",
+    );
+    assert.match(
+      localWebCssText,
+      /grid-template-columns:\s*max-content\s+minmax\(0,\s*1fr\)/u,
+      "web facet CSS keeps a non-shrinking gutter and wrapping code column",
+    );
+    assert.match(
+      localWebCssText,
+      /diffCode\b[^{]*\{[^}]*min-inline-size:\s*0/u,
+      "web facet CSS lets the diff code column shrink",
     );
     assert.equal(
       /#[0-9a-f]{3,8}\b|rgba?\(|var\(--(?:color|font)-/iu.test(localWebCssText),
@@ -2375,6 +2387,181 @@ nodeTest(
       target: "src/new.ts",
     });
     assert.equal(moveHeader({ moveTo: undefined }, movedToLabel), undefined);
+
+    const replaceWords = createEditingCardWords("replace_text");
+    const replaceDescription = replaceWords.description;
+    if (replaceDescription === undefined) {
+      throw new Error("Expected description callback for replace_text");
+    }
+    const warning = "edits[0] in src/a.ts made no change: oldText and newText are identical.";
+    const warningArgs = {
+      files: [
+        {
+          path: "src/a.ts",
+          edits: [
+            { oldText: "a", newText: "a" },
+            { oldText: "b", newText: "B" },
+          ],
+        },
+      ],
+    };
+    const warningDetails = {
+      preview: false,
+      modifiedFiles: ["src/a.ts"],
+      files: [
+        {
+          path: "src/a.ts",
+          operation: "edit",
+          status: "applied",
+          preview: false,
+          warnings: [warning],
+        },
+      ],
+    };
+    const warnedCall = makeToolCall("replace_text", warningArgs, {
+      output: `Updated 1 file (+1/-1): src/a.ts. Warning: ${warning}`,
+      details: warningDetails,
+      diagnostics: [{ severity: "warn", code: "edit_warning", message: warning }],
+    });
+    assert.equal(replaceDescription(warnedCall), "Updated 1 file (+1/-1): src/a.ts.");
+    const unsurfacedWarnedCall = makeToolCall("replace_text", warningArgs, {
+      output: `Updated 1 file (+1/-1): src/a.ts. Warning: ${warning}`,
+      details: warningDetails,
+    });
+    assert.equal(
+      replaceDescription(unsurfacedWarnedCall),
+      `Updated 1 file (+1/-1): src/a.ts. Warning: ${warning}`,
+    );
+  },
+);
+
+nodeTest(
+  "roam web cards display clean relative arg paths against authoritative receipt paths",
+  () => {
+    const absoluteFile = "/private/var/folders/ab/T/workspace/src/app.ts";
+    const absoluteOther = "/private/var/folders/ab/T/workspace/src/other.ts";
+    const absoluteOld = "/private/var/folders/ab/T/workspace/src/old.ts";
+    const absoluteNew = "/private/var/folders/ab/T/workspace/src/new.ts";
+    const writeWords = createEditingCardWords("write_files");
+    const writeDescription = writeWords.description;
+    const writeCardFile = writeWords.file;
+    if (writeDescription === undefined || writeCardFile === undefined) {
+      throw new Error("Expected write_files card words");
+    }
+    const singleWriteDetails = {
+      preview: false,
+      modifiedFiles: [absoluteFile],
+      files: [{ path: absoluteFile, operation: "rewrite", status: "applied", preview: false }],
+    };
+    const relativeWrite = makeToolCall(
+      "write_files",
+      { files: [{ path: "src/app.ts", content: "next\n", mode: "replace" }] },
+      {
+        output: `Updated 1 file: ${absoluteFile}.`,
+        details: singleWriteDetails,
+      },
+    );
+    const relativeParsed = parseBatchDetails(relativeWrite.details);
+    if (relativeParsed === undefined) {
+      throw new Error("Expected parsed relative write receipt");
+    }
+    assert.deepEqual(fileDisplayPaths("write_files", relativeWrite, relativeParsed), [
+      { path: "src/app.ts", moveTo: undefined },
+    ]);
+    assert.equal(writeCardFile(relativeWrite), "src/app.ts");
+    assert.equal(writeDescription(relativeWrite), "Updated 1 file: src/app.ts.");
+
+    const mismatchedWrite = makeToolCall(
+      "write_files",
+      { files: [{ path: "other/app.ts", content: "next\n", mode: "replace" }] },
+      { details: singleWriteDetails },
+    );
+    assert.equal(writeCardFile(mismatchedWrite), absoluteFile);
+    assert.equal(writeDescription(mismatchedWrite), absoluteFile);
+
+    const absoluteWrite = makeToolCall(
+      "write_files",
+      { files: [{ path: absoluteFile, content: "next\n", mode: "replace" }] },
+      { details: singleWriteDetails },
+    );
+    assert.equal(writeCardFile(absoluteWrite), absoluteFile);
+    assert.equal(writeDescription(absoluteWrite), absoluteFile);
+
+    const parentWrite = makeToolCall(
+      "write_files",
+      {
+        files: [{ path: "../workspace/src/app.ts", content: "next\n", mode: "replace" }],
+      },
+      { details: singleWriteDetails },
+    );
+    assert.equal(writeCardFile(parentWrite), absoluteFile);
+
+    const indexDetails = {
+      preview: false,
+      modifiedFiles: [absoluteFile, absoluteOther],
+      files: [
+        { path: absoluteFile, operation: "edit", status: "applied", preview: false },
+        { path: absoluteOther, operation: "edit", status: "applied", preview: false },
+      ],
+    };
+    const indexCall = makeToolCall(
+      "replace_text",
+      {
+        files: [
+          { path: "src/old.ts", edits: [{ oldText: "a", newText: "b" }] },
+          { path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }] },
+        ],
+      },
+      { details: indexDetails },
+    );
+    const indexParsed = parseBatchDetails(indexCall.details);
+    if (indexParsed === undefined) {
+      throw new Error("Expected parsed indexed receipt");
+    }
+    assert.deepEqual(fileDisplayPaths("replace_text", indexCall, indexParsed), [
+      { path: absoluteFile, moveTo: undefined },
+      { path: absoluteOther, moveTo: undefined },
+    ]);
+
+    const patchWords = createEditingCardWords("apply_patch");
+    const patchDescription = patchWords.description;
+    const patchFile = patchWords.file;
+    if (patchDescription === undefined || patchFile === undefined) {
+      throw new Error("Expected apply_patch card words");
+    }
+    const moveDetails = {
+      preview: false,
+      modifiedFiles: [absoluteOld, absoluteNew],
+      files: [
+        {
+          path: absoluteOld,
+          operation: "move",
+          status: "applied",
+          preview: false,
+          moveTo: absoluteNew,
+        },
+      ],
+    };
+    const moveCall = makeToolCall(
+      "apply_patch",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/new.ts\n*** End Patch",
+      },
+      {
+        output: `Moved 1 file: ${absoluteOld} → ${absoluteNew}.`,
+        details: moveDetails,
+      },
+    );
+    const moveParsed = parseBatchDetails(moveCall.details);
+    if (moveParsed === undefined) {
+      throw new Error("Expected parsed move receipt");
+    }
+    assert.deepEqual(fileDisplayPaths("apply_patch", moveCall, moveParsed), [
+      { path: "src/old.ts", moveTo: "src/new.ts" },
+    ]);
+    assert.equal(patchFile(moveCall), "src/new.ts");
+    assert.equal(patchDescription(moveCall), "Moved 1 file: src/old.ts → src/new.ts.");
   },
 );
 
@@ -2462,6 +2649,72 @@ nodeTest(
       fileAt(removedTrailingDetails, 0).diff,
       "@@\n-alpha\n+alpha\n\\ No newline at end of file",
     );
+    const changedAddedTrailingDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "alpha\nbeta", newText: "ALPHA\nBETA\n" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(
+      fileAt(changedAddedTrailingDetails, 0).diff,
+      "@@\n-alpha\n-beta\n\\ No newline at end of file\n+ALPHA\n+BETA",
+    );
+    const changedRemovedTrailingDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "alpha\nbeta\n", newText: "ALPHA\nBETA" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(
+      fileAt(changedRemovedTrailingDetails, 0).diff,
+      "@@\n-alpha\n-beta\n+ALPHA\n+BETA\n\\ No newline at end of file",
+    );
+    const insertBeforeDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "anchor\nnext", newText: "inserted", insert: "before" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(fileAt(insertBeforeDetails, 0).diff, "@@\n+inserted\n anchor\n next");
+    const insertAfterDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "anchor", newText: "one\ntwo", insert: "after" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(fileAt(insertAfterDetails, 0).diff, "@@\n anchor\n+one\n+two");
+    const rangeDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "alpha", endText: "omega", newText: "middle" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(fileAt(rangeDetails, 0).diff, "@@\n-alpha\n...\n-omega\n+middle");
 
     const writeDetails = reconstructed(
       "write_files",

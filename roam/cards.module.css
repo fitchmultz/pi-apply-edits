@@ -242,10 +242,16 @@
   color: var(--semantic-color-text-on-secondary-fill-negative);
 }
 
-/* Each line a block of its own so its fill spans the line; an empty line keeps its height. */
+/* Each line a two-column grid so wrapped code hangs under the code column; an empty line keeps its height. */
 .diffLine {
-  display: block;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
   min-block-size: 1lh;
+}
+
+.diffCode {
+  grid-column: 2;
+  min-inline-size: 0;
 }
 
 .diffLine[data-diff="add"] {
@@ -349,7 +355,8 @@
 }
 
 @media (width < 48rem) {
-  .pathLink {
+  .pathLink,
+  .lineLink {
     min-block-size: var(--semantic-dimension-size-x-large);
     display: inline-flex;
     align-items: center;

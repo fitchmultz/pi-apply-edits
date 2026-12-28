@@ -54,6 +54,7 @@
       "import": "./dist/durable/index.js"
     },
     "./roam/contract": {
+      "source": "./roam/contract.ts",
       "types": "./dist/roam/contract.d.ts",
       "import": "./dist/roam/contract.js"
     },
