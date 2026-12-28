@@ -21,6 +21,7 @@ import { decodeText, encodeUtf8 } from "../editing/text.ts";
 import { validateBatch } from "../editing/validation.ts";
 import { readPatch } from "../patch/parser.ts";
 import {
+  MAX_ENV_FILE_BYTES,
   assertRegularFileCurrent,
   assertRegularKind,
   bytesEqual,
@@ -317,10 +318,16 @@ class EnvEditingBatch {
     recordSize(snapshot.bytes.byteLength);
     const original = decodeText(snapshot.bytes, displayPath);
     const update = applyPatchContent(original.text, item.file.patch);
+    const nextBytes = encodeUtf8(update.text);
+    if (!bytesEqual(nextBytes, snapshot.bytes) && nextBytes.byteLength > MAX_ENV_FILE_BYTES) {
+      throw new Error(
+        `Edited move output exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${nextBytes.byteLength} bytes): ${displayPath}. No changes were written.`,
+      );
+    }
     return {
       ...move,
       snapshot,
-      nextBytes: encodeUtf8(update.text),
+      nextBytes,
       matches: update.matches,
       originalText: original.text,
       nextText: update.text,

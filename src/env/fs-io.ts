@@ -12,7 +12,7 @@ import {
  * Grounded in bounded Durable/Roam worker memory (128 MiB isolate budget with
  * full-file decode/edit/diff expansion) and `pi-env`'s 16 MiB frame ceiling.
  */
-const MAX_ENV_FILE_BYTES = 16 * 1024 * 1024;
+export const MAX_ENV_FILE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 1024 * 1024;
 
 export interface EnvFileSnapshot {

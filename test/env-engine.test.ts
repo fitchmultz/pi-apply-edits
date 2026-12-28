@@ -1028,6 +1028,32 @@ nodeTest(
 );
 
 nodeTest(
+  "ExecutionEnv rejects an edited move that grows past the 16 MiB budget before mutating the source",
+  async (t) => {
+    const { cwd, env } = await setup(t);
+    const tail = "\nend\n";
+    const prefix = "a".repeat(16 * 1024 * 1024 - tail.length);
+    const original = `${prefix}${tail}`;
+    const src = join(cwd, "big.txt");
+    const dst = join(cwd, "big-moved.txt");
+    await writeFile(src, original, "utf8");
+    const growingMove = patch(
+      "*** Update File: big.txt\n*** Move to: big-moved.txt\n@@\n-end\n+end-overflow",
+    );
+    const preview = await applyPatchInEnv(env, growingMove, true, {
+      context: createDefaultEnvContext(),
+    });
+    receipt(preview, ["failed"], [], /16777216-byte limit/u);
+    const live = await applyPatchInEnv(env, growingMove, false, {
+      context: createDefaultEnvContext(),
+    });
+    receipt(live, ["failed"], [], /16777216-byte limit/u);
+    assert.equal(await readFile(src, "utf8"), original);
+    await assert.rejects(lstat(dst), { code: "ENOENT" });
+  },
+);
+
+nodeTest(
   "Roam and the portable source graph contain no Node globals, host dependencies, or dynamic loading",
   async () => {
     const roots = ["roam/plugin.ts", "roam/server.ts", "roam/worker.ts", "roam/web.tsx"];
