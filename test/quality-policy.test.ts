@@ -38,11 +38,24 @@ nodeTest("profile policy rejects disabling every enabled production rule", () =>
   }
 });
 
-nodeTest("profile policy rejects missing, weakened, and additional production rules", () => {
+nodeTest("profile policy allows additional strict rules alongside the required profile", () => {
+  const rules = {
+    ...config.rules,
+    "no-alert": "error",
+    "no-console": ["error", { allow: ["warn"] }],
+    "prefer-promise-reject-errors": "error",
+  };
+  assert.deepEqual(checkLintProfiles(JSON.stringify({ ...config, rules })), []);
+});
+
+nodeTest("profile policy rejects missing, weakened, and conflicting production rules", () => {
   for (const change of [
     { "typescript/no-unsafe-assignment": undefined },
     { "typescript/strict-boolean-expressions": ["error", { allowAny: true }] },
     { "eslint/no-debugger": "off" },
+    { "@typescript-eslint/strict-boolean-expressions": ["error", { allowAny: true }] },
+    { "strict-boolean-expressions": ["error", { allowAny: true }] },
+    { "eslint/array-callback-return": "error" },
   ]) {
     const rules = { ...config.rules, ...change };
     assert.equal(checkLintProfiles(JSON.stringify({ ...config, rules })).length, 1);

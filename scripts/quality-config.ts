@@ -18,7 +18,7 @@ const [tests, ...remainingOverrides] = overrides;
 const [, promiseOptions] = productionRules["typescript/no-floating-promises"];
 assert(tests);
 assert(isRecord(promiseOptions));
-const lintProfiles = {
+const lintProfiles: Readonly<Record<string, unknown>> = {
   ...base,
   plugins: [...base.plugins, "node"],
   env: { node: true },
@@ -49,13 +49,34 @@ const lintProfiles = {
   ],
 };
 
-function firstMismatch(
-  actual: Readonly<Record<string, unknown>>,
-  expected: Readonly<Record<string, unknown>>,
-): string | undefined {
-  return Object.keys({ ...expected, ...actual }).find(
-    (key) => !isDeepStrictEqual(actual[key], expected[key]),
-  );
+// Oxlint accepts unqualified plugin names and ESLint-compatible prefixes. An
+// alias can replace the required options even when its severity is still error.
+const ruleAliases = new Set(
+  Object.keys(productionRules).flatMap((rule) =>
+    rule.includes("/")
+      ? [rule.slice(rule.indexOf("/") + 1), rule.replace(/^typescript\//u, "@typescript-eslint/")]
+      : [`eslint/${rule}`],
+  ),
+);
+// `oxlint --rules --format=json` lists a separate ESLint core rule for this bare name.
+ruleAliases.delete("prefer-promise-reject-errors");
+
+function productionMismatch(rules: Readonly<Record<string, unknown>>): string | undefined {
+  for (const [rule, expected] of Object.entries(productionRules)) {
+    if (!isDeepStrictEqual(rules[rule], expected)) {
+      return rule;
+    }
+  }
+  for (const [rule, setting] of Object.entries(rules)) {
+    if (Object.hasOwn(productionRules, rule)) {
+      continue;
+    }
+    const severity: unknown = Array.isArray(setting) ? setting[0] : setting;
+    if (ruleAliases.has(rule) || (severity !== "error" && severity !== "deny" && severity !== 2)) {
+      return rule;
+    }
+  }
+  return undefined;
 }
 
 export function checkLintProfiles(source: string): readonly PolicyFinding[] {
@@ -67,7 +88,10 @@ export function checkLintProfiles(source: string): readonly PolicyFinding[] {
     return mismatch("rules");
   }
   const { rules, ...profile } = config;
-  const key = firstMismatch(profile, lintProfiles) ?? firstMismatch(rules, productionRules);
+  const keys = Object.keys({ ...lintProfiles, ...profile });
+  const key =
+    keys.find((name) => !isDeepStrictEqual(profile[name], lintProfiles[name])) ??
+    productionMismatch(rules);
   return key === undefined ? [] : mismatch(key);
 }
 
