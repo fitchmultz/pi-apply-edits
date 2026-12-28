@@ -1,12 +1,51 @@
-import type {
-  ReadonlyEntryMovePlan,
-  ReadonlyEntrySnapshot,
-  ReadonlyFileSnapshot,
-  ReadonlyNewFilePlan,
-} from "../fs/contracts.ts";
 import type { ReadonlyPatchUpdate } from "../patch/source.ts";
 
-export { errorMessage } from "../fs/errors.ts";
+export class PublicationError extends Error {
+  readonly modifiedFiles: string[];
+  readonly uncertainFiles: string[];
+
+  constructor(
+    message: string,
+    modifiedFiles: readonly string[] = [],
+    uncertainFiles: readonly string[] = [],
+    cause?: unknown,
+  ) {
+    super(message, { cause });
+    this.name = "PublicationError";
+    this.modifiedFiles = [...modifiedFiles];
+    this.uncertainFiles = [...uncertainFiles];
+  }
+}
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === "string") {
+    return error;
+  }
+  if (
+    typeof error === "number" ||
+    typeof error === "boolean" ||
+    typeof error === "bigint" ||
+    error === null ||
+    error === undefined
+  ) {
+    return String(error);
+  }
+  if (typeof error === "symbol" || typeof error === "function") {
+    return error.toString();
+  }
+  try {
+    const serialized: unknown = JSON.stringify(error);
+    if (typeof serialized === "string") {
+      return serialized;
+    }
+  } catch {
+    // Fall through for circular or BigInt-bearing objects.
+  }
+  return Object.prototype.toString.call(error);
+}
 
 export const EDITING_TOOL_NAMES = ["apply_patch", "replace_text", "write_files"] as const;
 export type InsertPosition = "before" | "after";
@@ -36,14 +75,6 @@ export interface TargetedEdit {
   all?: boolean | undefined;
   /** Keep the matched anchor; insert with no implicit separator. */
   insert?: InsertPosition | undefined;
-}
-export interface ApplyEditsInput {
-  path: string;
-  edits?: TargetedEdit[] | undefined;
-  rewrite?: string | undefined;
-  onMissing?: "error" | "create" | undefined;
-  requireMissing?: boolean | undefined;
-  preserveFormatting?: boolean | undefined;
 }
 export interface AppliedEditDetail {
   index: number;
@@ -179,26 +210,6 @@ export interface UnreachedFile {
   readonly moveTo?: string | undefined;
   readonly editsRequested: number;
 }
-interface PlannedContent {
-  readonly inputPath: string;
-  readonly displayPath: string;
-  readonly nextBytes: Buffer;
-  readonly matches: readonly ReadonlyAppliedEditDetail[];
-}
-export type PlannedMutation = PlannedContent &
-  (
-    | {
-        readonly operation: "edit" | "rewrite" | "patch" | "no_change";
-        readonly snapshot: ReadonlyFileSnapshot;
-      }
-    | { readonly operation: "create"; readonly createPlan: ReadonlyNewFilePlan }
-    | { readonly operation: "delete"; readonly entry: ReadonlyEntrySnapshot }
-    | {
-        readonly operation: "move";
-        readonly movePlan: ReadonlyEntryMovePlan;
-        readonly snapshot: ReadonlyFileSnapshot | undefined;
-      }
-  );
 export interface TextEditResult {
   text: string;
   matches: AppliedEditDetail[];

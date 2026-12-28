@@ -1,21 +1,7 @@
 import { inspect } from "node:util";
+import { PublicationError } from "../editing/contracts.ts";
 
-export class PublicationError extends Error {
-  readonly modifiedFiles: string[];
-  readonly uncertainFiles: string[];
-
-  constructor(
-    message: string,
-    modifiedFiles: readonly string[] = [],
-    uncertainFiles: readonly string[] = [],
-    cause?: unknown,
-  ) {
-    super(message, { cause });
-    this.name = "PublicationError";
-    this.modifiedFiles = [...modifiedFiles];
-    this.uncertainFiles = [...uncertainFiles];
-  }
-}
+export { PublicationError };
 
 export class PartialCreatePublishError extends PublicationError {
   readonly publishedFiles: number;

@@ -14,8 +14,11 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import * as pi from "@earendil-works/pi-coding-agent";
 import { applyPatchToFiles, writeFiles } from "../src/apply-edits.ts";
+import { setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
+
+setDefaultMutationQueueAdapter(pi);
 
 for (const operation of ["delete", "move"] as const) {
   nodeTest(
@@ -49,7 +52,7 @@ nodeTest("a later create waits for deletion of an unresolvable link entry", asyn
   await symlink("loop", join(cwd, "loop"));
   let deletion: ReturnType<typeof applyPatchToFiles> | undefined;
   let creation: ReturnType<typeof writeFiles> | undefined;
-  await withFileMutationQueue(cwd, async () => {
+  await pi.withFileMutationQueue(cwd, async () => {
     deletion = applyPatchToFiles("*** Begin Patch\n*** Delete File: loop\n*** End Patch", cwd);
     creation = writeFiles({ files: [{ path: "loop", content: "created\n", mode: "create" }] }, cwd);
   });
@@ -299,7 +302,7 @@ nodeTest(
       await symlink("target", join(cwd, "source-link"));
       let move!: ReturnType<typeof applyPatchToFiles>;
       let batch!: ReturnType<typeof writeFiles>;
-      await withFileMutationQueue(join(cwd, "target"), async () => {
+      await pi.withFileMutationQueue(join(cwd, "target"), async () => {
         move = applyPatchToFiles(
           "*** Begin Patch\n*** Update File: source-link\n*** Move to: moved-link\n*** End Patch",
           cwd,

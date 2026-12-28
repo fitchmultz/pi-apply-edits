@@ -1,13 +1,21 @@
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import * as host from "@earendil-works/pi-coding-agent";
 import type {
   ExtensionAPI,
   ExtensionContext,
   SourceInfo,
+  ToolDefinition,
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
-import { maySupportExistingFileReplacement, onUnsupportedFilesystem } from "../src/fs/support.ts";
+import type { TSchema } from "typebox";
+import {
+  maySupportExistingFileReplacement,
+  runWithUnsupportedFilesystemHandler,
+} from "../src/fs/support.ts";
 import { isRecord } from "../src/editing/contracts.ts";
+import { setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
+import { editingGuideline } from "../src/editing/schemas.ts";
 import {
   createEditingCallTracker,
   createEditingTools,
@@ -16,7 +24,9 @@ import {
 } from "../src/tools.ts";
 
 export default function editingExtension(pi: ExtensionAPI): void {
+  setDefaultMutationQueueAdapter(host);
   let nativeContext: ExtensionContext | undefined;
+  let writerReplacement: ReturnType<typeof builtinWriterReplacement> | undefined;
   const tracker = createEditingCallTracker();
   pi.registerFlag("apply-edits-with-builtins", {
     type: "boolean",
@@ -32,10 +42,26 @@ export default function editingExtension(pi: ExtensionAPI): void {
     }
     return resolveExecutionCwd(pi, current);
   }, tracker);
+  function register<T extends TSchema, D, S>(tool: ToolDefinition<T, D, S>): void {
+    pi.registerTool({
+      ...tool,
+      execute(...args) {
+        const session = writerReplacement;
+        return runWithUnsupportedFilesystemHandler(
+          () => {
+            if (session === writerReplacement) {
+              session?.restore();
+            }
+          },
+          () => tool.execute(...args),
+        );
+      },
+    });
+  }
   const [apply, replace, write] = tools;
-  pi.registerTool(apply);
-  pi.registerTool(replace);
-  pi.registerTool(write);
+  register(apply);
+  register(replace);
+  register(write);
   const ownsTool = (name: string, catalog?: readonly ToolInfo[]) =>
     tools.some(
       (tool) =>
@@ -45,26 +71,24 @@ export default function editingExtension(pi: ExtensionAPI): void {
     );
   registerCallTracking(pi, ownsTool, tracker);
 
-  const replaceBuiltins = builtinWriterReplacement(pi, ownsTool);
-  const start = (
-    ctx: ExtensionContext,
-    selectedTools?: readonly string[],
-  ): string[] | undefined => {
+  const start = (ctx: ExtensionContext) => {
     nativeContext = ctx;
-    return replaceBuiltins(selectedTools);
+    writerReplacement ??= builtinWriterReplacement(pi, ownsTool);
+    writerReplacement.suppress();
   };
   pi.on("session_start", (_event, ctx) => {
     start(ctx);
   });
+  pi.on("session_shutdown", () => {
+    writerReplacement = undefined;
+  });
   pi.on("before_agent_start", (event, ctx) => {
-    const { systemPromptOptions } = event;
     // Bare SDK prompts omit session_start, and later tool changes can re-activate built-in writers.
-    const nextSelected = start(ctx, systemPromptOptions.selectedTools);
-    if (nextSelected !== undefined) {
-      systemPromptOptions.selectedTools = nextSelected;
-    }
-    const { selectedTools, hiddenTools, toolGuidelines } = systemPromptOptions;
-    const visible = (name: string) => selectedTools.includes(name) && !hiddenTools.includes(name);
+    // Editing the prompt's selectedTools would override even a later peer's setActiveTools.
+    start(ctx);
+    const active = pi.getActiveTools();
+    const { hiddenTools, toolGuidelines } = event.systemPromptOptions;
+    const visible = (name: string) => active.includes(name) && !hiddenTools.includes(name);
     const catalog = pi.getAllTools();
     const writers = EDITING_TOOL_NAMES.filter((name) => visible(name) && ownsTool(name, catalog));
     const [first] = writers;
@@ -97,32 +121,6 @@ export default function editingExtension(pi: ExtensionAPI): void {
   });
 }
 
-function editingGuideline(writers: readonly string[], model: string, grep: boolean): string {
-  const replace = writers.includes("replace_text");
-  const gemini = replace && /(?:^|\/)gemini(?:(?:-live)?-4(?:$|[.-])|-helium$)/i.test(model);
-  const choices = [];
-  if (writers.includes("apply_patch")) {
-    choices.push(
-      gemini
-        ? "apply_patch for moves/deletes"
-        : "apply_patch for focused edits and moves (keep a move and its edits in one section)",
-    );
-  }
-  if (gemini) {
-    choices.unshift("replace_text for targeted edits");
-  } else if (replace) {
-    choices.push("replace_text for repeats or ranges");
-  }
-  if (writers.includes("write_files")) {
-    choices.push("write_files for whole files");
-  }
-  const locate = grep ? "Locate edits with grep context before full reads. " : "";
-  const lead = gemini
-    ? `${locate}When sites are specified, leave related code alone even for consistency. Include distinctive text for repeats. Prefer`
-    : "Use";
-  return `${lead} ${choices.join(", ")}. Preview only when needed.`;
-}
-
 function registerCallTracking(
   pi: ExtensionAPI,
   ownsTool: (name: string) => boolean,
@@ -152,15 +150,14 @@ type WriterSuppression =
 
 function builtinWriterReplacement(
   pi: ExtensionAPI,
-  ownsTool: (name: string) => boolean,
-): (selectedTools?: readonly string[]) => string[] | undefined {
+  ownsTool: (name: string, catalog: readonly ToolInfo[]) => boolean,
+) {
   let suppression: WriterSuppression = { kind: "none" };
-  let stopWatching: (() => void) | undefined;
   const restore = () => {
     if (suppression.kind === "suppressed") {
       const { names } = suppression;
       const active = pi.getActiveTools();
-      const eligible = replaceableWriterNames(pi);
+      const eligible = replaceableWriterNames(pi.getAllTools());
       const restored = names.filter((name) => !active.includes(name) && eligible.has(name));
       if (restored.length > 0) {
         pi.setActiveTools([...active, ...restored]);
@@ -169,103 +166,39 @@ function builtinWriterReplacement(
     // Remember the refusal even when no built-ins needed restoring; a rejected restore stays retryable.
     suppression = { kind: "restored" };
   };
-  pi.on("session_shutdown", () => {
-    stopWatching?.();
-    stopWatching = undefined;
-    suppression = { kind: "none" };
-  });
-  return (selectedTools) => {
-    stopWatching ??= onUnsupportedFilesystem(restore);
+  const suppress = () => {
     if (suppression.kind === "restored") {
       return;
     }
-    const plan = planWriterSuppression(pi, ownsTool, selectedTools);
-    if (plan === undefined) {
-      return;
+    const active = pi.getActiveTools();
+    const catalog = pi.getAllTools();
+    const replaceable = replaceableWriterNames(catalog);
+    const editing = active.some((name) => ownsTool(name, catalog));
+    const previous = suppression.kind === "suppressed" ? suppression.names : [];
+    // A late registration inherits the inactive slot of the writer we suppressed.
+    // Forget that slot even if a peer has since switched to a read-only selection.
+    const custom = previous.filter(
+      (name) =>
+        editing &&
+        !replaceable.has(name) &&
+        !active.includes(name) &&
+        catalog.some((tool) => tool.name === name),
+    );
+    const suppressBuiltins = editing && !keepBuiltins(pi) && maySupportExistingFileReplacement();
+    const removed = suppressBuiltins ? active.filter((name) => replaceable.has(name)) : [];
+    if (removed.length > 0 || custom.length > 0) {
+      pi.setActiveTools([...active.filter((name) => !removed.includes(name)), ...custom]);
     }
-    if (plan.activeKept !== undefined) {
-      pi.setActiveTools(plan.activeKept);
-    }
-    if (plan.activeRemoved.length > 0) {
-      const retained = suppression.kind === "suppressed" ? suppression.names : [];
-      suppression = {
-        kind: "suppressed",
-        names: [...new Set([...retained, ...plan.activeRemoved])],
-      };
-    }
-    return plan.selectedKept;
+    const names = [...replaceable].filter(
+      (name) => previous.includes(name) || removed.includes(name),
+    );
+    suppression = names.length === 0 ? { kind: "none" } : { kind: "suppressed", names };
   };
+  return { suppress, restore };
 }
 
-interface WriterUpdate {
-  readonly kept?: string[];
-  readonly removed: readonly string[];
-}
-
-interface SuppressionPlan {
-  readonly activeKept: string[] | undefined;
-  readonly selectedKept: string[] | undefined;
-  readonly activeRemoved: readonly string[];
-}
-
-function planWriterSuppression(
-  pi: ExtensionAPI,
-  ownsTool: (name: string) => boolean,
-  selectedTools: readonly string[] | undefined,
-): SuppressionPlan | undefined {
-  if (keepBuiltins(pi) || !maySupportExistingFileReplacement()) {
-    return;
-  }
-  const activeCandidate = candidateTools(pi.getActiveTools(), ownsTool);
-  const selectedCandidate = candidateTools(selectedTools, ownsTool);
-  if (activeCandidate === undefined && selectedCandidate === undefined) {
-    return;
-  }
-  const replaceable = replaceableWriterNames(pi);
-  const activeUpdate = stripReplaceableWriters(activeCandidate, replaceable);
-  const selectedUpdate = stripReplaceableWriters(selectedCandidate, replaceable);
-  if (activeUpdate.removed.length === 0 && selectedUpdate.removed.length === 0) {
-    return;
-  }
-  return {
-    activeKept: activeUpdate.kept,
-    selectedKept: selectedUpdate.kept,
-    activeRemoved: activeUpdate.removed,
-  };
-}
-
-function candidateTools(
-  tools: readonly string[] | undefined,
-  ownsTool: (name: string) => boolean,
-): readonly string[] | undefined {
-  return tools !== undefined &&
-    tools.some((name) => name === "edit" || name === "write") &&
-    tools.some((name) => ownsTool(name))
-    ? tools
-    : undefined;
-}
-
-function replaceableWriterNames(pi: ExtensionAPI): ReadonlySet<string> {
-  return new Set(
-    pi
-      .getAllTools()
-      .filter(isReplaceableWriter)
-      .map((tool) => tool.name),
-  );
-}
-
-function stripReplaceableWriters(
-  tools: readonly string[] | undefined,
-  replaceable: ReadonlySet<string>,
-): WriterUpdate {
-  if (tools === undefined) {
-    return { removed: [] };
-  }
-  const removed = tools.filter((name) => replaceable.has(name));
-  if (removed.length === 0) {
-    return { removed };
-  }
-  return { kept: tools.filter((name) => !replaceable.has(name)), removed };
+function replaceableWriterNames(catalog: readonly ToolInfo[]): ReadonlySet<string> {
+  return new Set(catalog.filter(isReplaceableWriter).map((tool) => tool.name));
 }
 
 function isReplaceableWriter(tool: Readonly<ToolInfo>): boolean {
@@ -276,7 +209,12 @@ function isReplaceableWriter(tool: Readonly<ToolInfo>): boolean {
 }
 
 function resolveExecutionCwd(pi: ExtensionAPI, ctx: ExtensionContext): string {
-  const request: { sessionManager: ExtensionContext["sessionManager"]; result?: unknown } = {
+  const request: {
+    cwd: string;
+    sessionManager: ExtensionContext["sessionManager"];
+    result?: unknown;
+  } = {
+    cwd: ctx.cwd,
     sessionManager: ctx.sessionManager,
   };
   pi.events.emit("pi-change-working-dir:resolve-execution-cwd", request);

@@ -14,12 +14,15 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative as relativePath } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setImmediate as immediate, setTimeout as delay } from "node:timers/promises";
-import { createEditTool, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import * as pi from "@earendil-works/pi-coding-agent";
 import { writeFiles, replaceTextInFiles, resolveInputPath } from "../src/apply-edits.ts";
-import { registerMutation } from "../src/editing/queue.ts";
+import { registerMutation, setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
 
 import { withRacingFileSystem, withRacingEditing } from "./racing.ts";
 import { filePath, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
+
+setDefaultMutationQueueAdapter(pi);
+const { createEditTool, withFileMutationQueue } = pi;
 
 async function withTimeout<T>(promise: Promise<T>, label: string, milliseconds = 3000): Promise<T> {
   const controller = new AbortController();
@@ -133,6 +136,36 @@ nodeTest(
       ] as const) {
         await verifyInvocationOrder(firstBatch, secondBatch);
       }
+    });
+  },
+);
+
+nodeTest(
+  "a batch aborted while waiting for Pi returns before the host releases the file",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const path = join(directory, "held.txt");
+      await writeFile(path, "before\n");
+      const controller = new AbortController();
+      await withFileMutationQueue(path, async () => {
+        const pending = writeFiles(
+          { files: [{ path, mode: "replace", content: "cancelled\n" }] },
+          directory,
+          controller.signal,
+        );
+        await registerMutation(() => Promise.resolve({ operation: Promise.resolve() }));
+        controller.abort();
+        const aborted = await withTimeout(pending, "abort during host lock wait");
+        assert.match(aborted.details.error ?? "", /Operation aborted/);
+        assert.deepEqual(aborted.details.modifiedFiles, []);
+        assert.equal(aborted.details.files[0]?.status, "unattempted");
+      });
+      const next = await replaceTextInFiles(
+        { files: [{ path, edits: [{ oldText: "before", newText: "after" }] }] },
+        directory,
+      );
+      assert.equal(next.details.error, undefined, next.summary);
+      assert.equal(await readFile(path, "utf8"), "after\n");
     });
   },
 );

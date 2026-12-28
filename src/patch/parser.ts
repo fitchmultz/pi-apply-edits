@@ -2,8 +2,6 @@
 // Copyright 2025 OpenAI. Apache-2.0; see LICENSE-codex.
 // Source: rust-v0.155.1, 4e21628f9ec9ee656650cd2b62ef92225725b5ac.
 // This port retains strict envelopes, literal paths and byte-preserving reconstruction.
-import { isAbsolute } from "node:path";
-import { operationPath } from "../native-path.ts";
 import {
   MAX_CHUNKS,
   MAX_FILES,
@@ -14,6 +12,46 @@ import {
   type ReadonlyPatchOperation,
   type SourceLine,
 } from "./source.ts";
+
+function isWindowsRoot(path: string): boolean {
+  return /^[A-Za-z]:[\\/]/u.test(path) || /^\\\\[^\\/]+[\\/][^\\/]+/u.test(path);
+}
+
+/** Pure POSIX + Windows absolute-path check; Windows syntax only applies when `windows` is true. */
+export function isAbsolutePath(path: string, windows = false): boolean {
+  if (windows) {
+    return isWindowsRoot(path) || path.startsWith("\\") || path.startsWith("/");
+  }
+  return path.startsWith("/");
+}
+
+/** Pure lexical path join matching `operationPath`; leaves `~`/`~/` unexpanded without a resolver. */
+export function resolvePatchPath(input: string, cwd: string): string {
+  const windows = isWindowsRoot(cwd);
+  if (input === "~" || input.startsWith("~/") || (windows && input.startsWith("~\\"))) {
+    return input;
+  }
+  if (isAbsolutePath(input, windows)) {
+    return input;
+  }
+  const sep = windows ? "\\" : "/";
+  const prefix = cwd.endsWith(sep) ? cwd : `${cwd}${sep}`;
+  return `${prefix}${input}`;
+}
+
+/** Pure portable display relativizer matching `displayPathFor` on POSIX and Windows. */
+export function displayRelativePath(path: string, cwd: string): string {
+  const sep = isWindowsRoot(cwd) ? "\\" : "/";
+  const prefix = cwd.endsWith(sep) ? cwd : `${cwd}${sep}`;
+  if (!path.startsWith(prefix)) {
+    return path;
+  }
+  const display = path.slice(prefix.length);
+  if (display.length === 0) {
+    return ".";
+  }
+  return display === "~" || display.startsWith("~/") ? `./${display}` : display;
+}
 
 export const PATCH_GRAMMAR = String.raw`start: "*** Begin Patch" NL operation+ "*** End Patch" NL?
 operation: add | delete | update
@@ -260,12 +298,18 @@ export function readPatch(input: string): PatchView {
 }
 
 /** Bind only parsed headers; body text and absolute path spellings are unchanged. */
-export function bindPatchPaths(input: string, cwd: string): string {
+export function bindPatchPaths(
+  input: string,
+  cwd: string,
+  resolvePath?: (path: string, cwd: string) => string,
+): string {
   const parsed = readPatch(input);
   validateText(cwd, "cwd");
-  if (!isAbsolute(cwd)) {
+  const windows = isWindowsRoot(cwd);
+  if (!isAbsolutePath(cwd, windows)) {
     throw new Error("cwd must be absolute");
   }
+  const resolver = resolvePath ?? resolvePatchPath;
   const names = new Map<string, string>();
   const parts: string[] = [];
   let cursor = 0;
@@ -276,7 +320,7 @@ export function bindPatchPaths(input: string, cwd: string): string {
         "Patch path offsets changed after parsing; refusing to bind a different path",
       );
     }
-    const path = isAbsolute(span.path) ? span.path : operationPath(span.path, cwd);
+    const path = isAbsolutePath(span.path, windows) ? span.path : resolver(span.path, cwd);
     if (/[\r\n]/.test(path)) {
       throw new Error("Patch path contains a line break after working-directory binding");
     }

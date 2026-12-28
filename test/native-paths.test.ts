@@ -17,10 +17,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import * as pi from "@earendil-works/pi-coding-agent";
 import { applyPatchToFiles, replaceTextInFiles, writeFiles } from "../src/apply-edits.ts";
+import { setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
 import { planNewFile, publishNewFile } from "../src/file-system.ts";
 import { createEditingTools } from "../src/tools.ts";
+
+setDefaultMutationQueueAdapter(pi);
 
 async function fixture(t: nodeTest.TestContext) {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-native-paths-")));
@@ -172,7 +175,7 @@ nodeTest(
     const cwd = await fixture(t);
     const physical = join(cwd, "actual", "target");
     const lexical = join(cwd, "target");
-    const pending = await withFileMutationQueue(physical, async () => {
+    const pending = await pi.withFileMutationQueue(physical, async () => {
       // Discovery looks up link/../target. Only Pi's queue gets the resolved physical path.
       const requested: PromiseWithResolvers<void> = Promise.withResolvers();
       const original = nodeFs.promises.realpath;
@@ -209,7 +212,7 @@ nodeTest(
         assert.equal(await readFile(physical, "utf8"), "native\n");
         assert.equal(await readFile(lexical, "utf8"), "lexical\n");
         // A later reader on this very key must see both writes when it acquires the lock.
-        const observed = withFileMutationQueue(physical, () =>
+        const observed = pi.withFileMutationQueue(physical, () =>
           Promise.all([readFile(physical, "utf8"), readFile(lexical, "utf8")]),
         );
         return { batch, observed };

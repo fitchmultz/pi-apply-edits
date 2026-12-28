@@ -111,7 +111,10 @@ export function checkQualityConfig(files: readonly string[]): readonly PolicyFin
           "Nested quality configuration and additional ignore files require a reviewed mapping",
       });
     }
-    if (/(?:^|\/)(?:ts|js)config(?:\.[^/]+)?\.json$/u.test(path) && path !== "tsconfig.json") {
+    if (
+      /(?:^|\/)(?:ts|js)config(?:\.[^/]+)?\.json$/u.test(path) &&
+      !["tsconfig.json", "tsconfig.build.json"].includes(path)
+    ) {
       findings.push({
         path,
         line: 1,

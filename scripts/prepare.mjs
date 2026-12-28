@@ -1,11 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, mkdtempDisposable } from "node:fs/promises";
+import { cp, mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../package.json" with { type: "json" };
 
-if (existsSync("node_modules/esbuild/package.json")) {
+if (
+  existsSync("node_modules/esbuild/package.json") &&
+  existsSync("node_modules/typescript/bin/tsc")
+) {
   await import("./build.mjs");
 } else {
   // Pi installs Git packages without devDependencies. Keep build tools out of the live tree.
@@ -21,6 +24,10 @@ if (existsSync("node_modules/esbuild/package.json")) {
     "--no-audit",
     "--no-fund",
     `esbuild@${pkg.devDependencies.esbuild}`,
+    `typescript@${pkg.devDependencies.typescript}`,
+    `@types/node@${pkg.devDependencies["@types/node"]}`,
+    `@earendil-works/pi-durable@${pkg.devDependencies["@earendil-works/pi-durable"]}`,
+    `diff@${pkg.dependencies.diff}`,
   ];
   // Bun and pnpm also set npm_execpath, sometimes to a native binary.
   if (npm?.endsWith("npm-cli.js") === true) {
@@ -28,8 +35,15 @@ if (existsSync("node_modules/esbuild/package.json")) {
   } else {
     execFileSync("npm", args, { stdio: "inherit" });
   }
-  // Resolve esbuild beside the copied script, keeping the package as the working directory.
-  const script = join(prefix.path, "build.mjs");
-  await copyFile("scripts/build.mjs", script);
-  execFileSync(process.execPath, [script], { stdio: "inherit" });
+  // TypeScript resolves imports from the source tree. Keep that copy beside its type dependencies.
+  for (const path of [
+    "scripts/build.mjs",
+    "src",
+    "package.json",
+    "tsconfig.json",
+    "tsconfig.build.json",
+  ]) {
+    await cp(path, join(prefix.path, path), { recursive: true });
+  }
+  execFileSync(process.execPath, [join(prefix.path, "scripts/build.mjs")], { stdio: "inherit" });
 }

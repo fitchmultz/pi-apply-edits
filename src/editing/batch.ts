@@ -37,6 +37,7 @@ import {
   stripNoWritesSuffix,
   unreachedMutations,
   type ReceiptEvidence,
+  type ReceiptPlan,
 } from "./receipts.ts";
 import { BatchDiffs } from "./diff-runner.ts";
 import {
@@ -45,6 +46,7 @@ import {
   planFile,
   commitPlannedMutation,
   plannedCreate,
+  type PlannedMutation,
 } from "./planning.ts";
 import { IDENTICAL_PAIR } from "./targeted.ts";
 import { validateBatch } from "./validation.ts";
@@ -54,7 +56,6 @@ import {
   errorMessage,
   type MutationInput,
   type ExecutionOptions,
-  type PlannedMutation,
   type EditingExecution,
 } from "./contracts.ts";
 
@@ -192,10 +193,48 @@ function formatPartialPlanningError(
     `Retry only the failed ${failedNoun}:\n\n${formatFailures(failures, omittedIndices, false)}${warningNote}`
   );
 }
-function planMutations(
-  plans: ReadonlyMap<number, PlannedEntry>,
-): ReadonlyMap<number, PlannedMutation> {
-  return new Map([...plans].map(([index, entry]) => [index, entry.plan]));
+function committedPathsFor(plan: PlannedMutation): readonly string[] {
+  switch (plan.operation) {
+    case "move":
+      return [plan.movePlan.entry.actualPath, plan.movePlan.destination.targetPath];
+    case "delete":
+      return [plan.entry.actualPath];
+    case "create":
+      return [plan.createPlan.targetPath];
+    case "edit":
+    case "rewrite":
+    case "patch":
+    case "no_change":
+      return [plan.snapshot.actualPath];
+  }
+}
+function toReceiptPlan(plan: PlannedMutation): ReceiptPlan {
+  const skipDiff =
+    plan.operation === "delete" || (plan.operation === "move" && plan.snapshot === undefined);
+  let bytesBefore: number;
+  let bytesAfter: number;
+  if (skipDiff) {
+    const entry = plan.operation === "delete" ? plan.entry : plan.movePlan.entry;
+    bytesBefore = Number(entry.stats.size);
+    bytesAfter = plan.operation === "delete" ? 0 : bytesBefore;
+  } else {
+    bytesBefore = plan.operation === "create" ? 0 : required(plan.snapshot).bytes.length;
+    bytesAfter = plan.nextBytes.length;
+  }
+  return {
+    inputPath: plan.inputPath,
+    displayPath: plan.displayPath,
+    operation: plan.operation,
+    matches: plan.matches,
+    bytesBefore,
+    bytesAfter,
+    committedPaths: committedPathsFor(plan),
+    ...(plan.operation === "move" ? { moveTo: plan.movePlan.destination.inputPath } : {}),
+    ...(skipDiff ? { skipDiff: true } : {}),
+  };
+}
+function planReceipts(plans: ReadonlyMap<number, PlannedEntry>): ReadonlyMap<number, ReceiptPlan> {
+  return new Map([...plans].map(([index, entry]) => [index, toReceiptPlan(entry.plan)]));
 }
 /** One invocation owns reservations, planning, preparation and receipts until cleanup finishes. */
 class EditingBatch {
@@ -208,7 +247,7 @@ class EditingBatch {
   constructor(files: readonly MutationInput[], options: ExecutionOptions) {
     this.files = files;
     this.options = options;
-    this.receipts = new BatchReceipts(files, options.cwd, options.preview);
+    this.receipts = new BatchReceipts(files, options.cwd, options.preview, resolveInputPath);
   }
   private resolutionFailure(
     error: unknown,
@@ -262,6 +301,7 @@ class EditingBatch {
           this.resolved = await this.resolveFiles();
           return this.resolved.targets.flatMap((item) => item.queueKeys);
         },
+        this.options.signal,
       ),
     };
   }
@@ -291,7 +331,13 @@ class EditingBatch {
           bytesBefore = bytes;
         },
       );
-      const evidence = await this.receipts.prepare(item.index, plan, originalText, nextText, diffs);
+      const evidence = await this.receipts.prepare(
+        item.index,
+        toReceiptPlan(plan),
+        originalText,
+        nextText,
+        diffs,
+      );
       return { item, bytesBefore, plan, evidence };
     } catch (error) {
       return { item, bytesBefore, error: outcomeError(error) };
@@ -548,7 +594,7 @@ class EditingBatch {
       const warnings = await this.publishNext(plans, index, prepared);
       this.receipts.warnings(required(group[0]), warnings);
       for (const item of group) {
-        this.receipts.complete(item, required(plans.get(item)).plan);
+        this.receipts.complete(item, toReceiptPlan(required(plans.get(item)).plan));
       }
       this.options.onProgress?.(
         `Completed ${this.receipts.completedCount()}/${plans.size}: ${names}.`,
@@ -608,7 +654,7 @@ class EditingBatch {
     // publicationFailure snapshots completed files and their warnings immediately.
     if (publication !== undefined) {
       const { error, index, group } = publication;
-      failure = this.receipts.publicationFailure(error, index, group, planMutations(plans));
+      failure = this.receipts.publicationFailure(error, index, group, planReceipts(plans));
     }
     const incomplete: string[] = [];
     if (discarded.length > 0) {
@@ -674,6 +720,12 @@ export async function executeFileBatch(
       return batch.register();
     });
   } catch (error) {
-    return failedExecution(error, options.preview, unreachedMutations(files), options.cwd);
+    return failedExecution(
+      error,
+      options.preview,
+      unreachedMutations(files),
+      options.cwd,
+      resolveInputPath,
+    );
   }
 }

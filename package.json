@@ -10,6 +10,7 @@
     "pi",
     "pi-extension",
     "pi-package",
+    "pi-roam-plugin",
     "typescript",
     "write"
   ],
@@ -25,6 +26,15 @@
   },
   "files": [
     "dist",
+    "roam",
+    "src/editing",
+    "!src/editing/batch.ts",
+    "!src/editing/planning.ts",
+    "!src/editing/queue.ts",
+    "!src/editing/diff-runner.ts",
+    "!src/editing/diff-worker.ts",
+    "src/patch",
+    "src/env",
     "native/darwin-arm64.node",
     "native/linux-x64.node",
     "native/android-arm64.node",
@@ -34,6 +44,18 @@
     "LICENSE-codex"
   ],
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./durable": {
+      "types": "./dist/durable/index.d.ts",
+      "import": "./dist/durable/index.js"
+    },
+    "./roam/contract": "./roam/contract.ts",
+    "./package.json": "./package.json"
+  },
   "publishConfig": {
     "access": "public"
   },
@@ -53,6 +75,7 @@
     "policy:check": "node scripts/check-policy.ts",
     "quality:probes": "node --test test/quality*.test.ts",
     "check:native": "node scripts/check.ts native",
+    "check:roam": "pi-roam plugin check .",
     "check:static": "node scripts/check.ts static",
     "check:runtime": "node scripts/check.ts runtime",
     "check": "node scripts/check.ts",
@@ -65,6 +88,8 @@
   "devDependencies": {
     "@earendil-works/pi-ai": "1.12.0",
     "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-durable": "1.12.0",
+    "@earendil-works/pi-roam": "1.12.0",
     "@earendil-works/pi-tui": "1.12.0",
     "@oxlint/plugins": "1.99.0",
     "@types/eslint": "9.6.1",
@@ -81,6 +106,8 @@
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-durable": "^1.12.0",
+    "@earendil-works/pi-roam": "^1.12.0",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
@@ -89,6 +116,12 @@
       "optional": true
     },
     "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-durable": {
+      "optional": true
+    },
+    "@earendil-works/pi-roam": {
       "optional": true
     },
     "@earendil-works/pi-tui": {
@@ -105,6 +138,11 @@
     "node": ">=24.22.3 <25 || >=26.13.1"
   },
   "packageManager": "npm@12.2.3",
+  "chord": {
+    "plugins": [
+      "./roam"
+    ]
+  },
   "pi": {
     "extensions": [
       "./dist/extensions/apply-edits.js"

@@ -18,7 +18,7 @@ if (phase === undefined || phase === "runtime") {
   if (process.platform === "darwin" || process.platform === "linux") {
     checkNative();
   }
-  gates.push("build", "typecheck");
+  gates.push("build", "typecheck", "check:roam");
 }
 if (phase === "native") {
   checkNative();

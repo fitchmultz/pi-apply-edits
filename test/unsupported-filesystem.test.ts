@@ -17,7 +17,10 @@ import {
 import { InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
 import editingExtension from "../extensions/apply-edits.ts";
 import { applyPatchToFiles, replaceTextInFiles, writeFiles } from "../src/apply-edits.ts";
-import { supportsExistingFileReplacement } from "../src/file-system.ts";
+import {
+  runWithUnsupportedFilesystemHandler,
+  supportsExistingFileReplacement,
+} from "../src/file-system.ts";
 import { EDITING_TOOL_NAMES } from "../src/tools.ts";
 
 // This process models a filesystem without hard links, such as FAT or exFAT. Filesystems are
@@ -49,9 +52,14 @@ nodeTest(
   { skip },
   async (t) => {
     const cwd = await fixture(t);
-    const edit = await replaceTextInFiles(
-      { files: [{ path: "code.py", edits: [{ oldText: "hello", newText: "world" }] }] },
-      cwd,
+    const stale = t.mock.fn(() => {
+      throw new Error("disposed session");
+    });
+    const edit = await runWithUnsupportedFilesystemHandler(stale, () =>
+      replaceTextInFiles(
+        { files: [{ path: "code.py", edits: [{ oldText: "hello", newText: "world" }] }] },
+        cwd,
+      ),
     );
     assert.match(edit.details.error ?? "", refusal("code\\.py"));
     const move = await applyPatchToFiles(
@@ -59,6 +67,7 @@ nodeTest(
       cwd,
     );
     assert.match(move.details.error ?? "", refusal("moved\\.py"));
+    assert.equal(stale.mock.callCount(), 1);
     const created = await writeFiles(
       {
         files: [
@@ -237,7 +246,7 @@ for (const writer of [
 }
 
 nodeTest(
-  "prompt-only suppression never activates built-in writers that were not active at startup",
+  "a stale prompt never restores built-in writers that were not active at startup",
   { skip },
   async (t) => {
     const cwd = await fixture(t);
@@ -283,13 +292,15 @@ nodeTest(
     assert(api);
     api.setActiveTools(["read", ...EDITING_TOOL_NAMES]);
     const runner = session.extensionRunner;
-    const promptFiltered = await runner.emitBeforeAgentStart(
+    const prompt = await runner.emitBeforeAgentStart(
       { messageType: "user", prompt: "prompt snapshot includes inactive built-ins" },
       { cwd, selectedTools: ["read", "edit", "write", ...EDITING_TOOL_NAMES] },
     );
     assert.deepEqual(api.getActiveTools(), ["read", ...EDITING_TOOL_NAMES]);
-    assert.deepEqual(promptFiltered.systemPromptOptions.selectedTools, [
+    assert.deepEqual(prompt.systemPromptOptions.selectedTools, [
       "read",
+      "edit",
+      "write",
       ...EDITING_TOOL_NAMES,
     ]);
     const replace = session.getToolDefinition("replace_text");

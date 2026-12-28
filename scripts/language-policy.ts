@@ -36,7 +36,7 @@ function testOnly(path: string): boolean {
 }
 
 function runtimeSource(path: string): boolean {
-  return path.startsWith("src/") || path.startsWith("extensions/");
+  return path.startsWith("src/") || path.startsWith("extensions/") || path.startsWith("roam/");
 }
 
 const SPREAD_ARRAY_METHODS = new Set(["push", "unshift"]);

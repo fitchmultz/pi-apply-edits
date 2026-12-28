@@ -1,7 +1,14 @@
 import type { MatchResult, Replacement } from "./contracts.ts";
 import { relativeIndentation } from "./indentation.ts";
 import { EDIT_DIAGNOSTIC_WORK } from "./similarity.ts";
-import { findOccurrences, lineStartAt, normalizeLine, splitLines, truncateUtf8 } from "./text.ts";
+import {
+  findOccurrences,
+  lineStartAt,
+  normalizeLine,
+  splitLines,
+  truncateUtf8,
+  utf8ByteLength,
+} from "./text.ts";
 
 // Measured on 278 real ambiguous refusals: 80% match at most four places, and in 93% the
 // first two matches differ within three lines above them. Go as far as one excerpt can show.
@@ -30,7 +37,7 @@ export function matchExcerpt(
     actual.findIndex((line, index) => line !== requested[index]),
   );
   const text = actual.join("\n");
-  const bytes = Buffer.byteLength(text);
+  const bytes = utf8ByteLength(text);
   const expanded = score >= 0.9 && actual.length <= 2 * EXCERPT_LINES && bytes <= 2 * EXCERPT_BYTES;
   // Keep compact sampled suggestions intact so the caller can validate the heuristic.
   if (expanded || ((sampled || actual.length <= EXCERPT_LINES) && bytes <= EXCERPT_BYTES)) {
@@ -47,11 +54,11 @@ export function focusedExcerpt(
 ): MatchExcerpt {
   let start = Math.max(0, Math.min(diff - 2, actual.length - EXCERPT_LINES));
   const limit = Math.min(actual.length, start + EXCERPT_LINES);
-  while (start < diff && Buffer.byteLength(actual.slice(start, diff + 3).join("\n")) > bytes) {
+  while (start < diff && utf8ByteLength(actual.slice(start, diff + 3).join("\n")) > bytes) {
     start++;
   }
   const line = actual[diff] ?? "";
-  const longLine = Buffer.byteLength(line) > bytes;
+  const longLine = utf8ByteLength(line) > bytes;
   const excerpt = longLine
     ? driftSlice(line, requested[diff] ?? "", bytes)
     : truncateUtf8(actual.slice(start, limit).join("\n"), bytes);
@@ -279,7 +286,7 @@ function verifiedAnchor(
       ? uniqueExactContext(scope, match, item, extra, trailing)
       : findOccurrences(scope.content.slice(scope.offset), anchor, 2).length === 1;
   const encoded = JSON.stringify(anchor);
-  return unique && Buffer.byteLength(encoded) <= EXCERPT_BYTES ? encoded : undefined;
+  return unique && utf8ByteLength(encoded) <= EXCERPT_BYTES ? encoded : undefined;
 }
 
 function suffixAnchor(
@@ -338,7 +345,7 @@ function formatPrefix(
     return `${heading}:\n${prefix}`;
   }
   const retry = `Retry for line ${line}: ${anchor}`;
-  return depth === 0 || Buffer.byteLength(prefix) + Buffer.byteLength(anchor) > EXCERPT_BYTES
+  return depth === 0 || utf8ByteLength(prefix) + utf8ByteLength(anchor) > EXCERPT_BYTES
     ? retry
     : `${heading}:\n${prefix}\n${retry}`;
 }

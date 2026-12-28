@@ -1,8 +1,5 @@
-import type {
-  MutationInput,
-  PlannedMutation,
-  ReadonlyTargetedEdit,
-} from "../src/editing/contracts.ts";
+import type { MutationInput, ReadonlyTargetedEdit } from "../src/editing/contracts.ts";
+import type { PlannedMutation } from "../src/editing/planning.ts";
 import type {
   ReadonlyEntryMovePlan,
   ReadonlyEntrySnapshot,

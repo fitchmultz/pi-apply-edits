@@ -117,6 +117,96 @@ function scriptCalls(session: AgentSession, steps: readonly (readonly ScriptedCa
   };
 }
 
+function registerCustomWriters(pi: ExtensionAPI): void {
+  pi.on("session_start", () => {
+    for (const name of ["edit", "write"]) {
+      pi.registerTool({
+        name,
+        label: name,
+        description: `Custom ${name}`,
+        parameters: { type: "object", properties: {} },
+        execute: () => assert.fail("Writer should not execute"),
+      });
+    }
+  });
+}
+
+function selectReadOnly(pi: ExtensionAPI): void {
+  pi.on("before_agent_start", () => pi.setActiveTools(["read"]));
+}
+
+function suppressWritersFirst(pi: ExtensionAPI): void {
+  pi.on("before_agent_start", () => {
+    pi.setActiveTools(pi.getActiveTools().filter((name) => name !== "edit" && name !== "write"));
+  });
+}
+
+for (const [scenario, factories] of [
+  ["bare read-only, peer first", [selectReadOnly, applyEditsExtension]],
+  ["bare read-only, peer last", [applyEditsExtension, selectReadOnly]],
+  [
+    "stale writer snapshot, then read-only",
+    [suppressWritersFirst, applyEditsExtension, selectReadOnly],
+  ],
+  ["late writers, peer first", [registerCustomWriters, applyEditsExtension]],
+  ["late writers, peer last", [applyEditsExtension, registerCustomWriters]],
+  [
+    "late writers and read-only, policy first",
+    [selectReadOnly, applyEditsExtension, registerCustomWriters],
+  ],
+  [
+    "late writers and read-only, policy last",
+    [applyEditsExtension, registerCustomWriters, selectReadOnly],
+  ],
+] as const) {
+  nodeTest(`writer selection: ${scenario}`, async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-peer-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const runtime = await offlineRuntime(cwd);
+    const model = runtime.getModel("offline-test", "scripted");
+    assert(model);
+    const settings = SettingsManager.inMemory({ compaction: { enabled: false } });
+    const custom = factories.includes(registerCustomWriters);
+    const readOnly = factories.includes(selectReadOnly);
+    const agentDir = join(cwd, "agent");
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      settingsManager: settings,
+      noExtensions: true,
+      noSkills: true,
+      noContextFiles: true,
+      extensionFactories: [...factories],
+    });
+    await loader.reload({ resolveProjectTrust: async () => false });
+    assert.deepEqual(loader.getExtensions().errors, []);
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      modelRuntime: runtime,
+      model,
+      settingsManager: settings,
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(cwd),
+    });
+    t.after(() => session.dispose());
+    const initial = session.getActiveToolNames();
+    assert(
+      initial.includes("edit") && initial.includes("write") && initial.includes("apply_patch"),
+    );
+    if (custom) {
+      await session.bindExtensions({ mode: "print" });
+    }
+    scriptCalls(session, []);
+    await session.prompt("Check writer selection.");
+    await session.waitForIdle();
+    assert.deepEqual(new Set(session.getActiveToolNames()), new Set(readOnly ? ["read"] : initial));
+    for (const name of custom ? ["edit", "write"] : []) {
+      assert.equal(session.getToolDefinition(name)?.description, `Custom ${name}`);
+    }
+  });
+}
+
 nodeTest(
   "Gemini 4 receives replace_text-first guidance across model switches without changing active tools",
   async (t) => {
@@ -891,7 +981,7 @@ for (const bind of [true, false]) {
             pi.events.on("pi-change-working-dir:resolve-execution-cwd", (data) => {
               assert(isRecord(data));
               const request = data;
-              ownerQueries.push(request.sessionManager);
+              ownerQueries.push({ sessionManager: request.sessionManager, cwd: request.cwd });
               if (request.sessionManager === manager) {
                 Object.assign(request, { result: ownerReply });
               }
@@ -966,7 +1056,8 @@ for (const bind of [true, false]) {
       await running;
       await session.waitForIdle();
       assert.equal(starts, bind ? 1 : 0);
-      assert.deepEqual(ownerQueries, [manager, manager, manager]);
+      const query = { sessionManager: manager, cwd };
+      assert.deepEqual(ownerQueries, [query, query, query]);
       const previewInput = seen.get("preview-batch");
       const appliedInput = seen.get("apply-batch");
       assert(previewInput);

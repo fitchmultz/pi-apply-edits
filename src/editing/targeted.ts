@@ -308,7 +308,7 @@ function editDetail(
     strategy,
     replacements: replaced.length,
     lines: replaced.slice(0, 32).map((item) => item.line),
-    linesTruncated: replaced.length > 32 || undefined,
+    ...(replaced.length > 32 ? { linesTruncated: true } : {}),
   };
 }
 /**
@@ -537,7 +537,6 @@ function independentReplacements(
       strategy: "exact",
       replacements: 1,
       lines: [required(lines[i])],
-      linesTruncated: undefined,
     };
   }
   return { text, matches };

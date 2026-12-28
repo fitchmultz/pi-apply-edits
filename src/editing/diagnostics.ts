@@ -16,7 +16,7 @@ import {
   sampleWindowStarts,
   windowStart,
 } from "./similarity.ts";
-import { findOccurrences, lineNumbersAt, truncateUtf8 } from "./text.ts";
+import { findOccurrences, lineNumbersAt, truncateUtf8, utf8ByteLength } from "./text.ts";
 
 interface MissingEdit {
   readonly oldText: string;
@@ -76,10 +76,10 @@ function closestBlockHint(block: SimilarBlock, field: "oldText" | "endText"): st
     return header + "Check the differing text and preserve surrounding content.";
   }
   const retry = `Use the actual block above as ${field} and retry.`;
-  if (Buffer.byteLength(excerpt.text) > EXCERPT_BYTES) {
+  if (utf8ByteLength(excerpt.text) > EXCERPT_BYTES) {
     const diff = startLine + excerpt.diff;
     const line = required(actual[excerpt.diff]);
-    if (Buffer.byteLength(line) > EXCERPT_BYTES) {
+    if (utf8ByteLength(line) > EXCERPT_BYTES) {
       const focus = driftSlice(line, required(requested[excerpt.diff]), 120);
       return (
         header +
@@ -285,7 +285,7 @@ function missingHint(
     return "\nSimilarity search was skipped because the file exceeds the size limit. Re-read the target area and retry with exact text.";
   }
   const pattern =
-    Buffer.byteLength(search) <= FUZZY_PATTERN_BYTES
+    utf8ByteLength(search) <= FUZZY_PATTERN_BYTES
       ? diagnosticLines(search, FUZZY_PATTERN_LINES)
       : undefined;
   const closest =
