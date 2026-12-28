@@ -57,6 +57,7 @@ export async function publishEntryMove(
   assertMoveSnapshot(plan.entry, replacement?.snapshot);
   assertEntryMovePathBudget(plan.entry.actualPath, plan.destination, plan.entry.inputPath);
   if (plan.destination.missingDirectories.length > 0) {
+    const deferParentSync = hooks?.deferParentSync;
     return publishPlannedNestedFiles(
       [
         {
@@ -66,6 +67,7 @@ export async function publishEntryMove(
         },
       ],
       signal,
+      deferParentSync === undefined ? undefined : { deferParentSync },
     );
   }
   return publishDirectEntryMove(plan, replacement, signal, hooks);

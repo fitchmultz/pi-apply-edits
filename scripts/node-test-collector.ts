@@ -1,4 +1,5 @@
 import type { Rule, Scope } from "eslint";
+import type * as ESTree from "estree";
 import { dirname } from "node:path";
 import { hasConditionalDirective } from "./lint-directives.ts";
 import {
@@ -32,6 +33,7 @@ import {
   flowSummaries,
   assertionCall,
   ownsAssertions,
+  regionExits,
   testCall,
   subtestCall,
   type RawCallEvent,
@@ -114,8 +116,8 @@ export class NodeTestCollector {
       "CallExpression:exit": this.regionEnd,
       "ForOfStatement:exit": this.loopEnd,
       ReturnStatement: this.returnSite,
-      BreakStatement: this.returnSite,
-      ContinueStatement: this.returnSite,
+      BreakStatement: this.loopJumpSite,
+      ContinueStatement: this.loopJumpSite,
     };
   }
 
@@ -223,10 +225,29 @@ export class NodeTestCollector {
     }
   };
 
-  private readonly loopEnd = (node: ControlView): void => {
+  private readonly loopJumpSite = (
+    node: ESTree.BreakStatement | ESTree.ContinueStatement,
+  ): void => {
     const frame = this.stack.at(-1);
-    const body = node.body !== undefined && "type" in node.body ? node.body.range : undefined;
-    if (frame === undefined || body === undefined || !nonemptyLiteral(node.right)) {
+    if (frame === undefined || node.range === undefined) {
+      return;
+    }
+    const target = jumpTarget(node, this.context.sourceCode.getAncestors(node));
+    frame.returnSites.push({
+      offset: node.range[0],
+      segments: [...frame.active],
+      ...(target === undefined ? {} : { targetLoop: target }),
+    });
+  };
+
+  private readonly loopEnd = (node: ESTree.ForOfStatement): void => {
+    const frame = this.stack.at(-1);
+    const body = node.body.range;
+    if (
+      frame === undefined ||
+      body === undefined ||
+      !nonemptyLiteral(this.context.sourceCode.getScope(node), this.context, node.right)
+    ) {
       return;
     }
     const region = frame.regions.get(body[0]);
@@ -275,10 +296,10 @@ export class NodeTestCollector {
         deferred: savedPromise(scope, node, local),
         promise: promiseExpression(scope, node),
       },
-      ...controlFacts(local, this.context.sourceCode.text, node.range),
+      ...controlFacts(scope, this.context, local, this.context.sourceCode.text, node.range),
       settles: settlingConsumer(scope, local, this.context),
       handlers: rejectionHandlers(scope, local),
-      parallel: parallelTarget(scope, node, resolved, local),
+      parallel: parallelTarget(scope, this.context, node, resolved, local),
       arguments: node.arguments.map((argument) => this.context.sourceCode.getText(argument)),
       stableArguments: node.arguments.every(stableOperand),
     };
@@ -286,11 +307,14 @@ export class NodeTestCollector {
       frame.segments.get(id)?.events.push(event);
     }
     if (testCall(binding, resolved.suffix)) {
-      this.registrations.push({
-        offset: event.offset,
-        line: event.line,
-        target: callbacks.get(node.arguments.length - 1),
-      });
+      const target = callbacks.get(node.arguments.length - 1);
+      if (!pendingRegistration(node, resolved.suffix, target)) {
+        this.registrations.push({
+          offset: event.offset,
+          line: event.line,
+          target,
+        });
+      }
     }
   };
 
@@ -360,7 +384,7 @@ export class NodeTestCollector {
       binding: { kind: "unknown", name: "" },
       suffix: "",
       callbacks: new Map(),
-      ...controlFacts(local, this.context.sourceCode.text, range),
+      ...controlFacts(scope, this.context, local, this.context.sourceCode.text, range),
       handlers: [
         ...rejectionHandlers(scope, local),
         ...chain.flatMap((call) => rejectionHandlers(call.scope, [call.node])),
@@ -418,16 +442,12 @@ export class NodeTestCollector {
     const contexts = new Set(
       this.registrations.flatMap((entry) => (entry.target === undefined ? [] : [entry.target])),
     );
-    const events = new Map(
-      flows
-        .flatMap((flow) => flow.segments.flatMap((segment) => segment.events))
-        .map((event) => [event.offset, event]),
-    );
+    const events = flows.flatMap((flow) => flow.segments.flatMap((segment) => segment.events));
     const registered = new Set(this.registrations.map((entry) => entry.offset));
     let previousSize;
     do {
       previousSize = contexts.size;
-      for (const event of events.values()) {
+      for (const event of events) {
         if (registered.has(event.offset) || !subtestCall(event, contexts)) {
           continue;
         }
@@ -504,11 +524,96 @@ export class NodeTestCollector {
   }
 }
 
-function regionExits(region: FlowRegion, sites: readonly ReturnSite[]): readonly string[] {
-  return [
-    ...region.exits,
-    ...sites
-      .filter((site) => site.offset >= region.start && site.offset <= region.end)
-      .flatMap((site) => site.segments),
-  ];
+interface ObjectExpressionNode extends ControlView {
+  readonly type: "ObjectExpression";
+  readonly properties?: readonly ControlView[] | undefined;
+}
+
+interface PropertyNode extends ControlView {
+  readonly type: "Property";
+  readonly key?: ControlView | undefined;
+  readonly value?: ControlView | undefined;
+}
+
+function isObjectExpression(node: ControlView): node is ObjectExpressionNode {
+  return node.type === "ObjectExpression";
+}
+
+function isPropertyNode(node: ControlView): node is PropertyNode {
+  return node.type === "Property";
+}
+
+function propertyKeyName(key: ControlView | undefined): string | undefined {
+  if (key?.type === "Identifier") {
+    return key.name;
+  }
+  return typeof key?.value === "string" ? key.value : undefined;
+}
+
+function pendingProperty(property: ControlView): boolean {
+  if (!isPropertyNode(property) || property.computed === true) {
+    return false;
+  }
+  const name = propertyKeyName(property.key);
+  if (name !== "skip" && name !== "todo") {
+    return false;
+  }
+  const value = property.value;
+  return (
+    value?.type === "Literal" &&
+    (value.value === true || (typeof value.value === "string" && value.value.length > 0))
+  );
+}
+
+function pendingRegistration(
+  node: ControlView,
+  suffix: string,
+  target: number | undefined,
+): boolean {
+  if (target !== undefined) {
+    return false;
+  }
+  if (suffix.endsWith(".todo") || suffix.endsWith(".skip")) {
+    return true;
+  }
+  return (node.arguments ?? []).some(
+    (argument) => isObjectExpression(argument) && (argument.properties ?? []).some(pendingProperty),
+  );
+}
+
+const loopStatementTypes = new Set([
+  "ForStatement",
+  "ForInStatement",
+  "ForOfStatement",
+  "WhileStatement",
+  "DoWhileStatement",
+]);
+
+function jumpTarget(
+  node: ESTree.BreakStatement | ESTree.ContinueStatement,
+  ancestors: readonly ESTree.Node[],
+): readonly [number, number] | undefined {
+  const label = node.label?.name;
+  if (label !== undefined) {
+    for (let index = ancestors.length - 1; index >= 0; index -= 1) {
+      const ancestor = ancestors[index];
+      if (ancestor?.type === "LabeledStatement" && ancestor.label.name === label) {
+        return ancestor.body.range ?? ancestor.range;
+      }
+    }
+    return;
+  }
+  for (let index = ancestors.length - 1; index >= 0; index -= 1) {
+    const ancestor = ancestors[index];
+    if (ancestor === undefined) {
+      continue;
+    }
+    if (node.type === "BreakStatement" && ancestor.type === "SwitchStatement") {
+      return ancestor.range;
+    }
+    if (loopStatementTypes.has(ancestor.type)) {
+      return ancestor.range;
+    }
+  }
+  return;
 }

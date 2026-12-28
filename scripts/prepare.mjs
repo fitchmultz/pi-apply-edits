@@ -27,6 +27,7 @@ if (
     `typescript@${pkg.devDependencies.typescript}`,
     `@types/node@${pkg.devDependencies["@types/node"]}`,
     `@earendil-works/pi-durable@${pkg.devDependencies["@earendil-works/pi-durable"]}`,
+    `@earendil-works/pi-roam@${pkg.devDependencies["@earendil-works/pi-roam"]}`,
     `diff@${pkg.dependencies.diff}`,
   ];
   // Bun and pnpm also set npm_execpath, sometimes to a native binary.
@@ -39,6 +40,7 @@ if (
   for (const path of [
     "scripts/build.mjs",
     "src",
+    "roam",
     "package.json",
     "tsconfig.json",
     "tsconfig.build.json",

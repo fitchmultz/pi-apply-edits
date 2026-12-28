@@ -13,26 +13,37 @@ if (!existsSync(tsc)) {
 
 await rm("dist", { recursive: true, force: true });
 
-// Split only within a host. Each Node entry resolves its worker beside its own bundle.
-for (const [outdir, entry] of Object.entries({
-  "dist/extensions": { "apply-edits": "extensions/apply-edits.ts" },
-  dist: { index: "src/index.ts" },
-})) {
-  await build({
-    entryPoints: { ...entry, "diff-worker": "src/editing/diff-worker.ts" },
-    outdir,
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node24",
-    splitting: true,
-    packages: "external",
-  });
-}
+// One Node graph shares queue state and the diff worker across the package and extension entries.
+await build({
+  entryPoints: {
+    index: "src/index.ts",
+    "extensions/apply-edits": "extensions/apply-edits.ts",
+    "diff-worker": "src/editing/diff-worker.ts",
+  },
+  outdir: "dist",
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  target: "node24",
+  splitting: true,
+  packages: "external",
+});
 
 await build({
   entryPoints: { index: "src/durable/index.ts" },
   outdir: "dist/durable",
+  bundle: true,
+  format: "esm",
+  platform: "neutral",
+  target: "es2024",
+  packages: "external",
+  mainFields: ["module", "main"],
+});
+
+// The Roam plugin contract is a public package export consumed from node_modules.
+await build({
+  entryPoints: { contract: "roam/contract.ts" },
+  outdir: "dist/roam",
   bundle: true,
   format: "esm",
   platform: "neutral",

@@ -1,6 +1,8 @@
 import { PublicationError, errorMessage } from "../editing/contracts.ts";
 import {
+  createCleanupContext,
   throwIfEnvAborted,
+  type EnvBinaryReader,
   type EnvContext,
   type EnvExecutionEnv,
   type EnvFileErrorCode,
@@ -13,7 +15,6 @@ import {
  * full-file decode/edit/diff expansion) and `pi-env`'s 16 MiB frame ceiling.
  */
 export const MAX_ENV_FILE_BYTES = 16 * 1024 * 1024;
-const READ_CHUNK_BYTES = 1024 * 1024;
 
 export interface EnvFileSnapshot {
   readonly info: EnvFileInfo;
@@ -33,8 +34,20 @@ export function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   if (left.byteLength !== right.byteLength) {
     return false;
   }
-  for (let index = 0; index < left.byteLength; index++) {
-    if (left[index] !== right[index]) {
+  if (left === right) {
+    return true;
+  }
+  const length = left.byteLength;
+  const leftView = new DataView(left.buffer, left.byteOffset, length);
+  const rightView = new DataView(right.buffer, right.byteOffset, length);
+  let offset = 0;
+  for (; offset + 4 <= length; offset += 4) {
+    if (leftView.getUint32(offset) !== rightView.getUint32(offset)) {
+      return false;
+    }
+  }
+  for (; offset < length; offset++) {
+    if (left[offset] !== right[offset]) {
       return false;
     }
   }
@@ -75,26 +88,99 @@ export function assertRegularKind(info: EnvFileInfo, displayPath: string, action
   }
 }
 
-function readErrorForOpen(code: EnvFileErrorCode, displayPath: string, cause: unknown): Error {
+/** A previously readable file no longer matches the snapshot's entry, kind, or size. */
+class FileReadConflict extends Error {}
+
+async function readErrorForOpen(
+  env: EnvExecutionEnv,
+  absPath: string,
+  code: EnvFileErrorCode,
+  displayPath: string,
+  cause: unknown,
+  context: EnvContext,
+): Promise<Error> {
   if (code === "is_directory") {
-    return new Error(
+    return new FileReadConflict(
       `Target is a directory, not a regular file: ${displayPath}. No changes were written.`,
       { cause },
     );
   }
   if (code === "invalid") {
+    let info: EnvFileInfo | undefined;
+    try {
+      const classified = await env.fileInfo(absPath, context);
+      if (classified.ok) {
+        info = classified.value;
+      }
+    } catch {
+      // Fall back to the open error detail when metadata is unavailable.
+    }
+    if (info?.kind === "symlink") {
+      return new FileReadConflict(
+        `Refusing to edit symbolic link: ${displayPath}. No changes were written.`,
+        { cause },
+      );
+    }
+    if (info?.kind === "directory") {
+      return new FileReadConflict(
+        `Target is a directory, not a regular file: ${displayPath}. No changes were written.`,
+        { cause },
+      );
+    }
+    const detail = errorMessage(cause);
     return new Error(
-      `Refusing to edit symbolic link or non-regular file: ${displayPath}. No changes were written.`,
+      detail.length > 0
+        ? `Refusing to edit ${displayPath}: ${detail}. No changes were written.`
+        : `Refusing to edit symbolic link or non-regular file: ${displayPath}. No changes were written.`,
       { cause },
     );
   }
   if (code === "not_directory") {
-    return new Error(
+    return new FileReadConflict(
       `Cannot access ${displayPath}: a parent path is not a directory. No changes were written.`,
       { cause },
     );
   }
   return cause instanceof Error ? cause : new Error(errorMessage(cause));
+}
+
+async function readWholeFileBytes(
+  reader: EnvBinaryReader,
+  expectedSize: number,
+  displayPath: string,
+  context: EnvContext,
+): Promise<{ readonly bytes: Uint8Array; readonly totalBytes: number }> {
+  let bytes: Uint8Array | undefined;
+  let totalBytes = 0;
+  while (totalBytes < expectedSize) {
+    throwIfEnvAborted(context.abortSignal);
+    const read = await reader.read(totalBytes, expectedSize - totalBytes, context);
+    if (!read.ok) {
+      throw read.error;
+    }
+    const chunk = read.value;
+    if (chunk.byteLength === 0) {
+      break;
+    }
+    const nextTotal = totalBytes + chunk.byteLength;
+    if (nextTotal > MAX_ENV_FILE_BYTES) {
+      throw new FileReadConflict(
+        `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit: ${displayPath}. No changes were written.`,
+      );
+    }
+    if (nextTotal > expectedSize) {
+      throw new FileReadConflict(
+        `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
+      );
+    }
+    if (totalBytes === 0 && chunk.byteLength === expectedSize) {
+      return { bytes: chunk, totalBytes: nextTotal };
+    }
+    bytes ??= new Uint8Array(expectedSize);
+    bytes.set(chunk, totalBytes);
+    totalBytes = nextTotal;
+  }
+  return { bytes: bytes ?? new Uint8Array(0), totalBytes };
 }
 
 export async function readRegularFileBytes(
@@ -108,7 +194,14 @@ export async function readRegularFileBytes(
     if (opened.error.code === "not_found") {
       return;
     }
-    throw readErrorForOpen(opened.error.code, displayPath, opened.error);
+    throw await readErrorForOpen(
+      env,
+      absPath,
+      opened.error.code,
+      displayPath,
+      opened.error,
+      context,
+    );
   }
   const reader = opened.value;
   try {
@@ -117,45 +210,27 @@ export async function readRegularFileBytes(
       throw initial.error;
     }
     if (initial.value.kind !== "file") {
-      throw new Error(`Target is not a regular file: ${displayPath}. No changes were written.`);
+      throw new FileReadConflict(
+        `Target is not a regular file: ${displayPath}. No changes were written.`,
+      );
     }
     if (initial.value.size > MAX_ENV_FILE_BYTES) {
-      throw new Error(
+      throw new FileReadConflict(
         `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${initial.value.size} bytes): ${displayPath}. No changes were written.`,
       );
     }
-    const bytes = new Uint8Array(initial.value.size);
-    let totalBytes = 0;
-    while (totalBytes < initial.value.size) {
-      throwIfEnvAborted(context.abortSignal);
-      const remaining = initial.value.size - totalBytes;
-      const read = await reader.read(totalBytes, Math.min(READ_CHUNK_BYTES, remaining), context);
-      if (!read.ok) {
-        throw read.error;
-      }
-      if (read.value.byteLength === 0) {
-        break;
-      }
-      const nextTotal = totalBytes + read.value.byteLength;
-      if (nextTotal > MAX_ENV_FILE_BYTES) {
-        throw new Error(
-          `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit: ${displayPath}. No changes were written.`,
-        );
-      }
-      if (nextTotal > bytes.byteLength) {
-        throw new Error(
-          `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
-        );
-      }
-      bytes.set(read.value, totalBytes);
-      totalBytes = nextTotal;
-    }
+    const { bytes, totalBytes } = await readWholeFileBytes(
+      reader,
+      initial.value.size,
+      displayPath,
+      context,
+    );
     const after = await reader.info(context);
     if (!after.ok) {
       throw after.error;
     }
     if (!sameFileInfo(initial.value, after.value) || totalBytes !== after.value.size) {
-      throw new Error(
+      throw new FileReadConflict(
         `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
       );
     }
@@ -187,6 +262,9 @@ export async function inspectEntryInfo(
   throw result.error;
 }
 
+const UNSUPPORTED_DIRECTORY_SYNC =
+  "The edit was committed, but directory sync (flushDir) is not supported by this environment.";
+
 export async function flushDirectories(
   env: EnvExecutionEnv,
   directories: readonly string[],
@@ -194,10 +272,11 @@ export async function flushDirectories(
   displayPath: string,
   context: EnvContext,
 ): Promise<string[]> {
+  const cleanup = createCleanupContext(context);
   let unsupported = false;
   for (const dirPath of new Set(directories)) {
     try {
-      const flushed = await env.flushDir(dirPath, context);
+      const flushed = await env.flushDir(dirPath, cleanup);
       if (!flushed.ok) {
         if (flushed.error.code === "not_supported") {
           unsupported = true;
@@ -209,16 +288,41 @@ export async function flushDirectories(
       throw new PublicationError(
         `Failed to sync parent directory ${dirPath} after modifying ${displayPath}: ${errorMessage(error)}`,
         [],
-        uncertainPaths,
+        [...new Set(uncertainPaths)],
         error,
       );
     }
   }
-  return unsupported
-    ? [
-        "The edit was committed, but directory sync (flushDir) is not supported by this environment.",
-      ]
-    : [];
+  return unsupported ? [UNSUPPORTED_DIRECTORY_SYNC] : [];
+}
+
+export async function publishFileChange(
+  action: string,
+  canonicalTarget: string,
+  publish: () => ReturnType<EnvExecutionEnv["writeFile"]>,
+): Promise<void> {
+  let result;
+  try {
+    result = await publish();
+  } catch (error) {
+    if (error instanceof PublicationError) {
+      throw error;
+    }
+    throw new PublicationError(
+      `Failed to ${action}: ${errorMessage(error)}`,
+      [],
+      [canonicalTarget],
+      error,
+    );
+  }
+  if (!result.ok) {
+    throw new PublicationError(
+      `Failed to ${action}: ${result.error.message}`,
+      [],
+      isDefinitePreWriteError(result.error.code) ? [] : [canonicalTarget],
+      result.error,
+    );
+  }
 }
 
 export async function writeAndFlushFile(
@@ -230,15 +334,9 @@ export async function writeAndFlushFile(
   context: EnvContext,
   onWritten?: () => void,
 ): Promise<void> {
-  const written = await env.writeFile(path, bytes, context);
-  if (!written.ok) {
-    throw new PublicationError(
-      `Failed to write ${displayPath}: ${written.error.message}`,
-      [],
-      isDefinitePreWriteError(written.error.code) ? [] : [canonicalTarget],
-      written.error,
-    );
-  }
+  await publishFileChange(`write ${displayPath}`, canonicalTarget, () =>
+    env.writeFile(path, bytes, context),
+  );
   onWritten?.();
   try {
     const flushed = await env.flushFile(path, context);
@@ -262,11 +360,23 @@ export async function assertRegularFileCurrent(
   snapshot: EnvFileSnapshot,
   context: EnvContext,
 ): Promise<void> {
-  const info = await inspectEntryInfo(env, absPath, displayPath, context);
-  if (info === undefined || !sameFileInfo(snapshot.info, info)) {
-    throw new Error(`File changed on disk during edit: ${displayPath}. No changes were written.`);
+  let current: EnvFileSnapshot | undefined;
+  try {
+    current = await readRegularFileBytes(env, absPath, displayPath, context);
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    const conflict =
+      error instanceof FileReadConflict ||
+      code === "not_found" ||
+      code === "not_directory" ||
+      code === "is_directory";
+    if (!conflict || context.abortSignal?.aborted === true) {
+      throw error;
+    }
+    throw new Error(`File changed on disk during edit: ${displayPath}. No changes were written.`, {
+      cause: error,
+    });
   }
-  const current = await readRegularFileBytes(env, absPath, displayPath, context);
   if (
     current === undefined ||
     !sameFileInfo(snapshot.info, current.info) ||

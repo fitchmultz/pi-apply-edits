@@ -20,12 +20,12 @@ Use `npm run lint:agent`, `npm run lint:fix`, `npm run format`, and `npm run che
 
 ## Build outputs and declarations
 
-`npm run build` (`node scripts/build.mjs`) cleans `dist/` and emits three isolated esbuild bundles plus TypeScript declarations:
+`npm run build` (`node scripts/build.mjs`) cleans `dist/` and emits one shared Node graph, two isolated platform-neutral entries, and TypeScript declarations:
 
-1. **`dist/extensions/`** (`apply-edits.js` + `diff-worker.js`): Node ESM (`target: "node24"`, code-split within `dist/extensions/`) so the Pi coding-agent extension resolves its diff worker beside its bundle.
-2. **`dist/index.js` + `dist/diff-worker.js`**: Node ESM (`target: "node24"`, code-split within `dist/`) for the root `.` package export.
-3. **`dist/durable/index.js`**: platform-neutral ESM (`platform: "neutral"`, `target: "es2024"`, external dependencies) for the `./durable` export.
-4. **Type declarations**: `tsc -p tsconfig.build.json --outDir dist` emits `.d.ts` files for `src/index.ts` and `src/durable/index.ts`.
+1. **Node graph (`dist/index.js`, `dist/extensions/apply-edits.js`, `dist/diff-worker.js`, and shared `dist/chunk-*.js`)**: Node ESM (`target: "node24"`, `splitting: true`, `packages: "external"`) with named entries for the root `.` package export, the Pi coding-agent extension, and the diff worker. Both entries import the same shared chunks, so mutation queue and adapter state is one module instance and the diff runner resolves `./diff-worker.js` from the shared chunk to `dist/diff-worker.js`.
+2. **`dist/durable/index.js`**: platform-neutral ESM (`platform: "neutral"`, `target: "es2024"`, external dependencies) for the `./durable` export.
+3. **`dist/roam/contract.js`**: platform-neutral ESM with the same external settings for the public `./roam/contract` export.
+4. **Type declarations**: `tsc -p tsconfig.build.json` with `rootDir: "."` emits declarations for `src/index.ts`, `src/durable/index.ts`, and `roam/contract.ts` to `dist/src/...`, `dist/src/durable/...`, and `dist/roam/...`; package `exports` `types` conditions point to those emitted paths.
 
 `npm run prepare` (`scripts/prepare.mjs`) runs `scripts/build.mjs` directly when `esbuild` and `typescript` are present, or installs them into a disposable temporary prefix for devDependency-free Git installs.
 

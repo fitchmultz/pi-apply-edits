@@ -12,7 +12,9 @@ import {
   type EditingExecution,
   type TargetedEdit,
 } from "../src/apply-edits.ts";
+import { matchExcerpt } from "../src/editing/ambiguity.ts";
 import { FUZZY_CONTENT_LINES } from "../src/editing/contracts.ts";
+import { missingEditMessage } from "../src/editing/diagnostics.ts";
 
 import { execFile, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
 
@@ -308,7 +310,7 @@ nodeTest("replace-all amplification is rejected under a bounded heap", () => {
   const result = spawnSync(
     process.execPath,
     ["--max-old-space-size=48", "--input-type=module", "--eval", program],
-    { encoding: "utf8", maxBuffer: 1024 * 1024 },
+    { encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024 },
   );
 
   assert.equal(result.status, 0, result.stderr);
@@ -399,7 +401,7 @@ nodeTest("failed-match diagnostics stay bounded under a 64 MB heap", () => {
   const result = spawnSync(
     process.execPath,
     ["--max-old-space-size=64", "--input-type=module", "--eval", program],
-    { encoding: "utf8", maxBuffer: 1024 * 1024 },
+    { encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024 },
   );
 
   assert.equal(result.status, 0, result.stderr);
@@ -877,16 +879,18 @@ for (const fixture of [
     forbidden: [/Retry for line/],
   },
   {
-    name: "insert before shows distinguishing context without advertising a prefixed retry anchor",
+    name: "insert before shows distinguishing context and labels usable suffix retries",
     original: "first\ntarget\r\nbody\nsecond\ntarget\r\nbody\n",
     edits: [{ oldText: "target\r\nbody", newText: "!", insert: "before" } satisfies TargetedEdit],
     expected: [
       /oldText matched 2 locations.*\(lines 2, 5\)\./,
       /Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:/,
+      /Use each suffix Retry for line N directly as oldText with insert: "before" without changing newText:/,
       /Above line 2 \(line 1\):\nfirst/,
+      /Retry for line 2: "target\\r\\nbody\\nsecond"/,
       /Above line 5 \(line 4\):\nsecond/,
     ],
-    forbidden: [/Retry for line/, /Unique snippet for line/],
+    forbidden: [/Retry for line 5:/, /Unique snippet for line/],
   },
   {
     name: "an ordered edit shows unpublished context and line numbers",
@@ -1019,6 +1023,35 @@ for (const fixture of [
     });
   });
 }
+
+nodeTest("a prefix retry starting on the LF of a CRLF replaces the whole line ending", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "file.ts");
+    const original = "header\r\nx\r\nmid\r\nx\r\ntail";
+    await writeFile(path, original);
+    const replace = (edit: TargetedEdit) =>
+      replaceTextInFiles({ files: [{ path, edits: [edit] }] }, directory);
+    const refused = await replace({ oldText: "\nx", newText: "\ny" });
+    const error = refused.details.error ?? "";
+    assert.match(error, /oldText matched 2 locations/);
+    assert.deepEqual(refused.details.modifiedFiles, []);
+    assert.equal(await readFile(path, "utf8"), original);
+    const recipe = (label: string): string => {
+      const line = error.split("\n").find((entry) => entry.startsWith(label));
+      assert(line !== undefined, error);
+      const value: unknown = JSON.parse(line.slice(label.length));
+      assert(typeof value === "string");
+      return value;
+    };
+    const retry = await replace({
+      oldText: recipe("Retry for line 1: "),
+      newText: recipe("newText for line 1: "),
+    });
+    assert.equal(retry.details.error, undefined, retry.summary);
+    assert.deepEqual(retry.details.modifiedFiles, [await realpath(path)]);
+    assert.deepEqual(await readFile(path), Buffer.from("header\r\ny\r\nmid\r\nx\r\ntail"));
+  });
+});
 
 nodeTest("ambiguous exact matches in half a million lines fit in a small heap", async () => {
   await inTemporaryDirectory(async (directory) => {
@@ -1291,7 +1324,7 @@ nodeTest("real edits that cancel out are refused beside an identical pair", asyn
     );
     assert.equal(
       result.details.error,
-      "files[0]: The ordered edits cancel each other out in a.txt; no changes were written.",
+      "files[0]: The ordered edits cancel each other out in a.txt. No changes were written.",
     );
     assert.equal(await readFile(join(directory, "a.txt"), "utf8"), "old\n");
   });
@@ -1307,19 +1340,21 @@ nodeTest("request size limits bound files and ordered edits", async () => {
       ),
     /more than 100 entries/,
   );
-  await assertFailure(
-    writeFiles(
-      {
-        files: Array.from({ length: 65 }, (_, index) => ({
-          path: `${index}.txt`,
-          content: "x",
-          mode: "create" as const,
-        })),
-      },
-      process.cwd(),
-    ),
-    /1–64 entries/,
-  );
+  await inTemporaryDirectory(async (directory) => {
+    await assertFailure(
+      writeFiles(
+        {
+          files: Array.from({ length: 65 }, (_, index) => ({
+            path: `${index}.txt`,
+            content: "x",
+            mode: "create" as const,
+          })),
+        },
+        directory,
+      ),
+      /1–64 entries/,
+    );
+  });
 });
 
 nodeTest(
@@ -1579,32 +1614,32 @@ nodeTest("many-line rewrites skip quadratic diff work even when byte size is sma
   });
 });
 
-nodeTest("adversarial diff work finishes within a bounded subprocess", () => {
-  const result = spawnSync(
-    process.execPath,
-    [
-      "--max-old-space-size=128",
-      "--input-type=module",
-      "--eval",
-      `
-    import { mkdtemp, writeFile, rm } from "node:fs/promises";
-    import { tmpdir } from "node:os";
-    import { join } from "node:path";
-    import { writeFiles } from ${JSON.stringify(new URL("../src/apply-edits.ts", import.meta.url).href)};
-    const directory = await mkdtemp(join(tmpdir(), "pi-diff-work-"));
-    try {
+nodeTest("adversarial diff work finishes within a bounded subprocess", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--max-old-space-size=128",
+        "--input-type=module",
+        "--eval",
+        `
+      import { writeFile } from "node:fs/promises";
+      import { join } from "node:path";
+      import { writeFiles } from ${JSON.stringify(new URL("../src/apply-edits.ts", import.meta.url).href)};
+      const directory = process.argv[1];
       const text = Array.from({ length: 8000 }, (_, i) => "before-" + i + "\\n").join("");
       await writeFile(join(directory, "file"), text);
       const result = await writeFiles({ files: [{ path: "file", content: text.replaceAll("before", "after"), mode: "replace" }], preview: true }, directory);
       if (result.details.error) throw new Error(result.details.error);
       console.log(result.details.files[0]?.diffTruncated ? "bounded" : "unbounded");
-    } finally { await rm(directory, { recursive: true, force: true }); }
-  `,
-    ],
-    { encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024 },
-  );
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), "bounded");
+    `,
+        directory,
+      ],
+      { encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024 },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "bounded");
+  });
 });
 
 nodeTest(
@@ -2053,3 +2088,558 @@ nodeTest(
     });
   },
 );
+
+function errorMessageOf(run: () => unknown): string {
+  let message = "";
+  assert.throws(run, (error: unknown) => {
+    assert(error instanceof Error);
+    message = error.message;
+    return true;
+  });
+  return message;
+}
+
+nodeTest("indent-normalized replace retries include the reindented newText", () => {
+  const original =
+    "block A\n  if (ok) {\n    run();\n  }\nblock B\n    if (ok) {\n      run();\n    }\n";
+  const edits = [{ oldText: "if (ok) {\n  run();\n}", newText: "if (ok) {\n  stop();\n}" }];
+  const error = errorMessageOf(() => applyTargetedEdits(original, edits, "file.ts"));
+  assert.match(error, /oldText matched 2 locations/);
+  const lines = error.split("\n");
+  const anchorLine = lines.find((line) => line.startsWith("Retry for line 2: "));
+  const newTextLine = lines.find((line) => line.startsWith("newText for line 2: "));
+  assert(anchorLine !== undefined && newTextLine !== undefined, error);
+  const anchor: unknown = JSON.parse(anchorLine.slice("Retry for line 2: ".length));
+  const newText: unknown = JSON.parse(newTextLine.slice("newText for line 2: ".length));
+  assert.equal(anchor, "block A\n  if (ok) {\n    run();\n  }");
+  assert.equal(newText, "block A\n  if (ok) {\n    stop();\n  }");
+  assert(typeof anchor === "string");
+  assert(typeof newText === "string");
+  const result = applyTargetedEdits(original, [{ oldText: anchor, newText }], "file.ts");
+  assert.equal(
+    result.text,
+    "block A\n  if (ok) {\n    stop();\n  }\nblock B\n    if (ok) {\n      run();\n    }\n",
+  );
+});
+
+nodeTest("plain replace suffix retries keep their suffix in the emitted newText", () => {
+  const original = "same\ntarget\nkeep one\nsame\ntarget\nkeep two\n";
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(original, [{ oldText: "target", newText: "changed" }], "file.txt"),
+  );
+  assert.doesNotMatch(error, /preserve suffix in plain replacements/);
+  const lines = error.split("\n");
+  const anchorLine = lines.find((line) => line.startsWith("Suffix retry for line 2: "));
+  const newTextLine = lines.find((line) => line.startsWith("newText for line 2: "));
+  assert(anchorLine !== undefined && newTextLine !== undefined, error);
+  const anchor: unknown = JSON.parse(anchorLine.slice("Suffix retry for line 2: ".length));
+  const newText: unknown = JSON.parse(newTextLine.slice("newText for line 2: ".length));
+  assert.equal(anchor, "target\nkeep one");
+  assert.equal(newText, "changed\nkeep one");
+  assert(typeof anchor === "string");
+  assert(typeof newText === "string");
+  assert.equal(
+    applyTargetedEdits(original, [{ oldText: anchor, newText }], "file.txt").text,
+    "same\nchanged\nkeep one\nsame\ntarget\nkeep two\n",
+  );
+});
+
+nodeTest("oversized retry newText is omitted with preservation guidance", () => {
+  const huge = "X".repeat(2_000);
+  const original = "same\ntarget\nkeep one\nsame\ntarget\nkeep two\n";
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(original, [{ oldText: "target", newText: huge }], "file.txt"),
+  );
+  assert.match(error, /Suffix retry for line 2:/);
+  assert.match(error, /Preserve the suffix in newText\./);
+  assert.doesNotMatch(error, /newText for line 2:/);
+  assert.equal(error.includes(huge), false);
+});
+
+nodeTest("mixed-EOL suffix retries are rejected unless byte-faithful", () => {
+  const match = "ALPHA\nBETA";
+  const original = `${match}\r\nGAMMA\r\n${match}\r\nDELTA\r\n`;
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(original, [{ oldText: match, newText: "DONE" }], "mixed.txt"),
+  );
+  const lines = error.split("\n");
+  const anchorLine = lines.find((line) => line.startsWith("Suffix retry for line 1: "));
+  const newTextLine = lines.find((line) => line.startsWith("newText for line 1: "));
+  assert(anchorLine !== undefined && newTextLine !== undefined, error);
+  const anchor: unknown = JSON.parse(anchorLine.slice("Suffix retry for line 1: ".length));
+  const newText: unknown = JSON.parse(newTextLine.slice("newText for line 1: ".length));
+  assert(typeof anchor === "string");
+  assert(typeof newText === "string");
+  assert.equal(
+    applyTargetedEdits(original, [{ oldText: anchor, newText }], "mixed.txt").text,
+    original.replace(match, "DONE"),
+  );
+});
+
+nodeTest("same-line endText ambiguity finds scoped prefix anchors and deduplicates lines", () => {
+  const original = "start xEND y END\n";
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(
+      original,
+      [{ oldText: "start", endText: "END", newText: "done" }],
+      "file.txt",
+    ),
+  );
+  assert.match(error, /endText matched 2 locations in file\.txt \(lines 1\)\./);
+  assert.doesNotMatch(error, /\(lines 1, 1\)/);
+  assert.match(error, /Retry for line 1: " xEND"/);
+  assert.equal(
+    applyTargetedEdits(
+      original,
+      [{ oldText: "start", endText: " xEND", newText: "done" }],
+      "file.txt",
+    ).text,
+    "done y END\n",
+  );
+});
+
+nodeTest("minified lines produce code-point-safe partial prefix and suffix retries", () => {
+  const leftA = `${"a".repeat(650)}🙂${"a".repeat(650)}`;
+  const leftB = `${"b".repeat(650)}🙂${"b".repeat(650)}`;
+  const prefixSource = `${leftA}TARGET gap ${leftB}TARGET end\n`;
+  const prefixError = errorMessageOf(() =>
+    applyTargetedEdits(prefixSource, [{ oldText: "TARGET", newText: "X" }], "min.txt"),
+  );
+  assert.equal(prefixError.isWellFormed(), true);
+  const prefixLines = prefixError.split("\n");
+  const prefixAnchorLine = prefixLines.find((line) => line.startsWith("Retry for line 1: "));
+  const prefixNewTextLine = prefixLines.find((line) => line.startsWith("newText for line 1: "));
+  assert(prefixAnchorLine !== undefined && prefixNewTextLine !== undefined, prefixError);
+  const prefixAnchor: unknown = JSON.parse(prefixAnchorLine.slice("Retry for line 1: ".length));
+  const prefixNewText: unknown = JSON.parse(prefixNewTextLine.slice("newText for line 1: ".length));
+  assert(typeof prefixAnchor === "string");
+  assert(typeof prefixNewText === "string");
+  assert(prefixAnchor.includes("🙂"));
+  assert.equal(
+    applyTargetedEdits(prefixSource, [{ oldText: prefixAnchor, newText: prefixNewText }], "min.txt")
+      .text,
+    prefixSource.replace("TARGET", "X"),
+  );
+
+  const shared = `${"a".repeat(700)}${"🙂".repeat(130)}`;
+  const suffixSource = `${shared}TARGET ONE${shared}TARGET TWO${"z".repeat(1300)}\n`;
+  const suffixError = errorMessageOf(() =>
+    applyTargetedEdits(suffixSource, [{ oldText: "TARGET", newText: "X" }], "min.txt"),
+  );
+  assert.equal(suffixError.isWellFormed(), true);
+  const suffixLines = suffixError.split("\n");
+  const suffixAnchorLine = suffixLines.find((line) => line.startsWith("Suffix retry for line 1: "));
+  const suffixNewTextLine = suffixLines.find((line) => line.startsWith("newText for line 1: "));
+  assert(suffixAnchorLine !== undefined && suffixNewTextLine !== undefined, suffixError);
+  const suffixAnchor: unknown = JSON.parse(
+    suffixAnchorLine.slice("Suffix retry for line 1: ".length),
+  );
+  const suffixNewText: unknown = JSON.parse(suffixNewTextLine.slice("newText for line 1: ".length));
+  assert(typeof suffixAnchor === "string");
+  assert(typeof suffixNewText === "string");
+  assert.equal(
+    applyTargetedEdits(suffixSource, [{ oldText: suffixAnchor, newText: suffixNewText }], "min.txt")
+      .text,
+    suffixSource.replace("TARGET", "X"),
+  );
+});
+
+nodeTest("partial-probe diagnostics use exhaustive search only when full scoring fits", () => {
+  const head = Array.from(
+    { length: 4 },
+    (_, index) => `const shared_header_${index} = "header_${index}";`,
+  );
+  const body = Array.from(
+    { length: 17 },
+    (_, index) => `const channel_${index} = "configure blue channel_${index}";`,
+  );
+  const tail = Array.from(
+    { length: 4 },
+    (_, index) => `const shared_footer_${index} = "footer_${index}";`,
+  );
+  const actualBlock = [...head, ...body, ...tail].join("\n");
+  const oldText = actualBlock.replace("blue channel_8", "cyan channel_8");
+  const decoyBlock = Array.from(
+    { length: 25 },
+    (_, index) => `const unrelated_${index} = "decoy payload ${index}";`,
+  ).join("\n");
+  const source = (decoys: number): string => `${`${decoyBlock}\n`.repeat(decoys)}${actualBlock}\n`;
+
+  const exhaustive = errorMessageOf(() =>
+    applyTargetedEdits(source(20), [{ oldText, newText: "updated" }], "blocks.ts"),
+  );
+  assert.match(exhaustive, /Closest block is lines 501-525/);
+  assert.doesNotMatch(exhaustive, /Similar sampled block/);
+
+  const sampled = errorMessageOf(() =>
+    applyTargetedEdits(source(100), [{ oldText, newText: "updated" }], "blocks.ts"),
+  );
+  assert.match(sampled, /Similar sampled block is lines 2501-2525/);
+  assert.doesNotMatch(sampled, /\nClosest block is/);
+});
+
+nodeTest("missing edit idempotence hints require replace mode and distinctive evidence", () => {
+  const original = "const flag = false;\nconst answer = 42;\n";
+  const plain = errorMessageOf(() =>
+    applyTargetedEdits(original, [{ oldText: "missing statement;", newText: "false" }], "file.ts"),
+  );
+  assert.doesNotMatch(plain, /replacement text already appears/);
+  const range = errorMessageOf(() =>
+    applyTargetedEdits(
+      `${original}const done = true;\n`,
+      [
+        {
+          oldText: "missing statement;",
+          endText: "never",
+          newText: "const answer = 42;\nconst done = true;",
+        },
+      ],
+      "file.ts",
+    ),
+  );
+  assert.doesNotMatch(range, /replacement text already appears/);
+  const insert = errorMessageOf(() =>
+    applyTargetedEdits(
+      original,
+      [{ oldText: "missing anchor", newText: "const answer = 42;", insert: "before" }],
+      "file.ts",
+    ),
+  );
+  assert.doesNotMatch(insert, /replacement text already appears/);
+  const endText = missingEditMessage(original, {
+    index: 0,
+    path: "file.ts",
+    oldText: "missing anchor",
+    newText: "const answer = 42;",
+    field: "endText",
+    mode: "range",
+  });
+  assert.doesNotMatch(endText, /replacement text already appears/);
+  const whitespace = errorMessageOf(() =>
+    applyTargetedEdits(
+      "keep\n\n\n",
+      [{ oldText: "missing statement;", newText: "\n\n" }],
+      "file.ts",
+    ),
+  );
+  assert.doesNotMatch(whitespace, /replacement text already appears/);
+  const legitimate = errorMessageOf(() =>
+    applyTargetedEdits(
+      original,
+      [{ oldText: "const answer = 41;", newText: "const answer = 42;" }],
+      "file.ts",
+    ),
+  );
+  assert.match(legitimate, /replacement text already appears at line 2/);
+});
+
+nodeTest("ordered edit failures without location are prefixed", () => {
+  const indentation = errorMessageOf(() =>
+    applyTargetedEdits(
+      "build:\n\t@echo before\n",
+      [
+        { oldText: "build:", newText: "all:" },
+        { oldText: "      @echo before", newText: "\t@echo after" },
+      ],
+      "Makefile",
+    ),
+  );
+  assert.match(indentation, /^edits\[1\] in Makefile: Cannot preserve tab indentation/);
+  const tooMany = errorMessageOf(() =>
+    applyTargetedEdits(
+      "x".repeat(10_001),
+      [{ oldText: "x", newText: "y", all: true }],
+      "large.txt",
+    ),
+  );
+  assert.match(tooMany, /^edits\[0\] in large\.txt: oldText matched more than 10,000 locations/);
+});
+
+nodeTest("identical pairs use presence-only matching without reindent or count failures", () => {
+  const repeated = `${"x".repeat(10_001)}\nreal\n`;
+  const repeatedResult = applyTargetedEdits(
+    repeated,
+    [
+      { oldText: "x", newText: "x", all: true },
+      { oldText: "real", newText: "done" },
+    ],
+    "large.txt",
+  );
+  assert.equal(repeatedResult.text, `${"x".repeat(10_001)}\ndone\n`);
+  const repeatedMatch = repeatedResult.matches[0];
+  assert(repeatedMatch !== undefined);
+  assert.equal(repeatedMatch.strategy, "exact");
+  assert.equal(repeatedMatch.replacements, 0);
+  assert.equal(repeatedMatch.lines.length, 32);
+  assert.equal(repeatedMatch.linesTruncated, true);
+
+  const mixed = "  if (ready) {\n    a();\n\tb();\n  }\nreal\n";
+  const identical = "if (ready) {\n  a();\n  b();\n}";
+  const indentedResult = applyTargetedEdits(
+    mixed,
+    [
+      { oldText: identical, newText: identical },
+      { oldText: "real", newText: "done" },
+    ],
+    "tabs.ts",
+  );
+  assert.equal(indentedResult.text, "  if (ready) {\n    a();\n\tb();\n  }\ndone\n");
+  const indentedMatch = indentedResult.matches[0];
+  assert(indentedMatch !== undefined);
+  assert.equal(indentedMatch.strategy, "indent-normalized");
+  assert.equal(indentedMatch.replacements, 0);
+  assert.deepEqual(indentedMatch.lines, [1]);
+});
+
+nodeTest("explicitly mixed replacement line endings stay byte-faithful on exact matches", () => {
+  const mixed = "a\nb\r\n";
+  const result = applyTargetedEdits(
+    "first\r\nold\r\nlast\r\n",
+    [{ oldText: "old", newText: mixed }],
+    "mixed.txt",
+  );
+  assert.equal(result.text, `first\r\n${mixed}\r\nlast\r\n`);
+  const uniform = applyTargetedEdits(
+    "old\r\n",
+    [{ oldText: "old", newText: "a\nb\n" }],
+    "windows.txt",
+  );
+  assert.equal(uniform.text, "a\r\nb\r\n\r\n");
+});
+
+nodeTest("endText ordering errors keep ordered state before the final no-writes suffix", () => {
+  const reversed = errorMessageOf(() =>
+    applyTargetedEdits(
+      "first\nEND\nSTART\n",
+      [
+        { oldText: "first", newText: "changed" },
+        { oldText: "START\n", endText: "END\n", newText: "" },
+      ],
+      "file.txt",
+    ),
+  );
+  assert.match(reversed, /edits\[1\]\.endText must match after oldText/);
+  assert.match(reversed, /in-memory state after preceding edits/);
+  assert.ok(reversed.endsWith("No changes were written."));
+  const overlapping = errorMessageOf(() =>
+    applyTargetedEdits(
+      "opening\nSTART\nbody\nEND\nafter\n",
+      [
+        { oldText: "opening", newText: "changed" },
+        { oldText: "START\nbody\nEND", endText: "END", newText: "DONE" },
+      ],
+      "file.txt",
+    ),
+  );
+  assert.match(overlapping, /edits\[1\]\.endText already matches the end of oldText/);
+  assert.match(overlapping, /in-memory state after preceding edits/);
+  assert.ok(overlapping.endsWith("No changes were written."));
+});
+
+nodeTest("a cancel-out failure drops the no-writes suffix in a partial batch", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await writeFile(join(directory, "a.txt"), "one\n");
+    await writeFile(join(directory, "b.txt"), "old\n");
+    const result = await replaceTextInFiles(
+      {
+        files: [
+          { path: "a.txt", edits: [{ oldText: "one", newText: "two" }] },
+          {
+            path: "b.txt",
+            edits: [
+              { oldText: "old", newText: "new" },
+              { oldText: "new", newText: "old" },
+            ],
+          },
+        ],
+      },
+      directory,
+    );
+    assert.match(result.details.error ?? "", /cancel each other out in b\.txt\.$/);
+    assert.doesNotMatch(result.details.error ?? "", /No changes were written/);
+    assert.deepEqual(
+      result.details.files.map((file) => file.status),
+      ["applied", "failed"],
+    );
+    assert.equal(await readFile(join(directory, "a.txt"), "utf8"), "two\n");
+    assert.equal(await readFile(join(directory, "b.txt"), "utf8"), "old\n");
+  });
+});
+
+nodeTest("ordered missing-text fallback uses the in-memory excerpt instead of disk", () => {
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(
+      "old heading\n",
+      [
+        { oldText: "old heading", newText: "new heading" },
+        { oldText: "zzzzzzzz", newText: "updated" },
+      ],
+      "file.txt",
+    ),
+  );
+  assert.match(error, /File starts with:\nnew heading/);
+  assert.match(error, /Use the in-memory excerpt above and keep preceding edits/);
+  assert.match(error, /do not re-read disk/);
+  assert.doesNotMatch(error, /Re-read the target area/);
+});
+
+nodeTest("ordered diagnostics do not claim earlier edits when they failed", () => {
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(
+      "same\ntarget\nsame\ntarget\n",
+      [
+        { oldText: "missing", newText: "x" },
+        { oldText: "target", newText: "changed" },
+        { oldText: "also-missing", newText: "updated" },
+      ],
+      "file.txt",
+    ),
+  );
+  assert.match(error, /Could not find edits\[0\]\.oldText/);
+  assert.match(error, /edits\[1\]\.oldText matched 2 locations/);
+  assert.match(error, /Could not find edits\[2\]\.oldText/);
+  assert.doesNotMatch(error, /preceding edits/i);
+});
+
+nodeTest("matching normalizers and blank-line checks preserve U+FEFF content", () => {
+  const preserved = errorMessageOf(() =>
+    applyTargetedEdits(
+      "“value”  \uFEFF\n",
+      [{ oldText: '"value"', newText: "changed" }],
+      "file.txt",
+    ),
+  );
+  assert.match(preserved, /Could not find edits\[0\]\.oldText/);
+  const lineOnly = errorMessageOf(() =>
+    applyTargetedEdits("\uFEFF\n", [{ oldText: "\t", newText: "x" }], "file.txt"),
+  );
+  assert.match(lineOnly, /Could not find edits\[0\]\.oldText/);
+  assert.equal(
+    applyTargetedEdits("“ready”  \n", [{ oldText: '"ready"', newText: '"done"' }], "file.txt").text,
+    '"done"\n',
+  );
+});
+
+nodeTest("excerpt diffs point to the first missing line", () => {
+  const excerpt = matchExcerpt(["same"], ["same", "missing"], 0.8);
+  assert.equal(excerpt.diff, 1);
+  assert.equal(excerpt.complete, true);
+});
+
+nodeTest("insert-before suffix retries keep newText literal without reindentation", () => {
+  const original = [
+    "function a() {",
+    "    if (ready) {",
+    "      run();",
+    "    }",
+    "    tail one",
+    "}",
+    "function b() {",
+    "      if (ready) {",
+    "        run();",
+    "      }",
+    "      tail two",
+    "}",
+  ].join("\n");
+  const edit = {
+    oldText: "if (ready) {\n  run();\n}",
+    newText: "// inserted\n",
+    insert: "before" as const,
+  };
+  const error = errorMessageOf(() => applyTargetedEdits(original, [edit], "file.ts"));
+  assert.match(error, /oldText matched 2 locations/);
+  assert.match(
+    error,
+    /Use a suffix retry string as oldText with insert: "before" without changing newText:/,
+  );
+  assert.doesNotMatch(error, /newText for line|Match the candidate's indentation in newText/);
+  const lines = error.split("\n");
+  const anchorLine = lines.find((line) => line.startsWith("Retry for line 2: "));
+  assert(anchorLine !== undefined, error);
+  const anchor: unknown = JSON.parse(anchorLine.slice("Retry for line 2: ".length));
+  assert(typeof anchor === "string");
+  const retried = applyTargetedEdits(
+    original,
+    [{ oldText: anchor, newText: edit.newText, insert: "before" }],
+    "file.ts",
+  );
+  assert.equal(
+    retried.text,
+    original.replace(
+      "    if (ready) {\n      run();\n    }",
+      "// inserted\n    if (ready) {\n      run();\n    }",
+    ),
+  );
+});
+
+nodeTest("range start ambiguity never emits suffix retries", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "file.txt");
+    const original = "START\none\nEND\nSTART\ntwo\nEND\n";
+    await writeFile(path, original);
+    const refused = await replaceTextInFiles(
+      {
+        files: [{ path, edits: [{ oldText: "START\n", endText: "END\n", newText: "DONE\n" }] }],
+      },
+      directory,
+    );
+    const error = refused.details.error ?? "";
+    assert.match(error, /range start unique/);
+    assert.match(error, /Use a retry string as oldText and keep the added prefix in newText:/);
+    assert.doesNotMatch(error, /Suffix retry/);
+    const retryLine = error.split("\n").find((line) => line.startsWith("Retry for line 4: "));
+    const newTextLine = error.split("\n").find((line) => line.startsWith("newText for line 4: "));
+    assert(retryLine !== undefined && newTextLine !== undefined, error);
+    const anchor: unknown = JSON.parse(retryLine.slice("Retry for line 4: ".length));
+    const newText: unknown = JSON.parse(newTextLine.slice("newText for line 4: ".length));
+    assert(typeof anchor === "string");
+    assert(typeof newText === "string");
+    const applied = await replaceTextInFiles(
+      {
+        files: [{ path, edits: [{ oldText: anchor, endText: "END\n", newText }] }],
+      },
+      directory,
+    );
+    assert.equal(applied.details.error, undefined, applied.summary);
+    assert.equal(await readFile(path, "utf8"), "START\none\nEND\nDONE\n");
+  });
+});
+
+nodeTest("mixed-EOL range endText retries apply through replaceTextInFiles", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "mixed.txt");
+    const original = "heading\ntarget\r\nrange start\r\ntarget\nheading\r\ntarget\r\n";
+    await writeFile(path, original);
+    const refused = await replaceTextInFiles(
+      {
+        files: [
+          {
+            path,
+            edits: [{ oldText: "range start\r\n", endText: "target", newText: "changed" }],
+          },
+        ],
+      },
+      directory,
+    );
+    const error = refused.details.error ?? "";
+    assert.match(error, /Use a retry string as endText without changing newText/);
+    const anchorLine = error.split("\n").find((line) => line.startsWith("Retry for line 6: "));
+    assert(anchorLine !== undefined, error);
+    const anchor: unknown = JSON.parse(anchorLine.slice("Retry for line 6: ".length));
+    assert(typeof anchor === "string");
+    assert.equal(anchor, "heading\r\ntarget");
+    const applied = await replaceTextInFiles(
+      {
+        files: [
+          {
+            path,
+            edits: [{ oldText: "range start\r\n", endText: anchor, newText: "changed" }],
+          },
+        ],
+      },
+      directory,
+    );
+    assert.equal(applied.details.error, undefined, applied.summary);
+    assert.equal(await readFile(path, "utf8"), "heading\ntarget\r\nchanged\r\n");
+  });
+});

@@ -4,6 +4,7 @@ import * as host from "@earendil-works/pi-coding-agent";
 import type {
   ExtensionAPI,
   ExtensionContext,
+  SessionEntry,
   SourceInfo,
   ToolDefinition,
   ToolInfo,
@@ -14,7 +15,7 @@ import {
   runWithUnsupportedFilesystemHandler,
 } from "../src/fs/support.ts";
 import { isRecord } from "../src/editing/contracts.ts";
-import { setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
+import { installDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
 import { editingGuideline } from "../src/editing/schemas.ts";
 import {
   createEditingCallTracker,
@@ -24,7 +25,7 @@ import {
 } from "../src/tools.ts";
 
 export default function editingExtension(pi: ExtensionAPI): void {
-  setDefaultMutationQueueAdapter(host);
+  installDefaultMutationQueueAdapter(host);
   let nativeContext: ExtensionContext | undefined;
   let writerReplacement: ReturnType<typeof builtinWriterReplacement> | undefined;
   const tracker = createEditingCallTracker();
@@ -71,21 +72,33 @@ export default function editingExtension(pi: ExtensionAPI): void {
     );
   registerCallTracking(pi, ownsTool, tracker);
 
-  const start = (ctx: ExtensionContext) => {
+  let allowPersistedAdoption = true;
+  const start = (ctx: ExtensionContext, adoptPersisted: boolean) => {
     nativeContext = ctx;
-    writerReplacement ??= builtinWriterReplacement(pi, ownsTool);
+    if (writerReplacement === undefined) {
+      writerReplacement = builtinWriterReplacement(
+        pi,
+        ownsTool,
+        adoptPersisted ? persistedSuppressedWriters(pi, ctx) : [],
+      );
+      allowPersistedAdoption = false;
+    }
     writerReplacement.suppress();
   };
   pi.on("session_start", (_event, ctx) => {
-    start(ctx);
+    start(ctx, true);
   });
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (event) => {
+    if (event.reason === "reload") {
+      writerReplacement?.restore(false);
+    }
     writerReplacement = undefined;
+    allowPersistedAdoption = false;
   });
   pi.on("before_agent_start", (event, ctx) => {
     // Bare SDK prompts omit session_start, and later tool changes can re-activate built-in writers.
     // Editing the prompt's selectedTools would override even a later peer's setActiveTools.
-    start(ctx);
+    start(ctx, allowPersistedAdoption);
     const active = pi.getActiveTools();
     const { hiddenTools, toolGuidelines } = event.systemPromptOptions;
     const visible = (name: string) => active.includes(name) && !hiddenTools.includes(name);
@@ -148,12 +161,66 @@ type WriterSuppression =
   | { readonly kind: "suppressed"; readonly names: readonly string[] }
   | { readonly kind: "restored" };
 
+const SUPPRESSED_WRITERS_ENTRY = "apply-edits-suppressed-writers";
+
+interface EntryRecorder {
+  readonly appendEntry?: (customType: string, data?: unknown) => void;
+}
+
+function recordSuppressedWriters(pi: EntryRecorder, names: readonly string[]): void {
+  try {
+    pi.appendEntry?.(SUPPRESSED_WRITERS_ENTRY, { names });
+  } catch {
+    // Older hosts or unbound sessions cannot persist entries; suppression still works in memory.
+  }
+}
+
+function sameNames(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((name, index) => name === right[index]);
+}
+
+function readSuppressedWritersEntry(ctx: ExtensionContext): readonly string[] {
+  const manager: { readonly getBranch?: () => readonly SessionEntry[] } = ctx.sessionManager;
+  const entries = manager.getBranch?.() ?? [];
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (entry?.type !== "custom" || entry.customType !== SUPPRESSED_WRITERS_ENTRY) {
+      continue;
+    }
+    const data: unknown = entry.data;
+    if (!isRecord(data) || !Array.isArray(data.names)) {
+      return [];
+    }
+    return data.names.filter((name: unknown): name is string => typeof name === "string");
+  }
+  return [];
+}
+
+function persistedSuppressedWriters(pi: ExtensionAPI, ctx: ExtensionContext): readonly string[] {
+  const names = readSuppressedWritersEntry(ctx);
+  if (names.length === 0) {
+    return [];
+  }
+  const replaceable = replaceableWriterNames(pi.getAllTools());
+  return names.filter((name) => replaceable.has(name));
+}
+
 function builtinWriterReplacement(
   pi: ExtensionAPI,
   ownsTool: (name: string, catalog: readonly ToolInfo[]) => boolean,
+  initialNames: readonly string[] = [],
 ) {
-  let suppression: WriterSuppression = { kind: "none" };
-  const restore = () => {
+  let suppression: WriterSuppression =
+    initialNames.length === 0 ? { kind: "none" } : { kind: "suppressed", names: [...initialNames] };
+  let persistedNames = [...initialNames];
+  const persist = (names: readonly string[]): void => {
+    if (sameNames(names, persistedNames)) {
+      return;
+    }
+    persistedNames = [...names];
+    recordSuppressedWriters(pi, names);
+  };
+  const restore = (persistClear = true) => {
     if (suppression.kind === "suppressed") {
       const { names } = suppression;
       const active = pi.getActiveTools();
@@ -165,6 +232,9 @@ function builtinWriterReplacement(
     }
     // Remember the refusal even when no built-ins needed restoring; a rejected restore stays retryable.
     suppression = { kind: "restored" };
+    if (persistClear) {
+      persist([]);
+    }
   };
   const suppress = () => {
     if (suppression.kind === "restored") {
@@ -182,7 +252,7 @@ function builtinWriterReplacement(
         editing &&
         !replaceable.has(name) &&
         !active.includes(name) &&
-        catalog.some((tool) => tool.name === name),
+        catalog.some((tool) => tool.name === name && isDeclarableExposure(tool)),
     );
     const suppressBuiltins = editing && !keepBuiltins(pi) && maySupportExistingFileReplacement();
     const removed = suppressBuiltins ? active.filter((name) => replaceable.has(name)) : [];
@@ -193,8 +263,14 @@ function builtinWriterReplacement(
       (name) => previous.includes(name) || removed.includes(name),
     );
     suppression = names.length === 0 ? { kind: "none" } : { kind: "suppressed", names };
+    persist(names);
   };
   return { suppress, restore };
+}
+
+function isDeclarableExposure(tool: Readonly<ToolInfo>): boolean {
+  const exposure: unknown = tool.exposure;
+  return exposure === undefined || exposure === "direct" || exposure === "model-only";
 }
 
 function replaceableWriterNames(catalog: readonly ToolInfo[]): ReadonlySet<string> {

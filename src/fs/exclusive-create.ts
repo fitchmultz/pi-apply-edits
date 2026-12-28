@@ -22,6 +22,7 @@ type ExclusiveTarget =
       /** The created inode once known; "unknown" when the post-open stat failed. */
       readonly removal: { readonly identity: BigIntStats } | "unknown";
     }
+  | { readonly kind: "visible-preserved" }
   | { readonly kind: "content-verified"; readonly path: string }
   | { readonly kind: "location-unknown" };
 
@@ -29,7 +30,7 @@ type ExclusiveTarget =
 export async function publishExclusiveCreate(
   plan: ReadonlyNewFilePlan,
   bytes: Buffer,
-  temporary: string,
+  temporary: string | undefined,
   signal?: AbortSignal,
 ): Promise<ExclusiveCreateOutcome> {
   return new ExclusiveCreation(plan, bytes, temporary, signal).run();
@@ -38,12 +39,17 @@ export async function publishExclusiveCreate(
 class ExclusiveCreation {
   private readonly plan: ReadonlyNewFilePlan;
   private readonly bytes: Buffer;
-  private readonly temporary: string;
+  private readonly temporary: string | undefined;
   private readonly signal: AbortSignal | undefined;
   private handle: Awaited<ReturnType<typeof open>> | undefined;
   private target: ExclusiveTarget = { kind: "not-visible" };
 
-  constructor(plan: ReadonlyNewFilePlan, bytes: Buffer, temporary: string, signal?: AbortSignal) {
+  constructor(
+    plan: ReadonlyNewFilePlan,
+    bytes: Buffer,
+    temporary: string | undefined,
+    signal?: AbortSignal,
+  ) {
     this.plan = plan;
     this.bytes = bytes;
     this.temporary = temporary;
@@ -74,9 +80,10 @@ class ExclusiveCreation {
       case "not-visible":
         return { kind: "before-visible-failure", error };
       case "visible":
+      case "visible-preserved":
+      case "location-unknown":
         return { kind: "visible-unverified-failure", sourceCleanup: "eligible", error };
       case "content-verified":
-      case "location-unknown":
         return { kind: "visible-unverified-failure", sourceCleanup: "retain", error };
     }
   }
@@ -100,6 +107,7 @@ class ExclusiveCreation {
     await assertNewFilePlanCurrent(this.plan);
     throwIfAborted(this.signal);
     await this.handle.writeFile(this.bytes, { signal: this.signal });
+    this.target = { kind: "visible-preserved" };
     await this.handle.sync();
     const copied = await this.handle.stat({ bigint: true });
     await this.handle.close();
@@ -112,10 +120,11 @@ class ExclusiveCreation {
     try {
       await assertNewFilePlanCurrent(this.plan);
     } catch (parentError) {
-      throw new Error(
-        `${errorMessage(parentError)} The created file and temporary source were retained at ${target} and ${this.temporary}.`,
-        { cause: parentError },
-      );
+      const retained =
+        this.temporary === undefined
+          ? `The created file was retained at ${target}.`
+          : `The created file and temporary source were retained at ${target} and ${this.temporary}.`;
+      throw new Error(`${errorMessage(parentError)} ${retained}`, { cause: parentError });
     }
   }
 
@@ -129,7 +138,7 @@ class ExclusiveCreation {
         { cause: error },
       );
     }
-    if (isCode(error, "EEXIST")) {
+    if (this.target.kind === "not-visible" && isCode(error, "EEXIST")) {
       throw new Error(
         `File appeared before create: ${this.plan.targetPath}. No changes were written.`,
         { cause: error },

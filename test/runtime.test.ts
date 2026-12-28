@@ -25,6 +25,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import applyEditsExtension from "../extensions/apply-edits.ts";
 import { isRecord } from "../src/editing/contracts.ts";
+import { maySupportExistingFileReplacement } from "../src/fs/support.ts";
 import { createEditingTools, EDITING_TOOL_NAMES, type WriteFilesParameters } from "../src/tools.ts";
 
 async function offlineRuntime(root: string): Promise<ModelRuntime> {
@@ -142,6 +143,7 @@ function suppressWritersFirst(pi: ExtensionAPI): void {
 }
 
 for (const [scenario, factories] of [
+  ["editing extension alone suppresses built-in writers", [applyEditsExtension]],
   ["bare read-only, peer first", [selectReadOnly, applyEditsExtension]],
   ["bare read-only, peer last", [applyEditsExtension, selectReadOnly]],
   [
@@ -168,6 +170,7 @@ for (const [scenario, factories] of [
     const settings = SettingsManager.inMemory({ compaction: { enabled: false } });
     const custom = factories.includes(registerCustomWriters);
     const readOnly = factories.includes(selectReadOnly);
+    const extensionOnly = factories.length === 1 && factories[0] === applyEditsExtension;
     const agentDir = join(cwd, "agent");
     const loader = new DefaultResourceLoader({
       cwd,
@@ -200,7 +203,13 @@ for (const [scenario, factories] of [
     scriptCalls(session, []);
     await session.prompt("Check writer selection.");
     await session.waitForIdle();
-    assert.deepEqual(new Set(session.getActiveToolNames()), new Set(readOnly ? ["read"] : initial));
+    let expected = initial;
+    if (readOnly) {
+      expected = ["read"];
+    } else if (extensionOnly && maySupportExistingFileReplacement()) {
+      expected = initial.filter((name) => name !== "edit" && name !== "write");
+    }
+    assert.deepEqual(new Set(session.getActiveToolNames()), new Set(expected));
     for (const name of custom ? ["edit", "write"] : []) {
       assert.equal(session.getToolDefinition(name)?.description, `Custom ${name}`);
     }
@@ -266,9 +275,9 @@ nodeTest(
     const openaiPrompt = await promptFor(openai.id);
     const geminiPrompt = await promptFor(gemini.id);
     const openaiRule =
-      "- Use apply_patch for focused edits and moves (keep a move and its edits in one section), replace_text for repeats or ranges, write_files for whole files. Preview only when needed.";
+      "- Use apply_patch for focused edits and moves (keep a move and its edits in one section), replace_text for repeats or ranges, write_files for whole files. Preview only when needed. Raw patch text always applies immediately without preview.";
     const geminiRule =
-      "- Locate edits with grep context before full reads. When sites are specified, leave related code alone even for consistency. Include distinctive text for repeats. Prefer replace_text for targeted edits, apply_patch for moves/deletes, write_files for whole files. Preview only when needed.";
+      "- Locate edits with grep context before full reads. When sites are specified, leave related code alone even for consistency. Include distinctive text for repeats. Prefer replace_text for targeted edits, apply_patch for moves/deletes, write_files for whole files. Preview only when needed. Raw patch text always applies immediately without preview.";
     assert(openaiPrompt.split("\n").includes(openaiRule));
     assert(geminiPrompt.split("\n").includes(geminiRule));
     assert.equal(
@@ -803,13 +812,13 @@ nodeTest(
       [
         call("invalid-preview", {
           files: [{ path: "same.txt", content: "bad", mode: "replace" }],
-          preview: "true",
+          preview: "yes",
         }),
       ],
       [
         call(
           "invalid-patch-preview",
-          { input: patch("same.txt", "done", "bad"), preview: "false" },
+          { input: patch("same.txt", "done", "bad"), preview: "yes" },
           "apply_patch",
         ),
         call(

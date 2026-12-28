@@ -12,6 +12,7 @@ import {
   truncateHead,
   type AgentToolResult,
   type BuildSystemPromptOptions,
+  type CustomEntry,
   type Theme,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -328,6 +329,76 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "structured preparation repairs JSON strings and single objects with indexed errors",
+  () => {
+    const [, replace, write] = createEditingTools(() => "/work");
+    const prepareReplace = replace.prepareArguments;
+    const prepareWrite = write.prepareArguments;
+    assert(prepareReplace && prepareWrite);
+    const preparedReplace = prepareReplace({
+      files: JSON.stringify([
+        { path: "one", edits: JSON.stringify({ oldText: "a", newText: "b", all: "true" }) },
+      ]),
+    });
+    assert.partialDeepStrictEqual(preparedReplace, {
+      files: [
+        {
+          path: "/work/one",
+          edits: [{ oldText: "a", newText: "b", all: "true" }],
+        },
+      ],
+    });
+    const preparedWrite = prepareWrite({
+      files: { path: "new", content: "x", mode: "create", preserveFormatting: "false" },
+      preview: "true",
+    });
+    assert.partialDeepStrictEqual(preparedWrite, {
+      files: [
+        {
+          path: "/work/new",
+          content: "x",
+          mode: "create",
+          preserveFormatting: "false",
+        },
+      ],
+      preview: true,
+    });
+    assert.throws(
+      () =>
+        prepareReplace({
+          files: [
+            { path: "ok", edits: [{ oldText: "a", newText: "b" }] },
+            { path: "bad", edits: [{ oldText: 1, newText: "b" }] },
+          ],
+        }),
+      /files\[1\]: edits\[0\]: Each edit needs string oldText and newText fields/,
+    );
+    assert.throws(
+      () =>
+        prepareReplace({
+          files: [{ path: "bad", edits: [{ oldText: "a", newText: "b", insert: 1 }] }],
+        }),
+      /files\[0\]: edits\[0\]: insert must be a string/,
+    );
+    assert.throws(
+      () =>
+        prepareWrite({
+          files: [
+            { path: "ok", content: "a", mode: "create" },
+            { path: "bad", content: "b", mode: "invalid" },
+          ],
+        }),
+      /files\[1\]: mode must be "create" or "replace"/,
+    );
+    assert.throws(() => prepareReplace({ files: "not json" }), /files must be an array/);
+    assert.throws(
+      () => prepareReplace({ files: [{ path: "bad", edits: "not json" }] }),
+      /files\[0\]: edits must be an array/,
+    );
+  },
+);
+
 nodeTest("nested patch forms bind once and reject ambiguous or mistyped input", () => {
   const [apply] = createEditingTools(() => "/work");
   const prepare = apply.prepareArguments;
@@ -341,7 +412,29 @@ nodeTest("nested patch forms bind once and reject ambiguous or mistyped input", 
   }
   assert.throws(() => prepare({ patch: input, input }), /both input and patch/);
   assert.throws(() => prepare({ patch: input, input: null }), /both input and patch/);
-  assert.throws(() => prepare({ patch: input, preview: "false" }), /preview must be a boolean/);
+  for (const preview of [false, "false", "FALSE", "0", 0]) {
+    assert.deepEqual(prepare({ patch: input, preview }), { ...canonical, preview: false });
+  }
+  assert.deepEqual(prepare({ patch: input, preview: undefined }), canonical);
+});
+
+nodeTest("preview coercion protects writes even without host validation", async (t) => {
+  const { session } = await harness(t);
+  const ctx = session.extensionRunner.createToolContext("preview", undefined);
+  const [, , write] = createEditingTools(() => ctx.cwd);
+  assert(write.prepareArguments);
+  const files = [{ path: "preview.txt", content: "preview", mode: "create" }];
+  for (const preview of [true, "true", "TRUE", "1", 1]) {
+    const args = write.prepareArguments({ files, preview });
+    const result = await write.execute("preview", args, undefined, undefined, ctx);
+    assert.equal(result.details?.error, undefined);
+    assert.partialDeepStrictEqual(result.details, {
+      preview: true,
+      modifiedFiles: [],
+      files: [{ status: "unattempted" }],
+    });
+    await assert.rejects(readFile(join(ctx.cwd, "preview.txt")), { code: "ENOENT" });
+  }
 });
 
 nodeTest("raw-string apply_patch keeps its admission cwd across change_dir", async (t) => {
@@ -613,7 +706,9 @@ nodeTest(
     const prepared = apply.prepareArguments({
       input: "*** Begin Patch\n*** Update File: source\n*** Move to: proposed\n*** End Patch",
     });
-    cwd = join(ctx.cwd, "elsewhere");
+    const elsewhere = join(ctx.cwd, "elsewhere");
+    await mkdir(elsewhere);
+    cwd = elsewhere;
     const args = { input: prepared.input.replace(join(ctx.cwd, "proposed"), destination) };
     assert.deepEqual(apply.getLocalEditTargets(args), {
       paths: [source, destination],
@@ -641,11 +736,21 @@ nodeTest(
       signal: new AbortController().signal,
       preparation: {
         firstKeptEntryId: "fixture",
-        isSplitTurn: false,
+        isSplitTurn: true,
         tokensBefore: 0,
         settings: { enabled: true, keepRecentTokens: 0, reserveTokens: 0 },
         fileOps: { edited, read: new Set<string>(), written: new Set<string>() },
-        turnPrefixMessages: [],
+        turnPrefixMessages: [
+          {
+            role: "toolResult",
+            toolCallId: "prefix",
+            content: [],
+            timestamp: 0,
+            toolName: "write_files",
+            isError: false,
+            details: { modifiedFiles: ["/turn-prefix"] },
+          },
+        ],
         messagesToSummarize: [
           {
             role: "toolResult",
@@ -686,7 +791,7 @@ nodeTest(
         ],
       },
     });
-    assert.deepEqual([...edited], ["/committed"]);
+    assert.deepEqual([...edited].toSorted(), ["/committed", "/turn-prefix"]);
   },
 );
 
@@ -965,7 +1070,7 @@ for (const name of ["replace_text", "apply_patch"]) {
       const { theme } = session.extensionRunner.getUIContext();
       assert.match(
         resultCard(tool, result, { expanded: false, theme, cwd: ctx.cwd }),
-        /^✗ \+1 -1 Applied 1\/2 files \(changed\.txt\)/,
+        /^✗ Applied 1\/2 files \(changed\.txt\)/,
       );
       assert.partialDeepStrictEqual(result.structuredContent, {
         summary:
@@ -1215,14 +1320,16 @@ nodeTest(
     initTheme("dark", false);
     const { theme } = session.extensionRunner.getUIContext();
     const cwd = session.extensionRunner.createContext().cwd;
-    assert.throws(() => replace.prepareArguments?.(refusedCall.arguments), {
-      message: refusedCall.result.content[0].text,
+    await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+    assert.deepEqual(replace.prepareArguments?.(refusedCall.arguments), {
+      files: [{ path: join(cwd, "a.txt"), edits: [{ oldText: "a", newText: "b" }] }],
     });
     const header = renderCall(refusedCall.arguments, theme, renderContext(cwd, true, false))
       .render(200)
       .map((line) => stripTerminalSequences(line).trim())
       .join("\n");
-    assert.equal(header, "replace_text");
+    assert.equal(header, "replace_text a.txt");
+
     for (const expanded of [false, true]) {
       assert.match(
         resultCard(replace, refusedCall.result, { expanded, theme, cwd }),
@@ -1231,6 +1338,41 @@ nodeTest(
     }
   },
 );
+
+nodeTest("render headers mirror host preview coercion", async (t) => {
+  const { tools, session } = await harness(t);
+  const apply = tools.get("apply_patch");
+  const replace = tools.get("replace_text");
+  const write = tools.get("write_files");
+  assert(apply && replace && write);
+  const renderApply = apply.renderCall;
+  const renderReplace = replace.renderCall;
+  const renderWrite = write.renderCall;
+  assert(renderApply && renderReplace && renderWrite);
+  initTheme("dark", false);
+  const { theme } = session.extensionRunner.getUIContext();
+  const cwd = session.extensionRunner.createContext().cwd;
+  const context = renderContext(cwd, false, false);
+  const label = (render: typeof renderApply, args: unknown) =>
+    stripTerminalSequences(render(args, theme, context).render(160).join("")).trim();
+  const patchInput = "*** Begin Patch\n*** Update File: a.txt\n@@\n-a\n+b\n*** End Patch";
+  const edits = [{ path: "a.txt", edits: [{ oldText: "a", newText: "b" }] }];
+  const files = [{ path: "a.txt", content: "x", mode: "create" }];
+  assert.equal(label(renderApply, patchInput), "apply_patch a.txt");
+  assert.equal(label(renderApply, { patch: patchInput }), "apply_patch a.txt");
+  assert.equal(label(renderApply, { input: patchInput, patch: patchInput }), "apply_patch patch");
+  for (const preview of [true, "true", "TRUE", "1", 1]) {
+    assert.equal(label(renderApply, { input: patchInput, preview }), "apply_patch preview; a.txt");
+    assert.equal(label(renderApply, { patch: patchInput, preview }), "apply_patch preview; a.txt");
+    assert.equal(label(renderReplace, { files: edits, preview }), "replace_text preview; a.txt");
+    assert.equal(label(renderWrite, { files, preview }), "write_files preview; a.txt");
+  }
+  for (const preview of [false, "false", "0", 0, null, undefined]) {
+    assert.equal(label(renderApply, { input: patchInput, preview }), "apply_patch a.txt");
+    assert.equal(label(renderReplace, { files: edits, preview }), "replace_text a.txt");
+    assert.equal(label(renderWrite, { files, preview }), "write_files a.txt");
+  }
+});
 
 nodeTest("a collapsed card names the expand key when expanding shows more", async (t) => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-hint-")));
@@ -1262,14 +1404,18 @@ nodeTest("a collapsed card names the expand key when expanding shows more", asyn
   );
   for (const { tool, result, symbol, hidden } of [
     { tool: write, result: created, symbol: "✓", hidden: "+created line" },
-    { tool: replace, result: failed, symbol: "✗", hidden: "No changes were written." },
+    { tool: replace, result: failed, symbol: "✗", hidden: "new.txt (edit; failed)" },
   ]) {
     const [message] = result.content;
     assert(message?.type === "text");
     const [firstLine = ""] = message.text.split("\n");
+    const headline =
+      symbol === "✓"
+        ? firstLine.replace("(+1/-0)", "+1 -0")
+        : message.text.split("\n").slice(0, 10).join("\n");
     const collapsed = resultCard(tool, result, { expanded: false, theme, cwd: directory });
     const expanded = resultCard(tool, result, { expanded: true, theme, cwd: directory });
-    assert.equal(collapsed, `${symbol} ${firstLine.replace("(+1/-0)", "+1 -0")}\n${EXPAND_HINT}`);
+    assert.equal(collapsed, `${symbol} ${headline}\n${EXPAND_HINT}`);
     assert(expanded.includes(hidden), expanded);
     assert(!expanded.includes(EXPAND_HINT), expanded);
   }
@@ -1544,18 +1690,23 @@ nodeTest(
     const { stdout } = await execFile(process.execPath, ["--input-type=module", "-e", script]);
     const observed: unknown = JSON.parse(stdout);
     assert.partialDeepStrictEqual(observed, {
-      afterStart: { engineLoads: 1, dlopened: [], spawned: [] },
-      afterFirstEdit: { engineLoads: 1 },
-      afterSecondEdit: { engineLoads: 1 },
+      afterStart: {
+        active: ["read", ...EDITING_TOOL_NAMES],
+        engineLoads: 1,
+        dlopened: [],
+        spawned: [],
+      },
+      afterFirstEdit: { isError: false, engineLoads: 1 },
+      afterSecondEdit: { isError: false, engineLoads: 1 },
     });
     await t.test(
       "macOS arm64 loads native addon lazily once and spawns zero subprocesses across edits",
       { skip: process.platform !== "darwin" || process.arch !== "arm64" },
       async () => {
         assert.partialDeepStrictEqual(observed, {
-          afterStart: { active: ["read", ...EDITING_TOOL_NAMES], dlopened: [], spawned: [] },
-          afterFirstEdit: { isError: false, spawned: [] },
-          afterSecondEdit: { isError: false, spawned: [] },
+          afterStart: { dlopened: [], spawned: [] },
+          afterFirstEdit: { spawned: [] },
+          afterSecondEdit: { spawned: [] },
         });
         assert(typeof observed === "object" && observed !== null && "afterFirstEdit" in observed);
         const first: unknown = Reflect.get(observed, "afterFirstEdit");
@@ -1575,6 +1726,150 @@ nodeTest(
         assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "final\n");
       },
     );
+  },
+);
+
+nodeTest("reload restores built-ins and re-suppresses the next session", async (t) => {
+  const supported = await supportsExistingFileReplacement();
+  if (!supported) {
+    t.skip("Requires existing-file replacement support");
+    return;
+  }
+  const fixture = await harness(t);
+  const entries = () =>
+    fixture.session.sessionManager
+      .getBranch()
+      .filter(
+        (entry): entry is CustomEntry =>
+          entry.type === "custom" && entry.customType === "apply-edits-suppressed-writers",
+      );
+  await fixture.session.extensionRunner.emit({ type: "session_start", reason: "new" });
+  assert(!fixture.state.active.includes("edit"));
+  assert(!fixture.state.active.includes("write"));
+  const persisted = entries().at(-1);
+  assert(persisted !== undefined);
+  assert.deepEqual(persisted.data, { names: ["edit", "write"] });
+  await fixture.session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+  assert(fixture.state.active.includes("edit"));
+  assert(fixture.state.active.includes("write"));
+  assert.equal(entries().length, 1);
+  await fixture.session.extensionRunner.emit({ type: "session_start", reason: "new" });
+  assert(!fixture.state.active.includes("edit"));
+  assert(!fixture.state.active.includes("write"));
+  assert.equal(entries().length, 1);
+  assert.deepEqual(entries().at(-1)?.data, { names: ["edit", "write"] });
+});
+
+nodeTest(
+  "suppressed intent is re-adopted and late custom writer handoff respects exposure",
+  async () => {
+    const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
+    const script = `
+    const { default: editingExtension } = await import(${JSON.stringify(extensionUrl)});
+    const builtinSource = { path: "builtin", source: "builtin", scope: "builtin", origin: "top-level" };
+    const extSource = { path: "ext", source: "ext", scope: "user", origin: "top-level" };
+    function build(activeInitial) {
+      const tools = new Map();
+      const handlers = new Map();
+      const appended = [];
+      let active = [...activeInitial];
+      const allTools = () => {
+        const shadowed = new Set([...tools.values()].map((tool) => tool.name));
+        return [
+          ...[
+            { name: "read", parameters: {} },
+            { name: "edit", parameters: {} },
+            { name: "write", parameters: {} },
+          ]
+            .filter((tool) => !shadowed.has(tool.name))
+            .map((tool) => ({ ...tool, sourceInfo: builtinSource })),
+          ...[...tools.values()].map((tool) => ({
+            name: tool.name,
+            sourceInfo: tool.sourceInfo ?? extSource,
+            parameters: tool.parameters,
+            exposure: tool.exposure,
+          })),
+        ];
+      };
+      editingExtension({
+        registerFlag() {},
+        getFlag() { return false; },
+        registerTool(tool) {
+          tools.set(tool.name, tool);
+          active.push(tool.name);
+        },
+        getAllTools: allTools,
+        getActiveTools: () => [...active],
+        setActiveTools(next) { active = [...next]; },
+        getCommands: () => [],
+        events: { emit() {} },
+        appendEntry(customType, data) { appended.push({ customType, data }); },
+        on(event, handler) {
+          const list = handlers.get(event) ?? [];
+          list.push(handler);
+          handlers.set(event, list);
+        },
+      });
+      return {
+        tools,
+        handlers,
+        appended,
+        getActive: () => [...active],
+      };
+    }
+    async function emit(session, event, ctx) {
+      for (const handler of session.handlers.get(event.type) ?? []) {
+        await handler(event, ctx);
+      }
+    }
+    const persistedEntry = {
+      type: "custom",
+      customType: "apply-edits-suppressed-writers",
+      data: { names: ["edit", "write"] },
+    };
+    const persistedCtx = { cwd: "/tmp", sessionManager: { getBranch: () => [persistedEntry] } };
+    const restored = build(["read"]);
+    await emit(restored, { type: "session_start", reason: "resume" }, persistedCtx);
+    const restoredAfterStart = restored.getActive();
+    await emit(restored, { type: "session_shutdown", reason: "reload" }, persistedCtx);
+    const restoredAfterReload = restored.getActive();
+    const restoredAppended = restored.appended;
+
+    const before = {
+      type: "before_agent_start",
+      systemPromptOptions: { hiddenTools: [], toolGuidelines: {} },
+    };
+    const lateCtx = { cwd: "/tmp", sessionManager: {}, model: undefined };
+    const lateGated = build(["read", "edit", "write"]);
+    await emit(lateGated, { type: "session_start", reason: "new" }, lateCtx);
+    lateGated.tools.set("edit", { name: "edit", parameters: {}, exposure: "codemode" });
+    lateGated.tools.set("write", { name: "write", parameters: {}, exposure: "deferred" });
+    await emit(lateGated, before, lateCtx);
+    const afterGated = lateGated.getActive();
+
+    const lateDirect = build(["read", "edit", "write"]);
+    await emit(lateDirect, { type: "session_start", reason: "new" }, lateCtx);
+    lateDirect.tools.set("edit", { name: "edit", parameters: {}, exposure: "model-only" });
+    lateDirect.tools.set("write", { name: "write", parameters: {} });
+    await emit(lateDirect, before, lateCtx);
+    const afterDirect = lateDirect.getActive();
+    process.stdout.write(JSON.stringify({
+      restoredAfterStart,
+      restoredAfterReload,
+      restoredAppended,
+      afterGated,
+      afterDirect,
+    }));
+  `;
+    const { stdout } = await execFile(process.execPath, ["--input-type=module", "-e", script]);
+    const observed: unknown = JSON.parse(stdout);
+    assert.partialDeepStrictEqual(observed, {
+      restoredAfterStart: ["read", ...EDITING_TOOL_NAMES],
+      restoredAfterReload: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
+      restoredAppended: [],
+      afterGated: ["read", ...EDITING_TOOL_NAMES],
+      afterDirect: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
+    });
   },
 );
 

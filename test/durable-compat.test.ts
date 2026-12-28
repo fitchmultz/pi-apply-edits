@@ -6,14 +6,18 @@ import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
+import {
+  BACKGROUND_CONTEXT as context,
+  createContextKey,
+  withContextValue,
+  type Context,
+} from "@earendil-works/chord/context";
 import { copyJson } from "@earendil-works/chord/json";
 import {
   createModels,
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
-  type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { InlineCodemodeSandbox, loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import {
@@ -247,7 +251,7 @@ nodeTest("missing api.env is a clean tool failure, even for an absolute local pa
   await assert.rejects(lstat(path), { code: "ENOENT" });
 });
 
-function scriptOutput(result: ToolResultMessage) {
+function scriptOutput(result: Awaited<ReturnType<typeof lastResult>>) {
   assert.equal(result.toolName, "codemode");
   assert.equal(result.isError, false, JSON.stringify(result.content));
   const output = result.content.at(-1);
@@ -418,7 +422,8 @@ nodeTest(
   },
 );
 
-nodeTest("a Durable write wrapper can already own the queue", { timeout: 5000 }, async (t) => {
+nodeTest("Durable writes reenter with a frozen context", { timeout: 5000 }, async (t) => {
+  const key = createContextKey<string>("write path");
   const owner = defineExtension({
     name: "owner",
     wraps: [
@@ -426,11 +431,24 @@ nodeTest("a Durable write wrapper can already own the queue", { timeout: 5000 },
         ...base,
         async execute(args, api, ctx) {
           assert(api.env);
+          const parent = withContextValue(key, args.path, ctx);
+          const frozen = Object.freeze({
+            abortSignal: parent.abortSignal,
+            telemetry: parent.telemetry,
+            value: parent.value.bind(parent),
+            toString: () => parent.toString(),
+          });
           return withEnvMutationQueue(
             api.env,
             [args.path],
-            () => base.execute(args, api, ctx),
-            ctx,
+            (scopedContext) => {
+              assert.equal(scopedContext.abortSignal, frozen.abortSignal);
+              assert.equal(scopedContext.telemetry, frozen.telemetry);
+              assert.equal(scopedContext.value(key), args.path);
+              assert.equal(scopedContext.toString(), frozen.toString());
+              return base.execute(args, api, scopedContext);
+            },
+            frozen,
           );
         },
       })),

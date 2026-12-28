@@ -1,4 +1,4 @@
-import { dirname, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { AmbiguousPatchError } from "../patch/diagnostics.ts";
 import {
   DirtyParentSyncTracker,
@@ -34,6 +34,7 @@ import {
   BatchPublicationError,
   describeBatch,
   failedExecution,
+  joinWarnings,
   stripNoWritesSuffix,
   unreachedMutations,
   type ReceiptEvidence,
@@ -117,6 +118,15 @@ function rootKey(plan: PlannedMutation, lockKey: string): string | undefined {
   }
   return key;
 }
+function isRespellingDestination(
+  input: ResolvedMutation,
+  target: QueueTarget,
+  plan: PlannedMutation | undefined,
+): boolean {
+  return (
+    target === input.destination && plan?.operation === "move" && plan.movePlan.respelling === true
+  );
+}
 function overlapsRoot(
   directory: string,
   root: string | undefined,
@@ -143,7 +153,7 @@ async function resolveMoveDestination(
   index: number,
 ): Promise<QueueTarget> {
   const inputPath = resolveInputPath(moveTo, cwd);
-  return { inputPath, ...(await mutationQueueKeys(inputPath)), index };
+  return { inputPath, ...(await entryMutationQueueKeys(inputPath)), index };
 }
 function formatFailures(
   failures: readonly ContentFailure[],
@@ -186,7 +196,7 @@ function formatPartialPlanningError(
   const totalFailures = failures.length + omittedIndices.length;
   const failedNoun = totalFailures === 1 ? "file" : "files";
   const warningNote =
-    warnings.length > 0 ? `\n\nWarnings from completed files: ${warnings.join(" ")}` : "";
+    warnings.length > 0 ? `\n\nWarnings from completed files: ${joinWarnings(warnings)}` : "";
   return (
     `Applied ${mutating.length}/${totalFiles} file${totalFiles === 1 ? "" : "s"} (${appliedSummaryList(mutating)})${unchangedNote}; ` +
     `${totalFailures} ${failedNoun} failed and ${totalFailures === 1 ? "was" : "were"} not modified. ` +
@@ -244,6 +254,7 @@ class EditingBatch {
   private readonly parents = new DirtyParentSyncTracker();
   private readonly replacements = new Map<number, Promise<PreparationOutcome>>();
   private resolved: ResolvedBatch = { resolved: [], targets: [] };
+  private publicationStarted = false;
   constructor(files: readonly MutationInput[], options: ExecutionOptions) {
     this.files = files;
     this.options = options;
@@ -255,13 +266,15 @@ class EditingBatch {
     index: number,
   ): BatchPublicationError {
     this.receipts.fail([index]);
-    let reason = errorMessage(error);
+    let reason: string;
     if (isMissingPathError(error)) {
       const path = displayPathFor(inputPath, this.options.cwd);
       reason =
         error.code === "ENOENT"
           ? `File does not exist: ${path}.`
           : `A parent path is not a directory: ${path}.`;
+    } else {
+      reason = stripNoWritesSuffix(errorMessage(error));
     }
     return this.receipts.failure(`files[${index}]: ${reason} No changes were written.`);
   }
@@ -272,10 +285,14 @@ class EditingBatch {
         ? entryMutationQueueKeys(inputPath)
         : mutationQueueKeys(inputPath);
       const moveTo = file.kind === "patch" ? file.patch.moveTo : undefined;
-      const destination =
-        moveTo === undefined ? undefined : resolveMoveDestination(moveTo, this.options.cwd, index);
-      const [keys] = await Promise.all([sourceKeys, destination?.catch(Boolean)]);
-      return { file, inputPath, ...keys, index, destination: await destination };
+      if (moveTo === undefined) {
+        return { file, inputPath, ...(await sourceKeys), index };
+      }
+      const [keys, destination] = await Promise.all([
+        sourceKeys,
+        resolveMoveDestination(moveTo, this.options.cwd, index),
+      ]);
+      return { file, inputPath, ...keys, index, destination };
     } catch (error) {
       throw this.resolutionFailure(error, inputPath, index);
     }
@@ -305,6 +322,13 @@ class EditingBatch {
       ),
     };
   }
+  private reportProgress(summary: string): void {
+    try {
+      this.options.onProgress?.(summary);
+    } catch {
+      // Progress sink failures must never abort edits or discard committed receipts.
+    }
+  }
   private recordPlannedFile(
     plans: Map<number, PlannedEntry>,
     item: ResolvedMutation,
@@ -316,7 +340,7 @@ class EditingBatch {
       stagedRoot: rootKey(plan, item.destination?.targetKey ?? item.targetKey),
     });
     this.receipts.plan(item.index, evidence);
-    this.options.onProgress?.(
+    this.reportProgress(
       `${this.options.preview ? "Previewed" : "Planned"} ${plans.size}/${this.files.length}: ${plan.displayPath}. ${this.options.preview ? "No files written." : "No targets published."}`,
     );
   }
@@ -372,20 +396,29 @@ class EditingBatch {
     const contentFailures: ContentFailure[] = [];
     const omittedFailureIndices: number[] = [];
     const { resolved } = this.resolved;
-    for (let start = 0; start < resolved.length; start += FILE_IO_CONCURRENCY) {
-      const window = resolved.slice(start, start + FILE_IO_CONCURRENCY);
-      const outcomes = await Promise.all(window.map((item) => this.planOne(item, diffs)));
-      for (const outcome of outcomes) {
-        const failure = this.recordOutcome(plans, outcome);
-        if (failure === undefined) {
-          continue;
-        }
-        if (contentFailures.length < MAX_REPORTED_FAILURES) {
-          contentFailures.push(failure);
-        } else {
-          omittedFailureIndices.push(failure.index);
+    try {
+      for (let start = 0; start < resolved.length; start += FILE_IO_CONCURRENCY) {
+        const window = resolved.slice(start, start + FILE_IO_CONCURRENCY);
+        const outcomes = await Promise.all(window.map((item) => this.planOne(item, diffs)));
+        for (const outcome of outcomes) {
+          const failure = this.recordOutcome(plans, outcome);
+          if (failure === undefined) {
+            continue;
+          }
+          if (contentFailures.length < MAX_REPORTED_FAILURES) {
+            contentFailures.push(failure);
+          } else {
+            omittedFailureIndices.push(failure.index);
+          }
         }
       }
+    } catch (error) {
+      if (contentFailures.length === 0 && omittedFailureIndices.length === 0) {
+        throw error;
+      }
+      throw this.receipts.failure(
+        `${errorMessage(error)}\n\nEarlier planning failures (not attempted):\n\n${formatFailures(contentFailures, omittedFailureIndices, false)}`,
+      );
     }
     return { plans, contentFailures, omittedFailureIndices };
   }
@@ -407,21 +440,31 @@ class EditingBatch {
       }
     }
   }
+  private async removedLinkIndices(
+    plans: ReadonlyMap<number, PlannedEntry>,
+  ): Promise<Map<string, number>> {
+    const removedLinks = new Map<string, number>();
+    for (const [index, { plan }] of plans) {
+      if (plan.operation !== "delete" && plan.operation !== "move") {
+        continue;
+      }
+      const entry = plan.operation === "delete" ? plan.entry : plan.movePlan.entry;
+      if (entry.symbolicLink) {
+        removedLinks.set(await normalizeLockKey(entry.actualPath), index);
+      }
+    }
+    return removedLinks;
+  }
   private async assertLinksRetained(plans: ReadonlyMap<number, PlannedEntry>): Promise<void> {
-    const removedLinks = new Map(
-      [...plans].flatMap(([index, { plan }]) => {
-        if (plan.operation !== "delete" && plan.operation !== "move") {
-          return [];
-        }
-        const entry = plan.operation === "delete" ? plan.entry : plan.movePlan.entry;
-        return entry.symbolicLink ? [[normalizeLockKey(entry.actualPath), index] as const] : [];
-      }),
-    );
+    const removedLinks = await this.removedLinkIndices(plans);
     if (removedLinks.size === 0) {
       return;
     }
     for (const target of this.resolved.targets) {
       const input = required(this.resolved.resolved[target.index]);
+      if (isRespellingDestination(input, target, plans.get(input.index)?.plan)) {
+        continue;
+      }
       const entrySource = target.inputPath === input.inputPath && isEntryMutation(input.file);
       const sourceIndex = await changedLinkInPath(
         entrySource ? dirname(target.inputPath) : target.inputPath,
@@ -436,10 +479,10 @@ class EditingBatch {
       );
     }
   }
-  private assertTraversalDisjoint(plans: ReadonlyMap<number, PlannedEntry>): void {
+  private async assertTraversalDisjoint(plans: ReadonlyMap<number, PlannedEntry>): Promise<void> {
     for (const [index, { plan, stagedRoot }] of plans) {
       for (const path of plannedCreate(plan)?.traversalDirectories ?? []) {
-        const directory = normalizeLockKey(path);
+        const directory = await normalizeLockKey(path);
         const ownRoot = stagedRoot;
         const targetConflict = this.resolved.targets.some(
           (target) =>
@@ -457,27 +500,48 @@ class EditingBatch {
       }
     }
   }
-  private groupCreates(plans: ReadonlyMap<number, PlannedEntry>): readonly CreateGroup[] {
+  private async groupCreates(
+    plans: ReadonlyMap<number, PlannedEntry>,
+  ): Promise<readonly CreateGroup[]> {
     const groups = Map.groupBy(
       [...plans].flatMap(([index, entry]) =>
         entry.stagedRoot === undefined ? [] : [{ root: entry.stagedRoot, index }],
       ),
       (entry) => entry.root,
     );
-    return [...groups].map(([root, entries]) => {
+    const result: CreateGroup[] = [];
+    for (const [root, entries] of groups) {
       const indices = entries.map((entry) => entry.index);
-      const spellings = new Set(
-        indices.map(
-          (index) => required(plannedCreate(required(plans.get(index)).plan)).missingDirectories[0],
-        ),
-      );
-      if (spellings.size > 1) {
-        throw this.receipts.failure(
-          `files[${indices.join(", ")}] use alias spellings for one missing directory. Use one consistent path spelling so the batch can publish it safely.`,
-        );
+      await this.assertGroupSpellings(plans, indices);
+      result.push({ root, indices });
+    }
+    return result;
+  }
+  private async assertGroupSpellings(
+    plans: ReadonlyMap<number, PlannedEntry>,
+    indices: readonly number[],
+  ): Promise<void> {
+    const spellings = new Map<string, { readonly path: string; readonly index: number }>();
+    for (const index of indices) {
+      const create = required(plannedCreate(required(plans.get(index)).plan));
+      let cumulative = create.ancestorPath;
+      for (const part of create.missingDirectories) {
+        cumulative = join(cumulative, part);
+        const normalized = await normalizeLockKey(cumulative);
+        const prior = spellings.get(normalized);
+        if (prior !== undefined) {
+          if (prior.path === cumulative) {
+            continue;
+          }
+          const conflicts = [prior.index, index];
+          this.receipts.fail(conflicts);
+          throw this.receipts.failure(
+            `files[${conflicts.join(", ")}] use alias spellings for one missing directory. Use one consistent path spelling so the batch can publish it safely.`,
+          );
+        }
+        spellings.set(normalized, { path: cumulative, index });
       }
-      return { root, indices };
-    });
+    }
   }
   private async prepareGroup(
     plans: ReadonlyMap<number, PlannedEntry>,
@@ -528,13 +592,18 @@ class EditingBatch {
     const plan = required(plans.get(index)).plan;
     const { signal } = this.options;
     if (group !== undefined) {
+      throwIfAborted(signal);
+      this.publicationStarted = true;
       return publishPreparedNestedFiles(group.files, signal);
     }
     if (this.files.length === 1) {
+      throwIfAborted(signal);
+      this.publicationStarted = true;
       return commitPlannedMutation(plan, signal);
     }
     throwIfAborted(signal);
     if (plan.operation === "create") {
+      this.publicationStarted = true;
       return publishNewFile(plan.inputPath, plan.nextBytes, signal, plan.createPlan, {
         deferParentSync: (directory) => this.parents.register(directory, index),
       });
@@ -542,13 +611,19 @@ class EditingBatch {
     this.fillReplacements(plans, index);
     const pending = this.replacements.get(index);
     if (pending === undefined) {
-      return commitPlannedMutation(plan, signal);
+      throwIfAborted(signal);
+      this.publicationStarted = true;
+      return commitPlannedMutation(plan, signal, {
+        deferParentSync: (directory) => this.parents.register(directory, index),
+      });
     }
     const outcome = await pending;
     this.replacements.delete(index);
     if ("error" in outcome) {
       throw outcome.error;
     }
+    throwIfAborted(signal);
+    this.publicationStarted = true;
     return outcome.prepared.publish();
   }
   private async flushParents(): Promise<void> {
@@ -588,7 +663,7 @@ class EditingBatch {
       if (prepared !== undefined || operation === "move" || operation === "delete") {
         await this.flushParents();
       }
-      this.options.onProgress?.(
+      this.reportProgress(
         `Publishing ${names} (${this.receipts.completedCount()}/${plans.size} files complete).`,
       );
       const warnings = await this.publishNext(plans, index, prepared);
@@ -596,9 +671,7 @@ class EditingBatch {
       for (const item of group) {
         this.receipts.complete(item, toReceiptPlan(required(plans.get(item)).plan));
       }
-      this.options.onProgress?.(
-        `Completed ${this.receipts.completedCount()}/${plans.size}: ${names}.`,
-      );
+      this.reportProgress(`Completed ${this.receipts.completedCount()}/${plans.size}: ${names}.`);
       return;
     } catch (error) {
       return { error, index, group };
@@ -640,7 +713,7 @@ class EditingBatch {
     let failure: BatchPublicationError | undefined;
     let publication: FailedPublication | undefined;
     try {
-      for (const group of this.groupCreates(plans)) {
+      for (const group of await this.groupCreates(plans)) {
         prepared.set(group.root, await this.prepareGroup(plans, group.indices));
       }
       publication = await this.publishFiles(plans, prepared);
@@ -654,7 +727,14 @@ class EditingBatch {
     // publicationFailure snapshots completed files and their warnings immediately.
     if (publication !== undefined) {
       const { error, index, group } = publication;
-      failure = this.receipts.publicationFailure(error, index, group, planReceipts(plans));
+      if (this.publicationStarted || this.receipts.hasPublicationEvidence()) {
+        failure = this.receipts.publicationFailure(error, index, group, planReceipts(plans));
+      } else {
+        this.receipts.fail(group);
+        failure = this.receipts.failure(
+          `files[${index}]: ${stripNoWritesSuffix(errorMessage(error))} No changes were written.`,
+        );
+      }
     }
     const incomplete: string[] = [];
     if (discarded.length > 0) {
@@ -679,7 +759,7 @@ class EditingBatch {
       this.assertSomeEditChanges(plans);
     }
     await this.assertLinksRetained(plans);
-    this.assertTraversalDisjoint(plans);
+    await this.assertTraversalDisjoint(plans);
     const hasMutatingPlan = [...plans.values()].some(({ plan }) => plan.operation !== "no_change");
     if (totalContentFailures > 0) {
       if (this.options.preview || !hasMutatingPlan) {
@@ -702,7 +782,9 @@ class EditingBatch {
         ),
       );
     }
-    if (!this.options.preview) {
+    if (this.options.preview) {
+      await this.groupCreates(plans);
+    } else {
       await this.publish(plans);
     }
     return describeBatch(this.receipts.snapshot(), this.options.cwd);

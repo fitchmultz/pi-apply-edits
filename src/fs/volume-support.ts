@@ -1,9 +1,10 @@
 import type { BigIntStats } from "node:fs";
-import { link, lstat, open, rename, stat } from "node:fs/promises";
+import { link, lstat, open, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { temporaryPath, unlinkOwnedPath } from "./cleanup.ts";
-import { errorMessage, fallbackAllowed } from "./errors.ts";
-import { sameIdentity } from "./observation.ts";
+import { errorMessage, fallbackAllowed, isCode } from "./errors.ts";
+import { sameIdentity, volumeCacheKey } from "./observation.ts";
+import { assertAndroidPublicationSupport } from "./platform.ts";
 import { notifyUnsupportedFilesystem } from "./support.ts";
 
 interface VolumeSupport {
@@ -12,7 +13,7 @@ interface VolumeSupport {
   readonly links: boolean;
 }
 
-const volumes = new Map<bigint, Promise<VolumeSupport>>();
+const volumes = new Map<string, Promise<VolumeSupport>>();
 /**
  * Hard-link publication verifies inode identity and link counts. Filesystems such as FAT,
  * exFAT, and Docker Desktop's VirtioFS do not keep them, so their files are refused before
@@ -23,7 +24,10 @@ export async function assertPublicationFilesystem(
   label: string,
   requireLinks: boolean,
 ): Promise<void> {
-  // Android publishes by exchange, and other platforms do not use hard-link publication.
+  if (process.platform === "android") {
+    await assertAndroidPublicationSupport(directory, label);
+    return;
+  }
   if (process.platform !== "darwin" && process.platform !== "linux") {
     return;
   }
@@ -34,28 +38,48 @@ export async function assertPublicationFilesystem(
   if (limitation === undefined) {
     return;
   }
-  notifyUnsupportedFilesystem(directory);
+  notifyUnsupportedFilesystem();
   throw new Error(
     `Cannot publish ${label}: the filesystem at ${directory} ${limitation}, which verified publication requires. No changes were written. Pi's built-in edit and write tools write in place and can change files on this filesystem.`,
   );
 }
 
 async function volumeSupport(directory: string, label: string): Promise<VolumeSupport> {
-  const { dev } = await stat(directory, { bigint: true });
-  const cached = volumes.get(dev);
+  const key = await volumeCacheKey(directory);
+  const cached = volumes.get(key);
   if (cached !== undefined) {
     return cached;
   }
   const probe = probeVolume(directory).catch((error: unknown) => {
     // A failed probe says nothing about the filesystem, so the next publication probes again.
-    volumes.delete(dev);
+    volumes.delete(key);
+    if (hasCapabilityCause(error)) {
+      notifyUnsupportedFilesystem();
+    }
     throw new Error(
       `Could not check the filesystem at ${directory} before publishing ${label}: ${errorMessage(error)}. No changes were written.`,
       { cause: error },
     );
   });
-  volumes.set(dev, probe);
+  volumes.set(key, probe);
   return probe;
+}
+
+function hasCapabilityCause(error: unknown): boolean {
+  if (
+    isCode(error, "EISDIR") ||
+    isCode(error, "ENOTSUP") ||
+    isCode(error, "EOPNOTSUPP") ||
+    isCode(error, "ENOSYS")
+  ) {
+    return true;
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "cause" in error &&
+    hasCapabilityCause(error.cause)
+  );
 }
 
 async function probeVolume(directory: string): Promise<VolumeSupport> {

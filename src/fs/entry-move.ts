@@ -13,6 +13,7 @@ import type {
 } from "./contracts.ts";
 import {
   assertCreatedDirectoryOwner,
+  assertPublishedDirectoriesCurrent,
   rmdirOwnedPath,
   temporaryDirectoryPath,
   temporaryPath,
@@ -109,6 +110,7 @@ async function assertNoClobberMoveSupport(
       "No-clobber entry moves require supported Termux coreutils. No changes were written.",
     );
   }
+  await assertPublicationFilesystem(destination.ancestorPath, destination.inputPath, true);
 }
 
 async function probeEntryLink(
@@ -117,16 +119,17 @@ async function probeEntryLink(
   label: string,
 ): Promise<void> {
   // Probe private empty files only, never the requested source or destination.
+  const probeSymlink = entry.symbolicLink && process.platform !== "win32";
   const probe = temporaryPath(entry.actualPath);
   const target = temporaryPath(join(ancestorPath, "probe"));
-  if (entry.symbolicLink) {
+  if (probeSymlink) {
     await symlink("missing-probe-target", probe);
   } else {
     await writeFile(probe, "", { flag: "wx", mode: 0o600 });
   }
   const probeStats = await lstat(probe, { bigint: true });
   try {
-    const linked = await linkEntry(probe, target, entry.symbolicLink);
+    const linked = await linkEntry(probe, target, probeSymlink);
     if (linked.kind === "uncertain") {
       throw linked.error;
     }
@@ -191,8 +194,9 @@ export async function publishMoveDestination(
   plan: ReadonlyEntryMovePlan,
   candidate: MoveCandidate,
   signal?: AbortSignal,
+  directories?: ReadonlyMap<string, BigIntStats>,
 ): Promise<string[]> {
-  return new DestinationMove(plan, candidate, signal).run();
+  return new DestinationMove(plan, candidate, signal, directories).run();
 }
 
 type MoveStage =
@@ -205,15 +209,23 @@ class DestinationMove {
   private readonly plan: ReadonlyEntryMovePlan;
   private readonly candidate: MoveCandidate;
   private readonly signal: AbortSignal | undefined;
+  private readonly directories: ReadonlyMap<string, BigIntStats> | undefined;
   private readonly modified: string[] = [];
   private readonly traversal = new TraversalDirectories();
   private readonly publication: Exclude<MovePublication, "respelling">;
   private stage: MoveStage = { kind: "not-started" };
+  private destinationStats: BigIntStats | undefined;
 
-  constructor(plan: ReadonlyEntryMovePlan, candidate: MoveCandidate, signal?: AbortSignal) {
+  constructor(
+    plan: ReadonlyEntryMovePlan,
+    candidate: MoveCandidate,
+    signal?: AbortSignal,
+    directories?: ReadonlyMap<string, BigIntStats>,
+  ) {
     this.plan = plan;
     this.candidate = candidate;
     this.signal = signal;
+    this.directories = directories;
     const publication = movePublication(plan.respelling, candidate.replacement);
     if (publication === "respelling") {
       throw new Error("A respelling does not publish through the move destination");
@@ -223,13 +235,21 @@ class DestinationMove {
 
   async run(): Promise<string[]> {
     try {
+      await assertPublicationFilesystem(
+        this.plan.destination.ancestorPath,
+        this.plan.destination.inputPath,
+        true,
+      );
       await this.validate();
-      await this.candidate.hooks?.beforeCommit?.();
-      await this.validateCandidate();
+      if (this.candidate.hooks?.beforeCommit) {
+        await this.candidate.hooks.beforeCommit();
+        await this.validateCandidate();
+      }
       await this.traversal.publish([this.plan.destination], this.signal);
       throwIfAborted(this.signal);
       await this.publish();
       await this.verifyDestination();
+      await this.verifyReservedDirectories();
       return await this.finishSource();
     } catch (error) {
       if (this.stage.kind === "not-started") {
@@ -312,9 +332,70 @@ class DestinationMove {
     ) {
       throw new Error(`Moved symbolic link could not be verified: ${destination.inputPath}`);
     }
+    this.destinationStats = published;
     await assertNewFilePlanCurrent(destination);
     this.modified.push(destination.targetPath);
     this.stage = { kind: "destination-verified" };
+  }
+
+  private async verifyReservedDirectories(): Promise<void> {
+    if (this.directories === undefined) {
+      return;
+    }
+    try {
+      await assertPublishedDirectoriesCurrent(this.directories);
+    } catch (error) {
+      await this.rollbackDestination(error);
+      throw error;
+    }
+  }
+
+  private async rollbackDestination(failure: unknown): Promise<void> {
+    const stats = this.destinationStats;
+    if (!stats) {
+      throw new Error(`${errorMessage(failure)} Destination rollback identity was not recorded.`, {
+        cause: failure,
+      });
+    }
+    try {
+      if (usesAtomicMove(this.publication) && !this.candidate.replacement) {
+        const currentDestination = await lstatIfExists(this.plan.destination.targetPath);
+        if (!currentDestination || !sameIdentity(currentDestination, stats)) {
+          throw new Error(
+            `Move destination changed before rollback: ${this.plan.destination.targetPath}`,
+          );
+        }
+        const restored = await movePreparedFileNoReplace(
+          this.plan.destination.targetPath,
+          this.plan.entry.actualPath,
+          stats,
+        );
+        if (restored.kind === "uncertain") {
+          throw restored.error;
+        }
+        if (restored.kind === "not-published") {
+          throw restored.cause ?? new Error("Atomic move rollback was not published");
+        }
+      } else {
+        const outcome = await unlinkOwnedPath(
+          this.plan.destination.targetPath,
+          stats,
+          "Move destination rollback",
+        );
+        if (outcome.kind !== "unlinked") {
+          throw new Error(
+            `Move destination location changed before rollback: ${this.plan.destination.targetPath}`,
+          );
+        }
+      }
+      this.modified.length = 0;
+      this.stage = { kind: "not-started" };
+    } catch (cleanupError) {
+      throw new Error(
+        `${errorMessage(failure)} Destination rollback was incomplete: ${errorMessage(cleanupError)}`,
+        { cause: cleanupError },
+      );
+    }
   }
 
   private async finishSource(): Promise<string[]> {
@@ -325,7 +406,7 @@ class DestinationMove {
         : await this.removeLinkedSource();
     for (const directory of new Set([entry.parentPath, dirname(destination.targetPath)])) {
       // Source and destination cleanup durability follows completed source removal.
-      const warning = await syncDirectory(directory);
+      const warning = await syncDirectory(directory, this.candidate.hooks?.deferParentSync);
       if (warning !== undefined) {
         warnings.push(warning);
       }
@@ -357,8 +438,11 @@ class DestinationMove {
       await assertSnapshotCurrent(this.candidate.replacement.snapshot);
     }
     // Once the destination is verified, finish removal even if cancellation arrives.
+    const deferParentSync = this.candidate.hooks?.deferParentSync;
     const warnings = await publishEntryDelete(
       this.candidate.replacement ? entry : { ...entry, stats: sourceStats },
+      undefined,
+      deferParentSync === undefined ? undefined : { deferParentSync },
     );
     this.modified.push(entry.actualPath);
     this.stage = { kind: "source-removal-verified" };
@@ -450,6 +534,11 @@ class ReplacementMove {
   async run(): Promise<string[]> {
     try {
       throwIfAborted(this.signal);
+      await assertPublicationFilesystem(
+        this.plan.destination.ancestorPath,
+        this.plan.destination.inputPath,
+        true,
+      );
       await assertSafeToReplace(this.replacement.snapshot, this.signal);
       await mkdir(this.directory, { mode: 0o700 });
       const directoryStats = await lstat(this.directory, { bigint: true });

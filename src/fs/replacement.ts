@@ -1,5 +1,5 @@
-import { constants, type BigIntStats } from "node:fs";
-import { link, lstat, mkdir, open, rename } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { link, lstat, mkdir, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
   FileState,
@@ -18,7 +18,6 @@ import {
 import {
   AtomicMoveUncertainError,
   errorMessage,
-  PrivateEntryChangedError,
   PublicationError,
   throwIfAborted,
 } from "./errors.ts";
@@ -26,20 +25,17 @@ import {
   assertPreparedFileCurrent,
   readStableFile,
   sameIdentity,
-  samePreservedMetadata,
   samePublishedState,
   sameSnapshotStats,
   syncDirectory,
 } from "./observation.ts";
 import {
-  assertNoLinuxCapabilities,
-  clonePrivateFile,
   exchangePreparedFiles,
   movePreparedFileNoReplace,
   replacementSupportInfo,
 } from "./platform.ts";
+import { preparePrivateCopy } from "./preparation.ts";
 import {
-  androidMetadataForSnapshot,
   assertLinkedTargetCurrent,
   assertSafeToReplace,
   assertSnapshotCurrent,
@@ -105,7 +101,6 @@ class ReplacementPublication {
   private readonly temporaryDirectory: string;
   private readonly temporary: string;
   private readonly recovery: string;
-  private handle: Awaited<ReturnType<typeof open>> | undefined;
   private temporaryStats: BigIntStats | undefined;
   private temporaryIdentity: BigIntStats | undefined;
   private temporaryDirectoryStats: BigIntStats | undefined;
@@ -231,16 +226,21 @@ class ReplacementPublication {
       const created = await lstat(this.temporaryDirectory, { bigint: true });
       assertCreatedDirectoryOwner(created, this.temporaryDirectory);
       this.temporaryDirectoryStats = created;
-      await clonePrivateFile(
-        this.snapshot.actualPath,
+      this.temporaryStats = await preparePrivateCopy(
         {
           path: this.temporary,
           own: (identity) => {
             this.temporaryIdentity = identity;
           },
         },
+        this.snapshot,
+        this.bytes,
         this.signal,
-        androidMetadataForSnapshot(this.snapshot),
+        {
+          identity: `Temporary replacement changed identity while preparing ${this.snapshot.inputPath}. No changes were written.`,
+          preserve: `Could not preserve file metadata for ${this.snapshot.inputPath}. No changes were written.`,
+          changed: `File metadata changed while preparing ${this.snapshot.inputPath}. No changes were written.`,
+        },
       );
     } catch (error) {
       throwIfAborted(this.signal);
@@ -249,36 +249,6 @@ class ReplacementPublication {
         { cause: error },
       );
     }
-    this.handle = await open(this.temporary, constants.O_RDWR | constants.O_NOFOLLOW);
-    const cloned = await this.handle.stat({ bigint: true });
-    if (!this.temporaryIdentity || !sameIdentity(this.temporaryIdentity, cloned)) {
-      throw new PrivateEntryChangedError(
-        `Temporary replacement changed identity while preparing ${this.snapshot.inputPath}. No changes were written.`,
-      );
-    }
-    if (
-      !cloned.isFile() ||
-      cloned.nlink !== 1n ||
-      !samePreservedMetadata(this.snapshot.stats, cloned)
-    ) {
-      throw new Error(
-        `Could not preserve file metadata for ${this.snapshot.inputPath}. No changes were written.`,
-      );
-    }
-    await this.handle.truncate(0);
-    await this.handle.writeFile(this.bytes, { signal: this.signal });
-    await this.handle.sync();
-    this.temporaryStats = await this.handle.stat({ bigint: true });
-    if (!samePreservedMetadata(this.snapshot.stats, this.temporaryStats)) {
-      throw new Error(
-        `File metadata changed while preparing ${this.snapshot.inputPath}. No changes were written.`,
-      );
-    }
-    if (process.platform === "linux") {
-      await assertNoLinuxCapabilities(this.temporary, this.signal, this.handle.fd);
-    }
-    await this.handle.close();
-    this.handle = undefined;
   }
 
   private async validatePrepared(): Promise<void> {
@@ -358,6 +328,15 @@ class ReplacementPublication {
     // external writes; upgrade to platform exchange if atomic-replacement races are observed.
     await link(this.snapshot.actualPath, this.recovery);
     this.commitEvidence = { kind: "not-issued", recovery: this.snapshot.stats };
+    const linked = await lstat(this.recovery, { bigint: true });
+    if (!sameIdentity(linked, this.snapshot.stats)) {
+      // An external entry replaced the recovery link; never unlink it as though it were ours.
+      this.commitEvidence = { kind: "not-issued", recovery: undefined };
+      throw new Error(
+        `Recovery path changed after linking: ${this.recovery}. No changes were written.`,
+      );
+    }
+    this.commitEvidence = { kind: "not-issued", recovery: linked };
     const baseline = await assertLinkedTargetCurrent(this.snapshot);
     await this.hooks?.beforeRename?.({
       target: this.snapshot.actualPath,
@@ -472,9 +451,6 @@ class ReplacementPublication {
   }
 
   private async cleanupPrivateFiles(failure: unknown): Promise<void> {
-    await this.handle?.close().catch(() => {
-      // Descriptor-close failure must not replace the publication and identity-cleanup outcome.
-    });
     const failures = await this.cleanupUnpublishedContent();
     const directoryFailure = await this.removeTemporaryDirectory();
     if (directoryFailure !== undefined) {

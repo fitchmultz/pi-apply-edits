@@ -89,13 +89,14 @@ jobs:
 
   official:
     needs: [hosts, manifest]
-    name: ${{ matrix.target == 'declared' && 'Official Pi' || 'Latest official Pi' }} / macOS / Node 24
+    name: ${{ matrix.target == 'declared' && 'Official Pi' || 'Latest official Pi' }} / macOS / Node ${{ matrix.node }}
     runs-on: macos-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         target: ${{ fromJSON(needs.manifest.outputs.declared == needs.hosts.outputs.official-version && '["declared"]' || '["declared","latest"]') }}
+        node: ['24', '26']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,7 +110,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: ${{ matrix.node }}
           check-latest: true
           cache: npm
           cache-dependency-path: extension/package-lock.json
@@ -129,7 +130,7 @@ jobs:
             --source "$GITHUB_WORKSPACE/extension" --host official --target "$OFFICIAL_VERSION" \
             --output "$RUNNER_TEMP/qualification"
       - name: Rebuild and exercise the macOS addon after qualifying the shipped binary
-        if: matrix.target == 'declared'
+        if: matrix.target == 'declared' && matrix.node == '24'
         working-directory: extension
         run: |
           set -euo pipefail
@@ -143,16 +144,20 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: official-qualification-${{ matrix.target }}
+          name: official-qualification-${{ matrix.target }}-node-${{ matrix.node }}
           path: ${{ runner.temp }}/qualification
           if-no-files-found: error
           retention-days: 3
 
   fork:
     needs: hosts
-    name: Fitch fork / Linux / Node 24
+    name: Fitch fork / Linux / Node ${{ matrix.node }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['24', '26']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -185,7 +190,7 @@ jobs:
           key: fork-package-${{ runner.os }}-${{ runner.arch }}-${{ needs.hosts.outputs.fork-ref }}-${{ needs.hosts.outputs.automation-ref }}-${{ hashFiles('fork/package-lock.json') }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: ${{ matrix.node }}
           check-latest: true
           cache: npm
           cache-dependency-path: |
@@ -229,7 +234,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fork-qualification
+          name: fork-qualification-node-${{ matrix.node }}
           path: ${{ runner.temp }}/qualification
           if-no-files-found: error
           retention-days: 3
@@ -260,7 +265,9 @@ jobs:
             testedSha: env.GITHUB_SHA, testedTree: $tree, prHead: env.PR_HEAD, prBase: env.PR_BASE,
             officialVersion: env.OFFICIAL_VERSION, forkRef: env.FORK_REF, automationRef: env.AUTOMATION_REF,
             lanes: [{os:"macos-latest",host:"official",node:"24"},
-                    {os:"ubuntu-latest",host:"fork",node:"24"}], extra: {}
+                    {os:"macos-latest",host:"official",node:"26"},
+                    {os:"ubuntu-latest",host:"fork",node:"24"},
+                    {os:"ubuntu-latest",host:"fork",node:"26"}], extra: {}
           }' > qualification-receipt.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

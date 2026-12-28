@@ -34,6 +34,7 @@ import {
   EDITING_TOOL_DESCRIPTIONS,
   JSON_SCHEMA_CONSTRAINED_SAMPLING,
   getHostFileMutationQueues,
+  ownsToolInExtensions,
   renderEditingPromptSection,
   runEnvToolExecution,
 } from "../src/env/tool-runner.ts";
@@ -114,28 +115,21 @@ function createDirectEditingTool(
         await settled(held.ref.state, context);
       }
       if (!inEffect(held.thing)) {
-        throw forbidden(`apply-edits: ${name} comes from Apply Edits tools no longer in effect`);
+        throw forbidden(`apply-edits: ${name} is no longer available here`);
       }
       const liveUse = held.ref.state.value.kind === "live" ? withTicks(held.ref, "use") : undefined;
       if (liveUse === undefined) {
-        throw forbidden(`apply-edits: ${name} is no longer given here`);
+        throw forbidden(`apply-edits: ${name} is no longer available here`);
       }
       if (liveUse.disabled.value.some((entry) => entry === name)) {
         throw forbidden(`apply-edits: ${name} is switched off here`);
       }
-      const result = await runEnvToolExecution(
+      return runEnvToolExecution(
         name,
         args,
         { env: api.env, output: (text) => api.output(text), hostFileMutationQueues },
         context,
       );
-      return {
-        output: result.output,
-        details: result.details,
-        structuredOutput: result.structuredOutput,
-        isError: result.isError,
-        ...(result.diagnostics === undefined ? {} : { diagnostics: result.diagnostics }),
-      };
     },
   });
   return { tool, subject };
@@ -147,20 +141,13 @@ function ownsEditingTool(
   ownTools: ReadonlyMap<string, OwnedEditingTool>,
 ): boolean {
   const own = ownTools.get(name);
-  if (own === undefined) {
-    return false;
-  }
-  let lastProvider: NonNullable<PromptAgent["extensions"][number]["tools"]>[number] | undefined;
-  for (const extension of agent.extensions) {
-    for (const tool of extension.tools ?? []) {
-      if (tool.name === name) {
-        lastProvider = tool;
-      }
-    }
-  }
   return (
-    lastProvider !== undefined &&
-    (lastProvider === own.tool || lastProvider.subject === own.subject)
+    own !== undefined &&
+    ownsToolInExtensions(
+      agent.extensions,
+      name,
+      (tool) => tool === own.tool || tool.subject === own.subject,
+    )
   );
 }
 
@@ -170,12 +157,15 @@ function createEditingPromptSection(
   return {
     key: "fitchmultz.apply-edits",
     tag: false,
-    render: ({ agent }) =>
-      renderEditingPromptSection(
-        agent.tools.map((tool) => tool.name),
-        agent.model?.modelId ?? "",
-        (toolName) => ownsEditingTool(agent, toolName, ownTools),
-      ),
+    render: ({ agent }) => {
+      const offered = agent.tools.map((tool) => tool.name);
+      const visible = offered.includes(roamWorker.CODEMODE_TOOL_NAME)
+        ? [...offered, ...agent.callable.map((tool) => tool.name)]
+        : offered;
+      return renderEditingPromptSection(visible, agent.model?.modelId ?? "", (toolName) =>
+        ownsEditingTool(agent, toolName, ownTools),
+      );
+    },
   };
 }
 

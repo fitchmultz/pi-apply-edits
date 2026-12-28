@@ -12,6 +12,7 @@ export {
   EDITING_TOOL_DESCRIPTIONS,
   JSON_SCHEMA_CONSTRAINED_SAMPLING,
   getHostFileMutationQueues,
+  ownsToolInExtensions,
   renderEditingPromptSection,
   runEnvToolExecution,
   type EditingToolName,

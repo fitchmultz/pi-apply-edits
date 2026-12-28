@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, open, rename, rm, rmdir } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
-import { assertEntryMovePathBudget } from "../path-budget.ts";
+import { dirname, join } from "node:path";
+import { assertCreatePathBudget, assertEntryMovePathBudget } from "../path-budget.ts";
 import type {
+  DeferParentSync,
   NewFilePublishHooks,
   PreparedNestedFiles,
   ReadonlyNewFilePlan,
@@ -18,17 +19,22 @@ import {
 } from "./cleanup.ts";
 import { errorMessage, isCode, PrivateEntryChangedError, throwIfAborted } from "./errors.ts";
 import { sameIdentity, syncDirectory } from "./observation.ts";
-import { assertNewFilePlanCurrent, stagedTraversalDirectories } from "./planning.ts";
+import {
+  assertNewFilePlanCurrent,
+  assertNewFilePublishable,
+  stagedTargetPath,
+  stagedTraversalDirectories,
+} from "./planning.ts";
 import { transferMacosAcl } from "./macos-acl.ts";
 import { assertMoveSnapshot, prepareMoveReplacement } from "./preparation.ts";
-import { assertEntryCurrent } from "./snapshot.ts";
+import { assertEntryCurrent, assertSafeToReplace } from "./snapshot.ts";
 import { inspectPreparedTree, type TreeInspection } from "./staged-tree.ts";
 
 type DiscardState =
   | { readonly kind: "unattempted" }
   | { readonly kind: "discarding" }
   | { readonly kind: "discarded" }
-  | { readonly kind: "retained"; readonly reason: unknown };
+  | { readonly kind: "retained" };
 
 export function preparedOwner(prepared: ReadonlyPreparedNestedFiles): NestedStaging {
   if (!(prepared instanceof NestedStaging)) {
@@ -45,7 +51,7 @@ export async function preparePlannedNestedFiles<
   signal?: AbortSignal,
   hooks?: Hooks,
 ): Promise<PreparedNestedFiles<Entries, Hooks>> {
-  return new PreparedStaging(entries, hooks).prepare(signal);
+  return new PreparedStaging(entries, hooks).prepare(signal, hooks?.deferParentSync);
 }
 
 export async function discardPreparedNestedFiles(
@@ -72,6 +78,7 @@ abstract class NestedStaging {
   #cleanupBlockedReason = "is not owned by this user";
   stagedIdentities: Map<string, BigIntStats> | undefined;
   readonly #stagedDirectories = new Set<string>();
+  readonly #consumedStaged = new Set<string>();
   #handle: Awaited<ReturnType<typeof open>> | undefined;
 
   /** The writable compatibility flag disables automatic discard; it does not prove removal. */
@@ -83,7 +90,7 @@ abstract class NestedStaging {
     if (!attempted) {
       this.#discardState = { kind: "unattempted" };
     } else if (this.#discardState.kind === "unattempted") {
-      this.retain("Automatic discard was disabled by the staging owner");
+      this.retain();
     }
   }
 
@@ -93,12 +100,18 @@ abstract class NestedStaging {
   }
 
   /** Retain staging without granting later automatic discard another destructive attempt. */
-  retain(reason: unknown): void {
+  retain(): void {
     if (this.#discardState.kind === "discarded") {
       // Cleanup already finished; a later reason does not make the tree present again.
       return;
     }
-    this.#discardState = { kind: "retained", reason };
+    this.#discardState = { kind: "retained" };
+  }
+
+  /** A committed staged file was moved directly to its target and no longer lives in staging. */
+  markStagedConsumed(relative: string): void {
+    this.#consumedStaged.add(relative);
+    this.stagedIdentities?.delete(relative);
   }
 
   constructor(entries: readonly ReadonlyPlannedNewFile[]) {
@@ -118,12 +131,14 @@ abstract class NestedStaging {
     this.quarantine = join(this.container, "q");
   }
 
-  async prepare(signal?: AbortSignal): Promise<this> {
+  async prepare(signal?: AbortSignal, deferParentSync?: DeferParentSync): Promise<this> {
     try {
       throwIfAborted(signal);
       for (const entry of this.entries) {
-        await this.validateEntry(entry);
+        await this.validateEntry(entry, signal);
       }
+      const requireLinks = this.entries.some((entry) => entry.move !== undefined);
+      await assertNewFilePublishable(this.firstPlan, requireLinks);
       await this.createContainer(signal);
       for (const entry of this.entries) {
         await this.stageEntry(entry, signal);
@@ -132,7 +147,7 @@ abstract class NestedStaging {
         (left, right) => right.length - left.length,
       )) {
         throwIfAborted(signal);
-        const warning = await syncDirectory(directory);
+        const warning = await syncDirectory(directory, deferParentSync);
         if (warning !== undefined) {
           this.warnings.push(warning);
         }
@@ -155,7 +170,7 @@ abstract class NestedStaging {
     }
   }
 
-  private async validateEntry(entry: ReadonlyPlannedNewFile): Promise<void> {
+  private async validateEntry(entry: ReadonlyPlannedNewFile, signal?: AbortSignal): Promise<void> {
     await assertNewFilePlanCurrent(entry.plan);
     if (entry.move) {
       assertEntryMovePathBudget(
@@ -165,6 +180,11 @@ abstract class NestedStaging {
       );
       await assertEntryCurrent(entry.move.entry);
       assertMoveSnapshot(entry.move.entry, entry.move.snapshot);
+      if (entry.move.snapshot) {
+        await assertSafeToReplace(entry.move.snapshot, signal);
+      }
+    } else {
+      assertCreatePathBudget(entry.plan, entry.plan.inputPath);
     }
   }
 
@@ -209,7 +229,8 @@ abstract class NestedStaging {
 
   private async stageEntry(entry: ReadonlyPlannedNewFile, signal?: AbortSignal): Promise<void> {
     throwIfAborted(signal);
-    const directory = join(this.staging, ...entry.plan.missingDirectories.slice(1));
+    const target = stagedTargetPath(this.staging, entry.plan);
+    const directory = dirname(target);
     if (directory !== this.staging) {
       await mkdir(directory, { recursive: true });
     }
@@ -219,7 +240,6 @@ abstract class NestedStaging {
       await mkdir(traversed, { recursive: true });
       this.rememberDirectory(traversed);
     }
-    const target = join(directory, basename(entry.plan.targetPath));
     if (entry.move?.snapshot) {
       try {
         await prepareMoveReplacement(
@@ -254,7 +274,7 @@ abstract class NestedStaging {
       await this.discardResources();
       this.#discardState = { kind: "discarded" };
     } catch (error) {
-      this.retain(error);
+      this.retain();
       throw error;
     }
   }
@@ -287,11 +307,9 @@ abstract class NestedStaging {
       return;
     }
     const quarantined = await this.quarantineStaging();
-    if (quarantined) {
-      await rm(quarantined.path, { recursive: true });
-      this.stagingStats = undefined;
-      this.quarantineStats = undefined;
-    }
+    await rm(quarantined.path, { recursive: true });
+    this.stagingStats = undefined;
+    this.quarantineStats = undefined;
   }
 
   async removeStaging(expected: ReadonlyMap<string, BigIntStats>): Promise<void> {
@@ -300,9 +318,6 @@ abstract class NestedStaging {
     }
     await this.inspectTree({ kind: "revalidate", identities: expected });
     const quarantined = await this.quarantineStaging();
-    if (!quarantined) {
-      return;
-    }
     const identities = new Map(expected);
     identities.set("", quarantined.stats);
     await this.inspectTree({ kind: "revalidate", identities }, quarantined.path);
@@ -316,12 +331,16 @@ abstract class NestedStaging {
     inspection: TreeInspection,
     staging = this.staging,
   ): Promise<Map<string, BigIntStats>> {
-    return inspectPreparedTree({ entries: this.entries, staging }, inspection);
+    return inspectPreparedTree(
+      { entries: this.entries, staging, consumed: this.#consumedStaged },
+      inspection,
+    );
   }
 
-  private async quarantineStaging(): Promise<
-    { readonly path: string; readonly stats: BigIntStats } | undefined
-  > {
+  private async quarantineStaging(): Promise<{
+    readonly path: string;
+    readonly stats: BigIntStats;
+  }> {
     await currentOwnedPath(this.container, this.containerStats, "Staged create container");
     const staging = await currentOwnedPath(
       this.staging,

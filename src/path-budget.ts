@@ -1,4 +1,5 @@
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
+import { stagedTargetPath, stagedTraversalDirectories } from "./fs/planning.ts";
 
 /** Only path spellings are needed; filesystem identities and mutable staging state stay with their owner. */
 interface CreationPaths {
@@ -6,6 +7,7 @@ interface CreationPaths {
   readonly targetPath: string;
   readonly ancestorPath: string;
   readonly missingDirectories: readonly string[];
+  readonly traversalDirectories: readonly string[];
 }
 
 const PATH_UUID_SHAPE = "00000000-0000-4000-8000-000000000000";
@@ -20,6 +22,9 @@ function pathBudget(): { platform: string; limit: number; margin: number } {
       limit: 4096,
       margin: 32,
     };
+  }
+  if (process.platform === "win32") {
+    return { platform: "Windows", limit: 32767, margin: 64 };
   }
   return { platform: process.platform, limit: 1024, margin: 32 };
 }
@@ -38,9 +43,13 @@ function shapedCleanupEntry(path: string): string {
 
 export function assertPlannedPathBudget(displayPath: string, candidates: readonly string[]): void {
   const budget = pathBudget();
+  const windows = process.platform === "win32";
+  const measure = windows
+    ? (path: string): number => path.length
+    : (path: string): number => Buffer.byteLength(path);
   let longest = 0;
   for (const path of candidates) {
-    const length = Buffer.byteLength(path);
+    const length = measure(path);
     if (length > longest) {
       longest = length;
     }
@@ -49,10 +58,13 @@ export function assertPlannedPathBudget(displayPath: string, candidates: readonl
   if (longest <= supportedMaximum) {
     return;
   }
+  const unit = windows ? "UTF-16 code unit" : "byte";
+  const units = windows ? "UTF-16 code units" : "bytes";
+  const bound = windows ? `maximum path length ${budget.limit}` : `PATH_MAX ${budget.limit}`;
   throw new Error(
-    `Cannot modify ${displayPath}: planned staging and cleanup require a ${longest}-byte path, ` +
-      `beyond the supported ${supportedMaximum} bytes on ${budget.platform} ` +
-      `(${budget.margin}-byte safety margin below PATH_MAX ${budget.limit}). ` +
+    `Cannot modify ${displayPath}: planned staging and cleanup require a ${longest}-${unit} path, ` +
+      `beyond the supported ${supportedMaximum} ${units} on ${budget.platform} ` +
+      `(${budget.margin}-${unit} safety margin below ${bound}). ` +
       "No changes were written.",
   );
 }
@@ -78,11 +90,17 @@ export function assertCreatePathBudget(
   if (plan.missingDirectories.length > 0) {
     const container = join(plan.ancestorPath, `.pi-apply-edits-${PATH_UUID_SHAPE}.tmpdir`);
     const staging = join(container, "publish");
+    const moveCandidate = join(container, "move");
+    const stagedTraversal = stagedTraversalDirectories(plan).map((path) => join(staging, path));
     assertPlannedPathBudget(displayPath, [
       plan.targetPath,
+      ...plan.traversalDirectories,
       container,
       join(container, "q"),
-      join(staging, ...plan.missingDirectories.slice(1), basename(plan.targetPath)),
+      stagedTargetPath(staging, plan),
+      ...stagedTraversal,
+      moveCandidate,
+      shapedCleanupEntry(moveCandidate),
       shapedCleanupEntry(plan.targetPath),
     ]);
     return;
@@ -91,6 +109,7 @@ export function assertCreatePathBudget(
   const temporary = join(temporaryDirectory, "create");
   assertPlannedPathBudget(displayPath, [
     plan.targetPath,
+    ...plan.traversalDirectories,
     temporaryDirectory,
     temporary,
     shapedCleanupEntry(temporary),

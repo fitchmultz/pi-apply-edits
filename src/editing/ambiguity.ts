@@ -3,10 +3,12 @@ import { relativeIndentation } from "./indentation.ts";
 import { EDIT_DIAGNOSTIC_WORK } from "./similarity.ts";
 import {
   findOccurrences,
+  lineEndingsAt,
   lineStartAt,
   normalizeLine,
   splitLines,
   truncateUtf8,
+  uniformLineEnding,
   utf8ByteLength,
 } from "./text.ts";
 
@@ -32,10 +34,11 @@ export function matchExcerpt(
   score: number,
   sampled = false,
 ): MatchExcerpt {
-  const diff = Math.max(
-    0,
-    actual.findIndex((line, index) => line !== requested[index]),
-  );
+  const found = actual.findIndex((line, index) => line !== requested[index]);
+  let diff = found;
+  if (found === -1) {
+    diff = actual.length < requested.length ? actual.length : 0;
+  }
   const text = actual.join("\n");
   const bytes = utf8ByteLength(text);
   const expanded = score >= 0.9 && actual.length <= 2 * EXCERPT_LINES && bytes <= 2 * EXCERPT_BYTES;
@@ -205,7 +208,12 @@ export function distinguishingLines(matches: AmbiguousMatches): string {
   return [...above, ...below].join("\n");
 }
 
-export type AmbiguityMode = "replace" | "endText" | "insert-before" | "insert-after";
+export type AmbiguityMode =
+  | "replace"
+  | "range-start"
+  | "endText"
+  | "insert-before"
+  | "insert-after";
 
 interface TargetedScope {
   readonly content: string;
@@ -219,7 +227,14 @@ function contextStarts(scope: TargetedScope, offset: number): number[] {
   const floor = Math.max(scope.offset, offset - scope.prefixLimit);
   const starts: number[] = [];
   for (let cursor = offset; cursor >= floor && starts.length <= EXCERPT_LINES;) {
-    const start = lineStartAt(scope.content, cursor, floor);
+    let start = lineStartAt(scope.content, cursor, floor);
+    if (
+      start === undefined &&
+      starts.length === 0 &&
+      !/[\r\n]/.test(scope.content.slice(floor, cursor))
+    ) {
+      start = floor;
+    }
     if (start === undefined) {
       break;
     }
@@ -264,13 +279,19 @@ function uniqueExactContext(
   });
 }
 
+interface VerifiedAnchor {
+  readonly encoded: string;
+  readonly start: number;
+  readonly end: number;
+}
+
 function verifiedAnchor(
   scope: TargetedScope,
   match: MatchResult,
   item: Replacement,
   start: number,
   end = item.matchEnd,
-): string | undefined {
+): VerifiedAnchor | undefined {
   if ((start === item.matchStart && end === item.matchEnd) || end - start > EXCERPT_BYTES) {
     return undefined;
   }
@@ -286,14 +307,143 @@ function verifiedAnchor(
       ? uniqueExactContext(scope, match, item, extra, trailing)
       : findOccurrences(scope.content.slice(scope.offset), anchor, 2).length === 1;
   const encoded = JSON.stringify(anchor);
-  return unique && utf8ByteLength(encoded) <= EXCERPT_BYTES ? encoded : undefined;
+  return unique && utf8ByteLength(encoded) <= EXCERPT_BYTES ? { encoded, start, end } : undefined;
+}
+
+function trailingCodePointWidth(text: string, end: number, lower: number): number {
+  const index = end - 1;
+  if (index < lower) {
+    return 0;
+  }
+  const code = text.charCodeAt(index);
+  if (code < 0xdc00 || code > 0xdfff) {
+    return 1;
+  }
+  if (index > lower) {
+    const prior = text.charCodeAt(index - 1);
+    if (prior >= 0xd800 && prior <= 0xdbff) {
+      return 2;
+    }
+  }
+  return 0;
+}
+
+function leadingCodePointWidth(text: string, index: number, upper: number): number {
+  const code = text.charCodeAt(index);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    if (index + 1 >= upper) {
+      return 0;
+    }
+    const next = text.charCodeAt(index + 1);
+    return next >= 0xdc00 && next <= 0xdfff ? 2 : 0;
+  }
+  if (code >= 0xdc00 && code <= 0xdfff) {
+    return 0;
+  }
+  return 1;
+}
+
+function boundedAnchorStart(scope: TargetedScope, item: Replacement, lower: number): number {
+  if (item.matchEnd - item.matchStart > EXCERPT_BYTES) {
+    return item.matchStart;
+  }
+  const { content } = scope;
+  let start = item.matchStart;
+  let bytes = utf8ByteLength(JSON.stringify(content.slice(start, item.matchEnd)));
+  while (start > lower) {
+    const width = trailingCodePointWidth(content, start, lower);
+    if (width === 0) {
+      break;
+    }
+    const next = start - width;
+    const cost = utf8ByteLength(JSON.stringify(content.slice(next, start))) - 2;
+    if (bytes + cost > EXCERPT_BYTES) {
+      break;
+    }
+    bytes += cost;
+    start = next;
+  }
+  return start;
+}
+
+function boundedAnchorEnd(scope: TargetedScope, item: Replacement, upper: number): number {
+  if (item.matchEnd - item.matchStart > EXCERPT_BYTES) {
+    return item.matchEnd;
+  }
+  const { content } = scope;
+  let end = item.matchEnd;
+  let bytes = utf8ByteLength(JSON.stringify(content.slice(item.matchStart, end)));
+  while (end < upper) {
+    const width = leadingCodePointWidth(content, end, upper);
+    if (width === 0) {
+      break;
+    }
+    const next = end + width;
+    const cost = utf8ByteLength(JSON.stringify(content.slice(end, next))) - 2;
+    if (bytes + cost > EXCERPT_BYTES) {
+      break;
+    }
+    bytes += cost;
+    end = next;
+  }
+  return end;
+}
+
+function retryReplacementIsFaithful(content: string, start: number, newText: string): boolean {
+  if (!/[\r\n]/.test(newText)) {
+    return true;
+  }
+  const uniform = uniformLineEnding(newText);
+  if (uniform === undefined) {
+    return true;
+  }
+  const local = lineEndingsAt(content, [start])[0] ?? "\n";
+  return uniform === local;
+}
+
+function prefixedReplacement(content: string, item: Replacement, rawPrefix: string): string {
+  // The original replacement consumes the CR before a matched LF when it supplies a newline.
+  const joinsCrLf = rawPrefix.endsWith("\r") && content[item.matchStart] === "\n";
+  const prefix = joinsCrLf && /^[\r\n]/.test(item.text) ? rawPrefix.slice(0, -1) : rawPrefix;
+  return prefix + item.text;
+}
+
+function prefixRetryIsFaithful(
+  scope: TargetedScope,
+  item: Replacement,
+  anchor: VerifiedAnchor,
+): boolean {
+  if (scope.mode === "insert-before" || scope.mode === "endText") {
+    return true;
+  }
+  const rawPrefix = scope.content.slice(anchor.start, item.matchStart);
+  const newText =
+    scope.mode === "replace" || scope.mode === "range-start"
+      ? prefixedReplacement(scope.content, item, rawPrefix)
+      : item.text;
+  return retryReplacementIsFaithful(scope.content, anchor.start, newText);
+}
+
+function suffixRetryIsFaithful(
+  scope: TargetedScope,
+  item: Replacement,
+  anchor: VerifiedAnchor,
+): boolean {
+  if (scope.mode !== "replace" && scope.mode !== "insert-before") {
+    return true;
+  }
+  const newText =
+    scope.mode === "replace"
+      ? item.text + scope.content.slice(item.matchEnd, anchor.end)
+      : item.text;
+  return retryReplacementIsFaithful(scope.content, anchor.start, newText);
 }
 
 function suffixAnchor(
   scope: TargetedScope,
   match: MatchResult,
   item: Replacement,
-): string | undefined {
+): VerifiedAnchor | undefined {
   const limit = Math.min(item.matchEnd + scope.prefixLimit, scope.content.length);
   const lines = splitLines(scope.content.slice(item.matchEnd, limit));
   const inline = lineStartAt(scope.content, item.matchEnd, item.matchEnd) === undefined;
@@ -303,11 +453,16 @@ function suffixAnchor(
       continue;
     }
     const anchor = verifiedAnchor(scope, match, item, item.matchStart, end);
-    if (anchor !== undefined) {
+    if (anchor !== undefined && suffixRetryIsFaithful(scope, item, anchor)) {
       return anchor;
     }
   }
-  return;
+  const upper = Math.min(item.matchEnd + scope.prefixLimit, scope.content.length);
+  const window = scope.content.slice(item.matchEnd, upper);
+  const lineEnd = window.search(/[\r\n]/);
+  const end = boundedAnchorEnd(scope, item, lineEnd === -1 ? upper : item.matchEnd + lineEnd);
+  const anchor = verifiedAnchor(scope, match, item, item.matchStart, end);
+  return anchor !== undefined && suffixRetryIsFaithful(scope, item, anchor) ? anchor : undefined;
 }
 
 function prefixHint(
@@ -321,33 +476,81 @@ function prefixHint(
     if (depth < minimumDepth) {
       continue;
     }
-    const anchor = verifiedAnchor(scope, match, item, start);
-    if (anchor !== undefined) {
-      const prefix = scope.content.slice(start, item.matchStart).replace(/(?:\r\n|\n|\r)$/, "");
-      return formatPrefix(scope.mode, item.line, depth, prefix, anchor);
+    const verified = verifiedAnchor(scope, match, item, start);
+    if (verified !== undefined && prefixRetryIsFaithful(scope, item, verified)) {
+      return formatPrefix(
+        scope,
+        match,
+        item,
+        depth,
+        scope.content.slice(verified.start, item.matchStart),
+        verified.encoded,
+      );
     }
+  }
+  const lower = Math.max(scope.offset, item.matchStart - scope.prefixLimit);
+  const window = scope.content.slice(lower, item.matchStart);
+  const lineBreak = Math.max(window.lastIndexOf("\n"), window.lastIndexOf("\r"));
+  const partialStart = boundedAnchorStart(
+    scope,
+    item,
+    lineBreak === -1 ? lower : lower + lineBreak + 1,
+  );
+  const partial = verifiedAnchor(scope, match, item, partialStart);
+  if (partial !== undefined && prefixRetryIsFaithful(scope, item, partial)) {
+    return formatPrefix(
+      scope,
+      match,
+      item,
+      0,
+      scope.content.slice(partial.start, item.matchStart),
+      partial.encoded,
+    );
   }
   return missingPrefix(scope, match, item, starts.length);
 }
 
-function formatPrefix(
-  mode: AmbiguityMode,
+function boundedNewTextRecipe(
+  match: MatchResult,
   line: number,
+  newText: string,
+  side: "prefix" | "suffix",
+): string {
+  const guidance = `Preserve the ${side}${match.strategy === "indent-normalized" ? " and match the candidate's indentation" : ""} in newText.`;
+  if (newText.length > EXCERPT_BYTES || utf8ByteLength(newText) > EXCERPT_BYTES) {
+    return guidance;
+  }
+  const encoded = JSON.stringify(newText);
+  return utf8ByteLength(encoded) > EXCERPT_BYTES
+    ? guidance
+    : `newText for line ${line}: ${encoded}`;
+}
+
+function formatPrefix(
+  scope: TargetedScope,
+  match: MatchResult,
+  item: Replacement,
   depth: number,
-  prefix: string,
+  rawPrefix: string,
   anchor: string,
 ): string {
+  const line = item.line;
+  const prefix = rawPrefix.replace(/(?:\r\n|\n|\r)$/, "");
   const heading =
     depth === 0
       ? `Before the match on line ${line}`
       : `Above line ${line} (${depth === 1 ? `line ${line - 1}` : `lines ${line - depth}-${line - 1}`})`;
-  if (mode === "insert-before") {
+  if (scope.mode === "insert-before") {
     return `${heading}:\n${prefix}`;
   }
   const retry = `Retry for line ${line}: ${anchor}`;
+  const recipe =
+    scope.mode === "replace" || scope.mode === "range-start"
+      ? `${retry}\n${boundedNewTextRecipe(match, line, prefixedReplacement(scope.content, item, rawPrefix), "prefix")}`
+      : retry;
   return depth === 0 || utf8ByteLength(prefix) + utf8ByteLength(anchor) > EXCERPT_BYTES
-    ? retry
-    : `${heading}:\n${prefix}\n${retry}`;
+    ? recipe
+    : `${heading}:\n${prefix}\n${recipe}`;
 }
 
 function missingPrefix(
@@ -363,15 +566,16 @@ function missingPrefix(
   if (scope.mode === "insert-before") {
     return missing;
   }
-  const anchor = suffixAnchor(scope, match, item);
-  if (anchor === undefined) {
+  const suffix = suffixAnchor(scope, match, item);
+  if (suffix === undefined) {
     return missing;
   }
   if (scope.mode === "replace") {
-    return `${missing}\nSuffix retry for line ${item.line} (preserve suffix in plain replacements): ${anchor}`;
+    const newText = item.text + scope.content.slice(item.matchEnd, suffix.end);
+    return `${missing}\nSuffix retry for line ${item.line}: ${suffix.encoded}\n${boundedNewTextRecipe(match, item.line, newText, "suffix")}`;
   }
-  // A suffix would shift a range end or an insert-after position.
-  return `${missing}\nContext for line ${item.line} (not a retry string): ${anchor}`;
+  // A suffix would shift a range start, range end, or insert-after position.
+  return `${missing}\nContext for line ${item.line} (not a retry string): ${suffix.encoded}`;
 }
 
 function ambiguityGuidance(mode: AmbiguityMode): string {
@@ -382,9 +586,20 @@ function ambiguityGuidance(mode: AmbiguityMode): string {
       return 'Use a retry string as oldText with insert: "after" without changing newText:';
     case "insert-before":
       return 'Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:';
+    case "range-start":
     case "replace":
       return "Use a retry string as oldText and keep the added prefix in newText:";
   }
+}
+
+function insertBeforeRetry(item: Replacement, anchor: VerifiedAnchor): string {
+  return `Retry for line ${item.line}: ${anchor.encoded}`;
+}
+
+function insertBeforeGuidance(suffixOnly: boolean): string {
+  return suffixOnly
+    ? 'Use a suffix retry string as oldText with insert: "before" without changing newText:'
+    : 'Use each suffix Retry for line N directly as oldText with insert: "before" without changing newText:';
 }
 
 export function targetedAmbiguity(
@@ -406,10 +621,11 @@ export function targetedAmbiguity(
   const suffixes =
     mode === "insert-before" ? listed.map((item) => suffixAnchor(scope, match, item)) : [];
   const suffixOnly = suffixes.length > 0 && suffixes.every((anchor) => anchor !== undefined);
+  const hasSuffix = suffixes.some((anchor) => anchor !== undefined);
   const hints = listed.map((item, index) => {
     const suffix = suffixes[index];
     if (suffixOnly && suffix !== undefined) {
-      return `Retry for line ${item.line}: ${suffix}`;
+      return insertBeforeRetry(item, suffix);
     }
     const lines = context[index];
     const minimumDepth =
@@ -421,11 +637,12 @@ export function targetedAmbiguity(
             (other, depth) => depth < lines.length && lines[depth] === context[other]?.[depth],
           ) + 1;
     const hint = prefixHint(scope, match, item, minimumDepth);
-    return suffix === undefined ? hint : `${hint}\nSuffix for line ${item.line}: ${suffix}`;
+    return suffix === undefined ? hint : `${hint}\n${insertBeforeRetry(item, suffix)}`;
   });
-  const guidance = suffixOnly
-    ? 'Use a suffix retry string as oldText with insert: "before" without changing newText:'
-    : ambiguityGuidance(mode);
+  let guidance = suffixOnly ? insertBeforeGuidance(true) : ambiguityGuidance(mode);
+  if (!suffixOnly && hasSuffix && mode === "insert-before") {
+    guidance = `${ambiguityGuidance(mode)}\n${insertBeforeGuidance(false)}`;
+  }
   return (
     `\n${guidance}\n${hints.join("\n")}` + (more > 0 ? `\n${more} more matches not shown.` : "")
   );

@@ -1,6 +1,5 @@
 import {
   MAX_REPORTED_FAILURES,
-  PublicationError,
   errorMessage,
   required,
   type EditingExecution,
@@ -30,7 +29,7 @@ import {
   hasSetIdBits,
   writeAndFlushFile,
   inspectEntryInfo,
-  isDefinitePreWriteError,
+  publishFileChange,
   readRegularFileBytes,
   sameFileInfo,
 } from "./fs-io.ts";
@@ -65,6 +64,7 @@ import {
   isWindowsEnv,
   resolveEnvAbsolutePath,
 } from "./paths.ts";
+import { commitMove, type MoveCommitOperations, type TouchDirectories } from "./move.ts";
 import { withEnvRefreshedLocks } from "./queue.ts";
 import {
   createDefaultEnvContext,
@@ -142,27 +142,34 @@ async function assertNoRemovedAncestors<TEnv extends EnvExecutionEnv>(
   if (removed.length === 0 || batch.resolved.length === 1) {
     return;
   }
-  const checked = new Set<string>();
+  const ancestorKeys = new Map<string, string>();
   for (const target of batch.targets) {
-    if (removed.some((item) => item.file.kind === "delete" && item.index === target.index)) {
-      continue;
-    }
     let parent = envParentDir(target.inputPath, target.windows);
-    while (!checked.has(parent)) {
-      checked.add(parent);
-      const ancestor = await resolveCanonicalEnvPath(params.env, parent, params.context, cache, {
-        entry: true,
-        windows: target.windows,
-      });
+    for (;;) {
+      let ancestorKey = ancestorKeys.get(parent);
+      if (ancestorKey === undefined) {
+        const ancestor = await resolveCanonicalEnvPath(params.env, parent, params.context, cache, {
+          entry: true,
+          windows: target.windows,
+        });
+        ancestorKey = ancestor.targetKey;
+        ancestorKeys.set(parent, ancestorKey);
+      }
       const conflict = removed.find(
-        (item) => item.inputPath === parent || item.targetKey === ancestor.targetKey,
+        (item) =>
+          item.index !== target.index &&
+          (item.inputPath === parent || item.targetKey === ancestorKey),
       );
       if (conflict !== undefined) {
         throw new Error(
           `files[${target.index}] depends on an ancestor removed by files[${conflict.index}] (${parent}). No changes were written.`,
         );
       }
-      parent = envParentDir(parent, target.windows);
+      const next = envParentDir(parent, target.windows);
+      if (next === parent) {
+        break;
+      }
+      parent = next;
     }
   }
 }
@@ -172,6 +179,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
   private readonly params: EnvExecutionParams<TEnv>;
   private readonly receipts: BatchReceipts;
   private readonly windows: boolean;
+  private readonly caseCache = new Map<string, boolean>();
 
   constructor(files: readonly MutationInput[], params: EnvExecutionParams<TEnv>, windows: boolean) {
     this.files = files;
@@ -196,45 +204,58 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
   }
 
   private async resolveBatch(): Promise<ResolvedEnvBatch> {
+    const { env, context } = this.params;
+    const outcomes = await Promise.all(
+      this.files.map(async (file, index) => {
+        try {
+          throwIfEnvAborted(context.abortSignal);
+          const source = {
+            index,
+            ...(await resolveCanonicalEnvPath(env, file.path, context, this.caseCache, {
+              entry: isEntryMutation(file),
+              windows: this.windows,
+            })),
+          };
+          const moveTo = file.kind === "patch" ? file.patch.moveTo : undefined;
+          const destination =
+            moveTo === undefined
+              ? undefined
+              : {
+                  index,
+                  ...(await resolveCanonicalEnvPath(env, moveTo, context, this.caseCache, {
+                    entry: true,
+                    windows: this.windows,
+                  })),
+                };
+          return { ok: true as const, index, file, source, destination };
+        } catch (error) {
+          return { ok: false as const, index, error };
+        }
+      }),
+    );
     const resolved: ResolvedEnvMutation[] = [];
     const targets: EnvQueueTarget[] = [];
-    const cache = new Map<string, boolean>();
-    const { env, context } = this.params;
-    for (const [index, file] of this.files.entries()) {
-      throwIfEnvAborted(this.params.context.abortSignal);
-      try {
-        const source = {
-          index,
-          ...(await resolveCanonicalEnvPath(env, file.path, context, cache, {
-            entry: isEntryMutation(file),
-            windows: this.windows,
-          })),
-        };
-        const moveTo = file.kind === "patch" ? file.patch.moveTo : undefined;
-        const destination =
-          moveTo === undefined
-            ? undefined
-            : {
-                index,
-                ...(await resolveCanonicalEnvPath(env, moveTo, context, cache, {
-                  entry: true,
-                  windows: this.windows,
-                })),
-              };
-        resolved.push({ file, ...source, destination });
-        targets.push(source);
-        if (destination !== undefined) {
-          targets.push(destination);
-        }
-      } catch (error) {
-        this.receipts.fail([index]);
-        throw this.receipts.failure(
-          `files[${index}]: ${errorMessage(error)} No changes were written.`,
-        );
+    for (const outcome of outcomes) {
+      if (!outcome.ok) {
+        this.receipts.fail([outcome.index]);
+        const reason = errorMessage(outcome.error);
+        const suffix = reason.endsWith("No changes were written.")
+          ? ""
+          : " No changes were written.";
+        throw this.receipts.failure(`files[${outcome.index}]: ${reason}${suffix}`);
+      }
+      resolved.push({
+        file: outcome.file,
+        ...outcome.source,
+        destination: outcome.destination,
+      });
+      targets.push(outcome.source);
+      if (outcome.destination !== undefined) {
+        targets.push(outcome.destination);
       }
     }
     assertDistinctEnvTargets(targets, this.params.duplicateTargetHint);
-    await assertNoRemovedAncestors(this.params, { resolved, targets }, cache);
+    await assertNoRemovedAncestors(this.params, { resolved, targets }, this.caseCache);
     return { resolved, targets };
   }
 
@@ -469,43 +490,69 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     const plans = new Map<number, EnvPlannedMutation>();
     const contentFailures: ContentFailure[] = [];
     const omittedFailureIndices: number[] = [];
-    const { env } = this.params;
-    for (const item of batch.resolved) {
-      throwIfEnvAborted(this.params.context.abortSignal);
-      const displayPath = envDisplayPath(item.inputPath, env.cwd, item.windows);
-      const recordSize = (bytes: number): void => {
-        this.receipts.sourceSize(item.index, bytes);
-      };
-      try {
-        const plan = isEntryMutation(item.file)
-          ? await this.planEntry({ ...item, file: item.file }, displayPath, recordSize)
-          : await this.planContent({ ...item, file: item.file }, displayPath, recordSize);
-        const evidence = await this.receipts.prepare(
-          item.index,
-          toReceiptPlan(plan),
-          plan.originalText,
-          plan.nextText,
-          diffs,
-        );
-        plans.set(item.index, plan);
-        this.receipts.plan(item.index, evidence);
-        this.reportProgress(
-          `${this.params.preview ? "Previewed" : "Planned"} ${plans.size}/${this.files.length}: ${plan.displayPath}. ${this.params.preview ? "No files written." : "No targets published."}`,
-        );
-      } catch (error) {
-        this.receipts.fail([item.index]);
-        if (
-          !(error instanceof FileContentPlanError) ||
-          this.params.context.abortSignal?.aborted === true
-        ) {
-          throw this.receipts.failure(`files[${item.index}]: ${errorMessage(error)}`);
+    const { env, context } = this.params;
+    const outcomes = await Promise.all(
+      batch.resolved.map(async (item) => {
+        const displayPath = envDisplayPath(item.inputPath, env.cwd, item.windows);
+        let sourceSize: number | undefined;
+        const recordSize = (bytes: number): void => {
+          sourceSize = bytes;
+        };
+        try {
+          throwIfEnvAborted(context.abortSignal);
+          const plan = isEntryMutation(item.file)
+            ? await this.planEntry({ ...item, file: item.file }, displayPath, recordSize)
+            : await this.planContent({ ...item, file: item.file }, displayPath, recordSize);
+          const evidence = await this.receipts.prepare(
+            item.index,
+            toReceiptPlan(plan),
+            plan.originalText,
+            plan.nextText,
+            diffs,
+          );
+          throwIfEnvAborted(context.abortSignal);
+          return { ok: true as const, item, plan, evidence, sourceSize };
+        } catch (error) {
+          return { ok: false as const, item, error, sourceSize };
         }
-        if (contentFailures.length < MAX_REPORTED_FAILURES) {
-          contentFailures.push({ index: item.index, error });
-        } else {
-          omittedFailureIndices.push(item.index);
-        }
+      }),
+    );
+    const recordFailure = (index: number, error: unknown): void => {
+      this.receipts.fail([index]);
+      if (!(error instanceof FileContentPlanError) || context.abortSignal?.aborted === true) {
+        const message = `files[${index}]: ${errorMessage(error)}`;
+        const earlier =
+          contentFailures.length + omittedFailureIndices.length > 0
+            ? `\n\nEarlier planning failures (not attempted):\n\n${formatFailures(contentFailures, omittedFailureIndices, false)}`
+            : "";
+        throw this.receipts.failure(`${message}${earlier}`);
       }
+      if (contentFailures.length < MAX_REPORTED_FAILURES) {
+        contentFailures.push({ index, error });
+      } else {
+        omittedFailureIndices.push(index);
+      }
+    };
+    for (const outcome of outcomes) {
+      if (outcome.sourceSize !== undefined) {
+        this.receipts.sourceSize(outcome.item.index, outcome.sourceSize);
+      }
+      if (!outcome.ok) {
+        recordFailure(outcome.item.index, outcome.error);
+        continue;
+      }
+      try {
+        throwIfEnvAborted(context.abortSignal);
+      } catch (error) {
+        recordFailure(outcome.item.index, error);
+        continue;
+      }
+      const { item, plan, evidence } = outcome;
+      plans.set(item.index, plan);
+      this.receipts.plan(item.index, evidence);
+      this.reportProgress(
+        `${this.params.preview ? "Previewed" : "Planned"} ${plans.size}/${this.files.length}: ${plan.displayPath}. ${this.params.preview ? "No files written." : "No targets published."}`,
+      );
     }
     return { plans, contentFailures, omittedFailureIndices };
   }
@@ -599,146 +646,19 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
   ): Promise<Uint8Array> {
     const { env } = this.params;
     const current = await readRegularFileBytes(env, plan.inputPath, plan.displayPath, context);
-    const entry = await inspectEntryInfo(env, plan.inputPath, plan.displayPath, context);
-    if (current === undefined || entry === undefined) {
+    if (current === undefined) {
       throw new Error("Move source changed during publication");
     }
-    if (hasSetIdBits(entry)) {
+    if (hasSetIdBits(current.info)) {
       throw new Error("Move source gained setuid or setgid bits during publication");
     }
-    if (entry.mode !== plan.entry.mode) {
+    if (current.info.mode !== plan.entry.mode) {
       throw new Error("Move source mode changed during publication");
-    }
-    if (!sameFileInfo(current.info, entry)) {
-      throw new Error("Move source changed during publication");
     }
     return current.bytes;
   }
 
-  private async restoreMoveSource(
-    plan: Extract<EnvPlannedMutation, { readonly operation: "move" }>,
-    original: Uint8Array,
-    attemptedRename: boolean,
-    written: boolean,
-    error: unknown,
-  ): Promise<never> {
-    const { env, context } = this.params;
-    // Mandatory cleanup must not inherit cancellation from the failed operation.
-    const cleanup: EnvContext = {
-      abortSignal: undefined,
-      telemetry: context.telemetry,
-      value: context.value.bind(context),
-      toString: () => context.toString(),
-    };
-    try {
-      const current = await this.readMoveSourceAfterWrite(plan, cleanup);
-      if (!bytesEqual(current, original)) {
-        if (!written || !bytesEqual(current, plan.nextBytes)) {
-          throw new Error("Move source changed during publication");
-        }
-        await writeAndFlushFile(
-          env,
-          plan.inputPath,
-          plan.displayPath,
-          plan.canonicalTarget,
-          original,
-          cleanup,
-        );
-      }
-    } catch (rollback) {
-      throw new PublicationError(
-        `${errorMessage(error)} Failed to restore ${plan.displayPath}: ${errorMessage(rollback)}`,
-        [],
-        attemptedRename
-          ? [plan.canonicalTarget, plan.canonicalDestination]
-          : [plan.canonicalTarget],
-        rollback,
-      );
-    }
-    throw new Error(
-      `${errorMessage(error)} The original content of ${plan.displayPath} is intact.`,
-      { cause: error },
-    );
-  }
-
-  private async commitMove(
-    plan: Extract<EnvPlannedMutation, { readonly operation: "move" }>,
-    warn: (messages: readonly string[]) => void,
-  ): Promise<void> {
-    const { env, context } = this.params;
-    await this.assertMoveSourceCurrent(plan);
-    await this.assertMoveDestinationAbsent(plan);
-    const directories = await this.parentChain(plan.destinationPath, plan.destinationWindows);
-    if (directories.length > 1) {
-      const created = await env.createDir(required(directories[0]), { recursive: true }, context);
-      if (!created.ok) {
-        throw created.error;
-      }
-      await this.assertMoveSourceCurrent(plan);
-    }
-    const original = plan.snapshot?.bytes;
-    const edited = original !== undefined && !bytesEqual(original, plan.nextBytes);
-    const movedPaths = [plan.canonicalTarget, plan.canonicalDestination];
-    if (edited) {
-      let written = false;
-      try {
-        await writeAndFlushFile(
-          env,
-          plan.inputPath,
-          plan.displayPath,
-          plan.canonicalTarget,
-          plan.nextBytes,
-          context,
-          () => {
-            written = true;
-          },
-        );
-      } catch (error) {
-        return this.restoreMoveSource(plan, original, false, written, error);
-      }
-      try {
-        const current = await this.readMoveSourceAfterWrite(plan, context);
-        if (!bytesEqual(current, plan.nextBytes)) {
-          throw new Error("Move source changed during publication");
-        }
-      } catch (error) {
-        throw new PublicationError(
-          `Cannot verify ${plan.displayPath} before moving: ${errorMessage(error)}`,
-          [],
-          [plan.canonicalTarget],
-          error,
-        );
-      }
-    }
-    let attemptedRename = false;
-    try {
-      await this.assertMoveDestinationAbsent(plan);
-      attemptedRename = true;
-      const renamed = await env.renameFile(plan.inputPath, plan.destinationPath, context);
-      if (!renamed.ok) {
-        throw new PublicationError(
-          `Failed to move ${plan.displayPath} to ${plan.destinationDisplayPath}: ${renamed.error.message}`,
-          [],
-          isDefinitePreWriteError(renamed.error.code) ? [] : movedPaths,
-          renamed.error,
-        );
-      }
-    } catch (error) {
-      if (edited) {
-        return this.restoreMoveSource(plan, original, attemptedRename, true, error);
-      }
-      throw error;
-    }
-    directories.push(envParentDir(plan.inputPath, plan.windows));
-    warn(
-      await flushDirectories(env, directories, movedPaths, plan.destinationDisplayPath, context),
-    );
-  }
-
-  private async commitPlan(
-    plan: EnvPlannedMutation,
-    warn: (messages: readonly string[]) => void,
-  ): Promise<void> {
+  private async commitPlan(plan: EnvPlannedMutation, touch: TouchDirectories): Promise<void> {
     const { env, context } = this.params;
     throwIfEnvAborted(context.abortSignal);
     switch (plan.operation) {
@@ -784,15 +704,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
           plan.nextBytes,
           context,
         );
-        warn(
-          await flushDirectories(
-            env,
-            directories,
-            [plan.canonicalTarget],
-            plan.displayPath,
-            context,
-          ),
-        );
+        await touch(directories, [plan.canonicalTarget]);
         return;
       }
       case "delete": {
@@ -802,36 +714,25 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
             `File changed on disk during delete: ${plan.displayPath}. No changes were written.`,
           );
         }
-        const removed = await env.remove(
-          plan.inputPath,
-          { recursive: false, force: false },
-          context,
+        await publishFileChange(`delete ${plan.displayPath}`, plan.canonicalTarget, () =>
+          env.remove(plan.inputPath, { recursive: false, force: false }, context),
         );
-        if (!removed.ok) {
-          const uncertain = isDefinitePreWriteError(removed.error.code)
-            ? []
-            : [plan.canonicalTarget];
-          throw new PublicationError(
-            `Failed to delete ${plan.displayPath}: ${removed.error.message}`,
-            [],
-            uncertain,
-            removed.error,
-          );
-        }
-        warn(
-          await flushDirectories(
-            env,
-            [envParentDir(plan.inputPath, plan.windows)],
-            [plan.canonicalTarget],
-            plan.displayPath,
-            context,
-          ),
-        );
+        await touch([envParentDir(plan.inputPath, plan.windows)], [plan.canonicalTarget]);
         return;
       }
-      case "move":
-        await this.commitMove(plan, warn);
+      case "move": {
+        const operations: MoveCommitOperations = {
+          env,
+          context,
+          assertMoveSourceCurrent: (target) => this.assertMoveSourceCurrent(target),
+          assertMoveDestinationAbsent: (target) => this.assertMoveDestinationAbsent(target),
+          parentChain: (path, windows) => this.parentChain(path, windows),
+          readMoveSourceAfterWrite: (target, cleanup) =>
+            this.readMoveSourceAfterWrite(target, cleanup),
+        };
+        await commitMove(operations, plan, touch);
         return;
+      }
     }
   }
 
@@ -842,8 +743,15 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
         `Publishing ${plan.displayPath} (${this.receipts.completedCount()}/${plans.size} files complete).`,
       );
       try {
-        await this.commitPlan(plan, (messages) => {
-          this.receipts.warnings(index, messages);
+        await this.commitPlan(plan, async (directories, paths) => {
+          const warnings = await flushDirectories(
+            this.params.env,
+            directories,
+            paths,
+            plan.displayPath,
+            this.params.context,
+          );
+          this.receipts.warnings(index, warnings);
         });
         this.receipts.complete(index, required(receiptPlans.get(index)));
         this.reportProgress(

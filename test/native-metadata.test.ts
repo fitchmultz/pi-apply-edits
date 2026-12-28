@@ -85,12 +85,15 @@ nodeTest("existing file mode is preserved", async () => {
     await writeFile(path, "echo before\n");
     await chmod(path, 0o751);
 
-    await replaceTextInFiles(
+    const result = await replaceTextInFiles(
       { files: [{ path, edits: [{ oldText: "before", newText: "after" }] }] },
       directory,
     );
 
+    assert.equal(result.details.error, undefined, result.summary);
+    assert.equal(result.details.files[0]?.status, "applied");
     assert.equal((await stat(path)).mode & 0o777, 0o751);
+    assert.equal(await readFile(path, "utf8"), "echo after\n");
   });
 });
 
@@ -1045,6 +1048,7 @@ nodeTest(
             );
             assert.equal(await readFile(path, "utf8"), "before\n");
           },
+          { native: false },
         );
       } finally {
         if (prefix !== undefined) {

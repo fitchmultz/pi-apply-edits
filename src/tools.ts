@@ -1,3 +1,4 @@
+import { accessSync, constants, statSync } from "node:fs";
 import type { ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, type Component, type Text } from "@earendil-works/pi-tui";
 import type { Static, TSchema } from "typebox";
@@ -11,20 +12,23 @@ import {
 import { isRecord } from "./editing/contracts.ts";
 import {
   patchSchema,
+  normalizePatchArguments,
+  normalizeStructuredArray,
   preparePatchArguments,
   prepareReplaceTextArguments,
   prepareWriteFilesArguments,
+  previewRequested,
   replaceTextSchema,
   writeFilesSchema,
 } from "./editing/schemas.ts";
 import { bindPatchPaths, readPatch, PATCH_GRAMMAR } from "./patch/parser.ts";
-import { editingResultRenderer, updateText } from "./tool-rendering.ts";
+import { displayToolPath, editingResultRenderer, updateText } from "./tool-rendering.ts";
 import { receiptSchema, toolResult } from "./tool-results.ts";
 
 export { EDITING_TOOL_NAMES } from "./editing/contracts.ts";
 
 export { patchSchema, replaceTextSchema, writeFilesSchema };
-export type ReplaceTextParameters = Static<typeof replaceTextSchema>;
+type ReplaceTextParameters = Static<typeof replaceTextSchema>;
 export type WriteFilesParameters = Static<typeof writeFilesSchema>;
 
 type Details = ApplyEditsBatchDetails | undefined;
@@ -40,8 +44,8 @@ interface EditingTool<T extends TSchema> extends ToolDefinition<T, Details, unkn
 type PatchTool = EditingTool<typeof patchSchema>;
 type ReplaceTool = EditingTool<typeof replaceTextSchema>;
 type WriteTool = EditingTool<typeof writeFilesSchema>;
-export type EditingTools = [PatchTool, ReplaceTool, WriteTool];
-export type EditingCwdResolver = (ctx?: ExtensionContext) => string;
+type EditingTools = [PatchTool, ReplaceTool, WriteTool];
+type EditingCwdResolver = (ctx?: ExtensionContext) => string;
 
 export interface EditingCallTracker {
   readonly start: (toolCallId: string, rawArgs: unknown) => void;
@@ -183,6 +187,18 @@ export function createEditingTools(
   return [createPatchTool(admission), createReplaceTool(admission), createWriteTool(admission)];
 }
 
+function validateExecutionDirectory(cwd: string): string {
+  try {
+    if (!statSync(cwd).isDirectory()) {
+      throw new Error("not a directory");
+    }
+    accessSync(cwd, constants.X_OK);
+  } catch (cause) {
+    throw new Error(`Working directory unavailable: ${cwd}`, { cause });
+  }
+  return cwd;
+}
+
 /**
  * OpenAI grammar sampling carries only the patch text, so `preview` exists only where the
  * provider sends JSON arguments.
@@ -193,7 +209,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     name: "apply_patch",
     label: "apply patch",
     description:
-      "Codex patch; one section per path. Add/move never overwrite. Atomic per file; matching files apply. Give EACH @@ unique remaining source context, never just `}` or `});`. Insert +lines BEFORE the next unique context line. Append: bare @@ then +lines only. Keeps BOM, EOLs and untouched bytes; added indent is literal.",
+      "Codex patch; one section per path. Add/move never overwrite. Atomic per file; matching files apply. Give EACH @@ unique remaining source context, never just `}` or `});`. Insert +lines BEFORE the next unique context line. Append: bare @@ then +lines only. Keeps BOM, EOLs and untouched bytes; added indent is literal. Raw patch text always applies immediately without preview.",
     promptSnippet: "Patch, create, move or delete files",
     parameters: patchSchema,
     constrainedSampling: { type: "grammar", variants: { openai_lark: PATCH_GRAMMAR } },
@@ -215,7 +231,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
       };
     },
     async execute(id, params, signal, onUpdate, ctx) {
-      const cwd = admission.resolve(id, params, ctx);
+      const cwd = validateExecutionDirectory(admission.resolve(id, params, ctx));
       return toolResult(
         await applyPatchToFiles(params.input, cwd, params.preview === true, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
@@ -225,21 +241,32 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     renderCall(args, theme, context) {
       let paths = "patch";
       let parsed = false;
-      const rawArgs: unknown = args;
-      if (isRecord(rawArgs) && typeof rawArgs.input === "string") {
-        try {
+      let rawArgs: unknown = args;
+      try {
+        rawArgs = normalizePatchArguments(args);
+        if (isRecord(rawArgs) && typeof rawArgs.input === "string") {
           const operations = readPatch(rawArgs.input).operations;
           if (operations.length > 0) {
-            paths = operations
-              .map((operation) => replaceControlCharacters(operation.path))
-              .join(", ");
+            const shown = operations.slice(0, 3).map((operation) => {
+              const source = replaceControlCharacters(displayToolPath(operation.path, context.cwd));
+              if (operation.kind === "update" && operation.moveTo !== undefined) {
+                const destination = replaceControlCharacters(
+                  displayToolPath(operation.moveTo, context.cwd),
+                );
+                return `${source} → ${destination}`;
+              }
+              return source;
+            });
+            const overflow = operations.length > 3 ? `, … ${operations.length - 3} more` : "";
+            paths = `${shown.join(", ")}${overflow}`;
             parsed = true;
           }
-        } catch {
-          // Streaming input can be incomplete.
         }
+      } catch {
+        // Streaming input can be incomplete.
       }
-      const previewPrefix = isRecord(rawArgs) && rawArgs.preview === true ? "preview; " : "";
+      const previewPrefix =
+        isRecord(rawArgs) && previewRequested(rawArgs.preview) ? "preview; " : "";
       const color = parsed || context.argsComplete ? "accent" : "muted";
       return updateText(
         context.lastComponent,
@@ -271,7 +298,7 @@ function createReplaceTool(admission: CwdAdmission): ReplaceTool {
       });
     },
     async execute(id, params, signal, onUpdate, ctx) {
-      const cwd = admission.resolve(id, params, ctx);
+      const cwd = validateExecutionDirectory(admission.resolve(id, params, ctx));
       return toolResult(
         await replaceTextInFiles(params, cwd, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
@@ -301,7 +328,7 @@ function createWriteTool(admission: CwdAdmission): WriteTool {
       });
     },
     async execute(id, params, signal, onUpdate, ctx) {
-      const cwd = admission.resolve(id, params, ctx);
+      const cwd = validateExecutionDirectory(admission.resolve(id, params, ctx));
       return toolResult(
         await writeFiles(params, cwd, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
@@ -334,15 +361,18 @@ function bindFilePaths<File extends { path: string }>(
  * Pi draws the header from the arguments as the model sent them, including a call that
  * `prepareArguments` then refuses: `files` can be missing, incomplete, or the array as a JSON string.
  */
-function structuredCallLabel(args: unknown): {
+function structuredCallLabel(
+  args: unknown,
+  cwd: string,
+): {
   readonly label: string;
   readonly hasPaths: boolean;
 } {
   if (!isRecord(args)) {
     return { label: "", hasPaths: false };
   }
-  const files = Array.isArray(args.files) ? args.files : [];
-  const previewPrefix = args.preview === true ? "preview; " : "";
+  const files = normalizeStructuredArray(args.files, isRecord) ?? [];
+  const previewPrefix = previewRequested(args.preview) ? "preview; " : "";
   if (files.length === 0) {
     return { label: previewPrefix, hasPaths: false };
   }
@@ -352,7 +382,7 @@ function structuredCallLabel(args: unknown): {
     .map((file) => {
       if (isRecord(file) && typeof file.path === "string" && file.path.length > 0) {
         hasPaths = true;
-        return replaceControlCharacters(file.path);
+        return replaceControlCharacters(displayToolPath(file.path, cwd));
       }
       return "…";
     })
@@ -365,10 +395,14 @@ function renderStructuredCall(
   toolName: string,
   args: unknown,
   theme: Theme,
-  context: { readonly argsComplete: boolean; readonly lastComponent: Component | undefined },
+  context: {
+    readonly argsComplete: boolean;
+    readonly lastComponent: Component | undefined;
+    readonly cwd: string;
+  },
 ): Text {
   const title = theme.fg("toolTitle", theme.bold(`${toolName} `));
-  const { label, hasPaths } = structuredCallLabel(args);
+  const { label, hasPaths } = structuredCallLabel(args, context.cwd);
   if (!hasPaths) {
     const fallback = context.argsComplete || label.endsWith("…") ? label : `${label}…`;
     return updateText(

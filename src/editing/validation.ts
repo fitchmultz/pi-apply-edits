@@ -19,18 +19,9 @@ function validatePath(path: unknown): void {
   }
   validateText(path, "path");
 }
-function isArrayValue(value: unknown): boolean {
-  return Array.isArray(value);
-}
-/** Copy the list before progress callbacks can append edits to a later file.
- * Leave malformed and oversized inputs to batch validation without expanding them. */
-export function snapshotEdits(
-  edits: readonly ReadonlyTargetedEdit[],
-): readonly ReadonlyTargetedEdit[] {
-  return isArrayValue(edits) && edits.length <= MAX_EDITS_PER_FILE ? [...edits] : edits;
-}
 function validateEdits(edits: readonly ReadonlyTargetedEdit[]): void {
-  if (!isArrayValue(edits)) {
+  const candidate: unknown = edits;
+  if (!Array.isArray(candidate)) {
     throw new Error("edits must be an array");
   }
   if (edits.length === 0) {

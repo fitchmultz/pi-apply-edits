@@ -202,77 +202,90 @@ async function assertMalformedWriteRequestsReceiveReceipts(directory: string): P
   }
 }
 
-nodeTest("write controls and preview reject invalid types without writing", async () => {
-  await inTemporaryDirectory(async (directory) => {
-    await writeFile(join(directory, "file"), "before\n");
-    const tool = createEditingTools().find((candidate) => candidate.name === "write_files");
-    assert(tool?.prepareArguments);
-    const prepareArguments = tool.prepareArguments;
-    for (const flag of ["preserveFormatting", "preview"]) {
+nodeTest(
+  "write controls leave preserveFormatting to host validation and coerce preview",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await writeFile(join(directory, "file"), "before\n");
+      const tool = createEditingTools().find((candidate) => candidate.name === "write_files");
+      assert(tool?.prepareArguments);
+      const prepareArguments = tool.prepareArguments;
       for (const value of ["false", 0]) {
-        const file = {
-          path: "file",
-          content: "after\n",
-          mode: "replace",
-          ...(flag === "preserveFormatting" ? { [flag]: value } : {}),
-        };
-        assert.throws(
-          () =>
-            prepareArguments({
-              files: [file],
-              ...(flag === "preview" ? { [flag]: value } : {}),
-            }),
-          new RegExp(`${flag} must be a boolean`),
-        );
+        const prepared = prepareArguments({
+          files: [{ path: "file", content: "after\n", mode: "replace", preserveFormatting: value }],
+        });
+        assert.partialDeepStrictEqual(prepared, { files: [{ preserveFormatting: value }] });
       }
-    }
-    await Promise.all(
-      ["\0", "\ud800"].map((content) =>
-        assertFailure(
-          writeFiles(
-            { files: [{ path: "file", content, mode: "replace", preserveFormatting: false }] },
-            directory,
-          ),
-          /NUL|valid Unicode/,
-        ),
-      ),
-    );
-    const invalidMode: unknown = await Reflect.apply(writeFiles, undefined, [
-      {
-        files: [
-          { path: "file", content: "after", mode: "create" },
-          { path: "second", content: "after", mode: "invalid" },
-        ],
-      },
-      directory,
-    ]);
-    assert(typeof invalidMode === "object" && invalidMode !== null && "details" in invalidMode);
-    const details = invalidMode.details;
-    assert(typeof details === "object" && details !== null && "error" in details);
-    assert(typeof details.error === "string");
-    assert.match(details.error, /mode must be/);
-    // An invalid request still names every resolvable input instead of dropping the evidence.
-    const files = "files" in details ? details.files : undefined;
-    assert(Array.isArray(files));
-    const rows = files.map((file: unknown) => {
-      assert(typeof file === "object" && file !== null);
-      const path = "path" in file ? file.path : undefined;
-      const status = "status" in file ? file.status : undefined;
-      const operation = "operation" in file ? file.operation : undefined;
-      assert(
-        typeof path === "string" && typeof status === "string" && typeof operation === "string",
+      for (const value of ["false", "0", 0]) {
+        const prepared = prepareArguments({
+          files: [{ path: "file", content: "after\n", mode: "replace" }],
+          preview: value,
+        });
+        assert.partialDeepStrictEqual(prepared, { preview: false });
+      }
+      for (const value of ["true", "1", 1]) {
+        const prepared = prepareArguments({
+          files: [{ path: "file", content: "after\n", mode: "replace" }],
+          preview: value,
+        });
+        assert.partialDeepStrictEqual(prepared, { preview: true });
+      }
+      assert.throws(
+        () =>
+          prepareArguments({
+            files: [{ path: "file", content: "after\n", mode: "replace" }],
+            preview: "maybe",
+          }),
+        /preview must be a boolean/,
       );
-      return [basename(path), status, operation];
+      await Promise.all(
+        ["\0", "\ud800"].map((content) =>
+          assertFailure(
+            writeFiles(
+              { files: [{ path: "file", content, mode: "replace", preserveFormatting: false }] },
+              directory,
+            ),
+            /NUL|valid Unicode/,
+          ),
+        ),
+      );
+      const invalidMode: unknown = await Reflect.apply(writeFiles, undefined, [
+        {
+          files: [
+            { path: "file", content: "after", mode: "create" },
+            { path: "second", content: "after", mode: "invalid" },
+          ],
+        },
+        directory,
+      ]);
+      assert(typeof invalidMode === "object" && invalidMode !== null && "details" in invalidMode);
+      const details = invalidMode.details;
+      assert(typeof details === "object" && details !== null && "error" in details);
+      assert(typeof details.error === "string");
+      assert.match(details.error, /mode must be/);
+      // An invalid request still names every resolvable input instead of dropping the evidence.
+      const files = "files" in details ? details.files : undefined;
+      assert(Array.isArray(files));
+      const rows = files.map((file: unknown) => {
+        assert(typeof file === "object" && file !== null);
+        const path = "path" in file ? file.path : undefined;
+        const status = "status" in file ? file.status : undefined;
+        const operation = "operation" in file ? file.operation : undefined;
+        assert(
+          typeof path === "string" && typeof status === "string" && typeof operation === "string",
+        );
+        return [basename(path), status, operation];
+      });
+      assert.deepEqual(rows, [
+        ["file", "unattempted", "create"],
+        ["second", "unattempted", "rewrite"],
+      ]);
+      await assertMalformedWriteRequestsReceiveReceipts(directory);
+      assert.equal(await readFile(join(directory, "file"), "utf8"), "before\n");
+      assert.deepEqual(await readdir(directory), ["file"]);
     });
-    assert.deepEqual(rows, [
-      ["file", "unattempted", "create"],
-      ["second", "unattempted", "rewrite"],
-    ]);
-    await assertMalformedWriteRequestsReceiveReceipts(directory);
-    assert.equal(await readFile(join(directory, "file"), "utf8"), "before\n");
-    assert.deepEqual(await readdir(directory), ["file"]);
-  });
-});
+  },
+);
 
 nodeTest(
   "preview shares ordered range, normalization, insertion, and create planning without staging",
@@ -434,6 +447,8 @@ nodeTest(
       try {
         const preview = await replaceTextInFiles({ ...request, preview: true }, directory);
         assert.equal(preview.details.preview, true);
+        assert.equal(preview.details.error, undefined, preview.summary);
+        assert.match(preview.details.files[0]?.diff ?? "", /-before\n\+after/);
         assert.equal(await readFile(path, "utf8"), "before\n");
         await t.test(
           "read-only commit refuses a non-root POSIX write",
@@ -738,34 +753,31 @@ nodeTest("malformed batch recovery does not read a throwing edits accessor twice
   });
 });
 
-nodeTest("progress callback failures still report files already committed", async () => {
+nodeTest("progress callback failures do not abort edits or discard receipts", async () => {
   await inTemporaryDirectory(async (directory) => {
-    await assertFailure(
-      writeFiles(
-        {
-          files: [
-            { path: "first.txt", content: "first\n", mode: "create" },
-            { path: "last.txt", content: "last\n", mode: "create" },
-          ],
-        },
-        directory,
-        undefined,
-        (progress) => {
-          if (progress.startsWith("Completed")) {
-            throw new Error("progress consumer failed");
-          }
-        },
-      ),
-      (error: unknown) => {
-        assert(error instanceof Error);
-        assert.match(error.message, /Completed: first\.txt\n/);
-        assert.match(error.message, /Failed or uncertain: none\n/);
-        assert.match(error.message, /Unattempted: last\.txt\n/);
-        return true;
+    const result = await writeFiles(
+      {
+        files: [
+          { path: "first.txt", content: "first\n", mode: "create" },
+          { path: "last.txt", content: "last\n", mode: "create" },
+        ],
+      },
+      directory,
+      undefined,
+      (progress) => {
+        if (progress.startsWith("Completed")) {
+          throw new Error("progress consumer failed");
+        }
       },
     );
+    assert.equal(result.details.error, undefined, result.summary);
+    const root = await realpath(directory);
+    assert.deepEqual(result.details.modifiedFiles, [
+      join(root, "first.txt"),
+      join(root, "last.txt"),
+    ]);
     assert.equal(await readFile(join(directory, "first.txt"), "utf8"), "first\n");
-    await assert.rejects(lstat(join(directory, "last.txt")), /ENOENT/);
+    assert.equal(await readFile(join(directory, "last.txt"), "utf8"), "last\n");
   });
 });
 
@@ -961,21 +973,25 @@ nodeTest("sibling creates reject alias-spelled missing roots before publication"
       return;
     }
 
-    await assertFailure(
-      () =>
-        writeFiles(
-          {
-            files: [
-              { path: "Shared/a.txt", content: "A\n", mode: "create" },
-              { path: "shared/b.txt", content: "B\n", mode: "create" },
-            ],
-          },
-          directory,
-        ),
-      /alias spellings/,
+    const result = await writeFiles(
+      {
+        files: [
+          { path: "Shared/a.txt", content: "A\n", mode: "create" },
+          { path: "shared/b.txt", content: "B\n", mode: "create" },
+          { path: "other/c.txt", content: "C\n", mode: "create" },
+        ],
+      },
+      directory,
+    );
+    assert(result.details.error !== undefined);
+    assert.match(result.details.error, /files\[0, 1\] use alias spellings/);
+    assert.deepEqual(
+      result.details.files.map((file) => file.status),
+      ["failed", "failed", "unattempted"],
     );
     await assert.rejects(() => readFile(join(directory, "shared/a.txt"), "utf8"), /ENOENT/);
     await assert.rejects(() => readFile(join(directory, "Shared/b.txt"), "utf8"), /ENOENT/);
+    await assert.rejects(() => readFile(join(directory, "other/c.txt"), "utf8"), /ENOENT/);
   });
 });
 

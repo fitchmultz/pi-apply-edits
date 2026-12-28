@@ -24,6 +24,18 @@ import { filePath, singleDetails, assertFailure, inTemporaryDirectory } from "./
 setDefaultMutationQueueAdapter(pi);
 const { createEditTool, withFileMutationQueue } = pi;
 
+async function caseInsensitiveDirectory(directory: string): Promise<boolean> {
+  const probe = join(directory, "CaseProbe.tmp");
+  await writeFile(probe, "");
+  try {
+    return nodeFs.statSync(probe).ino === nodeFs.statSync(join(directory, "caseprobe.tmp")).ino;
+  } catch {
+    return false;
+  } finally {
+    await nodeFs.promises.unlink(probe);
+  }
+}
+
 async function withTimeout<T>(promise: Promise<T>, label: string, milliseconds = 3000): Promise<T> {
   const controller = new AbortController();
   try {
@@ -627,8 +639,12 @@ nodeTest("concurrent creates three deep under one missing root all publish", asy
 nodeTest(
   "concurrent creates of one path spelled two ways do not both claim it",
   { skip: process.platform !== "darwin" },
-  async () => {
+  async (t) => {
     await inTemporaryDirectory(async (directory) => {
+      if (!(await caseInsensitiveDirectory(directory))) {
+        t.skip("Requires a case-insensitive filesystem");
+        return;
+      }
       // Two create-only requests cannot both claim one native target.
       const outcomes = await Promise.all([
         writeFiles(
@@ -977,9 +993,13 @@ nodeTest("local create locks stay stable as missing ancestors are published", as
 nodeTest(
   "whole-path folding dedupes a batch when an ancestor appears with different case",
   { skip: process.platform !== "darwin" },
-  async () => {
+  async (t) => {
     await inTemporaryDirectory(async (directory) => {
       const canonicalDirectory = await realpath(directory);
+      if (!(await caseInsensitiveDirectory(canonicalDirectory))) {
+        t.skip("Requires a case-insensitive filesystem");
+        return;
+      }
       const root = join(canonicalDirectory, "R");
       const upperTarget = join(root, "b.txt");
       const lowerTarget = join(canonicalDirectory, "r/b.txt");

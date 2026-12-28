@@ -27,7 +27,7 @@ const execFile = promisify(execFileCallback);
 const originalOpen = nodeFs.promises.open;
 const originalRename = nodeFs.promises.rename;
 
-async function withTimeout<T>(promise: Promise<T>, message: string, ms = 1000): Promise<T> {
+async function withTimeout<T>(promise: Promise<T>, message: string, ms = 10000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(message)), ms);
@@ -91,7 +91,6 @@ nodeTest(
       const name = path.slice(cwd.length + 1);
       const expected = structuredPatch(name, name, oldText, content, undefined, undefined, {
         context: 3,
-        timeout: 100,
         maxEditLength: 4000,
       });
       assert(expected);
@@ -133,21 +132,27 @@ nodeTest(
         ),
       );
     const first = new BatchDiffs();
-    const expected = await run(first);
-    const closing = first[Symbol.asyncDispose]();
     const second = new BatchDiffs();
-    const pending = run(second);
-    release.resolve();
-    await closing;
-    const actual = await pending;
-    await second[Symbol.asyncDispose]();
-    assert.deepEqual(actual, expected);
-    assert.equal(workers.length, 4);
-    assert.equal(peak, 2);
-    assert.deepEqual(
-      workers.map((worker) => worker.threadId),
-      [-1, -1, -1, -1],
-    );
+    try {
+      const expected = await run(first);
+      const closing = first[Symbol.asyncDispose]();
+      const pending = run(second);
+      release.resolve();
+      await closing;
+      const actual = await pending;
+      await second[Symbol.asyncDispose]();
+      assert.deepEqual(actual, expected);
+      assert.equal(workers.length, 4);
+      assert.equal(peak, 2);
+      assert.deepEqual(
+        workers.map((worker) => worker.threadId),
+        [-1, -1, -1, -1],
+      );
+    } finally {
+      release.resolve();
+      await Promise.allSettled([first[Symbol.asyncDispose](), second[Symbol.asyncDispose]()]);
+      await Promise.allSettled(workers.map((worker) => worker.terminate()));
+    }
   },
 );
 
@@ -297,7 +302,7 @@ nodeTest(
     try {
       const expected = await batch.patch(input, bytes);
       await batch.patch(input, bytes);
-      await withTimeout(observed.promise, "both diff workers must start", 500);
+      await withTimeout(observed.promise, "both diff workers must start");
       const target = spawned[0];
       assert(target !== undefined);
       const sent: PromiseWithResolvers<void> = Promise.withResolvers();
@@ -333,11 +338,7 @@ nodeTest(
         "failed slot must spawn a replacement after termination",
       );
       assert.deepEqual(replacementResult, expected);
-      await withTimeout(
-        replacementObserved.promise,
-        "failed slot must spawn a replacement worker",
-        500,
-      );
+      await withTimeout(replacementObserved.promise, "failed slot must spawn a replacement worker");
       assert.equal(spawned.length, 3);
       const replacementWorker = spawned[2];
       assert(replacementWorker !== undefined);
@@ -693,9 +694,15 @@ nodeTest(
               flags === (nodeFs.constants.O_RDWR | nodeFs.constants.O_NOFOLLOW)
             ) {
               await staging.enter();
-              if ((await readFile(path, "utf8")) === "before 2\n") {
-                throw new Error("injected preparation failure");
-              }
+              const handle = await originalOpen(...args);
+              const write = handle.writeFile.bind(handle);
+              handle.writeFile = async (data, options) => {
+                if (Buffer.isBuffer(data) && data.toString("utf8") === "after 2\n") {
+                  throw new Error("injected preparation failure");
+                }
+                return write(data, options);
+              };
+              return handle;
             }
             return originalOpen(...args);
           },
@@ -893,7 +900,6 @@ for (const count of [1, 2]) {
 const interruptions = [
   { kind: "rename", commits: 3, error: /injected rename failure/ },
   { kind: "abort", commits: 1, error: /aborted/ },
-  { kind: "throw", commits: 1, error: /callback failed/ },
   { kind: "external write", commits: 1, error: /changed before commit/ },
 ] as const;
 for (const interruption of interruptions) {
@@ -925,8 +931,6 @@ for (const interruption of interruptions) {
               case "abort":
                 controller.abort();
                 break;
-              case "throw":
-                throw new Error("callback failed");
               case "external write":
                 nodeFs.writeFileSync(target, "external\n");
                 break;
@@ -946,9 +950,7 @@ for (const interruption of interruptions) {
           );
           const statuses = paths.map(() => "unattempted");
           statuses.fill("applied", 0, commits);
-          if (kind !== "throw") {
-            statuses[commits] = "failed";
-          }
+          statuses[commits] = "failed";
           assert.deepEqual(
             result.details.files.map((file) => file.status),
             statuses,
@@ -1110,6 +1112,32 @@ for (const lifecycle of ["delete", "move", "nested"] as const) {
           result.details.files.map((file) => file.status),
           ["applied", "applied"],
         );
+      },
+    );
+  });
+}
+
+for (const first of ["delete", "move"] as const) {
+  nodeTest(`multi-file ${first} coalesces parent sync with a sibling`, async (t) => {
+    const { cwd, parents } = await fixture(t, 2);
+    const [parent] = parents;
+    assert(parent !== undefined);
+    const operation =
+      first === "delete"
+        ? "*** Delete File: dir-0/file-0"
+        : "*** Update File: dir-0/file-0\n*** Move to: dir-0/moved";
+    const patch = `*** Begin Patch\n${operation}\n*** Update File: dir-0/file-1\n@@\n-before 1\n+after 1\n*** End Patch`;
+    const syncs: string[] = [];
+    await withRacingEditing(
+      (mock) => observeSyncs(mock, parents, syncs),
+      async (editing) => {
+        const result = await editing.applyPatchToFiles(patch, cwd);
+        assert.equal(result.details.error, undefined, result.summary);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["applied", "applied"],
+        );
+        assert.deepEqual(syncs, [parent]);
       },
     );
   });

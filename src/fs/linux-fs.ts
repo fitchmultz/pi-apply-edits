@@ -1,9 +1,7 @@
 import { lstat } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { constants } from "node:os";
-import { getSystemErrorMessage, getSystemErrorName } from "node:util";
 import { throwIfAborted } from "./errors.ts";
-import { nativeAddonSpecifier } from "./support.ts";
+import { hasNativeAddonShape, loadNativeAddon, nativeSystemError } from "./native-addon.ts";
 
 export interface LinuxAddon {
   readonly sourceDigest: string;
@@ -14,15 +12,7 @@ export interface LinuxAddon {
 }
 
 function isLinuxAddon(value: unknown): value is LinuxAddon {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "sourceDigest" in value &&
-    typeof value.sourceDigest === "string" &&
-    ["getXattr", "listXattrs", "exchange", "noReplace"].every(
-      (name) => typeof Reflect.get(value, name) === "function",
-    )
-  );
+  return hasNativeAddonShape(value, ["getXattr", "listXattrs", "exchange", "noReplace"]);
 }
 
 export function linuxAddon(): LinuxAddon | undefined {
@@ -30,20 +20,12 @@ export function linuxAddon(): LinuxAddon | undefined {
     return;
   }
   try {
-    const loaded: unknown = createRequire(import.meta.url)(nativeAddonSpecifier(import.meta.url));
+    const loaded = loadNativeAddon(import.meta.url);
     return isLinuxAddon(loaded) ? loaded : undefined;
   } catch {
     // Optional prebuild: absent or incompatible libc/loader uses the existing tools.
     return;
   }
-}
-
-function systemError(errno: number, operation: string): Error {
-  const code = getSystemErrorName(-errno);
-  return Object.assign(new Error(`${operation}: ${code}: ${getSystemErrorMessage(-errno)}`), {
-    code,
-    errno: -errno,
-  });
 }
 
 function attribute(result: Buffer | number, path: string): Buffer | undefined {
@@ -53,7 +35,7 @@ function attribute(result: Buffer | number, path: string): Buffer | undefined {
   if (result === constants.errno.ENODATA || result === constants.errno.EOPNOTSUPP) {
     return;
   }
-  throw systemError(result, `Read extended attributes of ${path}`);
+  throw nativeSystemError(result, `Read extended attributes of ${path}`);
 }
 
 export async function hasCapabilities(
@@ -129,5 +111,5 @@ export async function tryAndroidMove(
   ) {
     return false;
   }
-  throw systemError(errno, `Atomic ${operation} of ${source} and ${target}`);
+  throw nativeSystemError(errno, `Atomic ${operation} of ${source} and ${target}`);
 }

@@ -1,11 +1,11 @@
 /**
- * Structural interfaces matching `@earendil-works/pi-durable/env` and
- * `@earendil-works/chord/context` with zero runtime dependencies.
+ * Structural contracts matching `@earendil-works/pi-durable/env` with zero runtime dependencies.
  */
 
-import type { Context as EnvContext } from "@earendil-works/chord/context";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 
-export type { EnvContext };
+/** Invocation context derived from Durable's public ExecutionEnv method types. */
+export type EnvContext = Parameters<ExecutionEnv["fileInfo"]>[1];
 
 export type HostFileMutationQueues<TEnv extends EnvExecutionEnv = EnvExecutionEnv> = <T>(
   env: TEnv,
@@ -42,7 +42,7 @@ export interface EnvFileInfo {
   readonly mode?: number;
 }
 
-interface EnvBinaryReader {
+export interface EnvBinaryReader {
   info: (context: EnvContext) => Promise<EnvResult<EnvFileInfo, EnvFileError>>;
   read: (
     offset: number,
@@ -118,6 +118,15 @@ export function createDefaultEnvContext(abortSignal?: AbortSignal): EnvContext {
     toString() {
       return "[Context BACKGROUND_CONTEXT]";
     },
+  };
+}
+
+export function createCleanupContext(context: EnvContext): EnvContext {
+  return {
+    abortSignal: undefined,
+    telemetry: context.telemetry,
+    value: context.value.bind(context),
+    toString: () => context.toString(),
   };
 }
 

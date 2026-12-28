@@ -1,4 +1,5 @@
 import { EDITING_TOOL_NAMES, isRecord } from "../../src/editing/contracts.ts";
+import { previewRequested } from "../../src/editing/schemas.ts";
 
 export const pinnedTools: readonly string[] = [
   "read",
@@ -12,7 +13,7 @@ export const pinnedTools: readonly string[] = [
 // A model can still attempt a disabled built-in and receive an error.
 const editTools = new Set(["edit", "write", ...EDITING_TOOL_NAMES]);
 export function isMutationAttempt(toolName: string, args: unknown): boolean {
-  return editTools.has(toolName) && !(isRecord(args) && args.preview === true);
+  return editTools.has(toolName) && !(isRecord(args) && previewRequested(args.preview));
 }
 
 const gitRepositoryOverrides = new Set([

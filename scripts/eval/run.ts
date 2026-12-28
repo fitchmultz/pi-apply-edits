@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { Value } from "typebox/value";
 import { errorMessage, isCode } from "../../src/fs/errors.ts";
@@ -23,6 +24,18 @@ export interface PlannedCell extends EvalCell {
   readonly configuration: EvalArm;
 }
 
+export interface RunMatrixOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly piExecutable?: string | undefined;
+}
+
+interface RunContext {
+  readonly signal?: AbortSignal | undefined;
+  readonly processes: Set<ChildProcess>;
+  readonly workspaces: Set<TaskWorkspace>;
+  readonly observations: Set<string>;
+}
+
 interface Invocation {
   readonly metrics: RunMetrics;
   readonly processError?: string;
@@ -31,6 +44,73 @@ interface Invocation {
 
 // Give Pi the same grace period it gives subprocesses before escalating (core/exec.ts).
 const forceKillDelayMs = 5_000;
+
+function isExecutable(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) {
+      return false;
+    }
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findOnPath(command: string, pathEnv: string): string | undefined {
+  for (const directory of pathEnv.split(delimiter)) {
+    if (directory.length === 0) {
+      continue;
+    }
+    const candidate = join(directory, command);
+    if (isExecutable(candidate)) {
+      return resolve(candidate);
+    }
+  }
+  return;
+}
+
+function resolveExecutable(input: string, env: NodeJS.ProcessEnv): string | undefined {
+  if (isAbsolute(input) || input.includes("/") || input.includes("\\")) {
+    const candidate = resolve(input);
+    return isExecutable(candidate) ? candidate : undefined;
+  }
+  return findOnPath(input, env.PATH ?? "");
+}
+
+/** Resolve Pi once before starting paid runs, preferring an explicit host binary. */
+export function resolvePiExecutable(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.PI_HOST_CLI?.trim();
+  if (configured !== undefined && configured.length > 0) {
+    const executable = resolveExecutable(configured, env);
+    if (executable === undefined) {
+      throw new Error(`PI_HOST_CLI is not executable: ${configured}`);
+    }
+    return executable;
+  }
+  const local = resolve(import.meta.dirname, "../../node_modules/.bin/pi");
+  if (statSync(local, { throwIfNoEntry: false }) !== undefined) {
+    if (!isExecutable(local)) {
+      throw new Error(`Repository Pi CLI is not executable: ${local}`);
+    }
+    return local;
+  }
+  const found = findOnPath("pi", env.PATH ?? "");
+  if (found === undefined) {
+    throw new Error(
+      `No executable Pi CLI found. Set PI_HOST_CLI or put pi on PATH (also checked ${local}).`,
+    );
+  }
+  return found;
+}
+
+function requireExecutable(input: string): string {
+  const executable = resolveExecutable(input, process.env);
+  if (executable === undefined) {
+    throw new Error(`Pi executable is not executable: ${input}`);
+  }
+  return executable;
+}
 
 function forceKill(child: ChildProcess): void {
   if (child.pid === undefined) {
@@ -79,14 +159,16 @@ function piArgs(cell: PlannedCell, thinking: string): string[] {
 
 function invokePi(
   cell: PlannedCell,
+  executable: string,
   cwd: string,
   thinking: string,
   timeoutMs: number,
   observation: string,
+  context: RunContext,
 ): Promise<Invocation> {
   const start = performance.now();
   const metrics = new PiMetrics(cwd);
-  const child = spawn("pi", piArgs(cell, thinking), {
+  const child = spawn(executable, piArgs(cell, thinking), {
     cwd,
     env: withoutGitRepositoryOverrides({
       ...process.env,
@@ -97,15 +179,29 @@ function invokePi(
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
   });
+  context.processes.add(child);
   let launchError: string | undefined;
   let timedOut = false;
+  let interrupted = false;
   let killTimer: NodeJS.Timeout | undefined;
   const stderr: string[] = [];
+  const abort = (): void => {
+    if (interrupted) {
+      return;
+    }
+    interrupted = true;
+    forceKill(child);
+  };
+  if (context.signal?.aborted === true) {
+    abort();
+  } else {
+    context.signal?.addEventListener("abort", abort, { once: true });
+  }
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => metrics.write(chunk));
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
     stderr.push(chunk);
   });
-  return new Promise((resolve) => {
+  return new Promise((complete) => {
     const timer = setTimeout(() => {
       timedOut = true;
       killTimer = setTimeout(() => forceKill(child), forceKillDelayMs);
@@ -117,16 +213,18 @@ function invokePi(
     child.once("close", (code, signal) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
+      context.signal?.removeEventListener("abort", abort);
+      context.processes.delete(child);
       if (timedOut) {
         forceKill(child);
       }
       const parsed = metrics.finish();
       const processError = finishError(
-        { launchError, timedOut, code, signal, stderr: stderr.join("").trim() },
+        { launchError, timedOut, interrupted, code, signal, stderr: stderr.join("").trim() },
         parsed,
         timeoutMs,
       );
-      resolve({
+      complete({
         metrics: parsed,
         wallTimeMs: Math.round(performance.now() - start),
         ...(processError === undefined ? {} : { processError }),
@@ -138,6 +236,7 @@ function invokePi(
 interface ProcessOutcome {
   readonly launchError: string | undefined;
   readonly timedOut: boolean;
+  readonly interrupted: boolean;
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly stderr: string;
@@ -148,6 +247,9 @@ function finishError(
   metrics: RunMetrics,
   timeoutMs: number,
 ): string | undefined {
+  if (outcome.interrupted) {
+    return "Pi interrupted.";
+  }
   if (outcome.timedOut) {
     return `Pi exceeded the ${timeoutMs} ms timeout.`;
   }
@@ -229,7 +331,13 @@ function checkExposure(result: RunResult, observation: Observation): void {
   }
 }
 
-async function runCell(cell: PlannedCell, thinking: string, timeoutMs: number): Promise<RunResult> {
+async function runCell(
+  cell: PlannedCell,
+  executable: string,
+  thinking: string,
+  timeoutMs: number,
+  context: RunContext,
+): Promise<RunResult> {
   const { arm, model, task, runIndex } = cell;
   let result: RunResult = {
     arm,
@@ -244,39 +352,28 @@ async function runCell(cell: PlannedCell, thinking: string, timeoutMs: number): 
   let workspace: TaskWorkspace | undefined;
   let dir: string | undefined;
   let stage = "Workspace creation";
+  const interrupted = (): boolean => context.signal?.aborted === true;
   try {
     workspace = await cell.definition.createWorkspace();
+    context.workspaces.add(workspace);
+    const workdir = await realpath(workspace.workdir);
     stage = "Pi execution";
-    dir = await mkdtemp(join(tmpdir(), "pi-eval-observe-"));
-    const piResult = {
-      ...result,
-      ...(await invokePi(cell, workspace.workdir, thinking, timeoutMs, dir)),
-    };
-    result = piResult;
-    try {
-      const verification = await cell.definition.verify(workspace.workdir, timeoutMs);
-      result = {
+    if (interrupted()) {
+      result = failedCell(result, "Pi execution", new Error("Interrupted."));
+    } else {
+      const created = await mkdtemp(join(tmpdir(), "pi-eval-observe-"));
+      dir = await realpath(created);
+      context.observations.add(dir);
+      const piResult = {
         ...result,
-        verification,
-        passed: verification.passed && result.processError === undefined,
+        ...(await invokePi(cell, executable, workdir, thinking, timeoutMs, dir, context)),
       };
-    } catch (error: unknown) {
-      result = failedCell(result, "Verification", error);
-    }
-    stage = "Pi observation";
-    const observation =
-      result.metrics.turns === 0
-        ? undefined
-        : await readObservation(dir, piResult.processError !== undefined);
-    if (observation !== undefined) {
-      result = { ...result, observation };
-      if (observation.firstMutationTurn !== null) {
-        stage = "First mutation verification";
-        const firstMutation = await cell.definition.verify(join(dir, "first"), timeoutMs);
-        result = { ...result, firstMutation };
+      result = piResult;
+      if (!interrupted()) {
+        result = await verifyAndObserve(cell, workdir, dir, piResult, timeoutMs);
+      } else if (result.processError === undefined) {
+        result = failedCell(result, "Pi execution", new Error("Interrupted."));
       }
-      stage = "Pi exposure";
-      checkExposure(piResult, observation);
     }
   } catch (error: unknown) {
     result = failedCell(result, stage, error);
@@ -286,8 +383,62 @@ async function runCell(cell: PlannedCell, thinking: string, timeoutMs: number): 
       { workdir: dir, clean: async () => rm(dir, { recursive: true, force: true }) },
       result,
     );
+    context.observations.delete(dir);
   }
-  return workspace === undefined ? result : cleanWorkspace(workspace, result);
+  if (workspace !== undefined) {
+    result = await cleanWorkspace(workspace, result);
+    context.workspaces.delete(workspace);
+  }
+  return result;
+}
+
+async function verifyAndObserve(
+  cell: PlannedCell,
+  workdir: string,
+  dir: string,
+  initial: RunResult,
+  timeoutMs: number,
+): Promise<RunResult> {
+  let result = await verifyTask(cell, workdir, initial, timeoutMs);
+  let stage = "Pi observation";
+  try {
+    const observation =
+      result.metrics.turns === 0
+        ? undefined
+        : await readObservation(dir, initial.processError !== undefined);
+    if (observation === undefined) {
+      return result;
+    }
+    result = { ...result, observation };
+    if (observation.firstMutationTurn !== null) {
+      stage = "First mutation verification";
+      const firstMutation = await cell.definition.verify(join(dir, "first"), timeoutMs);
+      result = { ...result, firstMutation };
+    }
+    stage = "Pi exposure";
+    checkExposure(initial, observation);
+    return result;
+  } catch (error: unknown) {
+    return failedCell(result, stage, error);
+  }
+}
+
+async function verifyTask(
+  cell: PlannedCell,
+  workdir: string,
+  result: RunResult,
+  timeoutMs: number,
+): Promise<RunResult> {
+  try {
+    const verification = await cell.definition.verify(workdir, timeoutMs);
+    return {
+      ...result,
+      verification,
+      passed: verification.passed && result.processError === undefined,
+    };
+  } catch (error: unknown) {
+    return failedCell(result, "Verification", error);
+  }
 }
 
 export async function runMatrix(
@@ -295,14 +446,48 @@ export async function runMatrix(
   thinking: string,
   timeoutMs: number,
   concurrency: number,
+  options: RunMatrixOptions = {},
 ): Promise<readonly RunResult[]> {
-  const queue = plan.entries();
-  const results: RunResult[] = [];
-  async function worker(): Promise<void> {
-    for (const [index, cell] of queue) {
-      results[index] = await runCell(cell, thinking, timeoutMs);
+  const executable =
+    options.piExecutable === undefined
+      ? resolvePiExecutable()
+      : requireExecutable(options.piExecutable);
+  const context: RunContext = {
+    signal: options.signal,
+    processes: new Set(),
+    workspaces: new Set(),
+    observations: new Set(),
+  };
+  const abort = (): void => {
+    for (const child of context.processes) {
+      forceKill(child);
+    }
+  };
+  if (context.signal?.aborted === true) {
+    abort();
+  } else {
+    context.signal?.addEventListener("abort", abort, { once: true });
+  }
+  try {
+    const queue = plan.entries();
+    const results: (RunResult | undefined)[] = [];
+    async function worker(): Promise<void> {
+      for (const [index, cell] of queue) {
+        if (context.signal?.aborted === true) {
+          return;
+        }
+        results[index] = await runCell(cell, executable, thinking, timeoutMs, context);
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, plan.length) }, worker));
+    return results.filter((result): result is RunResult => result !== undefined);
+  } finally {
+    context.signal?.removeEventListener("abort", abort);
+    for (const observation of context.observations) {
+      await rm(observation, { recursive: true, force: true }).catch(() => undefined);
+    }
+    for (const workspace of context.workspaces) {
+      await workspace.clean().catch(() => undefined);
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, plan.length) }, worker));
-  return results;
 }

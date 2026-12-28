@@ -98,6 +98,15 @@
   user-select: none;
 }
 
+.srOnly {
+  position: absolute;
+  inline-size: var(--semantic-dimension-border-width-small);
+  block-size: var(--semantic-dimension-border-width-small);
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .metaGroup {
   display: inline-flex;
   flex-wrap: wrap;
@@ -233,10 +242,16 @@
   color: var(--semantic-color-text-on-secondary-fill-negative);
 }
 
-/* Each line a block of its own so its fill spans the line; an empty line keeps its height. */
+/* Each line a two-column grid so wrapped code hangs under the code column; an empty line keeps its height. */
 .diffLine {
-  display: block;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
   min-block-size: 1lh;
+}
+
+.diffCode {
+  grid-column: 2;
+  min-inline-size: 0;
 }
 
 .diffLine[data-diff="add"] {
@@ -247,6 +262,17 @@
 .diffLine[data-diff="remove"] {
   background: var(--semantic-color-background-fill-secondary-negative);
   color: var(--semantic-color-text-on-secondary-fill-negative);
+}
+
+.snippet[data-apply-edits-unapplied] .diffLine[data-diff="add"],
+.snippet[data-apply-edits-unapplied] .diffLine[data-diff="remove"] {
+  background: var(--semantic-color-background-surface);
+  color: var(--semantic-color-text-secondary);
+}
+
+.counts[data-apply-edits-unapplied] .added,
+.counts[data-apply-edits-unapplied] .removed {
+  color: var(--semantic-color-text-secondary);
 }
 
 .diffLine[data-diff="hunk"] {
@@ -298,14 +324,8 @@
 
 .pathLink:focus-visible,
 .lineLink:focus-visible {
-  outline: var(--semantic-dimension-border-width-focus-ring) solid var(--semantic-color-focus-ring);
+  outline: var(--semantic-dimension-border-width-focus-halo) solid var(--semantic-color-focus-halo);
   outline-offset: 0;
-  box-shadow: 0 0 0
-    calc(
-      var(--semantic-dimension-border-width-focus-ring) +
-        var(--semantic-dimension-border-width-focus-halo)
-    )
-    var(--semantic-color-focus-halo);
 }
 
 .pathLink {
@@ -318,7 +338,6 @@
 
 .lineLink {
   display: inline-block;
-  margin-inline-end: var(--semantic-dimension-space-padding-x-small);
   font-variant-numeric: tabular-nums;
   -webkit-user-select: none;
   user-select: none;
@@ -347,6 +366,12 @@
 }
 
 @media (width < 48rem) {
+  .pathLink {
+    min-block-size: var(--semantic-dimension-size-medium);
+    display: inline-flex;
+    align-items: center;
+  }
+
   .toggle {
     min-block-size: var(--semantic-dimension-size-x-large);
     margin-block-end: 0;

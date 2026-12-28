@@ -38,7 +38,9 @@ export function fallbackAllowed(error: unknown): boolean {
   return (
     isCode(error, "EACCES") ||
     isCode(error, "EPERM") ||
+    isCode(error, "EISDIR") ||
     isCode(error, "ENOTSUP") ||
+    isCode(error, "EOPNOTSUPP") ||
     isCode(error, "ENOSYS")
   );
 }

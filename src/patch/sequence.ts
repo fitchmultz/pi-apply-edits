@@ -121,7 +121,7 @@ function maxStartIndex(step: PlannedStep): number {
   return step.indices.at(-1) ?? step.indices[0];
 }
 
-export function sliceIndices(
+function sliceIndices(
   indices: readonly number[],
   minIndex: number,
   maxIndex: number,

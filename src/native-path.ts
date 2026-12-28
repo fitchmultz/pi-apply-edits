@@ -1,7 +1,9 @@
 import { lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isCode, isMissingPathError } from "./fs/errors.ts";
+import { displayRelativePath } from "./patch/parser.ts";
 
 function expandTilde(input: string): string {
   if (input === "~") {
@@ -20,18 +22,8 @@ export function relativePath(input: string, directory: string): string {
   return isAbsolute(input) ? input : `${prefix}${input}`;
 }
 
-/** Leading `~` and `~/` expand to home, so a literal cwd-relative `~` keeps `./` in receipts. */
-function literalTilde(display: string): string {
-  return display === "~" || display.startsWith("~/") ? `./${display}` : display;
-}
-
 export function displayPathFor(path: string, cwd: string): string {
-  const prefix = cwd.endsWith(sep) ? cwd : `${cwd}${sep}`;
-  if (!path.startsWith(prefix)) {
-    return path;
-  }
-  const display = path.slice(prefix.length);
-  return display.length > 0 ? literalTilde(display) : ".";
+  return displayRelativePath(path, cwd);
 }
 
 export function resolveInputPath(input: string, cwd: string): string {
@@ -42,12 +34,52 @@ export function resolveInputPath(input: string, cwd: string): string {
 }
 
 export function operationPath(input: string, cwd = process.cwd()): string {
-  const expanded = expandTilde(input);
+  const urlPath = localFileUrlPath(input);
+  if (urlPath !== undefined) {
+    return windowsShellPath(urlPath);
+  }
+  const expanded = windowsShellPath(expandTilde(input));
   if (isAbsolute(expanded)) {
     return expanded;
   }
-  const directory = isAbsolute(cwd) ? cwd : operationPath(cwd);
+  const normalizedCwd = windowsShellPath(cwd);
+  const directory = isAbsolute(normalizedCwd) ? normalizedCwd : operationPath(cwd);
   return relativePath(expanded, directory);
+}
+
+function localFileUrlPath(input: string): string | undefined {
+  if (!/^file:\/\//iu.test(input)) {
+    return;
+  }
+  try {
+    const url = new URL(input);
+    if (
+      url.protocol !== "file:" ||
+      (url.hostname !== "" && url.hostname.toLowerCase() !== "localhost")
+    ) {
+      return;
+    }
+    return fileURLToPath(url);
+  } catch {
+    // Malformed and non-local file URLs remain literal local paths.
+    return;
+  }
+}
+
+function windowsShellPath(path: string): string {
+  if (process.platform !== "win32") {
+    return path;
+  }
+  const match = /^\/(?:mnt\/)?([A-Za-z])(?:\/(.*))?$/u.exec(path);
+  if (match === null) {
+    return path;
+  }
+  const drive = match[1];
+  const rest = match[2];
+  if (drive === undefined) {
+    return path;
+  }
+  return `${drive.toUpperCase()}:\\${rest === undefined ? "" : rest.replaceAll("/", "\\")}`;
 }
 
 export async function nativeRealpath(path: string): Promise<string> {
@@ -155,7 +187,12 @@ export async function assertNotDanglingSymbolicLink(path: string): Promise<void>
 }
 
 export function assertFileAddress(path: string): void {
-  if (path.endsWith(sep) || basename(path) === "." || basename(path) === "..") {
+  if (
+    path.endsWith(sep) ||
+    (process.platform === "win32" && path.endsWith("/")) ||
+    basename(path) === "." ||
+    basename(path) === ".."
+  ) {
     throw new Error(
       `Target is a directory path, not a regular file: ${path}. No changes were written.`,
     );

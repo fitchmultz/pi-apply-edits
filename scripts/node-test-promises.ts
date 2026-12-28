@@ -272,13 +272,23 @@ export function savedPromise(
   node: PromiseView,
   ancestors: readonly PromiseView[],
 ): boolean {
-  return ancestors.some(
-    (ancestor) =>
-      ancestor.type === "ArrayExpression" ||
-      (ancestor.type === "VariableDeclarator" &&
-        ancestor.init !== null &&
-        callChain(scope, ancestor.init).some((call) => call.node.range?.[0] === node.range?.[0])),
-  );
+  const offset = node.range?.[0];
+  if (offset === undefined) {
+    return false;
+  }
+  return ancestors.some((ancestor) => {
+    if (ancestor.type === "ArrayExpression") {
+      return true;
+    }
+    if (ancestor.type !== "VariableDeclarator") {
+      return false;
+    }
+    const stored = ancestor.init ?? undefined;
+    return (
+      stored !== undefined &&
+      callChain(scope, stored).some((call) => call.node.range?.[0] === offset)
+    );
+  });
 }
 
 export function rejectionHandlers(
@@ -312,6 +322,7 @@ function absentHandler(handler: ControlView | undefined): boolean {
 
 export function parallelTarget(
   scope: Scope.Scope,
+  context: Rule.RuleContext,
   node: ControlView,
   resolved: { readonly binding: { readonly kind: string }; readonly suffix: string },
   ancestors: readonly ControlView[],
@@ -323,15 +334,19 @@ export function parallelTarget(
   if (parent === undefined || !["AwaitExpression", "ReturnStatement"].includes(parent.type)) {
     return;
   }
-  return mappedTarget(scope, node.arguments?.[0]);
+  return mappedTarget(scope, context, node.arguments?.[0]);
 }
 
-function mappedTarget(scope: Scope.Scope, input: ControlView | undefined): number | undefined {
+function mappedTarget(
+  scope: Scope.Scope,
+  context: Rule.RuleContext,
+  input: ControlView | undefined,
+): number | undefined {
   if (
     input?.type !== "CallExpression" ||
     input.callee?.type !== "MemberExpression" ||
     input.callee.property?.name !== "map" ||
-    !nonemptyLiteral(input.callee.object)
+    !nonemptyLiteral(scope, context, input.callee.object)
   ) {
     return;
   }

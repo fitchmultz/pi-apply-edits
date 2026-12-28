@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -29,6 +39,7 @@ import {
   type JsonObject,
   type ToolExecutionResult,
   type ToolPark,
+  type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -56,6 +67,7 @@ import type { CallStatus, ToolCall } from "@earendil-works/pi-roam/v1/web/transc
 import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import {
   ThingHarnessParts,
+  defineTool as defineHarnessTool,
   type HarnessPart,
   type HarnessTool,
 } from "@earendil-works/pi-roam/v1/worker/harness";
@@ -63,10 +75,17 @@ import { Value } from "typebox/value";
 import {
   callErrorText,
   createEditingCardWords,
+  fileDisplayPaths,
+  filePathRules,
+  fileSectionLabelKey,
+  fileStatusKey,
   linesOf,
+  moveHeader,
   parseBatchDetails,
   parseUnifiedDiff,
+  reconstructBatchDetails,
   sliceParsedDiff,
+  visibleFileWarnings,
 } from "../roam/card-words.ts";
 import {
   APPLY_EDITS_TOOLS,
@@ -139,6 +158,10 @@ function readJsonRecord(text: string, label: string): Record<string, unknown> {
     throw new Error(`${label} must parse to a JSON object`);
   }
   return parsed;
+}
+
+function isMessageCatalog(value: unknown): value is typeof messages {
+  return typeof value === "function" && "namespace" in value;
 }
 
 async function copyRuntimeDiffDependency(pkgDir: string): Promise<void> {
@@ -533,7 +556,11 @@ nodeTest("roam manifest, package metadata, contract export, and README stay alig
   assert.equal(keywords.includes("pi-roam-plugin"), true);
 
   const exportsField = isRecord(pkg.exports) ? pkg.exports : undefined;
-  assert.equal(exportsField?.["./roam/contract"], "./roam/contract.ts");
+  assert.deepEqual(exportsField?.["./roam/contract"], {
+    source: "./roam/contract.ts",
+    types: "./dist/roam/contract.d.ts",
+    import: "./dist/roam/contract.js",
+  });
 
   const contractViaExport: unknown = await import("@fitchmultz/pi-apply-edits/roam/contract");
   if (!isRecord(contractViaExport)) {
@@ -542,9 +569,22 @@ nodeTest("roam manifest, package metadata, contract export, and README stay alig
     );
   }
   assert.deepEqual(contractViaExport.APPLY_EDITS_TOOLS, APPLY_EDITS_TOOLS);
-  assert.equal(contractViaExport.ApplyEditsToolsKind, ApplyEditsToolsKind);
-  assert.equal(contractViaExport.ApplyEditsSwitches, ApplyEditsSwitches);
-  assert.equal(contractViaExport.messages, messages);
+  const exportedKind: unknown = contractViaExport.ApplyEditsToolsKind;
+  if (!isRecord(exportedKind) || !isRecord(exportedKind.contract)) {
+    throw new Error("@fitchmultz/pi-apply-edits/roam/contract exported an invalid tools kind");
+  }
+  assert.equal(exportedKind.name, ApplyEditsToolsKind.name);
+  assert.equal(exportedKind.contract.name, ApplyEditsToolsKind.contract.name);
+  const exportedSwitches: unknown = contractViaExport.ApplyEditsSwitches;
+  if (!isRecord(exportedSwitches)) {
+    throw new Error("@fitchmultz/pi-apply-edits/roam/contract exported invalid switches");
+  }
+  assert.equal(exportedSwitches.name, ApplyEditsSwitches.name);
+  const exportedMessages: unknown = contractViaExport.messages;
+  if (!isMessageCatalog(exportedMessages)) {
+    throw new Error("@fitchmultz/pi-apply-edits/roam/contract exported invalid messages");
+  }
+  assert.equal(exportedMessages.namespace, messages.namespace);
 
   const readmeLines = readmeText.split(/\r?\n/u);
   assert.equal(readmeLines[0], "# Apply Edits");
@@ -654,9 +694,24 @@ nodeTest(
       "web facet CSS uses Elanor negative diff fill token",
     );
     assert.equal(
-      localWebCssText.includes("--semantic-color-focus-ring"),
+      localWebCssText.includes("--semantic-dimension-border-width-focus-halo"),
       true,
-      "web facet CSS uses Elanor focus ring token",
+      "web facet CSS uses Elanor focus halo width token",
+    );
+    assert.equal(
+      localWebCssText.includes("--semantic-color-focus-halo"),
+      true,
+      "web facet CSS uses Elanor focus halo color token",
+    );
+    assert.match(
+      localWebCssText,
+      /grid-template-columns:\s*max-content\s+minmax\(0,\s*1fr\)/u,
+      "web facet CSS keeps a non-shrinking gutter and wrapping code column",
+    );
+    assert.match(
+      localWebCssText,
+      /diffCode\b[^{]*\{[^}]*min-inline-size:\s*0/u,
+      "web facet CSS lets the diff code column shrink",
     );
     assert.equal(
       /#[0-9a-f]{3,8}\b|rgba?\(|var\(--(?:color|font)-/iu.test(localWebCssText),
@@ -672,6 +727,115 @@ nodeTest(
       tarballBuild.compiled.web.cssText,
       localBuild.compiled.web.cssText,
       "packed tarball web CSS content matches local checkout",
+    );
+
+    await t.test(
+      "packed package exports resolve for standard Node and TypeScript consumers",
+      async () => {
+        await mkdir(join(scratch, "node_modules", "@fitchmultz"), { recursive: true });
+        await mkdir(join(scratch, "node_modules", "@earendil-works"), { recursive: true });
+        await symlink(
+          join(tarballRoot, "pi-apply-edits"),
+          join(scratch, "node_modules", "@fitchmultz", "pi-apply-edits"),
+          "junction",
+        );
+        for (const peer of ["chord", "pi-durable", "pi-roam"]) {
+          await symlink(
+            await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", peer)),
+            join(scratch, "node_modules", "@earendil-works", peer),
+            "junction",
+          );
+        }
+        const consumer = join(scratch, "packed-consumer.mts");
+        await writeFile(
+          consumer,
+          `import { applyPatchToFiles, type ReplaceTextRequest } from "@fitchmultz/pi-apply-edits";
+import {
+  createApplyEditsExtension,
+  withEnvMutationQueue,
+  type EnvExecutionEnv,
+} from "@fitchmultz/pi-apply-edits/durable";
+import {
+  APPLY_EDITS_TOOLS,
+  ApplyEditsSwitches,
+  ApplyEditsToolsKind,
+  messages,
+  type ApplyEditsTool,
+} from "@fitchmultz/pi-apply-edits/roam/contract";
+import type { ThingKind, ThingValue } from "@earendil-works/pi-roam/v1";
+
+const tools: readonly ApplyEditsTool[] = APPLY_EDITS_TOOLS;
+// @ts-expect-error not an Apply Edits tool
+const wrongTool: ApplyEditsTool = "not_a_tool";
+const kind: ThingKind = ApplyEditsToolsKind;
+const switches: ThingValue<typeof ApplyEditsToolsKind, string[]> = ApplyEditsSwitches;
+const request: ReplaceTextRequest = {
+  files: [{ path: "a.txt", edits: [{ oldText: "a", newText: "b" }] }],
+};
+const env: EnvExecutionEnv | undefined = undefined;
+console.log(
+  JSON.stringify({
+    root: typeof applyPatchToFiles,
+    durable: typeof createApplyEditsExtension,
+    queue: typeof withEnvMutationQueue,
+    tools,
+    kind: kind.name,
+    kindContract: kind.contract.name,
+    switches: switches.name,
+    messages: messages.namespace,
+  }),
+);
+`,
+        );
+        await writeFile(
+          join(scratch, "tsconfig.json"),
+          JSON.stringify({
+            compilerOptions: {
+              strict: true,
+              target: "ES2024",
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              noEmit: true,
+              skipLibCheck: true,
+              types: [],
+            },
+            files: ["packed-consumer.mts"],
+          }),
+        );
+        const runtime = spawnSync(process.execPath, [consumer], {
+          cwd: scratch,
+          encoding: "utf8",
+          env: { ...process.env, PI_OFFLINE: "1" },
+        });
+        assert.equal(runtime.error, undefined);
+        assert.equal(runtime.status, 0, `stderr:\n${runtime.stderr}\nstdout:\n${runtime.stdout}`);
+        assert.deepEqual(readJsonRecord(runtime.stdout, "packed contract import"), {
+          root: "function",
+          durable: "function",
+          queue: "function",
+          tools: ["apply_patch", "replace_text", "write_files"],
+          kind: "fitchmultz.apply-edits.tools",
+          kindContract: "fitchmultz.apply-edits.tools",
+          switches: "fitchmultz.apply-edits.switches",
+          messages: "fitchmultz.apply-edits",
+        });
+        const typecheck = spawnSync(
+          process.execPath,
+          [
+            join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc"),
+            "-p",
+            join(scratch, "tsconfig.json"),
+          ],
+          { encoding: "utf8" },
+        );
+        assert.equal(typecheck.error, undefined);
+        assert.equal(
+          typecheck.status,
+          0,
+          `stderr:\n${typecheck.stderr}\nstdout:\n${typecheck.stdout}`,
+        );
+        assert.equal(typecheck.stdout.trim(), "");
+      },
     );
   },
 );
@@ -717,6 +881,9 @@ nodeTest(
         // Verify prompt rendering through a real Durable Harness so PromptInput is genuine.
         const renderPromptWith = async (
           toolsToOffer: readonly HarnessTool[],
+          options: {
+            readonly modelTools?: readonly ToolRegistration[];
+          } = {},
         ): Promise<string | undefined> => {
           const registry = createRegistry();
           const storage = new MemoryStorage();
@@ -732,7 +899,10 @@ nodeTest(
           const harness = await Harness.open(storage, { registry, models }, ctx);
           try {
             const conversation = await harness.root(ctx, {
-              agent: { model: { provider: faux.provider.id, modelId: "gpt-5" } },
+              agent: {
+                model: { provider: faux.provider.id, modelId: "gpt-5" },
+                ...(options.modelTools === undefined ? {} : { modelTools: options.modelTools }),
+              },
             });
             harness.resume();
             faux.setResponses([fauxAssistantMessage("ok")]);
@@ -750,7 +920,35 @@ nodeTest(
           }
         };
 
+        const codemodeStub = defineHarnessTool({
+          name: roamWorker.CODEMODE_TOOL_NAME,
+          direct: true,
+          description: "Code mode stub for prompt visibility checks.",
+          parameters: { type: "object", properties: {} },
+          execute: async () => ({
+            output: [{ type: "text", text: "ok" }],
+            structuredOutput: {},
+          }),
+        });
+        const grepStub = defineHarnessTool({
+          name: "grep",
+          direct: true,
+          description: "Grep stub for prompt visibility checks.",
+          parameters: { type: "object", properties: {} },
+          execute: async () => ({
+            output: [{ type: "text", text: "ok" }],
+            structuredOutput: {},
+          }),
+        });
         const renderedEnabled = await renderPromptWith([applyPatch, replaceText, writeFiles]);
+        const renderedCodemodeOnly = await renderPromptWith(
+          [applyPatch, replaceText, writeFiles, codemodeStub, grepStub],
+          { modelTools: [codemodeStub] },
+        );
+        const renderedCallableWithoutCodemode = await renderPromptWith(
+          [applyPatch, replaceText, writeFiles],
+          { modelTools: [] },
+        );
         const renderedWithoutOwnedTools = await renderPromptWith([]);
 
         // Verify rename does NOT trigger `again`, while switching `manage` DOES trigger `again`.
@@ -785,6 +983,8 @@ nodeTest(
           promptKey: promptSection.key,
           promptTag: promptSection.tag,
           renderedEnabled,
+          renderedCodemodeOnly,
+          renderedCallableWithoutCodemode,
           renderedWithoutOwnedTools,
           refreshesAfterRename,
           directFlags: [applyPatch.direct, replaceText.direct, writeFiles.direct],
@@ -844,6 +1044,14 @@ nodeTest(
         inspected.renderedEnabled.includes("write_files"),
       true,
     );
+    assert.equal(
+      inspected.renderedCodemodeOnly !== undefined &&
+        inspected.renderedCodemodeOnly.includes("apply_patch") &&
+        inspected.renderedCodemodeOnly.includes("replace_text") &&
+        inspected.renderedCodemodeOnly.includes("write_files"),
+      true,
+    );
+    assert.equal(inspected.renderedCallableWithoutCodemode, undefined);
     assert.equal(inspected.renderedWithoutOwnedTools, undefined);
     assert.equal(inspected.refreshesAfterRename, 0);
     assert.deepEqual(inspected.directFlags, [true, true, true]);
@@ -1202,7 +1410,10 @@ nodeTest(
       throw new Error("Expected ChordError for superseded tool");
     }
     assert.equal(supersededResult.oldAttempt.error.code, "forbidden");
-    assert.match(supersededResult.oldAttempt.error.message, /no longer in effect/u);
+    assert.equal(
+      supersededResult.oldAttempt.error.message,
+      "apply-edits: write_files is no longer available here",
+    );
     await assert.rejects(lstat(join(workdir, "stale-write.txt")), { code: "ENOENT" });
     assert.equal(supersededResult.activeAttempt.ok, true);
     assert.equal(await readFile(join(workdir, "active-write.txt"), "utf8"), "active\n");
@@ -1238,7 +1449,10 @@ nodeTest(
       throw new Error("Expected ChordError for revoked tool");
     }
     assert.equal(revokedOutcome.error.code, "forbidden");
-    assert.match(revokedOutcome.error.message, /no longer given here/u);
+    assert.equal(
+      revokedOutcome.error.message,
+      "apply-edits: write_files is no longer available here",
+    );
     await assert.rejects(lstat(join(workdir, "revoked-write.txt")), { code: "ENOENT" });
   },
 );
@@ -1605,18 +1819,18 @@ nodeTest(
         keys: {
           done: "cardPatched",
           running: "cardPatching",
-          failed: "cardPatchFailed",
+          neutral: "cardPatch",
           previewDone: "cardPreviewedPatch",
           previewRunning: "cardPreviewingPatch",
-          previewFailed: "cardPreviewPatchFailed",
+          neutralPreview: "cardPreviewPatch",
           multiDone: "cardPatchedFiles",
           multiRunning: "cardPatchingFiles",
-          multiFailed: "cardPatchFailedFiles",
+          neutralMulti: "cardPatchFiles",
           previewMultiDone: "cardPreviewedPatchFiles",
           emptyDone: "cardPatchedNothing",
           summary: "appliedPatches",
-          summaryFirstOne: "Applied a patch",
-          summaryLaterThree: "applied 3 patches",
+          summaryFirstOne: "Ran a patch",
+          summaryLaterThree: "ran 3 patches",
         },
       },
       {
@@ -1644,13 +1858,13 @@ nodeTest(
         keys: {
           done: "cardEdited",
           running: "cardEditing",
-          failed: "cardEditFailed",
+          neutral: "cardEdit",
           previewDone: "cardPreviewedEdit",
           previewRunning: "cardPreviewingEdit",
-          previewFailed: "cardPreviewEditFailed",
+          neutralPreview: "cardPreviewEdit",
           multiDone: "cardEditedFiles",
           multiRunning: "cardEditingFiles",
-          multiFailed: "cardEditFailedFiles",
+          neutralMulti: "cardEditFiles",
           previewMultiDone: "cardPreviewedEditFiles",
           emptyDone: "cardEditedNothing",
           summary: "ranTextReplacements",
@@ -1683,13 +1897,13 @@ nodeTest(
         keys: {
           done: "cardWrote",
           running: "cardWriting",
-          failed: "cardWriteFailed",
+          neutral: "cardWrite",
           previewDone: "cardPreviewedWrite",
           previewRunning: "cardPreviewingWrite",
-          previewFailed: "cardPreviewWriteFailed",
+          neutralPreview: "cardPreviewWrite",
           multiDone: "cardWroteFiles",
           multiRunning: "cardWritingFiles",
-          multiFailed: "cardWriteFailedFiles",
+          neutralMulti: "cardWriteFiles",
           previewMultiDone: "cardPreviewedWriteFiles",
           emptyDone: "cardWroteNothing",
           summary: "ranWriteBatches",
@@ -1735,18 +1949,27 @@ nodeTest(
       );
       assert.equal(previewSingleRunning.verb.key, scenario.keys.previewRunning);
 
-      for (const failStatus of ["error", "interrupted", "cancelled"] as const) {
-        const failedLabel = describe(
-          makeToolCall(scenario.tool, scenario.singleArgs, { status: failStatus }),
-        );
-        assert.equal(failedLabel.verb.key, scenario.keys.failed, `${scenario.tool} ${failStatus}`);
-        const previewFailedLabel = describe(
-          makeToolCall(scenario.tool, scenario.previewSingleArgs, { status: failStatus }),
+      for (const nonDoneStatus of ["error", "interrupted", "cancelled"] as const) {
+        const neutralLabel = describe(
+          makeToolCall(scenario.tool, scenario.singleArgs, { status: nonDoneStatus }),
         );
         assert.equal(
-          previewFailedLabel.verb.key,
-          scenario.keys.previewFailed,
-          `${scenario.tool} preview ${failStatus}`,
+          neutralLabel.verb.key,
+          scenario.keys.neutral,
+          `${scenario.tool} ${nonDoneStatus}`,
+        );
+        assert.equal(
+          /\bfailed\b/iu.test(messages.render(neutralLabel.verb)),
+          false,
+          `${scenario.tool} ${nonDoneStatus} adds no failure suffix`,
+        );
+        const neutralPreviewLabel = describe(
+          makeToolCall(scenario.tool, scenario.previewSingleArgs, { status: nonDoneStatus }),
+        );
+        assert.equal(
+          neutralPreviewLabel.verb.key,
+          scenario.keys.neutralPreview,
+          `${scenario.tool} preview ${nonDoneStatus}`,
         );
       }
 
@@ -1763,10 +1986,12 @@ nodeTest(
       );
       assert.equal(multiRunning.verb.key, scenario.keys.multiRunning);
 
-      const multiFailed = describe(
+      const multiNeutral = describe(
         makeToolCall(scenario.tool, scenario.multiArgs, { status: "error" }),
       );
-      assert.equal(multiFailed.verb.key, scenario.keys.multiFailed);
+      assert.equal(multiNeutral.verb.key, scenario.keys.neutralMulti);
+      assert.deepEqual(multiNeutral.verb.params, [2]);
+      assert.equal(/\bfailed\b/iu.test(messages.render(multiNeutral.verb)), false);
 
       const previewMultiDone = describe(makeToolCall(scenario.tool, scenario.previewMultiArgs));
       assert.equal(previewMultiDone.verb.key, scenario.keys.previewMultiDone);
@@ -1803,6 +2028,45 @@ nodeTest(
   },
 );
 
+nodeTest("roam cards recognize coerced previews and structured arguments", () => {
+  const write = makeToolCall("write_files", {
+    preview: "true",
+    files: { path: "src/a.ts", mode: "create", content: "hello" },
+  });
+  const writeWords = createEditingCardWords("write_files");
+  assert.equal(writeWords.describe?.(write).verb.key, "cardPreviewedWrite");
+  assert.equal(writeWords.description?.(write), "src/a.ts");
+  const created = reconstructBatchDetails("write_files", write)?.files[0];
+  assert.ok(created);
+  assert.equal(fileStatusKey(created), "wouldCreate");
+  assert.equal(created.content, "hello");
+
+  const replace = makeToolCall("replace_text", {
+    preview: "true",
+    files: JSON.stringify([{ path: "src/a.ts", edits: { oldText: "hello", newText: "world" } }]),
+  });
+  assert.equal(
+    createEditingCardWords("replace_text").describe?.(replace).verb.key,
+    "cardPreviewedEdit",
+  );
+  const edited = reconstructBatchDetails("replace_text", replace)?.files[0];
+  assert.ok(edited);
+  assert.equal(fileStatusKey(edited), "wouldUpdate");
+  assert.equal(edited.diff, "@@\n-hello\n+world");
+
+  const patch = makeToolCall("apply_patch", {
+    preview: "true",
+    input: "*** Begin Patch\n*** Delete File: src/a.ts\n*** End Patch",
+  });
+  assert.equal(
+    createEditingCardWords("apply_patch").describe?.(patch).verb.key,
+    "cardPreviewedPatch",
+  );
+  const deleted = reconstructBatchDetails("apply_patch", patch)?.files[0];
+  assert.ok(deleted);
+  assert.equal(fileStatusKey(deleted), "wouldDelete");
+});
+
 nodeTest(
   "roam web card words resolve file() and description() accurately for committed move, committed delete, preview move, preview delete, and errors",
   () => {
@@ -1811,6 +2075,18 @@ nodeTest(
     if (describe === undefined || description === undefined || file === undefined) {
       throw new Error("Expected describe, description, and file callbacks for apply_patch");
     }
+    const writeWords = createEditingCardWords("write_files");
+    const { description: writeDescription, file: writeTarget } = writeWords;
+    if (writeDescription === undefined || writeTarget === undefined) {
+      throw new Error("Expected description and file callbacks for write_files");
+    }
+    const parsedFile = (details: unknown) => {
+      const receipt = parseBatchDetails(details)?.files[0];
+      if (receipt === undefined) {
+        throw new Error("Expected parsed file receipt");
+      }
+      return receipt;
+    };
 
     const committedMove = makeToolCall(
       "apply_patch",
@@ -1985,11 +2261,1019 @@ nodeTest(
     );
     assert.equal(callErrorText(diagnosticOnlyError, undefined), "Malformed patch header");
     assert.equal(description(diagnosticOnlyError), "Malformed patch header");
+
+    const deletedWithOutput = makeToolCall(
+      "apply_patch",
+      { input: "*** Begin Patch\n*** Delete File: src/gone.ts\n*** End Patch" },
+      {
+        output: "Deleted src/gone.ts\nVerified removal",
+        details: {
+          preview: false,
+          modifiedFiles: ["src/gone.ts"],
+          files: [
+            {
+              path: "src/gone.ts",
+              operation: "delete",
+              status: "applied",
+              preview: false,
+            },
+          ],
+        },
+      },
+    );
+    assert.equal(description(deletedWithOutput), "Deleted src/gone.ts");
+
+    const argsMove = makeToolCall("apply_patch", {
+      input: "*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/new.ts\n*** End Patch",
+    });
+    assert.equal(describe(argsMove).verb.key, "cardPatched");
+    assert.equal(file(argsMove), "src/old.ts");
+    assert.equal(description(argsMove), "src/old.ts -> src/new.ts");
+
+    const argsDelete = makeToolCall("apply_patch", {
+      input: "*** Begin Patch\n*** Delete File: src/gone.ts\n*** End Patch",
+    });
+    assert.equal(file(argsDelete), "src/gone.ts");
+    assert.equal(description(argsDelete), "src/gone.ts");
+
+    const argsPreviewCreate = makeToolCall("write_files", {
+      files: [{ path: "src/new.ts", content: "hello", mode: "create" }],
+      preview: true,
+    });
+    assert.equal(writeTarget(argsPreviewCreate), undefined);
+    assert.equal(writeDescription(argsPreviewCreate), "src/new.ts");
+
+    const argsCreate = makeToolCall("write_files", {
+      files: [{ path: "src/new.ts", content: "hello", mode: "create" }],
+    });
+    assert.equal(writeTarget(argsCreate), "src/new.ts");
+    assert.equal(writeDescription(argsCreate), "src/new.ts");
+
+    const subjectMove = makeToolCall(
+      "apply_patch",
+      {},
+      { subject: { count: 1, paths: ["src/old.ts", "src/new.ts"] } },
+    );
+    assert.equal(describe(subjectMove).object, "old.ts");
+    assert.equal(file(subjectMove), "src/old.ts");
+    assert.equal(description(subjectMove), "src/old.ts -> src/new.ts");
+
+    const subjectPreviewMove = makeToolCall(
+      "apply_patch",
+      {},
+      { subject: { count: 1, preview: true, paths: ["src/old.ts", "src/new.ts"] } },
+    );
+    assert.equal(file(subjectPreviewMove), "src/old.ts");
+    assert.equal(description(subjectPreviewMove), "src/old.ts -> src/new.ts");
+
+    const uncertainMove = makeToolCall(
+      "apply_patch",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/new.ts\n*** End Patch",
+      },
+      {
+        details: {
+          preview: false,
+          modifiedFiles: [],
+          files: [
+            {
+              path: "src/old.ts",
+              operation: "move",
+              status: "uncertain",
+              preview: false,
+              moveTo: "src/new.ts",
+            },
+          ],
+        },
+      },
+    );
+    assert.equal(file(uncertainMove), "src/old.ts");
+    assert.deepEqual(filePathRules(parsedFile(uncertainMove.details)), {
+      primaryPath: "src/old.ts",
+      linkSource: true,
+      linkTarget: true,
+    });
+
+    const uncertainCreate = makeToolCall(
+      "write_files",
+      { files: [{ path: "src/new.ts", content: "hello", mode: "create" }] },
+      {
+        details: {
+          preview: false,
+          modifiedFiles: [],
+          files: [
+            {
+              path: "src/new.ts",
+              operation: "create",
+              status: "uncertain",
+              preview: false,
+            },
+          ],
+        },
+      },
+    );
+    assert.equal(file(uncertainCreate), "src/new.ts");
+
+    const failedCreate = makeToolCall(
+      "write_files",
+      { files: [{ path: "src/new.ts", content: "hello", mode: "create" }] },
+      {
+        status: "error",
+        details: {
+          preview: false,
+          modifiedFiles: [],
+          files: [{ path: "src/new.ts", operation: "create", status: "failed", preview: false }],
+        },
+      },
+    );
+    assert.equal(file(failedCreate), undefined);
+
+    const cancelledCall = makeToolCall(
+      "apply_patch",
+      { input: "*** Begin Patch\n*** Delete File: src/gone.ts\n*** End Patch" },
+      {
+        status: "cancelled",
+        output: "canceled output",
+        details: {
+          preview: false,
+          modifiedFiles: [],
+          error: "should stay hidden",
+          files: [
+            { path: "src/gone.ts", operation: "delete", status: "unattempted", preview: false },
+          ],
+        },
+      },
+    );
+    assert.equal(callErrorText(cancelledCall, parseBatchDetails(cancelledCall.details)), undefined);
+    assert.equal(
+      callErrorText(
+        makeToolCall(
+          "replace_text",
+          { files: [{ path: "src/a.ts", edits: [{ oldText: "a", newText: "b" }] }] },
+          { status: "cancelled", output: "canceled output" },
+        ),
+        undefined,
+      ),
+      undefined,
+    );
+    assert.equal(messages.render(messages.message("canceled")), "Canceled");
+    const movedToLabel = messages.render(messages.message("movedTo"));
+    assert.deepEqual(moveHeader({ moveTo: "src/new.ts" }, movedToLabel), {
+      arrow: "→",
+      arrowAriaHidden: true,
+      hiddenLabel: "moved to ",
+      target: "src/new.ts",
+    });
+    assert.equal(moveHeader({ moveTo: undefined }, movedToLabel), undefined);
+
+    const replaceWords = createEditingCardWords("replace_text");
+    const replaceDescription = replaceWords.description;
+    if (replaceDescription === undefined) {
+      throw new Error("Expected description callback for replace_text");
+    }
+    const warning = "edits[0] in src/a.ts made no change: oldText and newText are identical.";
+    const warningArgs = {
+      files: [
+        {
+          path: "src/a.ts",
+          edits: [
+            { oldText: "a", newText: "a" },
+            { oldText: "b", newText: "B" },
+          ],
+        },
+      ],
+    };
+    const warningDetails = {
+      preview: false,
+      modifiedFiles: ["src/a.ts"],
+      files: [
+        {
+          path: "src/a.ts",
+          operation: "edit",
+          status: "applied",
+          preview: false,
+          warnings: [warning],
+        },
+      ],
+    };
+    const warnedCall = makeToolCall("replace_text", warningArgs, {
+      output: `Updated 1 file (+1/-1): src/a.ts. Warning: ${warning}`,
+      details: warningDetails,
+      diagnostics: [{ severity: "warn", code: "edit_warning", message: warning }],
+    });
+    assert.equal(replaceDescription(warnedCall), "Updated 1 file (+1/-1): src/a.ts.");
+    const unsurfacedWarnedCall = makeToolCall("replace_text", warningArgs, {
+      output: `Updated 1 file (+1/-1): src/a.ts. Warning: ${warning}`,
+      details: warningDetails,
+    });
+    assert.equal(
+      replaceDescription(unsurfacedWarnedCall),
+      `Updated 1 file (+1/-1): src/a.ts. Warning: ${warning}`,
+    );
   },
 );
 
 nodeTest(
-  "parseUnifiedDiff strips outer headers, preserves ---/+++ lines inside hunks, omits remove line numbers, and tracks 1-based lines across hunks",
+  "roam web cards display clean relative arg paths against authoritative receipt paths",
+  () => {
+    const absoluteFile = "/private/var/folders/ab/T/workspace/src/app.ts";
+    const absoluteOther = "/private/var/folders/ab/T/workspace/src/other.ts";
+    const absoluteOld = "/private/var/folders/ab/T/workspace/src/old.ts";
+    const absoluteNew = "/private/var/folders/ab/T/workspace/src/new.ts";
+    const writeWords = createEditingCardWords("write_files");
+    const writeDescription = writeWords.description;
+    const writeCardFile = writeWords.file;
+    if (writeDescription === undefined || writeCardFile === undefined) {
+      throw new Error("Expected write_files card words");
+    }
+    const singleWriteDetails = {
+      preview: false,
+      modifiedFiles: [absoluteFile],
+      files: [{ path: absoluteFile, operation: "rewrite", status: "applied", preview: false }],
+    };
+    const relativeWrite = makeToolCall(
+      "write_files",
+      { files: [{ path: "src/app.ts", content: "next\n", mode: "replace" }] },
+      {
+        output: `Updated 1 file: ${absoluteFile}.`,
+        details: singleWriteDetails,
+      },
+    );
+    const relativeParsed = parseBatchDetails(relativeWrite.details);
+    if (relativeParsed === undefined) {
+      throw new Error("Expected parsed relative write receipt");
+    }
+    assert.deepEqual(fileDisplayPaths("write_files", relativeWrite, relativeParsed), [
+      { path: "src/app.ts", moveTo: undefined },
+    ]);
+    assert.equal(writeCardFile(relativeWrite), "src/app.ts");
+    assert.equal(writeDescription(relativeWrite), "Updated 1 file: src/app.ts.");
+
+    const suffixWrite = makeToolCall(
+      "write_files",
+      { files: [{ path: "src/app.ts", content: "next\n", mode: "replace" }] },
+      {
+        output: `Updated 1 file: ${absoluteFile} (backup ${absoluteFile}.bak).`,
+        details: singleWriteDetails,
+      },
+    );
+    assert.equal(
+      writeDescription(suffixWrite),
+      `Updated 1 file: src/app.ts (backup ${absoluteFile}.bak).`,
+    );
+
+    const mismatchedWrite = makeToolCall(
+      "write_files",
+      { files: [{ path: "other/app.ts", content: "next\n", mode: "replace" }] },
+      { details: singleWriteDetails },
+    );
+    assert.equal(writeCardFile(mismatchedWrite), absoluteFile);
+    assert.equal(writeDescription(mismatchedWrite), absoluteFile);
+
+    const absoluteWrite = makeToolCall(
+      "write_files",
+      { files: [{ path: absoluteFile, content: "next\n", mode: "replace" }] },
+      { details: singleWriteDetails },
+    );
+    assert.equal(writeCardFile(absoluteWrite), absoluteFile);
+    assert.equal(writeDescription(absoluteWrite), absoluteFile);
+
+    const parentWrite = makeToolCall(
+      "write_files",
+      {
+        files: [{ path: "../workspace/src/app.ts", content: "next\n", mode: "replace" }],
+      },
+      { details: singleWriteDetails },
+    );
+    assert.equal(writeCardFile(parentWrite), absoluteFile);
+
+    const indexDetails = {
+      preview: false,
+      modifiedFiles: [absoluteFile, absoluteOther],
+      files: [
+        { path: absoluteFile, operation: "edit", status: "applied", preview: false },
+        { path: absoluteOther, operation: "edit", status: "applied", preview: false },
+      ],
+    };
+    const indexCall = makeToolCall(
+      "replace_text",
+      {
+        files: [
+          { path: "src/old.ts", edits: [{ oldText: "a", newText: "b" }] },
+          { path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }] },
+        ],
+      },
+      { details: indexDetails },
+    );
+    const indexParsed = parseBatchDetails(indexCall.details);
+    if (indexParsed === undefined) {
+      throw new Error("Expected parsed indexed receipt");
+    }
+    assert.deepEqual(fileDisplayPaths("replace_text", indexCall, indexParsed), [
+      { path: absoluteFile, moveTo: undefined },
+      { path: absoluteOther, moveTo: undefined },
+    ]);
+
+    const patchWords = createEditingCardWords("apply_patch");
+    const patchDescription = patchWords.description;
+    const patchFile = patchWords.file;
+    if (patchDescription === undefined || patchFile === undefined) {
+      throw new Error("Expected apply_patch card words");
+    }
+    const moveDetails = {
+      preview: false,
+      modifiedFiles: [absoluteOld, absoluteNew],
+      files: [
+        {
+          path: absoluteOld,
+          operation: "move",
+          status: "applied",
+          preview: false,
+          moveTo: absoluteNew,
+        },
+      ],
+    };
+    const moveCall = makeToolCall(
+      "apply_patch",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/new.ts\n*** End Patch",
+      },
+      {
+        output: `Moved 1 file: ${absoluteOld} → ${absoluteNew}.`,
+        details: moveDetails,
+      },
+    );
+    const moveParsed = parseBatchDetails(moveCall.details);
+    if (moveParsed === undefined) {
+      throw new Error("Expected parsed move receipt");
+    }
+    assert.deepEqual(fileDisplayPaths("apply_patch", moveCall, moveParsed), [
+      { path: "src/old.ts", moveTo: "src/new.ts" },
+    ]);
+    assert.equal(patchFile(moveCall), "src/new.ts");
+    assert.equal(patchDescription(moveCall), "Moved 1 file: src/old.ts → src/new.ts.");
+  },
+);
+
+nodeTest(
+  "roam web reconstructs requested edit details from call.args without inventing per-file outcomes",
+  () => {
+    const reconstructed = (tool: ApplyEditsTool, call: ToolCall) => {
+      const details = reconstructBatchDetails(tool, call);
+      if (details === undefined) {
+        throw new Error(`Expected reconstructed details for ${tool}`);
+      }
+      return details;
+    };
+    const fileAt = (details: ReturnType<typeof reconstructBatchDetails>, index: number) => {
+      if (details === undefined) {
+        throw new Error("Expected reconstructed details");
+      }
+      const file = details.files[index];
+      if (file === undefined) {
+        throw new Error(`Expected reconstructed file at index ${index}`);
+      }
+      return file;
+    };
+    const diffLineAt = (lines: ReturnType<typeof parseUnifiedDiff>["lines"], index: number) => {
+      const line = lines[index];
+      if (line === undefined) {
+        throw new Error(`Expected diff line ${index}`);
+      }
+      return line;
+    };
+
+    const replaceDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "alpha\nbeta", newText: "ALPHA\nBETA" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(replaceDetails.preview, false);
+    assert.deepEqual(replaceDetails.modifiedFiles, []);
+    assert.equal(replaceDetails.files.length, 1);
+    const replaceFile = fileAt(replaceDetails, 0);
+    assert.equal(replaceFile.path, "src/a.ts");
+    assert.equal(replaceFile.operation, "edit");
+    assert.equal(replaceFile.status, undefined);
+    assert.equal(replaceFile.requested, true);
+    assert.equal(replaceFile.diff, "@@\n-alpha\n-beta\n+ALPHA\n+BETA");
+    assert.equal(replaceFile.content, undefined);
+    assert.equal(fileStatusKey(replaceFile), "updateRequested");
+    assert.equal(fileSectionLabelKey(replaceFile), "plannedChanges");
+    assert.deepEqual(filePathRules(replaceFile), {
+      primaryPath: "src/a.ts",
+      linkSource: true,
+      linkTarget: false,
+    });
+    const signedDiff = parseUnifiedDiff(linesOf(replaceFile.diff));
+    assert.equal(diffLineAt(signedDiff.lines, 0).kind, "hunk");
+    assert.equal(diffLineAt(signedDiff.lines, 1).kind, "remove");
+    assert.equal(diffLineAt(signedDiff.lines, 1).line, undefined);
+    assert.equal(diffLineAt(signedDiff.lines, 1).oldLine, undefined);
+    assert.equal(diffLineAt(signedDiff.lines, 2).kind, "remove");
+    assert.equal(diffLineAt(signedDiff.lines, 3).kind, "add");
+    assert.equal(diffLineAt(signedDiff.lines, 3).line, undefined);
+    const addedTrailingDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [{ path: "src/a.ts", edits: [{ oldText: "alpha", newText: "alpha\n" }] }],
+      }),
+    );
+    assert.equal(
+      fileAt(addedTrailingDetails, 0).diff,
+      "@@\n-alpha\n\\ No newline at end of file\n+alpha",
+    );
+    const removedTrailingDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [{ path: "src/a.ts", edits: [{ oldText: "alpha\n", newText: "alpha" }] }],
+      }),
+    );
+    assert.equal(
+      fileAt(removedTrailingDetails, 0).diff,
+      "@@\n-alpha\n+alpha\n\\ No newline at end of file",
+    );
+    const changedAddedTrailingDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "alpha\nbeta", newText: "ALPHA\nBETA\n" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(
+      fileAt(changedAddedTrailingDetails, 0).diff,
+      "@@\n-alpha\n-beta\n\\ No newline at end of file\n+ALPHA\n+BETA",
+    );
+    const changedRemovedTrailingDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "alpha\nbeta\n", newText: "ALPHA\nBETA" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(
+      fileAt(changedRemovedTrailingDetails, 0).diff,
+      "@@\n-alpha\n-beta\n+ALPHA\n+BETA\n\\ No newline at end of file",
+    );
+    const insertBeforeDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "anchor\nnext", newText: "inserted", insert: "before" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(fileAt(insertBeforeDetails, 0).diff, "@@\n+inserted\n anchor\n next");
+    const insertAfterDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "anchor", newText: "one\ntwo", insert: "after" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(fileAt(insertAfterDetails, 0).diff, "@@\n anchor\n+one\n+two");
+    const rangeDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [
+          {
+            path: "src/a.ts",
+            edits: [{ oldText: "alpha", endText: "omega", newText: "middle" }],
+          },
+        ],
+      }),
+    );
+    assert.equal(fileAt(rangeDetails, 0).diff, "@@\n-alpha\n...\n-omega\n+middle");
+
+    const writeDetails = reconstructed(
+      "write_files",
+      makeToolCall("write_files", {
+        files: [
+          { path: "src/new.ts", content: "hello\nworld\n", mode: "create" },
+          { path: "src/old.ts", content: "replaced", mode: "replace" },
+        ],
+      }),
+    );
+    assert.equal(writeDetails.files.length, 2);
+    const created = fileAt(writeDetails, 0);
+    assert.equal(created.path, "src/new.ts");
+    assert.equal(created.operation, "create");
+    assert.equal(created.content, "hello\nworld\n");
+    assert.equal(created.diff, "");
+    assert.equal(created.status, undefined);
+    assert.equal(created.requested, true);
+    assert.equal(fileStatusKey(created), "createRequested");
+    assert.equal(fileSectionLabelKey(created), "plannedChanges");
+    assert.deepEqual(filePathRules(created), {
+      primaryPath: "src/new.ts",
+      linkSource: true,
+      linkTarget: false,
+    });
+    const rewritten = fileAt(writeDetails, 1);
+    assert.equal(rewritten.path, "src/old.ts");
+    assert.equal(rewritten.operation, "rewrite");
+    assert.equal(rewritten.content, "replaced");
+    assert.equal(fileStatusKey(rewritten), "rewriteRequested");
+    assert.deepEqual(filePathRules(rewritten), {
+      primaryPath: "src/old.ts",
+      linkSource: true,
+      linkTarget: false,
+    });
+
+    const previewWrite = reconstructed(
+      "write_files",
+      makeToolCall("write_files", {
+        files: [{ path: "src/new.ts", content: "hi", mode: "create" }],
+        preview: true,
+      }),
+    );
+    assert.equal(previewWrite.preview, true);
+    const previewCreated = fileAt(previewWrite, 0);
+    assert.equal(previewCreated.preview, true);
+    assert.equal(previewCreated.status, undefined);
+    assert.equal(fileStatusKey(previewCreated), "wouldCreate");
+    assert.equal(fileSectionLabelKey(previewCreated), "changes");
+    assert.deepEqual(filePathRules(previewCreated), {
+      primaryPath: undefined,
+      linkSource: false,
+      linkTarget: false,
+    });
+
+    const patchInput = [
+      "*** Begin Patch",
+      "*** Add File: src/add.ts",
+      "+one",
+      "+two",
+      "*** Update File: src/move.ts",
+      "*** Move to: src/moved.ts",
+      "@@",
+      "-before",
+      "+after",
+      "*** Delete File: src/gone.ts",
+      "*** End Patch",
+    ].join("\n");
+    const patchDetails = reconstructed(
+      "apply_patch",
+      makeToolCall("apply_patch", { input: patchInput }),
+    );
+    assert.equal(patchDetails.files.length, 3);
+    const added = fileAt(patchDetails, 0);
+    assert.equal(added.path, "src/add.ts");
+    assert.equal(added.operation, "create");
+    assert.equal(added.diff, "@@ -0,0 +1,2 @@\n+one\n+two");
+    assert.equal(added.status, undefined);
+    assert.equal(added.requested, true);
+    assert.equal(fileStatusKey(added), "createRequested");
+    assert.equal(messages.render(messages.message(fileStatusKey(added))), "Create requested");
+    const moved = fileAt(patchDetails, 1);
+    assert.equal(moved.path, "src/move.ts");
+    assert.equal(moved.operation, "move");
+    assert.equal(moved.moveTo, "src/moved.ts");
+    assert.equal(moved.diff, "@@\n-before\n+after");
+    assert.equal(fileStatusKey(moved), "moveRequested");
+    assert.equal(messages.render(messages.message(fileStatusKey(moved))), "Move requested");
+    assert.deepEqual(filePathRules(moved), {
+      primaryPath: "src/move.ts",
+      linkSource: true,
+      linkTarget: true,
+    });
+    const deleted = fileAt(patchDetails, 2);
+    assert.equal(deleted.path, "src/gone.ts");
+    assert.equal(deleted.operation, "delete");
+    assert.equal(deleted.diff, "");
+    assert.equal(fileStatusKey(deleted), "deleteRequested");
+    assert.equal(messages.render(messages.message(fileStatusKey(deleted))), "Delete requested");
+    assert.deepEqual(filePathRules(deleted), {
+      primaryPath: "src/gone.ts",
+      linkSource: true,
+      linkTarget: false,
+    });
+
+    const addPlusDetails = reconstructed(
+      "apply_patch",
+      makeToolCall("apply_patch", {
+        input: "*** Begin Patch\n*** Add File: src/counter.ts\n+++ counter;\n*** End Patch",
+      }),
+    );
+    const addPlusFile = fileAt(addPlusDetails, 0);
+    assert.equal(addPlusFile.diff, "@@ -0,0 +1,1 @@\n+++ counter;");
+    const addPlusDiff = parseUnifiedDiff(linesOf(addPlusFile.diff));
+    assert.equal(diffLineAt(addPlusDiff.lines, 0).kind, "hunk");
+    assert.equal(diffLineAt(addPlusDiff.lines, 1).kind, "add");
+    assert.equal(diffLineAt(addPlusDiff.lines, 1).code, "++ counter;");
+    const anchoredDetails = reconstructed(
+      "apply_patch",
+      makeToolCall("apply_patch", {
+        input:
+          "*** Begin Patch\n*** Update File: src/anchor.ts\n@@ target\n-before\n+after\n*** End Patch",
+      }),
+    );
+    assert.equal(fileAt(anchoredDetails, 0).diff, "@@ target\n-before\n+after");
+
+    const previewPatch = reconstructed(
+      "apply_patch",
+      makeToolCall("apply_patch", { input: patchInput, preview: true }),
+    );
+    assert.equal(previewPatch.preview, true);
+    const previewAdded = fileAt(previewPatch, 0);
+    const previewMoved = fileAt(previewPatch, 1);
+    const previewDeleted = fileAt(previewPatch, 2);
+    assert.equal(fileStatusKey(previewAdded), "wouldCreate");
+    assert.equal(fileStatusKey(previewMoved), "wouldMove");
+    assert.equal(fileStatusKey(previewDeleted), "wouldDelete");
+    assert.deepEqual(filePathRules(previewMoved), {
+      primaryPath: "src/move.ts",
+      linkSource: true,
+      linkTarget: false,
+    });
+    assert.deepEqual(filePathRules(previewDeleted), {
+      primaryPath: "src/gone.ts",
+      linkSource: true,
+      linkTarget: false,
+    });
+    assert.equal(previewAdded.preview, true);
+    assert.equal(previewMoved.preview, true);
+    assert.equal(previewDeleted.preview, true);
+
+    assert.equal(
+      reconstructBatchDetails("apply_patch", makeToolCall("apply_patch", { input: "bad" })),
+      undefined,
+    );
+
+    const failedRequest = makeToolCall(
+      "apply_patch",
+      { input: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x\n+y\n*** End Patch" },
+      { status: "error", output: "Match not found" },
+    );
+    const failedDetails = reconstructed("apply_patch", failedRequest);
+    const failedFile = fileAt(failedDetails, 0);
+    assert.equal(failedFile.status, undefined);
+    assert.equal(failedFile.requested, true);
+    assert.equal(fileStatusKey(failedFile), "updateRequested");
+    assert.equal(fileSectionLabelKey(failedFile), "plannedChanges");
+    assert.equal(callErrorText(failedRequest, failedDetails), "Match not found");
+  },
+);
+
+nodeTest(
+  "roam web file outcome keys, section labels, warning deduplication, and path rules stay consistent",
+  () => {
+    const fileOf = (raw: Record<string, unknown>) => {
+      const parsed = parseBatchDetails({
+        preview: raw.preview === true,
+        modifiedFiles: [],
+        files: [raw],
+      });
+      const file = parsed?.files[0];
+      if (file === undefined) {
+        throw new Error("Expected parsed file receipt");
+      }
+      return file;
+    };
+
+    const truncated = parseBatchDetails({
+      preview: false,
+      modifiedFiles: [],
+      files: [
+        {
+          path: "big.bin",
+          operation: "rewrite",
+          status: "applied",
+          preview: false,
+          diffTruncated: true,
+          diff: "[Diff omitted: input size or diff work exceeded the bounded budget.]",
+          warnings: [],
+        },
+      ],
+    });
+    if (truncated === undefined) {
+      throw new Error("Expected parsed truncated details");
+    }
+    assert.equal(truncated.files.length, 1);
+    const truncatedFile = truncated.files[0];
+    if (truncatedFile === undefined) {
+      throw new Error("Expected truncated file");
+    }
+    assert.equal(truncatedFile.diff, "");
+    assert.equal(truncatedFile.diffTruncated, true);
+    assert.equal(truncatedFile.requested, false);
+
+    const outcomes = [
+      ["delete", "applied", false, "deleted", "changes"],
+      ["create", "applied", false, "created", "changes"],
+      ["move", "applied", false, "moved", "changes"],
+      ["rewrite", "applied", false, "rewritten", "changes"],
+      ["edit", "applied", false, "updated", "changes"],
+      ["patch", "applied", false, "updated", "changes"],
+      ["delete", "unattempted", true, "wouldDelete", "changes"],
+      ["create", "unattempted", true, "wouldCreate", "changes"],
+      ["move", "unattempted", true, "wouldMove", "changes"],
+      ["rewrite", "unattempted", true, "wouldRewrite", "changes"],
+      ["edit", "unattempted", true, "wouldUpdate", "changes"],
+      ["patch", "unattempted", true, "wouldUpdate", "changes"],
+      [undefined, "unattempted", true, "preview", "changes"],
+      ["no_change", "unchanged", true, "unchanged", "changes"],
+      ["no_change", "unattempted", false, "unattempted", "plannedChanges"],
+      ["patch", "failed", false, "failed", "plannedChanges"],
+      ["patch", "unattempted", false, "unattempted", "plannedChanges"],
+      ["create", "uncertain", false, "uncertain", "plannedChanges"],
+      ["patch", "unchanged", false, "unchanged", "changes"],
+    ] as const;
+    for (const [operation, status, preview, key, section] of outcomes) {
+      const file = fileOf({
+        path: "src/a.ts",
+        ...(operation === undefined ? {} : { operation }),
+        status,
+        preview,
+        diff: "",
+        warnings: [],
+      });
+      assert.equal(fileStatusKey(file), key);
+      assert.equal(fileSectionLabelKey(file), section);
+    }
+
+    const warningFile = fileOf({
+      path: "src/a.ts",
+      operation: "edit",
+      status: "applied",
+      preview: false,
+      diff: "",
+      warnings: ["warn a", "warn b"],
+      addedLines: 2,
+      deletedLines: 1,
+    });
+    assert.deepEqual(visibleFileWarnings(warningFile, []), ["warn a", "warn b"]);
+    assert.deepEqual(
+      visibleFileWarnings(warningFile, [
+        { severity: "warn", code: "edit_warning", message: "warn a" },
+      ]),
+      ["warn b"],
+    );
+
+    const pathCases = [
+      {
+        file: {
+          path: "a.ts",
+          operation: "edit",
+          status: "applied",
+          preview: false,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "create",
+          status: "applied",
+          preview: false,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "create",
+          status: "unchanged",
+          preview: false,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "create",
+          status: "unattempted",
+          preview: false,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: undefined, linkSource: false, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "delete",
+          status: "applied",
+          preview: false,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: undefined, linkSource: false, linkTarget: false },
+      },
+      {
+        file: {
+          path: "old.ts",
+          operation: "move",
+          status: "applied",
+          preview: false,
+          moveTo: "new.ts",
+          requested: false,
+        },
+        expected: { primaryPath: "new.ts", linkSource: false, linkTarget: true },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "create",
+          status: "uncertain",
+          preview: false,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "delete",
+          status: "uncertain",
+          preview: false,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "old.ts",
+          operation: "move",
+          status: "uncertain",
+          preview: false,
+          moveTo: "new.ts",
+          requested: false,
+        },
+        expected: { primaryPath: "old.ts", linkSource: true, linkTarget: true },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "create",
+          status: "failed",
+          preview: false,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: undefined, linkSource: false, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "delete",
+          status: "failed",
+          preview: false,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "old.ts",
+          operation: "move",
+          status: "failed",
+          preview: false,
+          moveTo: "new.ts",
+          requested: false,
+        },
+        expected: { primaryPath: "old.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "create",
+          status: "unattempted",
+          preview: true,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: undefined, linkSource: false, linkTarget: false },
+      },
+      {
+        file: {
+          path: "old.ts",
+          operation: "move",
+          status: "unattempted",
+          preview: true,
+          moveTo: "new.ts",
+          requested: false,
+        },
+        expected: { primaryPath: "old.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "delete",
+          status: "unattempted",
+          preview: true,
+          moveTo: undefined,
+          requested: false,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "create",
+          status: undefined,
+          preview: false,
+          moveTo: undefined,
+          requested: true,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "create",
+          status: undefined,
+          preview: true,
+          moveTo: undefined,
+          requested: true,
+        },
+        expected: { primaryPath: undefined, linkSource: false, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "delete",
+          status: undefined,
+          preview: false,
+          moveTo: undefined,
+          requested: true,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "old.ts",
+          operation: "move",
+          status: undefined,
+          preview: false,
+          moveTo: "new.ts",
+          requested: true,
+        },
+        expected: { primaryPath: "old.ts", linkSource: true, linkTarget: true },
+      },
+      {
+        file: {
+          path: "old.ts",
+          operation: "move",
+          status: undefined,
+          preview: true,
+          moveTo: "new.ts",
+          requested: true,
+        },
+        expected: { primaryPath: "old.ts", linkSource: true, linkTarget: false },
+      },
+      {
+        file: {
+          path: "a.ts",
+          operation: "edit",
+          status: undefined,
+          preview: false,
+          moveTo: undefined,
+          requested: true,
+        },
+        expected: { primaryPath: "a.ts", linkSource: true, linkTarget: false },
+      },
+    ] as const;
+    for (const item of pathCases) {
+      assert.deepEqual(filePathRules(item.file), item.expected);
+    }
+  },
+);
+
+nodeTest(
+  "parseUnifiedDiff strips outer headers, preserves ---/+++ lines inside hunks, numbers removed lines on the old side, and tracks both sides across hunks",
   () => {
     const rawDiff = [
       "--- a/notes.md",
@@ -2026,6 +3310,7 @@ nodeTest(
       sign: "",
       code: "@@ -10,4 +20,5 @@",
       line: undefined,
+      oldLine: undefined,
       oldIndex: undefined,
       newIndex: undefined,
       plain: true,
@@ -2035,6 +3320,7 @@ nodeTest(
       sign: " ",
       code: "intro",
       line: 20,
+      oldLine: 10,
       oldIndex: 0,
       newIndex: 0,
       plain: false,
@@ -2044,6 +3330,7 @@ nodeTest(
       sign: "-",
       code: "-- old horizontal rule",
       line: undefined,
+      oldLine: 11,
       oldIndex: 1,
       newIndex: undefined,
       plain: false,
@@ -2053,6 +3340,7 @@ nodeTest(
       sign: "+",
       code: "++ new plus header",
       line: 21,
+      oldLine: undefined,
       oldIndex: undefined,
       newIndex: 1,
       plain: false,
@@ -2062,6 +3350,7 @@ nodeTest(
       sign: "+",
       code: "after",
       line: 22,
+      oldLine: undefined,
       oldIndex: undefined,
       newIndex: 2,
       plain: false,
@@ -2071,6 +3360,7 @@ nodeTest(
       sign: " ",
       code: "tail",
       line: 23,
+      oldLine: 12,
       oldIndex: 2,
       newIndex: 3,
       plain: false,
@@ -2080,6 +3370,7 @@ nodeTest(
       sign: "",
       code: "\\ No newline at end of file",
       line: undefined,
+      oldLine: undefined,
       oldIndex: undefined,
       newIndex: undefined,
       plain: true,
@@ -2089,6 +3380,7 @@ nodeTest(
       sign: "",
       code: "@@ -40,2 +50,2 @@",
       line: undefined,
+      oldLine: undefined,
       oldIndex: undefined,
       newIndex: undefined,
       plain: true,
@@ -2098,6 +3390,7 @@ nodeTest(
       sign: "-",
       code: "old fifty",
       line: undefined,
+      oldLine: 40,
       oldIndex: 3,
       newIndex: undefined,
       plain: false,
@@ -2107,6 +3400,7 @@ nodeTest(
       sign: "+",
       code: "new fifty",
       line: 50,
+      oldLine: undefined,
       oldIndex: undefined,
       newIndex: 4,
       plain: false,
@@ -2116,6 +3410,7 @@ nodeTest(
       sign: " ",
       code: "keep fifty-one",
       line: 51,
+      oldLine: 41,
       oldIndex: 4,
       newIndex: 5,
       plain: false,
@@ -2131,7 +3426,15 @@ nodeTest(
     assert.equal(sliced.lines.length, 4);
     assert.equal(sliced.oldText, "intro\n-- old horizontal rule");
     assert.equal(sliced.newText, "intro\n++ new plus header");
-    assert.equal(sliced.lines[2]?.oldIndex, 1);
-    assert.equal(sliced.lines[3]?.newIndex, 1);
+    const slicedRemove = sliced.lines[2];
+    const slicedAdd = sliced.lines[3];
+    if (slicedRemove === undefined || slicedAdd === undefined) {
+      throw new Error("Expected sliced remove and add lines");
+    }
+    assert.equal(slicedRemove.oldIndex, 1);
+    assert.equal(slicedRemove.oldLine, 11);
+    assert.equal(slicedRemove.line, undefined);
+    assert.equal(slicedAdd.newIndex, 1);
+    assert.equal(slicedAdd.line, 21);
   },
 );

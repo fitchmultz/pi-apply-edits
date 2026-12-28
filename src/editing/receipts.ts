@@ -95,6 +95,14 @@ function unchangedEditWarnings(plan: ReceiptPlan): string[] {
 export function stripNoWritesSuffix(message: string): string {
   return message.replace(/(?:\n| )No changes were written\./g, "");
 }
+export function joinWarnings(warnings: readonly string[]): string {
+  return warnings
+    .map((warning) => {
+      const trimmed = warning.trim();
+      return /[.!?]$/u.test(trimmed) ? trimmed : `${trimmed}.`;
+    })
+    .join(" ");
+}
 function resolveReceiptPath(
   input: string,
   cwd: string,
@@ -256,8 +264,13 @@ export function failedExecution(
     cwd,
     windows,
   );
-  const summary =
-    corrections === "" ? message : `${message}\n\nApplied corrections: ${corrections}.`;
+  const warnings = [
+    ...new Set(
+      details.files.filter((file) => file.status === "applied").flatMap((file) => file.warnings),
+    ),
+  ].filter((warning) => !message.includes(warning));
+  const warningNote = warnings.length > 0 ? `\n\nWarnings: ${joinWarnings(warnings)}` : "";
+  const summary = `${message}${corrections === "" ? "" : `\n\nApplied corrections: ${corrections}.`}${warningNote}`;
   return { summary, details: mutableDetails({ ...details, error: summary }) };
 }
 function correctionSummary(
@@ -316,7 +329,7 @@ function warningSummary(files: readonly FileReceipt[]): string {
   const warnings = [...new Set(files.flatMap((item) => item.warnings))];
   const warningText =
     warnings.length > 0
-      ? ` Warning: ${warnings.slice(0, 4).join(" ")}${warnings.length > 4 ? ` … ${warnings.length - 4} more` : ""}`
+      ? ` Warning: ${joinWarnings(warnings.slice(0, 4))}${warnings.length > 4 ? ` … ${warnings.length - 4} more` : ""}`
       : "";
   const omitted = files.filter((item) => item.diffTruncated).length;
   const diffNote =
@@ -334,7 +347,7 @@ export function describeBatch(
   const preview = details.preview === true;
   if (changed.length === 0) {
     return {
-      summary: `No change: ${details.files.length} file${details.files.length === 1 ? "" : "s"} already match.${preview ? " No files written (preview)." : ""}`,
+      summary: `No change: ${details.files.length} file${details.files.length === 1 ? "" : "s"} already ${details.files.length === 1 ? "matches" : "match"}.${preview ? " No files written (preview)." : ""}`,
       details: reported,
     };
   }
@@ -419,6 +432,9 @@ export class BatchReceipts {
   }
   hasCompleted(index: number): boolean {
     return this.files[index]?.stage === "completed";
+  }
+  hasPublicationEvidence(): boolean {
+    return this.paths.size > 0 || this.files.some((file) => file.stage === "completed");
   }
   completedCount(): number {
     return this.files.filter((file) => file.stage === "completed").length;
@@ -508,7 +524,9 @@ export class BatchReceipts {
   ): BatchPublicationError {
     const uncertain = this.recordPublicationFailure(error, group, plans);
     const completed = this.completedIndices();
-    const failed = this.files.flatMap((file, item) => (file.stage === "failed" ? [item] : []));
+    const failed = [...plans.keys()]
+      .filter((item) => this.files[item]?.stage === "failed")
+      .toSorted((a, b) => a - b);
     const names = (indices: readonly number[]): string =>
       indices.length > 0
         ? indices
@@ -525,20 +543,35 @@ export class BatchReceipts {
         : "none";
     const verified = this.verifiedPaths();
     const earlierWarnings = this.completedWarnings();
+    const warningSuffix =
+      earlierWarnings.length > 0
+        ? ` Earlier warnings from completed files: ${joinWarnings(earlierWarnings)}`
+        : "";
+    const rawError = errorMessage(error);
+    const hasEvidence = verified.length > 0 || uncertain.length > 0;
+    const reason = hasEvidence ? stripNoWritesSuffix(rawError) : rawError;
+    const verifiedLine = `Verified committed paths: ${verified.length > 0 ? verified.join(", ") : "none"}`;
+    const uncertainLine = `Uncertain paths: ${uncertain.length > 0 ? uncertain.join(", ") : "none"}`;
+    if (this.files.length === 1) {
+      const display =
+        plans.get(index)?.displayPath ??
+        displayRelativePath(required(this.files[index]).evidence.path, this.cwd, this.windows);
+      return this.failure(
+        `files[${index}] (${display}) failed while publishing after ${verified.length} verified path change${verified.length === 1 ? "" : "s"}. ${reason}\n` +
+          `${verifiedLine}\n${uncertainLine}${warningSuffix}`,
+      );
+    }
     const unattempted = [...plans.keys()].filter(
       (item) => !this.hasCompleted(item) && !failed.includes(item),
     );
-    const rawError = errorMessage(error);
-    const reason =
-      verified.length > 0 || uncertain.length > 0 ? stripNoWritesSuffix(rawError) : rawError;
     return this.failure(
       `Multi-file batch failed while publishing files[${index}] (${required(plans.get(index)).displayPath}) after ${verified.length} verified path change${verified.length === 1 ? "" : "s"}. ${reason}\n` +
-        `Verified committed paths: ${verified.length > 0 ? verified.join(", ") : "none"}\nUncertain paths: ${uncertain.length > 0 ? uncertain.join(", ") : "none"}\n` +
-        `Completed: ${names(completed.toSorted((a, b) => a - b))}\nFailed or uncertain: ${names(failed)}\nUnattempted: ${names(unattempted)}\n` +
-        "Inspect failed/uncertain paths and any retained recovery files before retrying; do not replay the whole batch." +
-        (earlierWarnings.length > 0
-          ? ` Earlier warnings from completed files: ${earlierWarnings.join(" ")}`
-          : ""),
+        `${verifiedLine}\n${uncertainLine}\n` +
+        `Completed: ${names(completed.toSorted((a, b) => a - b))}\nFailed or uncertain: ${names(failed)}\nUnattempted: ${names(unattempted)}` +
+        (hasEvidence
+          ? "\nInspect failed/uncertain paths and any retained recovery files before retrying; do not replay the whole batch."
+          : "") +
+        warningSuffix,
     );
   }
 }

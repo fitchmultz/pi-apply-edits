@@ -45,6 +45,9 @@ export function toReplacement(
   return { start, end, matchStart: start, matchEnd: end, text, line };
 }
 function convertedReplacements(text: string): (ending: LineEnding) => string {
+  if (/[\r\n]/.test(text) && uniformLineEnding(text) === undefined) {
+    return () => text;
+  }
   const cache = new Map<LineEnding, string>();
   return (ending) => {
     const prior = cache.get(ending);
@@ -63,19 +66,32 @@ function assertMatchCount(count: number, field: string, corrected = false): void
     );
   }
 }
-function exactMatches(content: string, search: EditSearch): Replacement[] {
+function exactMatches(content: string, search: EditSearch, presence = false): Replacement[] {
   let matched = search.oldText;
-  let offsets = findOccurrences(content, matched, MAX_REPLACEMENTS + 1);
+  const limit = presence ? PRESENCE_LINE_LIMIT : MAX_REPLACEMENTS + 1;
+  let offsets = findOccurrences(content, matched, limit);
   if (offsets.length === 0 && /[\r\n]/.test(matched)) {
     const ending = uniformLineEnding(content);
     const converted = ending === undefined ? matched : convertLineEndings(matched, ending);
     if (converted !== matched) {
       matched = converted;
-      offsets = findOccurrences(content, matched, MAX_REPLACEMENTS + 1);
+      offsets = findOccurrences(content, matched, limit);
     }
   }
-  assertMatchCount(offsets.length, search.field ?? "oldText");
+  if (!presence) {
+    assertMatchCount(offsets.length, search.field ?? "oldText");
+  }
   const lines = lineNumbersAt(content, offsets);
+  if (presence) {
+    return offsets.map((start, index) =>
+      toReplacement({
+        start,
+        end: start + matched.length,
+        text: "",
+        line: lines[index] ?? 1,
+      }),
+    );
+  }
   const endings = lineEndingsAt(content, offsets);
   const replacement = convertedReplacements(search.newText);
   return offsets.map((start, index) =>
@@ -103,6 +119,7 @@ interface SearchLines {
 }
 const NO_MATCH: MatchFailure = { strategy: "missing", correctionSkipped: false };
 const CORRECTION_LIMIT: MatchFailure = { strategy: "missing", correctionSkipped: true };
+const PRESENCE_LINE_LIMIT = 33;
 // Caps worst-case inner verification on degenerate files where every window passes the
 // 3-point prefilter (e.g. 50,000 identical indented lines with a 200-line search block =
 // 10M comparisons without a guard; 2M finishes in ~15 ms while normal 250 KB+ files pass).
@@ -124,7 +141,24 @@ export class MatchingDocument {
   }
 
   find(search: EditSearch): MatchAttempt {
-    const exact = exactMatches(this.text, search);
+    return this.findMatches(search, false);
+  }
+
+  /** Presence-only lookup for identical pairs: no reindent or replacement-count ceiling. */
+  findPresence(oldText: string): MatchAttempt {
+    return this.findMatches(
+      {
+        oldText,
+        newText: "",
+        applyAll: true,
+        maxResultLength: Number.MAX_SAFE_INTEGER,
+      },
+      true,
+    );
+  }
+
+  private findMatches(search: EditSearch, presence: boolean): MatchAttempt {
+    const exact = exactMatches(this.text, search, presence);
     if (exact.length > 0) {
       return { strategy: "exact", replacements: exact };
     }
@@ -150,24 +184,34 @@ export class MatchingDocument {
     const probeOffsets = selectProbeOffsets(bodies);
     const probe = literalProbe(bodies, probeOffsets);
     const candidates = this.lines.candidates(probe, first, this.lines.length - pattern.length);
-    return correctedMatch(this.text, search, {
-      content: this.lines,
-      bodies,
-      probeOffsets,
-      candidates,
-    });
+    return correctedMatch(
+      this.text,
+      search,
+      {
+        content: this.lines,
+        bodies,
+        probeOffsets,
+        candidates,
+      },
+      presence,
+    );
   }
 }
 
-function correctedMatch(content: string, search: EditSearch, lines: SearchLines): MatchAttempt {
-  const normalized = lineBlockMatches(content, search, lines, false);
+function correctedMatch(
+  content: string,
+  search: EditSearch,
+  lines: SearchLines,
+  presence: boolean,
+): MatchAttempt {
+  const normalized = lineBlockMatches(content, search, lines, false, presence);
   if (normalized === "budget-exceeded") {
     return CORRECTION_LIMIT;
   }
   if (normalized.length > 0) {
     return { strategy: "normalized", replacements: normalized };
   }
-  const indentation = lineBlockMatches(content, search, lines, true);
+  const indentation = lineBlockMatches(content, search, lines, true, presence);
   if (indentation === "budget-exceeded") {
     return CORRECTION_LIMIT;
   }
@@ -324,19 +368,25 @@ function lineBlockMatches(
   search: EditSearch,
   lines: SearchLines,
   ignoreBaseIndent: boolean,
+  presence = false,
 ): Replacement[] | "budget-exceeded" {
   const { bodies } = lines;
-  return collectBlockMatches(content, search, {
-    ...lines,
-    size: bodies.length,
-    ignoreBaseIndent,
-    normalizedSearch: ignoreBaseIndent ? undefined : bodies.map(normalizeLine),
-    indentSearch: ignoreBaseIndent ? bodies.map(prepareIndentLine) : undefined,
-    includeFinalEnding: hasFinalLineEnding(search.oldText),
-    fallbackEnding: lazyLineEnding(content),
+  return collectBlockMatches(
+    content,
     search,
-    replacement: convertedReplacements(search.newText),
-  });
+    {
+      ...lines,
+      size: bodies.length,
+      ignoreBaseIndent,
+      normalizedSearch: ignoreBaseIndent ? undefined : bodies.map(normalizeLine),
+      indentSearch: ignoreBaseIndent ? bodies.map(prepareIndentLine) : undefined,
+      includeFinalEnding: hasFinalLineEnding(search.oldText),
+      fallbackEnding: lazyLineEnding(content),
+      search,
+      replacement: convertedReplacements(search.newText),
+    },
+    presence,
+  );
 }
 function projectedSize(
   contentLength: number,
@@ -359,6 +409,7 @@ function collectBlockMatches(
   content: string,
   search: EditSearch,
   block: BlockSearch,
+  presence: boolean,
 ): Replacement[] | "budget-exceeded" {
   const matches: Replacement[] = [];
   let projectedLength = content.length;
@@ -374,6 +425,21 @@ function collectBlockMatches(
       return "budget-exceeded";
     }
     if (!check.matched) {
+      continue;
+    }
+    if (presence) {
+      const first = block.content.line(start);
+      matches.push(
+        toReplacement({
+          start: first.start,
+          end: first.start,
+          text: "",
+          line: first.number,
+        }),
+      );
+      if (matches.length >= PRESENCE_LINE_LIMIT) {
+        break;
+      }
       continue;
     }
     const match = windowReplacement(block, start);

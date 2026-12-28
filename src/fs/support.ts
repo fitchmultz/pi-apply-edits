@@ -20,18 +20,18 @@ export function nativeAddonSpecifier(moduleUrl: string): string {
   return existsSync(new URL(adjacent, moduleUrl)) ? adjacent : `../${adjacent}`;
 }
 
-const refusalHandler = new AsyncLocalStorage<(directory: string) => void>();
+const refusalHandler = new AsyncLocalStorage<() => void>();
 
 export function runWithUnsupportedFilesystemHandler<T>(
-  listener: (directory: string) => void,
+  listener: () => void,
   fn: () => Promise<T>,
 ): Promise<T> {
   return refusalHandler.run(listener, fn);
 }
 
-export function notifyUnsupportedFilesystem(directory: string): void {
+export function notifyUnsupportedFilesystem(): void {
   try {
-    refusalHandler.getStore()?.(directory);
+    refusalHandler.getStore()?.();
   } catch {
     // A disposed session must not mask the publication refusal.
   }

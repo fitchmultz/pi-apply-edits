@@ -24,31 +24,71 @@ interface MissingEdit {
   readonly path: string;
   readonly index: number;
   readonly field?: "oldText" | "endText";
+  readonly mode?: "replace" | "insert" | "range" | undefined;
   readonly correctionSkipped?: boolean;
+  readonly appliedEarlier?: boolean;
   /** Zero-based offset into content where the search scope begins (used for endText after oldText). */
   readonly searchFromOffset?: number;
 }
-export function orderedEditState(index: number): string {
-  return index > 0
+export function orderedEditState(appliedEarlier: boolean): string {
+  return appliedEarlier
     ? "\nExcerpts and line numbers below describe the in-memory state after preceding edits; this state has not been written to disk. Keep preceding edits when retrying the complete ordered request."
     : "";
 }
 export function missingEditMessage(content: string, edit: MissingEdit): string {
-  const offsets = edit.newText.length > 0 ? findOccurrences(content, edit.newText, 7) : [];
-  const lines = lineNumbersAt(content, offsets.slice(0, 6));
-  const suffix = offsets.length > lines.length ? ", …" : "";
-  const alreadyPresent =
-    offsets.length > 0
-      ? ` The replacement text already appears at line${offsets.length === 1 ? "" : "s"} ${lines.join(", ")}${suffix}; the edit may already be applied.`
-      : "";
   const field = edit.field ?? "oldText";
-  const state = orderedEditState(edit.index);
+  const mode = edit.mode ?? "replace";
+  const appliedEarlier = edit.appliedEarlier === true;
+  const alreadyPresent = alreadyPresentHint(content, edit, field, mode);
+  const state = orderedEditState(appliedEarlier);
   const budget =
     edit.correctionSkipped === true
       ? `\nCorrected matching was skipped because its size or work budget was exceeded. Use exact ${field} or a smaller search block.`
       : "";
-  const hint = missingHint(content, edit.oldText, edit.searchFromOffset ?? 0, field);
+  const hint = missingHint(
+    content,
+    edit.oldText,
+    edit.searchFromOffset ?? 0,
+    field,
+    appliedEarlier,
+  );
   return `Could not find edits[${edit.index}].${field} in ${edit.path}.${state}${budget}${alreadyPresent}${hint}\nNo changes were written.`;
+}
+function alreadyPresentHint(
+  content: string,
+  edit: MissingEdit,
+  field: "oldText" | "endText",
+  mode: "replace" | "insert" | "range",
+): string {
+  if (field === "endText" || mode === "insert" || mode === "range" || edit.newText.length === 0) {
+    return "";
+  }
+  const offsets = findOccurrences(content, edit.newText, 7);
+  if (offsets.length === 0) {
+    return "";
+  }
+  const trimmed = edit.newText.trim();
+  if (trimmed.length < 2) {
+    return "";
+  }
+  const multiline = /[\r\n]/.test(edit.newText);
+  const distinctive =
+    multiline ||
+    (offsets.length === 1 &&
+      (trimmed.length >= 12 ||
+        (offsets[0] !== undefined &&
+          isWholeLineOccurrence(content, offsets[0], offsets[0] + edit.newText.length))));
+  if (!distinctive) {
+    return "";
+  }
+  const lines = lineNumbersAt(content, offsets.slice(0, 6));
+  const suffix = offsets.length > lines.length ? ", …" : "";
+  return ` The replacement text already appears at line${offsets.length === 1 ? "" : "s"} ${lines.join(", ")}${suffix}; the edit may already be applied.`;
+}
+function isWholeLineOccurrence(content: string, start: number, end: number): boolean {
+  const atStart = start === 0 || content[start - 1] === "\n" || content[start - 1] === "\r";
+  const atEnd = end === content.length || content[end] === "\n" || content[end] === "\r";
+  return atStart && atEnd;
 }
 // Bound the probe independently of excerpt rendering. Include the interior so shared
 // headers and footers cannot by themselves fill the full-score shortlist.
@@ -78,9 +118,9 @@ function closestBlockHint(block: SimilarBlock, field: "oldText" | "endText"): st
   const retry = `Use the actual block above as ${field} and retry.`;
   if (utf8ByteLength(excerpt.text) > EXCERPT_BYTES) {
     const diff = startLine + excerpt.diff;
-    const line = required(actual[excerpt.diff]);
-    if (utf8ByteLength(line) > EXCERPT_BYTES) {
-      const focus = driftSlice(line, required(requested[excerpt.diff]), 120);
+    const line = actual[excerpt.diff];
+    if (line !== undefined && utf8ByteLength(line) > EXCERPT_BYTES) {
+      const focus = driftSlice(line, requested[excerpt.diff] ?? "", 120);
       return (
         header +
         retry +
@@ -93,19 +133,33 @@ function closestBlockHint(block: SimilarBlock, field: "oldText" | "endText"): st
   }
   return header + retry;
 }
-function fileHeadHint(content: string, scoped: boolean, field: "oldText" | "endText"): string {
+function fileHeadHint(
+  content: string,
+  scoped: boolean,
+  field: "oldText" | "endText",
+  appliedEarlier: boolean,
+): string {
   if (content.length === 0) {
     if (scoped) {
-      return field === "endText"
-        ? "\nNo text remains after oldText. Check the range start and end."
-        : "\nSearch scope is empty. Check the search start.";
+      const message =
+        field === "endText"
+          ? "\nNo text remains after oldText. Check the range start and end."
+          : "\nSearch scope is empty. Check the search start.";
+      return appliedEarlier
+        ? `${message} Keep preceding edits when retrying the complete ordered request; do not re-read disk.`
+        : message;
     }
-    return "\nFile is empty. Re-read the target area and retry with the current text.";
+    return appliedEarlier
+      ? "\nFile is empty after the preceding edits in memory. Keep preceding edits and retry against the in-memory state; do not re-read disk."
+      : "\nFile is empty. Re-read the target area and retry with the current text.";
   }
   const scopeLabel =
     field === "endText" ? "Text after oldText starts with" : "Search scope starts with";
   const label = scoped ? scopeLabel : "File starts with";
-  return `\n${label}:\n${headExcerpt(content)}\nRe-read the target area and retry with the current text.`;
+  const guidance = appliedEarlier
+    ? "Use the in-memory excerpt above and keep preceding edits when retrying the complete ordered request; do not re-read disk."
+    : "Re-read the target area and retry with the current text.";
+  return `\n${label}:\n${headExcerpt(content)}\n${guidance}`;
 }
 
 function splitsPair(content: string, end: number): boolean {
@@ -251,6 +305,12 @@ function bestProbeWindows(
   }
   return { candidates: top, partialProbe, sampled: windows < totalWindows };
 }
+function normalizedPatternText(lines: readonly string[]): string {
+  return lines
+    .map(normalizeForSimilarity)
+    .filter((line) => line.length > 0)
+    .join(" ");
+}
 function probeScorer(
   wanted: string,
   lines: readonly string[],
@@ -277,12 +337,15 @@ function missingHint(
   search: string,
   searchFromOffset: number,
   field: "oldText" | "endText",
+  appliedEarlier: boolean,
 ): string {
   const { scoped, lineOffset } = scopeDiagnosticContent(content, searchFromOffset);
   const lines =
     scoped.length <= FUZZY_CONTENT_CHARS ? diagnosticLines(scoped, FUZZY_CONTENT_LINES) : undefined;
   if (lines === undefined) {
-    return "\nSimilarity search was skipped because the file exceeds the size limit. Re-read the target area and retry with exact text.";
+    return appliedEarlier
+      ? "\nSimilarity search was skipped because the file exceeds the size limit. Keep preceding edits and retry with exact text against the in-memory state; do not re-read disk."
+      : "\nSimilarity search was skipped because the file exceeds the size limit. Re-read the target area and retry with exact text.";
   }
   const pattern =
     utf8ByteLength(search) <= FUZZY_PATTERN_BYTES
@@ -293,27 +356,42 @@ function missingHint(
       ? findClosestBlock({ content: lines, search: pattern }, lineOffset)
       : undefined;
   return closest === undefined
-    ? fileHeadHint(scoped, searchFromOffset > 0, field)
+    ? fileHeadHint(scoped, searchFromOffset > 0, field, appliedEarlier)
     : closestBlockHint(closest, field);
 }
 function findClosestBlock(
   lines: { readonly content: readonly string[]; readonly search: readonly string[] },
   lineOffset: number,
 ): SimilarBlock | undefined {
-  const probed = bestProbeWindows(lines.content, lines.search);
-  if (probed === undefined) {
-    return;
-  }
+  const windowLength = lines.search.length;
+  const partialProbe = probeLineOffsets(windowLength).length < windowLength;
+  const totalWindows = lines.content.length - windowLength + 1;
+  const fullWanted = normalizedPatternText(lines.search);
   let winner: ScoredWindow | undefined;
-  if (!probed.partialProbe) {
-    winner = probed.candidates[0];
+  let sampled = false;
+  if (
+    partialProbe &&
+    fullWanted.length > 0 &&
+    totalWindows * fullWanted.length <= EDIT_DIAGNOSTIC_WORK
+  ) {
+    const scoreAt = windowScorer(fullWanted, lines.content, windowLength);
+    winner = topWindows(scoreAt, totalWindows, totalWindows, 1)[0];
   } else {
-    const fullSimilarity = diceSimilarityTo(normalizeForSimilarity(lines.search.join("\n")));
-    for (const candidate of probed.candidates) {
-      const matched = lines.content.slice(candidate.start, candidate.start + lines.search.length);
-      const score = fullSimilarity(normalizeForSimilarity(matched.join("\n")), winner?.score);
-      if (winner === undefined || score > winner.score) {
-        winner = { start: candidate.start, score };
+    const probed = bestProbeWindows(lines.content, lines.search);
+    if (probed === undefined) {
+      return;
+    }
+    sampled = probed.partialProbe || probed.sampled;
+    if (!probed.partialProbe) {
+      winner = probed.candidates[0];
+    } else {
+      const fullSimilarity = diceSimilarityTo(fullWanted);
+      for (const candidate of probed.candidates) {
+        const matched = lines.content.slice(candidate.start, candidate.start + windowLength);
+        const score = fullSimilarity(normalizeForSimilarity(matched.join("\n")), winner?.score);
+        if (winner === undefined || score > winner.score) {
+          winner = { start: candidate.start, score };
+        }
       }
     }
   }
@@ -328,6 +406,6 @@ function findClosestBlock(
     score: winner.score,
     actual: matched,
     requested: lines.search,
-    sampled: probed.sampled,
+    sampled,
   };
 }

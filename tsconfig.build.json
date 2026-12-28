@@ -5,10 +5,10 @@
     "declaration": true,
     "emitDeclarationOnly": true,
     "outDir": "./dist",
-    "rootDir": "./src",
+    "rootDir": ".",
     "allowJs": false,
     "checkJs": false
   },
   "files": [],
-  "include": ["src/index.ts", "src/durable/index.ts"]
+  "include": ["src/index.ts", "src/durable/index.ts", "roam/contract.ts"]
 }

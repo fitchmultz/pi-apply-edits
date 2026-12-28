@@ -1,4 +1,4 @@
-import { normalizeTypography, splitLines, type TextLine } from "./text.ts";
+import { isBlankLine, normalizeLine, splitLines, type TextLine } from "./text.ts";
 
 function leadingWhitespace(line: string): string {
   return line.match(/^[\t ]*/)?.[0] ?? "";
@@ -13,7 +13,7 @@ function indentationWidth(value: string): number {
 function minimumIndentWidth(lines: readonly string[]): number {
   let minimum = Number.POSITIVE_INFINITY;
   for (const line of lines) {
-    if (line.trim().length === 0) {
+    if (isBlankLine(line)) {
       continue;
     }
     const width = indentationWidth(leadingWhitespace(line));
@@ -26,12 +26,12 @@ function minimumIndentWidth(lines: readonly string[]): number {
 export function relativeIndentation(lines: readonly string[]): (line: string) => string {
   const common = minimumIndentWidth(lines);
   return (line) => {
-    if (line.trim().length === 0) {
+    if (isBlankLine(line)) {
       return "";
     }
     const leading = leadingWhitespace(line);
     const body = line.slice(leading.length);
-    return `${indentationWidth(leading) - common}:${normalizeTypography(body).trimEnd()}`;
+    return `${indentationWidth(leading) - common}:${normalizeLine(body)}`;
   };
 }
 export interface PreparedIndentLine {
@@ -41,12 +41,12 @@ export interface PreparedIndentLine {
 }
 
 export function prepareIndentLine(line: string): PreparedIndentLine {
-  if (line.trim().length === 0) {
+  if (isBlankLine(line)) {
     return { body: "", width: -1 };
   }
   const leading = leadingWhitespace(line);
   return {
-    body: normalizeTypography(line.slice(leading.length)).trimEnd(),
+    body: normalizeLine(line.slice(leading.length)),
     width: indentationWidth(leading),
   };
 }
@@ -54,7 +54,7 @@ export function prepareIndentLine(line: string): PreparedIndentLine {
 function targetIndentation(lines: readonly string[]): ReadonlyMap<number, string | null> {
   const indents = new Map<number, string | null>();
   for (const line of lines) {
-    if (line.trim().length === 0) {
+    if (isBlankLine(line)) {
       continue;
     }
     const indent = leadingWhitespace(line);
@@ -73,7 +73,7 @@ function shiftLine(
   target: Indentation,
   indentAt: (width: number) => string | null | undefined,
 ): string {
-  if (line.body.trim().length === 0) {
+  if (isBlankLine(line.body)) {
     return line.body + line.ending;
   }
   const indent = leadingWhitespace(line.body);

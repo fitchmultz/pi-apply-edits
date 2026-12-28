@@ -1,6 +1,6 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, stat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import type {
   ReadonlyEntryMovePlan,
   ReadonlyPlannedNewFile,
@@ -32,7 +32,13 @@ import {
   sameIdentity,
   syncDirectory,
 } from "./observation.ts";
-import { assertNewFilePlanCurrent, TraversalDirectories } from "./planning.ts";
+import {
+  assertNewFilePlanCurrent,
+  assertNewFilePublishable,
+  stagedRelativePath,
+  stagedTargetPath,
+  TraversalDirectories,
+} from "./planning.ts";
 import { clonePrivateFile, replacementSupportInfo } from "./platform.ts";
 
 async function discardOwnedCandidate(
@@ -136,8 +142,10 @@ class NestedPublication {
   }
 
   async run(): Promise<string[]> {
-    const support = await replacementSupportInfo();
     try {
+      const requireLinks = this.prepared.entries.some((entry) => entry.move !== undefined);
+      await assertNewFilePublishable(this.prepared.firstPlan, requireLinks);
+      const support = await replacementSupportInfo();
       await this.reserveRoot();
       await this.reserveDirectories();
       for (const entry of this.prepared.entries) {
@@ -163,21 +171,34 @@ class NestedPublication {
 
   private async validateBeforeReservation(): Promise<void> {
     const { firstPlan, staging, publishRoot } = this.prepared;
+    const hooks = this.prepared.hooks;
     // Observers receive their own payloads, so one observer's edits never reach the next.
-    await this.prepared.hooks?.beforeDirectoryPublish?.({ staging, target: publishRoot });
-    throwIfAborted(this.signal);
-    await this.assertPlansCurrent();
-    await this.prepared.hooks?.beforeDirectoryCommit?.({ staging, target: publishRoot });
-    throwIfAborted(this.signal);
-    await this.assertPlansCurrent();
+    let plansChecked = false;
+    if (hooks?.beforeDirectoryPublish) {
+      await hooks.beforeDirectoryPublish({ staging, target: publishRoot });
+      throwIfAborted(this.signal);
+      await this.assertPlansCurrent();
+      plansChecked = true;
+    }
+    if (hooks?.beforeDirectoryCommit) {
+      await hooks.beforeDirectoryCommit({ staging, target: publishRoot });
+      throwIfAborted(this.signal);
+      await this.assertPlansCurrent();
+      plansChecked = true;
+    }
+    if (!plansChecked) {
+      await this.assertPlansCurrent();
+    }
     const identities = this.prepared.stagedIdentities;
     await this.stagingOwner.inspectTree(
       identities ? { kind: "revalidate", identities } : { kind: "initial" },
     );
     await assertNewFilePlanCurrent(firstPlan);
-    await this.prepared.hooks?.beforeRootReserve?.({ staging, target: publishRoot });
-    throwIfAborted(this.signal);
-    await assertNewFilePlanCurrent(firstPlan);
+    if (hooks?.beforeRootReserve) {
+      await hooks.beforeRootReserve({ staging, target: publishRoot });
+      throwIfAborted(this.signal);
+      await assertNewFilePlanCurrent(firstPlan);
+    }
     throwIfAborted(this.signal);
   }
 
@@ -208,9 +229,12 @@ class NestedPublication {
     assertCreatedDirectoryOwner(stats, publishRoot);
     this.directories.set(publishRoot, stats);
     await assertNewFilePlanCurrent(firstPlan);
-    await this.prepared.hooks?.afterRootReserve?.({ staging, target: publishRoot });
+    if (this.prepared.hooks?.afterRootReserve) {
+      await this.prepared.hooks.afterRootReserve({ staging, target: publishRoot });
+      throwIfAborted(this.signal);
+      await assertNewFilePlanCurrent(firstPlan);
+    }
     throwIfAborted(this.signal);
-    await assertNewFilePlanCurrent(firstPlan);
   }
 
   private async reserveDirectories(): Promise<void> {
@@ -265,15 +289,19 @@ class NestedPublication {
     support: ReplacementSupport,
   ): Promise<void> {
     throwIfAborted(this.signal);
-    const relative = join(
-      ...entry.plan.missingDirectories.slice(1),
-      basename(entry.plan.targetPath),
-    );
-    const source = join(this.prepared.staging, relative);
+    const relative = stagedRelativePath(entry.plan);
+    const source = stagedTargetPath(this.prepared.staging, entry.plan);
     const target = join(this.prepared.publishRoot, relative);
     const identity = this.prepared.stagedIdentities?.get(relative);
-    await assertPreparedFileCurrent(source, identity, entry.bytes, "Staged create file");
-    await assertPublishedDirectoriesCurrent(this.directories);
+    if (entry.move) {
+      if (!entry.move.snapshot) {
+        await assertPreparedFileCurrent(source, identity, entry.bytes, "Staged create file");
+      }
+      await assertPublishedDirectoriesCurrent(this.directories);
+    } else if (this.prepared.hooks?.beforeFilePublish !== undefined) {
+      await assertPreparedFileCurrent(source, identity, entry.bytes, "Staged create file");
+      await assertPublishedDirectoriesCurrent(this.directories);
+    }
     try {
       if (entry.move) {
         await this.publishMove(entry, relative, source, identity);
@@ -283,13 +311,20 @@ class NestedPublication {
           {
             stagedTarget: source,
             target,
-            candidate: join(this.prepared.container, "move"),
             stagedIdentity: identity,
             directories: this.directories,
             hooks: this.prepared.hooks,
             rememberStaging: (stats) => {
               this.stagedAfterPublish.set(relative, stats);
               this.stagingOwner.stagedIdentities?.set(relative, stats);
+            },
+            consumeStaging: async () => {
+              this.stagedAfterPublish.delete(relative);
+              this.stagingOwner.markStagedConsumed(relative);
+              await this.refreshStagedDirectory(relative);
+            },
+            refreshStagingDirectory: async () => {
+              await this.refreshStagedDirectory(relative);
             },
             warn: (message) => {
               this.stagingOwner.warnings.push(message);
@@ -330,18 +365,66 @@ class NestedPublication {
       replacement,
       hooks: move.hooks,
     };
-    const publishWarnings =
-      replacement && process.platform === "android"
-        ? await this.publishPrivateCopy(plan, candidate)
-        : await publishMoveDestination(plan, candidate, this.signal);
+    let publishWarnings: string[];
+    try {
+      publishWarnings =
+        replacement && process.platform === "android"
+          ? await this.publishPrivateCopy(plan, candidate)
+          : await publishMoveDestination(plan, candidate, this.signal, this.directories);
+    } catch (error) {
+      if (move.snapshot) {
+        await this.refreshStagedReplacement(source, relative, stats, entry.bytes);
+      }
+      throw error;
+    }
     for (const warning of publishWarnings) {
       this.stagingOwner.warnings.push(warning);
     }
     const target = join(this.prepared.publishRoot, relative);
     this.evidence.recordPublished(target, [target, move.entry.actualPath]);
     if (move.snapshot) {
-      this.stagedAfterPublish.set(relative, (await readStableFile(source)).stats);
+      const refreshed = await this.refreshStagedReplacement(source, relative, stats, entry.bytes);
+      if (!refreshed) {
+        throw new Error(`Staged create file changed during publication: ${source}.`);
+      }
     }
+  }
+
+  private async refreshStagedReplacement(
+    source: string,
+    relative: string,
+    identity: BigIntStats,
+    bytes: Buffer,
+  ): Promise<boolean> {
+    try {
+      const staged = await readStableFile(source);
+      if (!sameIdentity(staged.stats, identity) || !staged.bytes.equals(bytes)) {
+        return false;
+      }
+      this.stagedAfterPublish.set(relative, staged.stats);
+      this.stagingOwner.stagedIdentities?.set(relative, staged.stats);
+      return true;
+    } catch {
+      // Leave recorded identities unchanged so cleanup revalidation preserves altered staging.
+      return false;
+    }
+  }
+
+  private async refreshStagedDirectory(relative: string): Promise<void> {
+    const parentRelative = dirname(relative) === "." ? "" : dirname(relative);
+    const parentPath = join(this.prepared.staging, parentRelative);
+    const current = await lstat(parentPath, { bigint: true });
+    const recorded = this.stagedAfterPublish.get(parentRelative);
+    if (
+      !current.isDirectory() ||
+      current.isSymbolicLink() ||
+      !recorded ||
+      !sameIdentity(recorded, current)
+    ) {
+      throw new Error(`Staged create directory changed during publication: ${parentPath}.`);
+    }
+    this.stagedAfterPublish.set(parentRelative, current);
+    this.stagingOwner.stagedIdentities?.set(parentRelative, current);
   }
 
   // Android publishes by atomic no-clobber rename, so a private copy keeps the staged file in
@@ -354,6 +437,14 @@ class NestedPublication {
     const path = join(this.prepared.container, "move");
     const owned: { identity?: BigIntStats } = {};
     try {
+      if (staged.replacement) {
+        await assertPreparedFileCurrent(
+          staged.path,
+          staged.stats,
+          staged.replacement.bytes,
+          "Staged create file",
+        );
+      }
       const created = await clonePrivateFile(
         staged.path,
         {
@@ -368,7 +459,12 @@ class NestedPublication {
       if (!sameIdentity(created, stats)) {
         throw new PrivateEntryChangedError(`Atomic move candidate changed identity: ${path}`);
       }
-      return await publishMoveDestination(plan, { ...staged, path, stats }, this.signal);
+      return await publishMoveDestination(
+        plan,
+        { ...staged, path, stats },
+        this.signal,
+        this.directories,
+      );
     } catch (error) {
       if (owned.identity) {
         await discardOwnedCandidate(path, owned.identity, error);
@@ -403,7 +499,7 @@ class NestedPublication {
     for (const [path] of [...this.directories].sort(
       ([left], [right]) => right.length - left.length,
     )) {
-      const warning = await syncDirectory(path);
+      const warning = await syncDirectory(path, this.prepared.hooks?.deferParentSync);
       if (warning !== undefined) {
         this.stagingOwner.warnings.push(warning);
       }
@@ -428,14 +524,17 @@ class NestedPublication {
         );
       }
     }
-    const warning = await syncDirectory(this.prepared.firstPlan.ancestorPath);
+    const warning = await syncDirectory(
+      this.prepared.firstPlan.ancestorPath,
+      this.prepared.hooks?.deferParentSync,
+    );
     if (warning !== undefined) {
       this.stagingOwner.warnings.push(warning);
     }
   }
 
   private async partialFailure(error: unknown): Promise<PartialCreatePublishError> {
-    this.stagingOwner.retain(error);
+    this.stagingOwner.retain();
     let location: string;
     try {
       location = (await currentOwnedPath(
