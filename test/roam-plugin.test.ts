@@ -703,108 +703,97 @@ nodeTest(
       localBuild.compiled.web.cssText,
       "packed tarball web CSS content matches local checkout",
     );
-  },
-);
 
-nodeTest(
-  "packed npm tarball exposes ./roam/contract to standard Node and TypeScript consumers",
-  async (t) => {
-    const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-contract-pack-")));
-    t.after(() => rm(scratch, { recursive: true, force: true }));
-
-    const pkgDir = join(scratch, "node_modules", "@fitchmultz", "pi-apply-edits");
-    await stagePackedTarball(scratch, pkgDir);
-    await mkdir(join(scratch, "node_modules", "@earendil-works"), { recursive: true });
-    await symlink(
-      await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", "pi-roam")),
-      join(scratch, "node_modules", "@earendil-works", "pi-roam"),
-      "junction",
-    );
-
-    const runtimeConsumer = join(scratch, "consumer.mjs");
-    await writeFile(
-      runtimeConsumer,
-      `const contract = await import("@fitchmultz/pi-apply-edits/roam/contract");
-console.log(
-  JSON.stringify({
-    tools: contract.APPLY_EDITS_TOOLS,
-    kind: contract.ApplyEditsToolsKind.name,
-    kindContract: contract.ApplyEditsToolsKind.contract.name,
-    switches: contract.ApplyEditsSwitches.name,
-    messages: contract.messages.namespace,
-  }),
-);
-`,
-    );
-    const nodeImport = spawnSync(process.execPath, [runtimeConsumer], {
-      cwd: scratch,
-      encoding: "utf8",
-      env: { ...process.env, PI_OFFLINE: "1" },
-    });
-    assert.equal(nodeImport.error, undefined);
-    assert.equal(
-      nodeImport.status,
-      0,
-      `stderr:\n${nodeImport.stderr}\nstdout:\n${nodeImport.stdout}`,
-    );
-    assert.deepEqual(readJsonRecord(nodeImport.stdout, "packed contract import"), {
-      tools: ["apply_patch", "replace_text", "write_files"],
-      kind: "fitchmultz.apply-edits.tools",
-      kindContract: "fitchmultz.apply-edits.tools",
-      switches: "fitchmultz.apply-edits.switches",
-      messages: "fitchmultz.apply-edits",
-    });
-
-    const typeConsumer = join(scratch, "consumer.ts");
-    await writeFile(
-      typeConsumer,
-      `import {
+    await t.test(
+      "packed ./roam/contract works for a standard Node and TypeScript consumer",
+      async () => {
+        await mkdir(join(scratch, "node_modules", "@fitchmultz"), { recursive: true });
+        await mkdir(join(scratch, "node_modules", "@earendil-works"), { recursive: true });
+        await symlink(
+          join(tarballRoot, "pi-apply-edits"),
+          join(scratch, "node_modules", "@fitchmultz", "pi-apply-edits"),
+          "junction",
+        );
+        await symlink(
+          await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", "pi-roam")),
+          join(scratch, "node_modules", "@earendil-works", "pi-roam"),
+          "junction",
+        );
+        const consumer = join(scratch, "contract-consumer.mts");
+        await writeFile(
+          consumer,
+          `import {
   APPLY_EDITS_TOOLS,
   ApplyEditsSwitches,
   ApplyEditsToolsKind,
   messages,
-  type ApplyEditsSwitchesType,
   type ApplyEditsTool,
-  type ApplyEditsToolsKindType,
 } from "@fitchmultz/pi-apply-edits/roam/contract";
 import type { ThingKind, ThingValue } from "@earendil-works/pi-roam/v1";
+
 const tools: readonly ApplyEditsTool[] = APPLY_EDITS_TOOLS;
 // @ts-expect-error not an Apply Edits tool
 const wrongTool: ApplyEditsTool = "not_a_tool";
 const kind: ThingKind = ApplyEditsToolsKind;
-const kindType: ApplyEditsToolsKindType = ApplyEditsToolsKind;
 const switches: ThingValue<typeof ApplyEditsToolsKind, string[]> = ApplyEditsSwitches;
-const switchesType: ApplyEditsSwitchesType = ApplyEditsSwitches;
-export { tools, wrongTool, kind, kindType, switches, switchesType, messages };
+console.log(
+  JSON.stringify({
+    tools,
+    kind: kind.name,
+    kindContract: kind.contract.name,
+    switches: switches.name,
+    messages: messages.namespace,
+  }),
+);
 `,
+        );
+        await writeFile(
+          join(scratch, "tsconfig.json"),
+          JSON.stringify({
+            compilerOptions: {
+              strict: true,
+              target: "ES2024",
+              module: "NodeNext",
+              moduleResolution: "NodeNext",
+              noEmit: true,
+              skipLibCheck: true,
+              types: [],
+            },
+            files: ["contract-consumer.mts"],
+          }),
+        );
+        const runtime = spawnSync(process.execPath, [consumer], {
+          cwd: scratch,
+          encoding: "utf8",
+          env: { ...process.env, PI_OFFLINE: "1" },
+        });
+        assert.equal(runtime.error, undefined);
+        assert.equal(runtime.status, 0, `stderr:\n${runtime.stderr}\nstdout:\n${runtime.stdout}`);
+        assert.deepEqual(readJsonRecord(runtime.stdout, "packed contract import"), {
+          tools: ["apply_patch", "replace_text", "write_files"],
+          kind: "fitchmultz.apply-edits.tools",
+          kindContract: "fitchmultz.apply-edits.tools",
+          switches: "fitchmultz.apply-edits.switches",
+          messages: "fitchmultz.apply-edits",
+        });
+        const typecheck = spawnSync(
+          process.execPath,
+          [
+            join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc"),
+            "-p",
+            join(scratch, "tsconfig.json"),
+          ],
+          { encoding: "utf8" },
+        );
+        assert.equal(typecheck.error, undefined);
+        assert.equal(
+          typecheck.status,
+          0,
+          `stderr:\n${typecheck.stderr}\nstdout:\n${typecheck.stdout}`,
+        );
+        assert.equal(typecheck.stdout.trim(), "");
+      },
     );
-    await writeFile(
-      join(scratch, "tsconfig.json"),
-      JSON.stringify({
-        compilerOptions: {
-          strict: true,
-          target: "ES2024",
-          module: "NodeNext",
-          moduleResolution: "NodeNext",
-          noEmit: true,
-          skipLibCheck: true,
-          types: [],
-        },
-        files: ["consumer.ts"],
-      }),
-    );
-    const typecheck = spawnSync(
-      process.execPath,
-      [
-        join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc"),
-        "-p",
-        join(scratch, "tsconfig.json"),
-      ],
-      { encoding: "utf8" },
-    );
-    assert.equal(typecheck.error, undefined);
-    assert.equal(typecheck.status, 0, `stderr:\n${typecheck.stderr}\nstdout:\n${typecheck.stdout}`);
-    assert.equal(typecheck.stdout.trim(), "");
   },
 );
 

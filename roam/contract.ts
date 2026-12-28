@@ -11,12 +11,11 @@ export const APPLY_EDITS_TOOLS = ["apply_patch", "replace_text", "write_files"] 
 export type ApplyEditsTool = (typeof APPLY_EDITS_TOOLS)[number];
 
 type ApplyEditsToolsDeclaration = ReturnType<typeof toolSwitches<ApplyEditsTool>>;
-type ApplyEditsEmptyEvents = NonNullable<
-  ApplyEditsToolsDeclaration["implements"]["contract"]["~shape"]
->["history"][number]["members"]["events"];
+// Matches plugin.thing's documented empty events generic default without naming its internal shape.
+type ApplyEditsEmptyEvents = { readonly [K in never]: never };
 
-/** The type of the Apply Edits tools kind (`fitchmultz.apply-edits.tools`). */
-export type ApplyEditsToolsKindType = ReturnType<
+/** The Apply Edits tool switches kind (`fitchmultz.apply-edits.tools`). */
+export const ApplyEditsToolsKind: ReturnType<
   typeof applyEditsPlugin.thing<
     "tools",
     ApplyEditsToolsDeclaration["version"],
@@ -27,20 +26,8 @@ export type ApplyEditsToolsKindType = ReturnType<
     ApplyEditsToolsDeclaration["input"],
     ApplyEditsToolsDeclaration["implements"]
   >
->;
-
-/** The Apply Edits tool switches kind (`fitchmultz.apply-edits.tools`). */
-export const ApplyEditsToolsKind: ApplyEditsToolsKindType = applyEditsPlugin.thing(
-  "tools",
-  toolSwitches(APPLY_EDITS_TOOLS, "Apply Edits"),
-);
-
-/** The type of the persisted disabled-switches value per Apply Edits tools thing. */
-export type ApplyEditsSwitchesType = ThingValue<ApplyEditsToolsKindType, string[]>;
+> = applyEditsPlugin.thing("tools", toolSwitches(APPLY_EDITS_TOOLS, "Apply Edits"));
 
 /** The persisted disabled-switches value per Apply Edits tools thing. */
-export const ApplyEditsSwitches: ApplyEditsSwitchesType = applyEditsPlugin.thingValue(
-  ApplyEditsToolsKind,
-  "switches",
-  switchesValue(APPLY_EDITS_TOOLS),
-);
+export const ApplyEditsSwitches: ThingValue<typeof ApplyEditsToolsKind, string[]> =
+  applyEditsPlugin.thingValue(ApplyEditsToolsKind, "switches", switchesValue(APPLY_EDITS_TOOLS));

@@ -8,7 +8,7 @@ This single package supports all three Pi runtimes: official and [Fitch Pi](http
 
 ## Install and try it (Pi coding-agent)
 
-Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.12.0 or later with Node.js 24.22.3+ within 24.x or 26.13.1+. Check the [platform requirements](https://github.com/fitchmultz/pi-apply-edits/blob/main/docs/reference.md#requirements) for replacing existing files.
+Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later with Node.js 24.22.3+ within 24.x or 26.13.1+. CI qualifies official Pi 1.12.0 and latest plus Fitch Pi main on Node 24 and 26. Check the [platform requirements](https://github.com/fitchmultz/pi-apply-edits/blob/main/docs/reference.md#requirements) for replacing existing files.
 
 ```sh
 pi install npm:@fitchmultz/pi-apply-edits
