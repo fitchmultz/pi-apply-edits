@@ -319,7 +319,7 @@ class EnvEditingBatch {
     const original = decodeText(snapshot.bytes, displayPath);
     const update = applyPatchContent(original.text, item.file.patch);
     const nextBytes = encodeUtf8(update.text);
-    if (!bytesEqual(nextBytes, snapshot.bytes) && nextBytes.byteLength > MAX_ENV_FILE_BYTES) {
+    if (nextBytes.byteLength > MAX_ENV_FILE_BYTES) {
       throw new Error(
         `Edited move output exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${nextBytes.byteLength} bytes): ${displayPath}. No changes were written.`,
       );
