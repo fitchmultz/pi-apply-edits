@@ -1,120 +1,33 @@
-import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, type Component, type Text } from "@earendil-works/pi-tui";
-import { Type, type Static, type TSchema } from "typebox";
-import type * as Editing from "./apply-edits.ts";
-import { isRecord, MAX_BATCH_FILES, MAX_EDITS_PER_FILE } from "./editing/contracts.ts";
-import { resolveInputPath } from "./native-path.ts";
+import type { Static, TSchema } from "typebox";
+import {
+  applyPatchToFiles,
+  replaceTextInFiles,
+  resolveInputPath,
+  writeFiles,
+  type ApplyEditsBatchDetails,
+} from "./apply-edits.ts";
+import { isRecord } from "./editing/contracts.ts";
+import {
+  patchSchema,
+  preparePatchArguments,
+  prepareReplaceTextArguments,
+  prepareWriteFilesArguments,
+  replaceTextSchema,
+  writeFilesSchema,
+} from "./editing/schemas.ts";
 import { bindPatchPaths, readPatch, PATCH_GRAMMAR } from "./patch/parser.ts";
 import { editingResultRenderer, updateText } from "./tool-rendering.ts";
 import { receiptSchema, toolResult } from "./tool-results.ts";
 
 export { EDITING_TOOL_NAMES } from "./editing/contracts.ts";
 
-// Share one load so concurrent first calls enter the mutation queue in invocation order.
-let engine: Promise<typeof Editing> | undefined;
-function loadEngine() {
-  engine ??= import("./apply-edits.ts");
-  return engine;
-}
-
-const pathSchema = Type.String({
-  minLength: 1,
-  description: "Relative to cwd, absolute, or ~/.",
-});
-const previewSchema = Type.Optional(
-  Type.Boolean({ description: "Read-only; no staging or probes." }),
-);
-export const patchSchema = Type.Object(
-  {
-    input: Type.String({
-      description:
-        "Wrap even moves/deletes in one *** Begin Patch … *** End Patch. *** Add File: (+ every line incl blanks, no @@), *** Delete File:, *** Update File: [then *** Move to:]. Source order; @@ or @@ <literal line>, no numbers; space/-/+ context/remove/add; *** End of File pins EOF.",
-    }),
-    preview: previewSchema,
-  },
-  { additionalProperties: false },
-);
-export const replaceTextSchema = Type.Object(
-  {
-    files: Type.Array(
-      Type.Object(
-        {
-          path: pathSchema,
-          edits: Type.Array(
-            Type.Object(
-              {
-                oldText: Type.String({
-                  minLength: 1,
-                  description: "Literal, anchor or range start.",
-                }),
-                newText: Type.String({
-                  description: "Include separators; empty deletes.",
-                }),
-                endText: Type.Optional(
-                  Type.String({
-                    minLength: 1,
-                    description:
-                      "Unique inclusive end after oldText, not just `}` (no all/insert).",
-                  }),
-                ),
-                all: Type.Optional(
-                  Type.Boolean({
-                    description: "All non-overlapping matches.",
-                  }),
-                ),
-                insert: Type.Optional(
-                  StringEnum(["before", "after"] as const, {
-                    description: "Keep oldText; no added separator.",
-                  }),
-                ),
-              },
-              { additionalProperties: false },
-            ),
-            {
-              minItems: 1,
-              maxItems: MAX_EDITS_PER_FILE,
-              description: "Group all edits per path; each sees prior edits.",
-            },
-          ),
-        },
-        { additionalProperties: false },
-      ),
-      { minItems: 1, maxItems: MAX_BATCH_FILES },
-    ),
-    preview: previewSchema,
-  },
-  { additionalProperties: false },
-);
-export const writeFilesSchema = Type.Object(
-  {
-    files: Type.Array(
-      Type.Object(
-        {
-          path: pathSchema,
-          content: Type.String(),
-          mode: StringEnum(["create", "replace"] as const, {
-            description: "create: absent path; replace: existing file.",
-          }),
-          preserveFormatting: Type.Optional(
-            Type.Boolean({
-              description:
-                "Keep BOM and dominant line ending on replace (default true); create is exact.",
-            }),
-          ),
-        },
-        { additionalProperties: false },
-      ),
-      { minItems: 1, maxItems: MAX_BATCH_FILES },
-    ),
-    preview: previewSchema,
-  },
-  { additionalProperties: false },
-);
-
+export { patchSchema, replaceTextSchema, writeFilesSchema };
 export type ReplaceTextParameters = Static<typeof replaceTextSchema>;
 export type WriteFilesParameters = Static<typeof writeFilesSchema>;
-type Details = Editing.ApplyEditsBatchDetails | undefined;
+
+type Details = ApplyEditsBatchDetails | undefined;
 
 // Older hosts ignore the hook. Use the host's parameter type even when it supplies
 // a different TypeBox release than this extension's development dependencies.
@@ -138,6 +51,8 @@ export interface EditingCallTracker {
 
 interface TrackerState {
   readonly pendingIds: WeakMap<object, string[]>;
+  readonly pendingRawIds: Map<string, string[]>;
+  readonly rawById: Map<string, string>;
   readonly callCwds: Map<string, string>;
 }
 
@@ -153,41 +68,63 @@ const trackerStates = new WeakMap<EditingCallTracker, TrackerState>();
 
 export function createEditingCallTracker(): EditingCallTracker {
   const pendingIds = new WeakMap<object, string[]>();
+  const pendingRawIds = new Map<string, string[]>();
+  const rawById = new Map<string, string>();
   const callCwds = new Map<string, string>();
   const tracker: EditingCallTracker = {
     start(toolCallId, rawArgs) {
-      if (!isRecord(rawArgs)) {
-        return;
-      }
-      const queue = pendingIds.get(rawArgs);
-      if (queue === undefined) {
-        pendingIds.set(rawArgs, [toolCallId]);
-      } else {
+      if (typeof rawArgs === "string") {
+        const queue = pendingRawIds.get(rawArgs) ?? [];
         queue.push(toolCallId);
+        pendingRawIds.set(rawArgs, queue);
+        rawById.set(toolCallId, rawArgs);
+      } else if (isRecord(rawArgs)) {
+        const queue = pendingIds.get(rawArgs) ?? [];
+        queue.push(toolCallId);
+        pendingIds.set(rawArgs, queue);
       }
     },
     end(toolCallId) {
       callCwds.delete(toolCallId);
+      const raw = rawById.get(toolCallId);
+      if (raw !== undefined) {
+        rawById.delete(toolCallId);
+        const remaining = pendingRawIds.get(raw)?.filter((id) => id !== toolCallId);
+        if (remaining === undefined || remaining.length === 0) {
+          pendingRawIds.delete(raw);
+        } else {
+          pendingRawIds.set(raw, remaining);
+        }
+      }
     },
     clear() {
+      pendingRawIds.clear();
+      rawById.clear();
       callCwds.clear();
     },
   };
-  trackerStates.set(tracker, { pendingIds, callCwds });
+  trackerStates.set(tracker, { pendingIds, pendingRawIds, rawById, callCwds });
   return tracker;
 }
 
 function shiftPendingId(state: TrackerState | undefined, raw: unknown): string | undefined {
-  if (state === undefined || !isRecord(raw)) {
+  if (state === undefined || !(typeof raw === "string" || isRecord(raw))) {
     return undefined;
   }
-  const queue = state.pendingIds.get(raw);
+  const queue = typeof raw === "string" ? state.pendingRawIds.get(raw) : state.pendingIds.get(raw);
   if (queue === undefined) {
     return undefined;
   }
   const id = queue.shift();
+  if (typeof raw === "string" && id !== undefined) {
+    state.rawById.delete(id);
+  }
   if (queue.length === 0) {
-    state.pendingIds.delete(raw);
+    if (typeof raw === "string") {
+      state.pendingRawIds.delete(raw);
+    } else {
+      state.pendingIds.delete(raw);
+    }
   }
   return id;
 }
@@ -246,21 +183,6 @@ export function createEditingTools(
   return [createPatchTool(admission), createReplaceTool(admission), createWriteTool(admission)];
 }
 
-// Nested calls can mirror the freeform patch tool. Keep all other fields for Pi's validation.
-function normalizePatchArguments(raw: unknown): unknown {
-  if (typeof raw === "string") {
-    return { input: raw };
-  }
-  if (!isRecord(raw) || !Object.hasOwn(raw, "patch")) {
-    return raw;
-  }
-  if (Object.hasOwn(raw, "input")) {
-    throw new Error("Send only input, not both input and patch");
-  }
-  const { patch, ...args } = raw;
-  return { ...args, input: patch };
-}
-
 /**
  * OpenAI grammar sampling carries only the patch text, so `preview` exists only where the
  * provider sends JSON arguments.
@@ -277,14 +199,13 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     constrainedSampling: { type: "grammar", variants: { openai_lark: PATCH_GRAMMAR } },
     prepareArguments(raw) {
       return admission.prepare(raw, (resolveCwd) => {
-        const args = normalizePatchArguments(raw);
-        if (!isRecord(args) || typeof args.input !== "string") {
-          throw new Error("input must be a patch string");
-        }
-        optionalType(args, "preview", "boolean");
+        const args = preparePatchArguments(raw);
         const cwd = resolveCwd();
-        const input = cwd === undefined ? args.input : bindPatchPaths(args.input, cwd);
-        return { ...args, input };
+        const input =
+          cwd === undefined ? args.input : bindPatchPaths(args.input, cwd, resolveInputPath);
+        // Pi drops optional nulls during validation, after this hook returns.
+        const fields: Record<string, unknown> = args;
+        return { ...fields, input };
       });
     },
     getLocalEditTargets(params) {
@@ -295,7 +216,6 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     },
     async execute(id, params, signal, onUpdate, ctx) {
       const cwd = admission.resolve(id, params, ctx);
-      const { applyPatchToFiles } = await loadEngine();
       return toolResult(
         await applyPatchToFiles(params.input, cwd, params.preview === true, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
@@ -347,17 +267,11 @@ function createReplaceTool(admission: CwdAdmission): ReplaceTool {
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     prepareArguments(raw) {
       return admission.prepare(raw, (resolveCwd) => {
-        const input = structuredInput(raw);
-        const cwd = resolveCwd();
-        return {
-          ...input,
-          files: input.files.map((file: unknown) => prepareReplaceFile(file, cwd)),
-        };
+        return bindFilePaths(prepareReplaceTextArguments(raw), resolveCwd());
       });
     },
     async execute(id, params, signal, onUpdate, ctx) {
       const cwd = admission.resolve(id, params, ctx);
-      const { replaceTextInFiles } = await loadEngine();
       return toolResult(
         await replaceTextInFiles(params, cwd, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
@@ -383,17 +297,11 @@ function createWriteTool(admission: CwdAdmission): WriteTool {
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     prepareArguments(raw) {
       return admission.prepare(raw, (resolveCwd) => {
-        const input = structuredInput(raw);
-        const cwd = resolveCwd();
-        return {
-          ...input,
-          files: input.files.map((file: unknown) => prepareWriteFile(file, cwd)),
-        };
+        return bindFilePaths(prepareWriteFilesArguments(raw), resolveCwd());
       });
     },
     async execute(id, params, signal, onUpdate, ctx) {
       const cwd = admission.resolve(id, params, ctx);
-      const { writeFiles } = await loadEngine();
       return toolResult(
         await writeFiles(params, cwd, signal, (summary) => {
           onUpdate?.({ content: [{ type: "text", text: summary }], details: undefined });
@@ -406,71 +314,20 @@ function createWriteTool(admission: CwdAdmission): WriteTool {
   };
 }
 
-function structuredInput(
-  raw: unknown,
-): Readonly<Record<string, unknown>> & { readonly files: readonly unknown[] } {
-  if (!isRecord(raw) || !Array.isArray(raw.files)) {
-    throw new Error("files must be an array");
-  }
-  optionalType(raw, "preview", "boolean");
-  return { ...raw, files: raw.files };
-}
-
-function preparePath(
-  file: unknown,
+function bindFilePaths<File extends { path: string }>(
+  input: Record<string, unknown> & { files: File[] },
   cwd: string | undefined,
-): Readonly<Record<string, unknown>> & { readonly path: string } {
-  if (!isRecord(file) || typeof file.path !== "string") {
-    throw new Error("Each file needs a string path");
-  }
-  return { ...file, path: cwd === undefined ? file.path : resolveInputPath(file.path, cwd) };
-}
-
-function prepareWriteFile(
-  raw: unknown,
-  cwd: string | undefined,
-): WriteFilesParameters["files"][number] {
-  const file = preparePath(raw, cwd);
-  if (typeof file.content !== "string") {
-    throw new Error("content must be a string");
-  }
-  if (file.mode !== "create" && file.mode !== "replace") {
-    throw new Error('mode must be "create" or "replace"');
-  }
-  optionalType(file, "preserveFormatting", "boolean");
-  return { ...file, content: file.content, mode: file.mode };
-}
-
-function prepareReplaceFile(
-  raw: unknown,
-  cwd: string | undefined,
-): ReplaceTextParameters["files"][number] {
-  const file = preparePath(raw, cwd);
-  if (!Array.isArray(file.edits)) {
-    throw new Error("edits must be an array");
-  }
-  return { ...file, edits: file.edits.map((edit: unknown) => prepareEdit(edit)) };
-}
-
-function prepareEdit(edit: unknown): ReplaceTextParameters["files"][number]["edits"][number] {
-  if (!isRecord(edit) || typeof edit.oldText !== "string" || typeof edit.newText !== "string") {
-    throw new Error("Each edit needs string oldText and newText fields");
-  }
-  optionalType(edit, "all", "boolean");
-  optionalType(edit, "endText", "string");
-  optionalType(edit, "insert", "string");
-  return { ...edit, oldText: edit.oldText, newText: edit.newText };
-}
-
-function optionalType(
-  value: Readonly<Record<string, unknown>>,
-  key: string,
-  type: "string" | "boolean",
-): void {
-  // Pi normalizes optional nulls, then coerces primitives. Keep our text/control types literal.
-  if (value[key] !== null && value[key] !== undefined && typeof value[key] !== type) {
-    throw new Error(`${key} must be a ${type}`);
-  }
+) {
+  return {
+    ...input,
+    files:
+      cwd === undefined
+        ? input.files
+        : input.files.map((file) => ({
+            ...file,
+            path: resolveInputPath(file.path, cwd),
+          })),
+  };
 }
 
 /**

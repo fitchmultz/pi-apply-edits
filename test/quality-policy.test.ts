@@ -4,8 +4,18 @@ import { test as nodeTest } from "node:test";
 import config from "../.oxlintrc.json" with { type: "json" };
 import { checkSuppressions } from "../scripts/suppression-policy.ts";
 import { checkLanguageScope, checkSourceProfiles } from "../scripts/language-policy.ts";
-import { checkLintProfiles } from "../scripts/quality-config.ts";
+import { checkLintProfiles, checkQualityConfig } from "../scripts/quality-config.ts";
 import { lintProbes } from "./quality-probe-support.ts";
+
+nodeTest("only the checked compiler projects can configure maintained source", () => {
+  const unexpected = ["tsconfig.other.json", "roam/tsconfig.build.json", "jsconfig.json"];
+  assert.deepEqual(
+    checkQualityConfig(["tsconfig.json", "tsconfig.build.json", ...unexpected]).map(
+      (finding) => finding.path,
+    ),
+    unexpected,
+  );
+});
 
 nodeTest("profile policy rejects weaker base settings and stripped plugins", () => {
   assert.deepEqual(checkLintProfiles(JSON.stringify(config)), []);
@@ -260,14 +270,13 @@ for (const source of [
   nodeTest(`runtime source forbids call-stack argument spreads: ${source}`, () => {
     assert.deepEqual(checkSourceProfiles("test/probe.ts", source), []);
     assert.deepEqual(checkSourceProfiles("scripts/probe.ts", source), []);
-    assert.match(
-      checkSourceProfiles("src/probe.ts", source)[0]?.message ?? "",
-      /Runtime source cannot spread arguments/u,
-    );
-    assert.match(
-      checkSourceProfiles("extensions/probe.ts", source)[0]?.message ?? "",
-      /Runtime source cannot spread arguments/u,
-    );
+    for (const path of ["src/probe.ts", "extensions/probe.ts", "roam/probe.ts", "roam/web.tsx"]) {
+      assert.match(
+        checkSourceProfiles(path, source)[0]?.message ?? "",
+        /Runtime source cannot spread arguments/u,
+        path,
+      );
+    }
   });
 }
 

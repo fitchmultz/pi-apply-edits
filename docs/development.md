@@ -9,11 +9,29 @@ npm ci
 PI_OFFLINE=1 npm run check:compat
 ```
 
-`npm ci` installs the published `@fitchmultz/pi-change-working-dir` companion under the `pi-change-working-dir` alias. `npm run check:compat` runs both phases of `scripts/check.ts`. `npm run check:static` runs policy, lint, formatting, quality probes and `npm pack --dry-run` once. `npm run check:runtime` runs typechecking and the remaining tests against each distinct host, starting the longest suites first. Use `npm run lint:agent`, `npm run lint:fix`, and `npm run format` during iteration.
+`npm ci` installs the published `@fitchmultz/pi-change-working-dir` companion under the `pi-change-working-dir` alias alongside pinned `@earendil-works/pi-coding-agent`, `@earendil-works/pi-durable`, and `@earendil-works/pi-roam` dev dependencies.
+
+`npm run check:compat` runs both phases of `scripts/check.ts`:
+
+- `npm run check:static` checks native C formatting (and Linux addon ELF/glibc constraints on Linux), then runs `policy:check`, `lint`, `format:check`, `quality:probes`, and `pack:check` (`npm pack --dry-run`) once.
+- `npm run check:runtime` runs native C23 static analysis and sanitizer/optimized fixtures on macOS and Linux, then executes gates in order: `build`, `typecheck`, `check:roam` (when running Node `>=26.15.1`, matching `@earendil-works/pi-roam`; earlier Node releases skip only the CLI check and its CLI subtest), and finally the runtime test suites (`test/*.test.ts` excluding `quality*.test.ts`, ordered largest-first and run concurrently). Run `PI_OFFLINE=1 npm run check:compat` on Node `>=26.15.1` for full Roam CLI validation.
+
+Use `npm run lint:agent`, `npm run lint:fix`, `npm run format`, and `npm run check:roam` (`pi-roam plugin check .`) during iteration.
+
+## Build outputs and declarations
+
+`npm run build` (`node scripts/build.mjs`) cleans `dist/` and emits three isolated esbuild bundles plus TypeScript declarations:
+
+1. **`dist/extensions/`** (`apply-edits.js` + `diff-worker.js`): Node ESM (`target: "node24"`, code-split within `dist/extensions/`) so the Pi coding-agent extension resolves its diff worker beside its bundle.
+2. **`dist/index.js` + `dist/diff-worker.js`**: Node ESM (`target: "node24"`, code-split within `dist/`) for the root `.` package export.
+3. **`dist/durable/index.js`**: platform-neutral ESM (`platform: "neutral"`, `target: "es2024"`, external dependencies) for the `./durable` export.
+4. **Type declarations**: `tsc -p tsconfig.build.json --outDir dist` emits `.d.ts` files for `src/index.ts` and `src/durable/index.ts`.
+
+`npm run prepare` (`scripts/prepare.mjs`) runs `scripts/build.mjs` directly when `esbuild` and `typescript` are present, or installs them into a disposable temporary prefix for devDependency-free Git installs.
 
 `tsconfig.json` maps `@earendil-works/pi-ai` to `pi-coding-agent/dist/core/extensions/pi-ai-extension-view.d.ts`, matching the view Pi's loader provides to extensions.
 
-`npm run policy:check` compares maintained files with the actual lint command's `--debug=files` output and the root compiler's effective options and import closure. Check [quality qualification](quality-qualification.md) when changing source ownership, test helpers or tool versions. The [automatic npm release workflow](https://github.com/fitchmultz/.github/blob/main/docs/npm-releases.md) verifies the packed extension on both hosts.
+`npm run policy:check` compares maintained files with the actual lint command's `--debug=files` output and validates both `tsconfig.json` and `tsconfig.build.json` effective options and import closure. Check [quality qualification](quality-qualification.md) when changing source ownership, test helpers, or tool versions. The [automatic npm release workflow](https://github.com/fitchmultz/.github/blob/main/docs/npm-releases.md) verifies the packed extension on both hosts.
 
 ## Platform and host prerequisites
 
@@ -27,13 +45,14 @@ For Linux x64 (glibc 2.35) and Android arm64 (Bionic API 24), run `npm run build
 
 ```sh
 npm run check:native
+npm run check:roam
 node --test test/macos-acl.test.ts test/linux-fs.test.ts test/native-metadata.test.ts
 bash scripts/check-workflows.sh
 ```
 
 The workflow check requires actionlint, ShellCheck, and `yq`. It checks `concurrency.queue: max` in `npm-version.yml` before ignoring actionlint's unsupported-key diagnostic for that file alone. Every other `.yml` and `.yaml` workflow runs without ignores.
 
-Platform skips are not platform qualification. The `@earendil-works/pi-coding-agent` dev dependency sets the local development version and the declared official Pi target in CI. CI also tests the latest official release and `fitchmultz/pi`. See the [host requirements](reference.md#requirements) for the supported runtime floor.
+Platform skips are not platform qualification. The `@earendil-works/pi-coding-agent`, `@earendil-works/pi-durable`, and `@earendil-works/pi-roam` dev dependencies set the local development versions and the declared official target in CI. CI also tests the latest official release and `fitchmultz/pi`. See the [host requirements](reference.md#requirements) for the supported runtime floor.
 
 ## A/B evaluation harness
 
@@ -47,7 +66,7 @@ Run with `--help` for model, repeat, timeout, and gate flags. The default suite 
 
 - **First mutation vs. staged completion:** **First turn correct** grades the first non-preview mutation turn independently of later work. It requires a correct workspace and no edit failures or shell changes that turn. **No edit failures** counts verified editor-only completions, including staged work.
 - **Retries and collateral:** **Retries** count later-turn attempts to recover previously failed files, even across tool switches or unrelated edits. Same-turn siblings cannot respond to one another’s outcomes. **Wrong-file runs** flag unexpected mutations on either the first mutation snapshot or the final workspace.
-- **Tokens per verified task:** **Tokens/success** divides all reported tokens—including failed, timed-out, and abandoned runs—by verified passing tasks. Incomplete provider usage yields `n/a` and fails the gate.
+- **Tokens per verified task:** **Tokens/success** divides all reported tokens (including failed, timed-out, and abandoned runs) by verified passing tasks. Incomplete provider usage yields `n/a` and fails the gate.
 - **Shell attribution:** Each Bash call compares the workspace before and after execution, ignoring `.git`. Changes overlapping an editor call are unattributed. Shell-assisted and unattributed completions count toward verified tasks, not clean editor completions or recoveries. A command that leaves no change does not affect attribution.
 - **Limitations:** Runs invoke the `pi` CLI with `--no-extensions`, so live runs rely on Pi's built-in credentials unless an arm supplies its own. Workspace comparisons are not a shell sandbox.
 

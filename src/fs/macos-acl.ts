@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { getSystemErrorMessage, getSystemErrorName } from "node:util";
 import { throwIfAborted } from "./errors.ts";
+import { nativeAddonSpecifier } from "./support.ts";
 
 interface MacosAddon {
   readonly sourceDigest: string;
@@ -16,7 +17,7 @@ export function macosAddon(): MacosAddon {
     throw new Error("The macOS filesystem addon requires Apple Silicon Node");
   }
   if (addon === undefined) {
-    const loaded: unknown = createRequire(import.meta.url)("../../native/darwin-arm64.node");
+    const loaded: unknown = createRequire(import.meta.url)(nativeAddonSpecifier(import.meta.url));
     if (!isMacosAddon(loaded)) {
       throw new Error("Invalid macOS filesystem addon");
     }

@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, type MockTracker } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import * as pi from "@earendil-works/pi-coding-agent";
 import * as filesystem from "../src/file-system.ts";
 import * as editing from "../src/apply-edits.ts";
-import type { registerMutation } from "../src/editing/queue.ts";
+import type { registerMutation, setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
 
 type FileSystemModule = Readonly<
   Pick<
@@ -106,15 +107,23 @@ export async function withRacingEditing(
   await withPrivateSources(patch, async (source) => {
     const loaded: unknown = await import(pathToFileURL(join(source, "apply-edits.ts")).href);
     assert(isEditingModule(loaded), "private editing module exports differ from source");
+    const queue: unknown = await import(pathToFileURL(join(source, "editing/queue.ts")).href);
+    assert(isQueue(queue));
+    queue.setDefaultMutationQueueAdapter(pi);
     await run(loaded, async () => {
       // Queue a marker behind discovery, without waiting for publication of held keys.
-      const queue: unknown = await import(pathToFileURL(join(source, "editing/queue.ts")).href);
-      assert(isQueue(queue));
       await queue.registerMutation(() => Promise.resolve({ operation: Promise.resolve() }));
     });
   });
 }
 
-function isQueue(value: unknown): value is { readonly registerMutation: typeof registerMutation } {
-  return isNamespace(value) && typeof value.registerMutation === "function";
+function isQueue(value: unknown): value is {
+  readonly registerMutation: typeof registerMutation;
+  readonly setDefaultMutationQueueAdapter: typeof setDefaultMutationQueueAdapter;
+} {
+  return (
+    isNamespace(value) &&
+    typeof value.registerMutation === "function" &&
+    typeof value.setDefaultMutationQueueAdapter === "function"
+  );
 }

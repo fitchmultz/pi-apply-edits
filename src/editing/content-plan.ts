@@ -1,0 +1,284 @@
+import {
+  MAX_EDITS_PER_FILE,
+  errorMessage,
+  isRecord,
+  type MutationInput,
+  type TextEditResult,
+  type ReadonlyTargetedEdit,
+  type UnreachedFile,
+} from "./contracts.ts";
+import { targetedEditCount } from "./receipts.ts";
+import { editTargetedText } from "./targeted.ts";
+import {
+  convertLineEndings,
+  countLeadingBomCharacters,
+  detectLineEnding,
+  uniformLineEnding,
+  type decodeText,
+} from "./text.ts";
+import { snapshotEdits } from "./validation.ts";
+import type { ReadonlyPatchOperation, ReadonlyPatchUpdate } from "../patch/source.ts";
+import { applyPatchUpdate } from "../patch/update.ts";
+/**
+ * Marks a per-file content or target-existence planning failure (missing/ambiguous match,
+ * invalid edit options, missing edit target, or existing create target) that can be isolated
+ * from other valid files in a multi-file batch. Filesystem, permission, security, alias, and
+ * path-budget failures stay batch-fatal and write nothing.
+ */
+export class FileContentPlanError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "FileContentPlanError";
+  }
+}
+
+function asContentPlanError(error: unknown): FileContentPlanError {
+  return error instanceof FileContentPlanError
+    ? error
+    : new FileContentPlanError(errorMessage(error), { cause: error });
+}
+
+export type EntryMutationInput =
+  | Extract<MutationInput, { readonly kind: "delete" }>
+  | (Extract<MutationInput, { readonly kind: "patch" }> & {
+      readonly patch: ReadonlyPatchUpdate & { readonly moveTo: string };
+    });
+export type ContentMutationInput = Exclude<MutationInput, { readonly kind: "delete" }>;
+
+export interface ContentUpdate extends TextEditResult {
+  readonly operation: "edit" | "rewrite" | "patch";
+}
+
+export function isEntryMutation(input: MutationInput): input is EntryMutationInput {
+  return input.kind === "delete" || (input.kind === "patch" && input.patch.moveTo !== undefined);
+}
+
+export function applyPatchContent(originalText: string, patch: ReadonlyPatchUpdate): ContentUpdate {
+  try {
+    const result = applyPatchUpdate(originalText, patch);
+    return {
+      text: result.text,
+      matches: result.matches.map((match, index) => ({
+        index,
+        strategy: match.strategy,
+        replacements: 1,
+        lines: [match.line],
+      })),
+      operation: "patch",
+    };
+  } catch (error) {
+    throw asContentPlanError(error);
+  }
+}
+
+function applyTargetedContent(
+  edits: readonly ReadonlyTargetedEdit[],
+  original: ReturnType<typeof decodeText>,
+  displayPath: string,
+): ContentUpdate {
+  let result: ReturnType<typeof editTargetedText>;
+  try {
+    result = editTargetedText(original.body, edits, displayPath);
+  } catch (error) {
+    throw asContentPlanError(error);
+  }
+  if (countLeadingBomCharacters(result.text) > countLeadingBomCharacters(original.body)) {
+    throw new FileContentPlanError(
+      `Targeted edits would move or add U+FEFF to the start of ${displayPath}. Use write_files with preserveFormatting: false for an exact encoding change. No changes were written.`,
+    );
+  }
+  return {
+    text: `${original.hadBom ? "\uFEFF" : ""}${result.text}`,
+    matches: result.matches,
+    operation: "edit",
+  };
+}
+
+function formattedBody(content: string, original: string): string {
+  const ending = detectLineEnding(original);
+  const uniform = ending === "\n" ? !content.includes("\r") : uniformLineEnding(content) === ending;
+  return uniform ? content : convertLineEndings(content, ending);
+}
+
+export function computeContentUpdate(
+  input: ContentMutationInput,
+  original: ReturnType<typeof decodeText>,
+  exists: boolean,
+  displayPath: string,
+): ContentUpdate {
+  switch (input.kind) {
+    case "patch":
+      return applyPatchContent(original.text, input.patch);
+    case "edit":
+      return applyTargetedContent(input.edits, original, displayPath);
+    case "write": {
+      const preserve = exists && input.preserveFormatting !== false;
+      const body = preserve ? formattedBody(input.content, original.body) : input.content;
+      const bom = preserve && original.hadBom && !body.startsWith("\uFEFF") ? "\uFEFF" : "";
+      return { text: bom + body, matches: [], operation: "rewrite" };
+    }
+  }
+}
+
+export function assertExistingSourceMode(
+  input: ContentMutationInput,
+  exists: boolean,
+  displayPath: string,
+): void {
+  if (exists) {
+    if (input.kind === "write" && input.mode === "create") {
+      throw new FileContentPlanError(
+        `File now exists: ${displayPath}. Create mode refuses to overwrite an existing target. No changes were written.`,
+      );
+    }
+    return;
+  }
+  if (input.kind !== "write") {
+    throw new FileContentPlanError(
+      `Cannot edit missing file ${displayPath}. Use write_files with mode: "create" to create it.`,
+    );
+  }
+  if (input.mode === "replace") {
+    throw new FileContentPlanError(
+      `File does not exist: ${displayPath}. Use write_files with mode: "create" to create it. No changes were written.`,
+    );
+  }
+}
+
+function unreachedInputs(files: unknown, fallback: "edit" | "rewrite"): UnreachedFile[] {
+  if (!Array.isArray(files)) {
+    return [];
+  }
+  const evidence: UnreachedFile[] = [];
+  for (const file of files) {
+    if (!isRecord(file) || typeof file.path !== "string" || file.path.length === 0) {
+      continue;
+    }
+    evidence.push({
+      path: file.path,
+      operation: fallback === "rewrite" && file.mode === "create" ? "create" : fallback,
+      editsRequested:
+        fallback === "edit"
+          ? targetedEditCount(Object.getOwnPropertyDescriptor(file, "edits")?.value)
+          : 1,
+    });
+  }
+  return evidence;
+}
+
+function parseRawTargetedEdit(
+  rawEdit: unknown,
+  fileIndex: number,
+  editIndex: number,
+): ReadonlyTargetedEdit {
+  if (
+    !isRecord(rawEdit) ||
+    typeof rawEdit.oldText !== "string" ||
+    typeof rawEdit.newText !== "string"
+  ) {
+    throw new Error(
+      `files[${fileIndex}].edits[${editIndex}] must contain string oldText and newText fields`,
+    );
+  }
+  const endText = rawEdit.endText;
+  if (endText !== undefined && typeof endText !== "string") {
+    throw new Error(`files[${fileIndex}].edits[${editIndex}].endText must be a string`);
+  }
+  const all = rawEdit.all;
+  if (all !== undefined && typeof all !== "boolean") {
+    throw new Error(`files[${fileIndex}].edits[${editIndex}].all must be a boolean`);
+  }
+  const insert = rawEdit.insert;
+  if (insert !== undefined && insert !== "before" && insert !== "after") {
+    throw new Error(`files[${fileIndex}].edits[${editIndex}].insert must be "before" or "after"`);
+  }
+  return {
+    oldText: rawEdit.oldText,
+    newText: rawEdit.newText,
+    ...(endText === undefined ? {} : { endText }),
+    ...(all === undefined ? {} : { all }),
+    ...(insert === undefined ? {} : { insert }),
+  };
+}
+
+function replaceMutation(file: unknown, index: number): MutationInput {
+  if (!isRecord(file)) {
+    throw new Error(`files[${index}]: File mutation input must be an object`);
+  }
+  if (typeof file.path !== "string") {
+    throw new Error(`files[${index}]: path must be a non-empty string`);
+  }
+  if (!Array.isArray(file.edits)) {
+    throw new Error(`files[${index}]: edits must be an array`);
+  }
+  if (file.edits.length > MAX_EDITS_PER_FILE) {
+    throw new Error(
+      `files[${index}]: edits cannot contain more than ${MAX_EDITS_PER_FILE} entries`,
+    );
+  }
+  const edits: ReadonlyTargetedEdit[] = [];
+  for (const [editIndex, rawEdit] of file.edits.entries()) {
+    edits.push(parseRawTargetedEdit(rawEdit, index, editIndex));
+  }
+  return { kind: "edit", path: file.path, edits: snapshotEdits(edits) };
+}
+
+function writeMutation(file: unknown, index: number): MutationInput {
+  if (!isRecord(file)) {
+    throw new Error(`files[${index}]: File mutation input must be an object`);
+  }
+  if (typeof file.path !== "string") {
+    throw new Error(`files[${index}]: path must be a non-empty string`);
+  }
+  const mode = file.mode;
+  if (mode !== "create" && mode !== "replace") {
+    throw new Error(`files[${index}]: mode must be "create" or "replace"`);
+  }
+  if (typeof file.content !== "string") {
+    throw new Error(`files[${index}]: content must be a string`);
+  }
+  const preserveFormatting = file.preserveFormatting;
+  if (preserveFormatting !== undefined && typeof preserveFormatting !== "boolean") {
+    throw new Error(`files[${index}]: preserveFormatting must be a boolean`);
+  }
+  return {
+    kind: "write",
+    path: file.path,
+    content: file.content,
+    mode,
+    preserveFormatting,
+  };
+}
+
+export function patchMutation(operation: ReadonlyPatchOperation): MutationInput {
+  switch (operation.kind) {
+    case "add":
+      return {
+        kind: "write",
+        path: operation.path,
+        content: operation.content,
+        mode: "create",
+      };
+    case "delete":
+      return { kind: "delete", path: operation.path };
+    case "update":
+      return { kind: "patch", path: operation.path, patch: operation };
+  }
+}
+
+export function parseBatchFiles(
+  raw: unknown,
+  fallback: "edit" | "rewrite",
+):
+  | { readonly preview: boolean; readonly files: MutationInput[] }
+  | { readonly preview: boolean; readonly error: unknown; readonly files: UnreachedFile[] } {
+  const preview = isRecord(raw) && raw.preview === true;
+  try {
+    if (!isRecord(raw) || !Array.isArray(raw.files)) {
+      throw new Error("files must be an array");
+    }
+    return { preview, files: raw.files.map(fallback === "edit" ? replaceMutation : writeMutation) };
+  } catch (error) {
+    return { error, preview, files: unreachedInputs(isRecord(raw) ? raw.files : [], fallback) };
+  }
+}

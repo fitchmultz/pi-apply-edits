@@ -20,6 +20,7 @@ import {
   normalizeLine,
   hasFinalLineEnding,
   lazyLineEnding,
+  utf8ByteLength,
   type LineEnding,
 } from "./text.ts";
 import { applyReplacements, throwExpansionError } from "./replacements.ts";
@@ -129,7 +130,7 @@ export class MatchingDocument {
     }
     if (
       this.text.length > FUZZY_CONTENT_CHARS ||
-      Buffer.byteLength(search.oldText) > FUZZY_PATTERN_BYTES
+      utf8ByteLength(search.oldText) > FUZZY_PATTERN_BYTES
     ) {
       return CORRECTION_LIMIT;
     }

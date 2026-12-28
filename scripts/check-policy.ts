@@ -19,6 +19,7 @@ if (values.help === true) {
     .split("\0")
     .filter((path) => path.length > 0 && lstatSync(path, { throwIfNoEntry: false }) !== undefined);
   const project = compilerProject("tsconfig.json");
+  compilerProject("tsconfig.build.json");
   const linted = new Set(
     execFileSync("npm", ["run", "--silent", "lint", "--", "--debug=files"], {
       encoding: "utf8",

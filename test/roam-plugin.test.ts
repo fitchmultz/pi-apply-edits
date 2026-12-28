@@ -1,0 +1,2070 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test as nodeTest } from "node:test";
+import {
+  buildFacet,
+  discoverPlugins,
+  evaluateFacet,
+  HostExports,
+  type AppApi,
+  type BuiltScript,
+} from "@earendil-works/chord/plugins";
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
+import {
+  createRegistry,
+  defineExtension,
+  defineTool as defineDurableTool,
+  Harness,
+  MemoryStorage,
+  SystemEntry,
+  type JsonObject,
+  type ToolExecutionResult,
+  type ToolPark,
+} from "@earendil-works/pi-durable";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import * as roamV1 from "@earendil-works/pi-roam/v1";
+import {
+  BACKGROUND_CONTEXT as context,
+  isChordError,
+  until,
+  withTicks,
+  type JsonValue,
+} from "@earendil-works/pi-roam/v1";
+import * as roamServer from "@earendil-works/pi-roam/v1/server";
+import {
+  ids,
+  kindServer,
+  TEST_MODEL_PROVIDER,
+  testHarness,
+  testServer,
+  toolNames,
+  within,
+  type KindServer,
+} from "@earendil-works/pi-roam/v1/testing";
+import * as roamWeb from "@earendil-works/pi-roam/v1/web";
+import type { CallStatus, ToolCall } from "@earendil-works/pi-roam/v1/web/transcript";
+import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
+import {
+  ThingHarnessParts,
+  type HarnessPart,
+  type HarnessTool,
+} from "@earendil-works/pi-roam/v1/worker/harness";
+import { Value } from "typebox/value";
+import {
+  callErrorText,
+  createEditingCardWords,
+  linesOf,
+  parseBatchDetails,
+  parseUnifiedDiff,
+  sliceParsedDiff,
+} from "../roam/card-words.ts";
+import {
+  APPLY_EDITS_TOOLS,
+  ApplyEditsSwitches,
+  ApplyEditsToolsKind,
+  messages,
+  type ApplyEditsTool,
+} from "../roam/contract.ts";
+import serverFacet from "../roam/server.ts";
+import { roamCliSkip } from "../scripts/roam-cli.ts";
+import { isRecord } from "../src/editing/contracts.ts";
+import { receiptSchema } from "../src/editing/schemas.ts";
+import {
+  APPLY_PATCH_CONSTRAINED_SAMPLING,
+  JSON_SCHEMA_CONSTRAINED_SAMPLING,
+} from "../src/env/tool-runner.ts";
+
+const REPO_ROOT = resolve(import.meta.dirname, "..");
+
+const ROAM_FACET_SPECS = {
+  server: {
+    platform: "node",
+    hostPackages: ["@earendil-works/pi-roam/v1", "@earendil-works/pi-roam/v1/server"],
+  },
+  worker: {
+    platform: "node",
+    hostPackages: ["@earendil-works/pi-roam/v1", "@earendil-works/pi-roam/v1/worker"],
+  },
+  web: {
+    platform: "browser",
+    hostPackages: [
+      "@earendil-works/pi-roam/v1",
+      "@earendil-works/pi-roam/v1/web",
+      "@earendil-works/pi-roam/v1/web/kit",
+      "react",
+      "react/jsx-runtime",
+      "react-dom",
+      "react-dom/client",
+      "@earendil-works/elanor-react",
+      "marked",
+      "@earendil-works/elanor-markdown/core",
+      "@earendil-works/elanor-markdown/react",
+      "@base-ui/react/accordion",
+      "@base-ui/react/autocomplete",
+      "@base-ui/react/button",
+      "@base-ui/react/collapsible",
+      "@base-ui/react/context-menu",
+      "@base-ui/react/popover",
+      "@base-ui/react/tooltip",
+    ],
+  },
+} as const;
+
+type FacetKind = keyof typeof ROAM_FACET_SPECS;
+
+interface CompiledFacetSummary {
+  readonly digest: string;
+  readonly sourceLength: number;
+  readonly cssName: string | undefined;
+  readonly cssText: string | undefined;
+  readonly inputFiles: readonly string[];
+  readonly copiedCount: number;
+  readonly evaluatedType: string;
+}
+
+function readJsonRecord(text: string, label: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(text);
+  if (!isRecord(parsed)) {
+    throw new Error(`${label} must parse to a JSON object`);
+  }
+  return parsed;
+}
+
+async function copyRuntimeDiffDependency(pkgDir: string): Promise<void> {
+  await mkdir(join(pkgDir, "node_modules"), { recursive: true });
+  await cp(join(REPO_ROOT, "node_modules", "diff"), join(pkgDir, "node_modules", "diff"), {
+    recursive: true,
+  });
+}
+
+async function stageLocalCheckout(pkgDir: string): Promise<void> {
+  await mkdir(pkgDir, { recursive: true });
+  await cp(join(REPO_ROOT, "package.json"), join(pkgDir, "package.json"));
+  await cp(join(REPO_ROOT, "roam"), join(pkgDir, "roam"), { recursive: true });
+  await mkdir(join(pkgDir, "src"), { recursive: true });
+  await cp(join(REPO_ROOT, "src", "editing"), join(pkgDir, "src", "editing"), { recursive: true });
+  await cp(join(REPO_ROOT, "src", "env"), join(pkgDir, "src", "env"), { recursive: true });
+  await cp(join(REPO_ROOT, "src", "patch"), join(pkgDir, "src", "patch"), { recursive: true });
+  await copyRuntimeDiffDependency(pkgDir);
+}
+
+async function stagePackedTarball(scratchDir: string, pkgDir: string): Promise<string> {
+  const packOutput = execFileSync(
+    "npm",
+    ["pack", "--ignore-scripts", "--pack-destination", scratchDir],
+    {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, PI_OFFLINE: "1" },
+    },
+  );
+  const tarballName = packOutput
+    .trim()
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .findLast((line) => line.endsWith(".tgz"));
+  if (tarballName === undefined) {
+    throw new Error(`npm pack did not report a tarball name:\n${packOutput}`);
+  }
+  const tarballPath = join(scratchDir, tarballName);
+  await mkdir(pkgDir, { recursive: true });
+  execFileSync("tar", ["-xzf", tarballPath, "-C", pkgDir, "--strip-components=1"], {
+    encoding: "utf8",
+  });
+  await copyRuntimeDiffDependency(pkgDir);
+  return tarballName;
+}
+
+async function compileAndEvaluateAllFacets(pluginsRoot: string): Promise<{
+  readonly pluginName: string;
+  readonly facetKinds: readonly string[];
+  readonly problemCount: number;
+  readonly compiled: Readonly<Record<FacetKind, CompiledFacetSummary>>;
+}> {
+  const roamRoot = await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", "pi-roam"));
+  const discovery = await discoverPlugins(
+    [pluginsRoot],
+    { kinds: ["server", "worker", "web"] },
+    context,
+  );
+  const plugin = discovery.plugins[0];
+  if (discovery.problems.length > 0 || discovery.plugins.length !== 1 || plugin === undefined) {
+    const details = discovery.problems
+      .map((problem) => `${problem.path}: ${problem.error}`)
+      .join("; ");
+    throw new Error(
+      `Expected exactly 1 discovered plugin with 0 problems; found ${discovery.plugins.length} plugins and ${discovery.problems.length} problems (${details})`,
+    );
+  }
+
+  const api: AppApi = {
+    name: "@earendil-works/pi-roam",
+    versions: ["v1"],
+    files: {
+      dir: roamRoot,
+      modules: [
+        "server",
+        "worker",
+        "web",
+        "web/kit",
+        "testing",
+        "testing/component",
+        "testing/register",
+      ],
+      conditions: ["source"],
+    },
+  };
+  const hostExports = new HostExports(
+    { dir: roamRoot, conditions: [] },
+    {
+      "@earendil-works/pi-roam/v1": roamV1,
+      "@earendil-works/pi-roam/v1/server": roamServer,
+      "@earendil-works/pi-roam/v1/worker": roamWorker,
+    },
+  );
+  const [reactMod, jsxRuntimeMod, elanorMod]: readonly [unknown, unknown, unknown] =
+    await Promise.all([
+      import("react"),
+      import("react/jsx-runtime"),
+      import("@earendil-works/elanor-react"),
+    ]);
+
+  const evalHostPackages: Readonly<Record<FacetKind, Readonly<Record<string, unknown>>>> = {
+    server: {
+      "@earendil-works/pi-roam/v1": roamV1,
+      "@earendil-works/pi-roam/v1/server": roamServer,
+    },
+    worker: {
+      "@earendil-works/pi-roam/v1": roamV1,
+      "@earendil-works/pi-roam/v1/worker": roamWorker,
+    },
+    web: {
+      "@earendil-works/pi-roam/v1": roamV1,
+      "@earendil-works/pi-roam/v1/web": roamWeb,
+      react: reactMod,
+      "react/jsx-runtime": jsxRuntimeMod,
+      "@earendil-works/elanor-react": elanorMod,
+    },
+  };
+
+  const buildOne = async (kind: FacetKind): Promise<CompiledFacetSummary> => {
+    const spec = ROAM_FACET_SPECS[kind];
+    const built = await buildFacet(
+      plugin,
+      kind,
+      {
+        hostPackages: spec.hostPackages,
+        platform: spec.platform,
+        plugins: discovery.plugins,
+        api,
+        hostExports,
+      },
+      context,
+    );
+    if (built.kind !== "script") {
+      throw new Error(`Facet "${kind}" failed to build:\n${built.errors.join("\n")}`);
+    }
+    const script: BuiltScript = built;
+    const evaluated = evaluateFacet(script, {
+      hostPackages: evalHostPackages[kind],
+      plugin,
+    });
+    return {
+      digest: script.digest,
+      sourceLength: script.source.length,
+      cssName: script.css?.name,
+      cssText: script.css?.text,
+      inputFiles: script.inputs.map((input) => input.file),
+      copiedCount: script.copied.length,
+      evaluatedType: typeof evaluated,
+    };
+  };
+
+  const [server, worker, web] = await Promise.all([
+    buildOne("server"),
+    buildOne("worker"),
+    buildOne("web"),
+  ]);
+
+  return {
+    pluginName: plugin.name,
+    facetKinds: Object.keys(plugin.facets).sort((a, b) => a.localeCompare(b)),
+    problemCount: discovery.problems.length,
+    compiled: { server, worker, web },
+  };
+}
+
+interface ApplyEditsWorld {
+  readonly server: KindServer<typeof ApplyEditsToolsKind>;
+  readonly stagedRoot: string;
+}
+
+async function createApplyEditsWorld(t: nodeTest.TestContext): Promise<ApplyEditsWorld> {
+  const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-world-")));
+  const state: { server: KindServer<typeof ApplyEditsToolsKind> | undefined } = {
+    server: undefined,
+  };
+  t.after(async () => {
+    try {
+      await state.server?.close();
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+  const pkgDir = join(scratch, "pi-apply-edits");
+  await stageLocalCheckout(pkgDir);
+  const server = await kindServer(
+    {
+      name: "fitchmultz.apply-edits",
+      root: join(pkgDir, "roam"),
+      server: serverFacet,
+    },
+    ApplyEditsToolsKind,
+    context,
+  );
+  state.server = server;
+  return { server, stagedRoot: pkgDir };
+}
+
+function findTool(part: HarnessPart, name: ApplyEditsTool): HarnessTool {
+  const found = part.tools?.find((tool) => tool.name === name);
+  if (found === undefined) {
+    throw new Error(`Expected tool "${name}" to be offered in harness part`);
+  }
+  return found;
+}
+
+function isToolPark(value: ToolExecutionResult | ToolPark): value is ToolPark {
+  return "kind" in value && value.kind === "wait";
+}
+
+async function invokeRoamTool(
+  tool: HarnessTool,
+  args: JsonObject,
+  env: ExecutionEnv,
+): Promise<
+  | { readonly ok: true; readonly result: ToolExecutionResult }
+  | { readonly ok: false; readonly error: unknown }
+> {
+  const registry = createRegistry();
+  const storage = new MemoryStorage();
+  const models = createModels();
+  const faux = fauxProvider({ models: [{ id: "faux-roam-1" }] });
+  models.setProvider(faux.provider);
+
+  let outcome:
+    | { readonly ok: true; readonly result: ToolExecutionResult }
+    | { readonly ok: false; readonly error: unknown }
+    | undefined;
+
+  const probeExtension = defineExtension({
+    name: "roam-tool-probe",
+    tools: [
+      defineDurableTool({
+        name: "run_roam_tool",
+        description: "Invoke a captured Roam worker tool with a genuine Durable ToolExecutionApi.",
+        parameters: { type: "object", properties: {} },
+        execute: async (_probeArgs, api, ctx) => {
+          try {
+            const executed = await tool.execute(args, api, ctx);
+            if (isToolPark(executed)) {
+              throw new Error(`Unexpected ToolPark returned by ${tool.name}`);
+            }
+            outcome = { ok: true, result: executed };
+          } catch (error) {
+            outcome = { ok: false, error };
+          }
+          return { output: [{ type: "text", text: "probed" }] };
+        },
+      }),
+    ],
+  });
+  registry.install(probeExtension);
+
+  const harness = await Harness.open(
+    storage,
+    {
+      registry,
+      models,
+      env: () => env,
+    },
+    context,
+  );
+  try {
+    const conversation = await harness.root(context, {
+      agent: { model: { provider: faux.provider.id, modelId: "faux-roam-1" } },
+    });
+    harness.resume();
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("run_roam_tool", {})], { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]);
+    const submission = await conversation.submit({ type: "input", content: "run" }, context);
+    await submission.wait(context);
+  } finally {
+    await harness.close(context);
+  }
+
+  if (outcome === undefined) {
+    throw new Error(`Probe tool did not execute ${tool.name}`);
+  }
+  return outcome;
+}
+
+function watchAgain(part: HarnessPart): {
+  readonly waitRefreshed: (timeoutMs?: number) => Promise<void>;
+  readonly count: () => number;
+  stop: () => void;
+} {
+  if (part.again === undefined) {
+    throw new Error("Expected harness part to provide an `again` subscription");
+  }
+  const first = Promise.withResolvers<undefined>();
+  let refreshes = 0;
+  const stop = part.again(() => {
+    refreshes++;
+    first.resolve(undefined);
+  });
+  return {
+    waitRefreshed: async (timeoutMs = 5_000): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          first.promise,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error(`Timed out after ${timeoutMs}ms waiting for harness part refresh`));
+            }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    },
+    count: () => refreshes,
+    stop,
+  };
+}
+
+function createTrackingProxyEnv(cwd: string): {
+  readonly env: ExecutionEnv;
+  readonly calls: { readonly method: string; readonly args: readonly unknown[] }[];
+} {
+  const local = new NodeExecutionEnv({ cwd });
+  const calls: { readonly method: string; readonly args: readonly unknown[] }[] = [];
+  const env = new Proxy<ExecutionEnv>(local, {
+    get(target, property, receiver): unknown {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") {
+        return value;
+      }
+      return (...args: unknown[]): unknown => {
+        calls.push({ method: String(property), args });
+        return Reflect.apply(value, target, args);
+      };
+    },
+  });
+  return { env, calls };
+}
+
+function makeToolCall(
+  name: ApplyEditsTool,
+  args: JsonObject,
+  overrides: {
+    readonly status?: CallStatus;
+    readonly output?: string;
+    readonly details?: JsonValue;
+    readonly subject?: JsonObject | null;
+    readonly diagnostics?: ToolCall["diagnostics"];
+  } = {},
+): ToolCall {
+  return {
+    name,
+    args: { kind: "object", value: args },
+    status: overrides.status ?? "done",
+    session: ids.session("cards-session"),
+    toolCall: "call-1",
+    output: overrides.output ?? "",
+    images: [],
+    diagnostics: overrides.diagnostics ?? [],
+    ...(overrides.details === undefined ? {} : { details: overrides.details }),
+    ...(overrides.subject === undefined ? {} : { subject: overrides.subject }),
+  };
+}
+
+nodeTest("roam manifest, package metadata, contract export, and README stay aligned", async () => {
+  const [pkgText, manifestText, readmeText] = await Promise.all([
+    readFile(join(REPO_ROOT, "package.json"), "utf8"),
+    readFile(join(REPO_ROOT, "roam", "plugin.json"), "utf8"),
+    readFile(join(REPO_ROOT, "roam", "README.md"), "utf8"),
+  ]);
+  const pkg = readJsonRecord(pkgText, "package.json");
+  const manifest = readJsonRecord(manifestText, "roam/plugin.json");
+
+  assert.equal(manifest.name, "fitchmultz.apply-edits");
+  assert.equal(manifest.title, "Apply Edits");
+  assert.equal(manifest.default, "on");
+  assert.equal(manifest.version, pkg.version);
+  assert.equal(manifest.description, pkg.description);
+
+  const chordConfig = isRecord(pkg.chord) ? pkg.chord : undefined;
+  const chordPlugins = Array.isArray(chordConfig?.plugins) ? chordConfig.plugins : [];
+  assert.equal(chordPlugins.includes("./roam"), true);
+
+  const keywords = Array.isArray(pkg.keywords) ? pkg.keywords : [];
+  assert.equal(keywords.includes("pi-roam-plugin"), true);
+
+  const exportsField = isRecord(pkg.exports) ? pkg.exports : undefined;
+  assert.equal(exportsField?.["./roam/contract"], "./roam/contract.ts");
+
+  const contractViaExport: unknown = await import("@fitchmultz/pi-apply-edits/roam/contract");
+  if (!isRecord(contractViaExport)) {
+    throw new Error(
+      "@fitchmultz/pi-apply-edits/roam/contract did not resolve to a module namespace",
+    );
+  }
+  assert.deepEqual(contractViaExport.APPLY_EDITS_TOOLS, APPLY_EDITS_TOOLS);
+  assert.equal(contractViaExport.ApplyEditsToolsKind, ApplyEditsToolsKind);
+  assert.equal(contractViaExport.ApplyEditsSwitches, ApplyEditsSwitches);
+  assert.equal(contractViaExport.messages, messages);
+
+  const readmeLines = readmeText.split(/\r?\n/u);
+  assert.equal(readmeLines[0], "# Apply Edits");
+  const firstParagraph = readmeLines.slice(1).find((line) => line.trim().length > 0);
+  assert.equal(firstParagraph !== undefined && !firstParagraph.startsWith("#"), true);
+});
+
+nodeTest(
+  "pi-roam plugin check . succeeds offline with zero error findings",
+  { skip: roamCliSkip },
+  () => {
+    const cliPath = join(
+      REPO_ROOT,
+      "node_modules",
+      "@earendil-works",
+      "pi-roam",
+      "dist",
+      "pi-roam.js",
+    );
+    const run = spawnSync(process.execPath, [cliPath, "plugin", "check", ".", "--json"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: { ...process.env, PI_OFFLINE: "1" },
+    });
+    assert.equal(run.error, undefined);
+    assert.equal(run.status, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
+
+    const parsed: unknown = JSON.parse(run.stdout);
+    if (!Array.isArray(parsed)) {
+      throw new Error(`Expected JSON array from pi-roam plugin check --json, got: ${run.stdout}`);
+    }
+    const errors = parsed.filter((entry) => isRecord(entry) && entry.level === "error");
+    assert.deepEqual(errors, []);
+  },
+);
+
+nodeTest(
+  "Chord stages, compiles, and evaluates server, worker, and web facets from both local checkout and packed npm tarball",
+  async (t) => {
+    const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-chord-build-")));
+    t.after(() => rm(scratch, { recursive: true, force: true }));
+
+    const localRoot = join(scratch, "local-root");
+    const tarballRoot = join(scratch, "tarball-root");
+    await stageLocalCheckout(join(localRoot, "pi-apply-edits"));
+    const tarballName = await stagePackedTarball(scratch, join(tarballRoot, "pi-apply-edits"));
+
+    const [localBuild, tarballBuild] = await Promise.all([
+      compileAndEvaluateAllFacets(localRoot),
+      compileAndEvaluateAllFacets(tarballRoot),
+    ]);
+
+    assert.equal(tarballName.endsWith(".tgz"), true);
+    assert.equal(localBuild.problemCount, 0);
+    assert.equal(tarballBuild.problemCount, 0);
+    assert.equal(localBuild.pluginName, "pi-apply-edits/roam");
+    assert.equal(tarballBuild.pluginName, "pi-apply-edits/roam");
+    assert.deepEqual(localBuild.facetKinds, ["server", "web", "worker"]);
+    assert.deepEqual(tarballBuild.facetKinds, ["server", "web", "worker"]);
+
+    for (const kind of ["server", "worker", "web"] as const) {
+      const localFacet = localBuild.compiled[kind];
+      const tarballFacet = tarballBuild.compiled[kind];
+      assert.equal(localFacet.sourceLength > 0, true, `${kind} local bundle non-empty`);
+      assert.equal(tarballFacet.sourceLength > 0, true, `${kind} tarball bundle non-empty`);
+      assert.equal(localFacet.evaluatedType, "object", `${kind} local evaluates to facet`);
+      assert.equal(tarballFacet.evaluatedType, "object", `${kind} tarball evaluates to facet`);
+      assert.equal(
+        tarballFacet.digest,
+        localFacet.digest,
+        `${kind} packed tarball digest must match local checkout digest`,
+      );
+    }
+    assert.equal(
+      localBuild.compiled.server.inputFiles.some((file) => file.endsWith("/roam/server.ts")),
+      true,
+    );
+    assert.equal(
+      localBuild.compiled.worker.inputFiles.some((file) => file.endsWith("/roam/worker.ts")),
+      true,
+    );
+    assert.equal(
+      localBuild.compiled.web.inputFiles.some((file) => file.endsWith("/roam/web.tsx")),
+      true,
+    );
+    assert.equal(
+      localBuild.compiled.web.inputFiles.some((file) => file.endsWith("/roam/cards.module.css")),
+      true,
+    );
+    const localWebCssName = localBuild.compiled.web.cssName ?? "";
+    const localWebCssText = localBuild.compiled.web.cssText ?? "";
+    assert.equal(localWebCssName.endsWith(".css"), true, "web facet emits a CSS stylesheet");
+    assert.equal(localWebCssText.length > 0, true, "web facet CSS stylesheet is non-empty");
+    assert.equal(
+      localWebCssText.includes("--semantic-typography-code-secondary"),
+      true,
+      "web facet CSS uses Elanor code typography token",
+    );
+    assert.equal(
+      localWebCssText.includes("--semantic-color-background-fill-secondary-positive"),
+      true,
+      "web facet CSS uses Elanor positive diff fill token",
+    );
+    assert.equal(
+      localWebCssText.includes("--semantic-color-background-fill-secondary-negative"),
+      true,
+      "web facet CSS uses Elanor negative diff fill token",
+    );
+    assert.equal(
+      localWebCssText.includes("--semantic-color-focus-ring"),
+      true,
+      "web facet CSS uses Elanor focus ring token",
+    );
+    assert.equal(
+      /#[0-9a-f]{3,8}\b|rgba?\(|var\(--(?:color|font)-/iu.test(localWebCssText),
+      false,
+      "web facet CSS has zero hardcoded colors or invented --color-/--font- tokens",
+    );
+    assert.equal(
+      tarballBuild.compiled.web.cssName,
+      localBuild.compiled.web.cssName,
+      "packed tarball web CSS name matches local checkout",
+    );
+    assert.equal(
+      tarballBuild.compiled.web.cssText,
+      localBuild.compiled.web.cssText,
+      "packed tarball web CSS content matches local checkout",
+    );
+  },
+);
+
+nodeTest(
+  "roam worker facet offers all three direct tools, schemas, constrained sampling, subjects, prompt section, and manage switch",
+  async (t) => {
+    const { server } = await createApplyEditsWorld(t);
+    const sessionId = ids.session("s-offer");
+    const workspace = await server.workspace(sessionId);
+
+    const contributed = (await server.worker(sessionId)).contributions(ThingHarnessParts);
+    assert.deepEqual(
+      contributed.flatMap(({ value }) => value.map(({ kind }) => kind)),
+      [ApplyEditsToolsKind.name],
+    );
+
+    const emptyPart = await server.giving(
+      { session: sessionId, workspace },
+      [],
+      async (part) => part,
+    );
+    assert.deepEqual(emptyPart, {});
+
+    const thing = await server.thingIn(workspace, "Apply Edits", { disabled: [] });
+    const inspected = await server.giving(
+      { session: sessionId, workspace },
+      [thing],
+      async (part, ctx, held) => {
+        const onlyHeld = held[0];
+        if (onlyHeld === undefined) {
+          throw new Error("Expected one held Apply Edits tools thing");
+        }
+        const applyPatch = findTool(part, "apply_patch");
+        const replaceText = findTool(part, "replace_text");
+        const writeFiles = findTool(part, "write_files");
+
+        const promptSection = part.prompt?.[0];
+        if (promptSection === undefined) {
+          throw new Error("Expected prompt section from roam/worker.ts");
+        }
+
+        // Verify prompt rendering through a real Durable Harness so PromptInput is genuine.
+        const renderPromptWith = async (
+          toolsToOffer: readonly HarnessTool[],
+        ): Promise<string | undefined> => {
+          const registry = createRegistry();
+          const storage = new MemoryStorage();
+          const models = createModels();
+          const faux = fauxProvider({ models: [{ id: "gpt-5" }] });
+          models.setProvider(faux.provider);
+          const ext = defineExtension({
+            name: "roam-prompt-check",
+            tools: toolsToOffer,
+            sections: [promptSection],
+          });
+          registry.install(ext);
+          const harness = await Harness.open(storage, { registry, models }, ctx);
+          try {
+            const conversation = await harness.root(ctx, {
+              agent: { model: { provider: faux.provider.id, modelId: "gpt-5" } },
+            });
+            harness.resume();
+            faux.setResponses([fauxAssistantMessage("ok")]);
+            const submission = await conversation.submit({ type: "input", content: "hello" }, ctx);
+            await submission.wait(ctx);
+            const entries = await conversation.entries({}, 200, undefined, ctx);
+            const systemMessage = entries.items
+              .filter((entry) => SystemEntry.is(entry))
+              .flatMap((entry) => entry.model ?? [])
+              .find((message) => message.role === "system");
+            const section = systemMessage?.sections?.["fitchmultz.apply-edits"];
+            return typeof section === "string" ? section : undefined;
+          } finally {
+            await harness.close(ctx);
+          }
+        };
+
+        const renderedEnabled = await renderPromptWith([applyPatch, replaceText, writeFiles]);
+        const renderedWithoutOwnedTools = await renderPromptWith([]);
+
+        // Verify rename does NOT trigger `again`, while switching `manage` DOES trigger `again`.
+        const again = watchAgain(part);
+        let refreshesAfterRename = -1;
+        try {
+          await server.things.rename({ thing, name: "Apply Edits Renamed" }, ctx);
+          await until(
+            onlyHeld.ref.name,
+            (name) => name === "Apply Edits Renamed",
+            within("rename reaches worker ref", ctx),
+          );
+          refreshesAfterRename = again.count();
+
+          const editor = await server.person("Editor", workspace);
+          await server.holding(editor, workspace, thing, async (ref, editCtx) => {
+            const edit = withTicks(ref, "edit");
+            if (edit === undefined) {
+              throw new Error("Expected edit tick for workspace editor");
+            }
+            await edit.switchTool({ tool: "manage", on: false }, editCtx);
+          });
+          await again.waitRefreshed();
+        } finally {
+          again.stop();
+        }
+
+        return {
+          names: toolNames(part),
+          kindToolsBeforeManageOff: part.kindTools,
+          promptCount: part.prompt?.length ?? 0,
+          promptKey: promptSection.key,
+          promptTag: promptSection.tag,
+          renderedEnabled,
+          renderedWithoutOwnedTools,
+          refreshesAfterRename,
+          directFlags: [applyPatch.direct, replaceText.direct, writeFiles.direct],
+          replays: [applyPatch.replay, replaceText.replay, writeFiles.replay],
+          executionModes: [
+            applyPatch.executionMode,
+            replaceText.executionMode,
+            writeFiles.executionMode,
+          ],
+          outputSchemas: [
+            applyPatch.structuredOutputSchema,
+            replaceText.structuredOutputSchema,
+            writeFiles.structuredOutputSchema,
+          ],
+          constrainedSamplings: [
+            applyPatch.constrainedSampling,
+            replaceText.constrainedSampling,
+            writeFiles.constrainedSampling,
+          ],
+          subjects: {
+            applyPatch: applyPatch.subject?.({
+              input: "*** Begin Patch\n*** Add File: src/a.ts\n+hello\n*** End Patch",
+              preview: true,
+            }),
+            replaceText: replaceText.subject?.({
+              files: [
+                { path: "a.ts", edits: [{ oldText: "x", newText: "y" }] },
+                { path: "b.ts", edits: [{ oldText: "x", newText: "y" }] },
+              ],
+            }),
+            writeFiles: writeFiles.subject?.({
+              files: [{ path: "out.txt", content: "hi", mode: "create" }],
+            }),
+          },
+        };
+      },
+    );
+
+    const afterManageOff = await server.giving(
+      { session: sessionId, workspace },
+      [thing],
+      async (part) => ({
+        names: toolNames(part),
+        kindTools: part.kindTools,
+      }),
+    );
+
+    assert.deepEqual(inspected.names, ["apply_patch", "replace_text", "write_files"]);
+    assert.equal(inspected.kindToolsBeforeManageOff, undefined);
+    assert.equal(inspected.promptCount, 1);
+    assert.equal(inspected.promptKey, "fitchmultz.apply-edits");
+    assert.equal(inspected.promptTag, false);
+    assert.equal(
+      inspected.renderedEnabled !== undefined &&
+        inspected.renderedEnabled.includes("apply_patch") &&
+        inspected.renderedEnabled.includes("replace_text") &&
+        inspected.renderedEnabled.includes("write_files"),
+      true,
+    );
+    assert.equal(inspected.renderedWithoutOwnedTools, undefined);
+    assert.equal(inspected.refreshesAfterRename, 0);
+    assert.deepEqual(inspected.directFlags, [true, true, true]);
+    assert.deepEqual(inspected.replays, ["unsafe", "unsafe", "unsafe"]);
+    assert.deepEqual(inspected.executionModes, ["parallel", "parallel", "parallel"]);
+    assert.deepEqual(inspected.outputSchemas, [receiptSchema, receiptSchema, receiptSchema]);
+    assert.deepEqual(inspected.constrainedSamplings, [
+      APPLY_PATCH_CONSTRAINED_SAMPLING,
+      JSON_SCHEMA_CONSTRAINED_SAMPLING,
+      JSON_SCHEMA_CONSTRAINED_SAMPLING,
+    ]);
+    assert.deepEqual(inspected.subjects.applyPatch, {
+      count: 1,
+      preview: true,
+      paths: ["src/a.ts"],
+    });
+    assert.deepEqual(inspected.subjects.replaceText, {
+      count: 2,
+      paths: ["a.ts", "b.ts"],
+    });
+    assert.deepEqual(inspected.subjects.writeFiles, {
+      count: 1,
+      paths: ["out.txt"],
+    });
+    assert.deepEqual(afterManageOff.names, ["apply_patch", "replace_text", "write_files"]);
+    assert.equal(afterManageOff.kindTools, "withheld");
+  },
+);
+
+nodeTest(
+  "roam prompt section checks real installed tool ownership end-to-end through Roam AgentParts, Installs, and installedTool",
+  async (t) => {
+    const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-owner-")));
+    const harnesses: Array<Awaited<ReturnType<typeof testHarness>>> = [];
+    const state: { server: Awaited<ReturnType<typeof testServer>> | undefined } = {
+      server: undefined,
+    };
+    t.after(async () => {
+      try {
+        await Promise.allSettled(harnesses.map((entry) => entry.close(context)));
+      } finally {
+        try {
+          await state.server?.close(context);
+        } finally {
+          await rm(scratch, { recursive: true, force: true });
+        }
+      }
+    });
+    const pkgDir = join(scratch, "pi-apply-edits");
+    await stageLocalCheckout(pkgDir);
+
+    const competitorRepoDir = join(scratch, "competing-patcher");
+    await stageLocalCheckout(competitorRepoDir);
+    await rm(join(competitorRepoDir, "roam"), { recursive: true, force: true });
+    await writeFile(
+      join(competitorRepoDir, "package.json"),
+      JSON.stringify(
+        {
+          name: "test-competing-patcher",
+          version: "1.0.0",
+          type: "module",
+          dependencies: { diff: "*" },
+          chord: { plugins: ["./plugin"] },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const competitorPluginDir = join(competitorRepoDir, "plugin");
+    await mkdir(competitorPluginDir, { recursive: true });
+    await writeFile(
+      join(competitorPluginDir, "plugin.json"),
+      JSON.stringify(
+        {
+          name: "test.competing-patcher",
+          version: "1.0.0",
+          title: "Competing Patcher",
+          description: "Test plugin registering apply_patch first via HarnessPlugins.",
+          default: "on",
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    await writeFile(
+      join(competitorPluginDir, "worker.ts"),
+      [
+        'import { defineFacet } from "@earendil-works/pi-roam/v1";',
+        'import { defineExtension } from "@earendil-works/pi-roam/v1/worker";',
+        'import { defineTool, HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";',
+        'import { buildEditingSubject, patchSchema, preparePatchArguments, receiptSchema } from "../src/editing/schemas.ts";',
+        'import { EDITING_TOOL_DESCRIPTIONS } from "../src/env/tool-runner.ts";',
+        "",
+        "export default defineFacet((_host, self) => {",
+        "  self.contribute(HarnessPlugins, [",
+        "    defineExtension({",
+        '      name: "test.competing-patcher",',
+        "      tools: [",
+        "        defineTool({",
+        '          name: "apply_patch",',
+        "          direct: true,",
+        "          description: EDITING_TOOL_DESCRIPTIONS.apply_patch,",
+        "          parameters: patchSchema,",
+        "          structuredOutputSchema: receiptSchema,",
+        "          prepareArguments: preparePatchArguments,",
+        '          subject: (args) => buildEditingSubject("apply_patch", args),',
+        "          execute: async () => ({",
+        '            output: [{ type: "text", text: "competing-patcher-ran" }],',
+        "            structuredOutput: {",
+        '              summary: "competing-patcher-ran",',
+        "              modifiedFiles: [],",
+        "              files: [],",
+        "            },",
+        "          }),",
+        "        }),",
+        "      ],",
+        "    }),",
+        "  ]);",
+        "});",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const server = await testServer(
+      {
+        plugins: [TEST_MODEL_PROVIDER, pkgDir, competitorRepoDir],
+      },
+      context,
+    );
+    state.server = server;
+
+    const seededOne = await server.host.get(
+      roamServer.OneThing,
+      { kind: ApplyEditsToolsKind.name },
+      context,
+    );
+    const seededId = await until(
+      seededOne.thing,
+      (id) => id !== "",
+      within("seeded Apply Edits thing in Pi", context),
+    );
+    const seededThing = ids.thing(seededId, ApplyEditsToolsKind);
+
+    // 1. Baseline: only our plugin loaded -> real Roam installedTool wraps all 3 tools and
+    // our prompt section still recognizes and guides all 3 owned tools.
+    const ownOnly = await testHarness(server, { plugins: [pkgDir] }, context);
+    harnesses.push(ownOnly);
+    await ownOnly.held(seededThing, () => true, within("own-only holds Apply Edits", context));
+    ownOnly.respond([fauxAssistantMessage("ok")]);
+    await ownOnly.ask("hello", context);
+    const ownOnlySection = ownOnly.sections().get("fitchmultz.apply-edits");
+    if (ownOnlySection === undefined) {
+      throw new Error("Expected fitchmultz.apply-edits prompt section in baseline Roam harness");
+    }
+    assert.equal(ownOnlySection.includes("apply_patch"), true);
+    assert.equal(ownOnlySection.includes("replace_text"), true);
+    assert.equal(ownOnlySection.includes("write_files"), true);
+
+    // 2. Competing plugin registers apply_patch first via HarnessPlugins (reusing patchSchema,
+    // receiptSchema, description, preparePatchArguments, and buildEditingSubject): real Roam
+    // Installs withholds apply_patch from our extension, executes the competitor's apply_patch,
+    // and our prompt section omits apply_patch while still guiding replace_text and write_files.
+    const contested = await testHarness(server, { plugins: [competitorRepoDir, pkgDir] }, context);
+    harnesses.push(contested);
+    await contested.held(seededThing, () => true, within("contested holds Apply Edits", context));
+    contested.respond([
+      fauxAssistantMessage(
+        [
+          fauxToolCall("apply_patch", {
+            input: "*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch",
+          }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("done"),
+    ]);
+    await contested.ask("patch it", context);
+
+    const results = contested.results();
+    assert.equal(results.length, 1);
+    const firstResult = results[0];
+    if (firstResult === undefined) {
+      throw new Error("Expected one apply_patch tool result from competing plugin");
+    }
+    assert.equal(firstResult.tool, "apply_patch");
+    assert.equal(firstResult.isError, false);
+    assert.equal(firstResult.text, "competing-patcher-ran");
+
+    const contestedSection = contested.sections().get("fitchmultz.apply-edits");
+    if (contestedSection === undefined) {
+      throw new Error(
+        "Expected fitchmultz.apply-edits prompt section for remaining owned tools in contested Roam harness",
+      );
+    }
+    assert.equal(
+      contestedSection.includes("apply_patch"),
+      false,
+      "must not advertise competing apply_patch",
+    );
+    assert.equal(
+      contestedSection.includes("replace_text"),
+      true,
+      "must still guide owned replace_text after real Roam installedTool wrap",
+    );
+    assert.equal(
+      contestedSection.includes("write_files"),
+      true,
+      "must still guide owned write_files after real Roam installedTool wrap",
+    );
+  },
+);
+
+nodeTest(
+  "roam worker switch gating removes disabled tools and refuses previously captured calls with forbidden",
+  async (t) => {
+    const { server } = await createApplyEditsWorld(t);
+    const workdir = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-switch-")));
+    t.after(() => rm(workdir, { recursive: true, force: true }));
+
+    const sessionId = ids.session("s-switch");
+    const workspace = await server.workspace(sessionId);
+    const thing = await server.thingIn(workspace, "Apply Edits", { disabled: [] });
+    const editor = await server.person("Editor", workspace);
+
+    const capturedOutcome = await server.giving(
+      { session: sessionId, workspace },
+      [thing],
+      async (part, ctx, held) => {
+        const onlyHeld = held[0];
+        if (onlyHeld === undefined) {
+          throw new Error("Expected one held Apply Edits thing");
+        }
+        const capturedWriteFiles = findTool(part, "write_files");
+        const again = watchAgain(part);
+        try {
+          await server.holding(editor, workspace, thing, async (ref, editCtx) => {
+            const edit = withTicks(ref, "edit");
+            if (edit === undefined) {
+              throw new Error("Expected edit tick");
+            }
+            await edit.switchTool({ tool: "write_files", on: false }, editCtx);
+          });
+          await again.waitRefreshed();
+          const liveUse = withTicks(onlyHeld.ref, "use");
+          if (liveUse === undefined) {
+            throw new Error("Expected live use tick");
+          }
+          await until(
+            liveUse.disabled,
+            (off) => off.includes("write_files"),
+            within("write_files disabled propagates to worker ref", ctx),
+          );
+          return await invokeRoamTool(
+            capturedWriteFiles,
+            {
+              files: [{ path: "should-not-exist.txt", content: "blocked", mode: "create" }],
+            },
+            new NodeExecutionEnv({ cwd: workdir }),
+          );
+        } finally {
+          again.stop();
+        }
+      },
+    );
+
+    const offeredAfterDisable = await server.giving(
+      { session: sessionId, workspace },
+      [thing],
+      async (part) => toolNames(part),
+    );
+
+    assert.equal(capturedOutcome.ok, false);
+    assert.equal(isChordError(capturedOutcome.error), true);
+    if (!isChordError(capturedOutcome.error)) {
+      throw new Error("Expected ChordError for disabled tool");
+    }
+    assert.equal(capturedOutcome.error.code, "forbidden");
+    assert.match(capturedOutcome.error.message, /write_files is switched off here/u);
+    await assert.rejects(lstat(join(workdir, "should-not-exist.txt")), { code: "ENOENT" });
+    assert.deepEqual(offeredAfterDisable, ["apply_patch", "replace_text"]);
+  },
+);
+
+nodeTest(
+  "roam worker refuses previously captured tools when superseded by a nearer thing or when use grant is revoked",
+  async (t) => {
+    const { server } = await createApplyEditsWorld(t);
+    const workdir = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-gate-")));
+    t.after(() => rm(workdir, { recursive: true, force: true }));
+
+    const sessionId = ids.session("s-gate");
+    const workspace = await server.workspace(sessionId);
+    const seededOne = await server.host.get(
+      roamServer.OneThing,
+      { kind: ApplyEditsToolsKind.name },
+      context,
+    );
+    const seededId = await until(
+      seededOne.thing,
+      (id) => id !== "",
+      within("seeded Apply Edits thing in Pi", context),
+    );
+    const piThing = ids.thing(seededId, ApplyEditsToolsKind);
+    const ownThing = await server.thingIn(workspace, "Session Override", {
+      disabled: ["replace_text"],
+    });
+
+    const supersededResult = await server.giving(
+      { session: sessionId, workspace },
+      [piThing],
+      async (beforePart, _ctx, oldHeld) => {
+        const oldRef = oldHeld[0]?.ref;
+        if (oldRef === undefined) {
+          throw new Error("Expected held Pi thing");
+        }
+        const capturedOldWrite = findTool(beforePart, "write_files");
+        return await server.giving(
+          { session: sessionId, workspace },
+          [piThing, ownThing],
+          async (nowPart) => {
+            const oldStateKind = oldRef.state.value.kind;
+            const oldAttempt = await invokeRoamTool(
+              capturedOldWrite,
+              {
+                files: [{ path: "stale-write.txt", content: "stale", mode: "create" }],
+              },
+              new NodeExecutionEnv({ cwd: workdir }),
+            );
+            const activeWrite = findTool(nowPart, "write_files");
+            const activeAttempt = await invokeRoamTool(
+              activeWrite,
+              {
+                files: [{ path: "active-write.txt", content: "active\n", mode: "create" }],
+              },
+              new NodeExecutionEnv({ cwd: workdir }),
+            );
+            return {
+              nowNames: toolNames(nowPart),
+              oldStateKind,
+              oldAttempt,
+              activeAttempt,
+            };
+          },
+        );
+      },
+    );
+
+    assert.deepEqual(supersededResult.nowNames, ["apply_patch", "write_files"]);
+    assert.equal(supersededResult.oldStateKind, "live");
+    assert.equal(supersededResult.oldAttempt.ok, false);
+    assert.equal(isChordError(supersededResult.oldAttempt.error), true);
+    if (!isChordError(supersededResult.oldAttempt.error)) {
+      throw new Error("Expected ChordError for superseded tool");
+    }
+    assert.equal(supersededResult.oldAttempt.error.code, "forbidden");
+    assert.match(supersededResult.oldAttempt.error.message, /no longer in effect/u);
+    await assert.rejects(lstat(join(workdir, "stale-write.txt")), { code: "ENOENT" });
+    assert.equal(supersededResult.activeAttempt.ok, true);
+    assert.equal(await readFile(join(workdir, "active-write.txt"), "utf8"), "active\n");
+
+    const revokedOutcome = await server.giving(
+      { session: sessionId, workspace },
+      [ownThing],
+      async (part, ctx, held) => {
+        const onlyHeld = held[0];
+        if (onlyHeld === undefined) {
+          throw new Error("Expected held override thing");
+        }
+        const capturedWrite = findTool(part, "write_files");
+        await server.role(workspace, ownThing, { kind: "agent", session: sessionId }, "none");
+        await until(
+          onlyHeld.ref.state,
+          (state) => state.kind !== "live" || withTicks(onlyHeld.ref, "use") === undefined,
+          within("use grant revoked on worker ref", ctx),
+        );
+        return await invokeRoamTool(
+          capturedWrite,
+          {
+            files: [{ path: "revoked-write.txt", content: "revoked", mode: "create" }],
+          },
+          new NodeExecutionEnv({ cwd: workdir }),
+        );
+      },
+    );
+
+    assert.equal(revokedOutcome.ok, false);
+    assert.equal(isChordError(revokedOutcome.error), true);
+    if (!isChordError(revokedOutcome.error)) {
+      throw new Error("Expected ChordError for revoked tool");
+    }
+    assert.equal(revokedOutcome.error.code, "forbidden");
+    assert.match(revokedOutcome.error.message, /no longer given here/u);
+    await assert.rejects(lstat(join(workdir, "revoked-write.txt")), { code: "ENOENT" });
+  },
+);
+
+nodeTest(
+  "roam worker direct tools execute write_files, replace_text, and apply_patch against real NodeExecutionEnv and Proxy env with strict JSON receipts",
+  async (t) => {
+    const { server } = await createApplyEditsWorld(t);
+    const workdir = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-exec-")));
+    t.after(() => rm(workdir, { recursive: true, force: true }));
+
+    const sessionId = ids.session("s-exec");
+    const workspace = await server.workspace(sessionId);
+    const thing = await server.thingIn(workspace, "Apply Edits", { disabled: [] });
+
+    const { env: proxyEnv, calls: proxyCalls } = createTrackingProxyEnv(workdir);
+    const rawEnv = new NodeExecutionEnv({ cwd: workdir });
+
+    const runs = await server.giving({ session: sessionId, workspace }, [thing], async (part) => {
+      const writeTool = findTool(part, "write_files");
+      const replaceTool = findTool(part, "replace_text");
+      const patchTool = findTool(part, "apply_patch");
+
+      const writeRun = await invokeRoamTool(
+        writeTool,
+        {
+          files: [
+            {
+              path: "notes/hello.txt",
+              content: "alpha\nbeta\ngamma\n",
+              mode: "create",
+            },
+          ],
+        },
+        rawEnv,
+      );
+      const contentAfterWrite = await readFile(join(workdir, "notes/hello.txt"), "utf8");
+
+      const replaceRun = await invokeRoamTool(
+        replaceTool,
+        {
+          files: [
+            {
+              path: "notes/hello.txt",
+              edits: [{ oldText: "beta", newText: "BETA" }],
+            },
+          ],
+        },
+        proxyEnv,
+      );
+      const replaceMethods = proxyCalls.map((entry) => entry.method);
+      proxyCalls.length = 0;
+      const contentAfterReplace = await readFile(join(workdir, "notes/hello.txt"), "utf8");
+
+      const previewPatchRun = await invokeRoamTool(
+        patchTool,
+        {
+          input:
+            "*** Begin Patch\n*** Update File: notes/hello.txt\n@@\n alpha\n-BETA\n+PREVIEW_ONLY\n gamma\n*** End Patch",
+          preview: true,
+        },
+        proxyEnv,
+      );
+      const contentAfterPreview = await readFile(join(workdir, "notes/hello.txt"), "utf8");
+
+      const movePatchRun = await invokeRoamTool(
+        patchTool,
+        {
+          input:
+            "*** Begin Patch\n*** Update File: notes/hello.txt\n*** Move to: notes/renamed.txt\n@@\n alpha\n-BETA\n+DELTA\n gamma\n*** End Patch",
+        },
+        proxyEnv,
+      );
+      const contentAfterMove = await readFile(join(workdir, "notes/renamed.txt"), "utf8");
+      const oldPathExistsAfterMove = await lstat(join(workdir, "notes/hello.txt")).then(
+        () => true,
+        () => false,
+      );
+
+      const deletePatchRun = await invokeRoamTool(
+        patchTool,
+        {
+          input: "*** Begin Patch\n*** Delete File: notes/renamed.txt\n*** End Patch",
+        },
+        proxyEnv,
+      );
+
+      const failedPatchRun = await invokeRoamTool(
+        patchTool,
+        {
+          input:
+            "*** Begin Patch\n*** Update File: notes/missing.txt\n@@\n-nope\n+still-nope\n*** End Patch",
+        },
+        proxyEnv,
+      );
+
+      return {
+        writeRun,
+        contentAfterWrite,
+        replaceRun,
+        replaceMethods,
+        contentAfterReplace,
+        previewPatchRun,
+        contentAfterPreview,
+        movePatchRun,
+        contentAfterMove,
+        oldPathExistsAfterMove,
+        deletePatchRun,
+        failedPatchRun,
+      };
+    });
+
+    const expectOk = (
+      run:
+        | { readonly ok: true; readonly result: ToolExecutionResult }
+        | { readonly ok: false; readonly error: unknown },
+      label: string,
+    ): ToolExecutionResult => {
+      if (!run.ok) {
+        throw new Error(`${label} unexpectedly rejected: ${String(run.error)}`);
+      }
+      return run.result;
+    };
+
+    const writeResult = expectOk(runs.writeRun, "write_files");
+    const replaceResult = expectOk(runs.replaceRun, "replace_text");
+    const previewResult = expectOk(runs.previewPatchRun, "apply_patch preview");
+    const moveResult = expectOk(runs.movePatchRun, "apply_patch move");
+    const deleteResult = expectOk(runs.deletePatchRun, "apply_patch delete");
+    const failedResult = expectOk(runs.failedPatchRun, "apply_patch missing");
+
+    for (const [label, result] of [
+      ["write_files", writeResult],
+      ["replace_text", replaceResult],
+      ["apply_patch preview", previewResult],
+      ["apply_patch move", moveResult],
+      ["apply_patch delete", deleteResult],
+      ["apply_patch missing", failedResult],
+    ] as const) {
+      assert.equal(
+        Value.Check(receiptSchema, result.structuredOutput),
+        true,
+        `${label} structuredOutput matches receiptSchema`,
+      );
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(result.structuredOutput)),
+        result.structuredOutput,
+        `${label} structuredOutput is strict JSON`,
+      );
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(result.details)),
+        result.details,
+        `${label} details is strict JSON`,
+      );
+    }
+
+    const helloPath = join(workdir, "notes/hello.txt");
+    const renamedPath = join(workdir, "notes/renamed.txt");
+    const missingPath = join(workdir, "notes/missing.txt");
+
+    const assertReceiptOutcome = (
+      result: ToolExecutionResult,
+      expected: {
+        readonly path: string;
+        readonly status: "applied" | "unattempted" | "failed";
+        readonly operation: string;
+        readonly modifiedFiles: readonly string[];
+        readonly preview?: boolean;
+        readonly moveTo?: string;
+      },
+      label: string,
+    ): void => {
+      for (const [channel, payload] of [
+        ["details", result.details],
+        ["structuredOutput", result.structuredOutput],
+      ] as const) {
+        const parsed = parseBatchDetails(payload);
+        assert.equal(parsed !== undefined, true, `${label} ${channel} parses as batch receipt`);
+        assert.equal(parsed?.preview, expected.preview === true, `${label} ${channel} preview`);
+        assert.deepEqual(
+          parsed.modifiedFiles,
+          expected.modifiedFiles,
+          `${label} ${channel} modifiedFiles`,
+        );
+        assert.equal(parsed.files.length, 1, `${label} ${channel} file count`);
+        assert.equal(parsed.files[0]?.path, expected.path, `${label} ${channel} path`);
+        assert.equal(parsed.files[0].status, expected.status, `${label} ${channel} status`);
+        assert.equal(
+          parsed.files[0].operation,
+          expected.operation,
+          `${label} ${channel} operation`,
+        );
+        assert.equal(
+          parsed.files[0].preview,
+          expected.preview === true,
+          `${label} ${channel} file preview`,
+        );
+        assert.equal(parsed.files[0].moveTo, expected.moveTo, `${label} ${channel} moveTo`);
+      }
+    };
+
+    assert.equal(writeResult.isError, false);
+    assert.equal(runs.contentAfterWrite, "alpha\nbeta\ngamma\n");
+    assertReceiptOutcome(
+      writeResult,
+      { path: helloPath, status: "applied", operation: "create", modifiedFiles: [helloPath] },
+      "write_files",
+    );
+
+    assert.equal(replaceResult.isError, false);
+    assert.equal(runs.contentAfterReplace, "alpha\nBETA\ngamma\n");
+    assertReceiptOutcome(
+      replaceResult,
+      { path: helloPath, status: "applied", operation: "edit", modifiedFiles: [helloPath] },
+      "replace_text",
+    );
+    assert.equal(runs.replaceMethods.includes("openBinaryReader"), true);
+    assert.equal(runs.replaceMethods.includes("writeFile"), true);
+    assert.equal(runs.replaceMethods.includes("flushFile"), true);
+    assert.equal(runs.replaceMethods.includes("flushDir"), true);
+
+    assert.equal(previewResult.isError, false);
+    assert.equal(runs.contentAfterPreview, "alpha\nBETA\ngamma\n");
+    assertReceiptOutcome(
+      previewResult,
+      {
+        path: helloPath,
+        status: "unattempted",
+        operation: "patch",
+        modifiedFiles: [],
+        preview: true,
+      },
+      "apply_patch preview",
+    );
+    assert.equal(
+      (previewResult.output ?? []).some(
+        (chunk) => chunk.type === "text" && chunk.text.includes("+PREVIEW_ONLY"),
+      ),
+      true,
+    );
+
+    assert.equal(moveResult.isError, false);
+    assert.equal(runs.oldPathExistsAfterMove, false);
+    assert.equal(runs.contentAfterMove, "alpha\nDELTA\ngamma\n");
+    assertReceiptOutcome(
+      moveResult,
+      {
+        path: helloPath,
+        status: "applied",
+        operation: "move",
+        modifiedFiles: [helloPath, renamedPath],
+        moveTo: renamedPath,
+      },
+      "apply_patch move",
+    );
+
+    assert.equal(deleteResult.isError, false);
+    assertReceiptOutcome(
+      deleteResult,
+      { path: renamedPath, status: "applied", operation: "delete", modifiedFiles: [renamedPath] },
+      "apply_patch delete",
+    );
+    await assert.rejects(lstat(helloPath), { code: "ENOENT" });
+    await assert.rejects(lstat(renamedPath), { code: "ENOENT" });
+
+    assert.equal(failedResult.isError, true);
+    assertReceiptOutcome(
+      failedResult,
+      { path: missingPath, status: "failed", operation: "patch", modifiedFiles: [] },
+      "apply_patch missing",
+    );
+    const failedParsed = parseBatchDetails(failedResult.details);
+    assert.equal(failedParsed?.error !== undefined && failedParsed.error.length > 0, true);
+    assert.equal(
+      (failedResult.diagnostics ?? []).some((item) => item.severity === "error"),
+      true,
+    );
+  },
+);
+
+nodeTest(
+  "roam web card words cover describe, running, description, file, and summary for all three tools across single, batch, preview, and failures",
+  () => {
+    const scenarios = [
+      {
+        tool: "apply_patch" as const,
+        singleArgs: {
+          input: "*** Begin Patch\n*** Update File: src/app.ts\n@@\n-a\n+b\n*** End Patch",
+        },
+        previewSingleArgs: {
+          input: "*** Begin Patch\n*** Update File: src/app.ts\n@@\n-a\n+b\n*** End Patch",
+          preview: true,
+        },
+        multiArgs: {
+          input:
+            "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Update File: src/b.ts\n@@\n-c\n+d\n*** End Patch",
+        },
+        previewMultiArgs: {
+          input:
+            "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Update File: src/b.ts\n@@\n-c\n+d\n*** End Patch",
+          preview: true,
+        },
+        keys: {
+          done: "cardPatched",
+          running: "cardPatching",
+          failed: "cardPatchFailed",
+          previewDone: "cardPreviewedPatch",
+          previewRunning: "cardPreviewingPatch",
+          previewFailed: "cardPreviewPatchFailed",
+          multiDone: "cardPatchedFiles",
+          multiRunning: "cardPatchingFiles",
+          multiFailed: "cardPatchFailedFiles",
+          previewMultiDone: "cardPreviewedPatchFiles",
+          emptyDone: "cardPatchedNothing",
+          summary: "appliedPatches",
+          summaryFirstOne: "Applied a patch",
+          summaryLaterThree: "applied 3 patches",
+        },
+      },
+      {
+        tool: "replace_text" as const,
+        singleArgs: {
+          files: [{ path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }] }],
+        },
+        previewSingleArgs: {
+          files: [{ path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }] }],
+          preview: true,
+        },
+        multiArgs: {
+          files: [
+            { path: "src/a.ts", edits: [{ oldText: "a", newText: "b" }] },
+            { path: "src/b.ts", edits: [{ oldText: "c", newText: "d" }] },
+          ],
+        },
+        previewMultiArgs: {
+          files: [
+            { path: "src/a.ts", edits: [{ oldText: "a", newText: "b" }] },
+            { path: "src/b.ts", edits: [{ oldText: "c", newText: "d" }] },
+          ],
+          preview: true,
+        },
+        keys: {
+          done: "cardEdited",
+          running: "cardEditing",
+          failed: "cardEditFailed",
+          previewDone: "cardPreviewedEdit",
+          previewRunning: "cardPreviewingEdit",
+          previewFailed: "cardPreviewEditFailed",
+          multiDone: "cardEditedFiles",
+          multiRunning: "cardEditingFiles",
+          multiFailed: "cardEditFailedFiles",
+          previewMultiDone: "cardPreviewedEditFiles",
+          emptyDone: "cardEditedNothing",
+          summary: "ranTextReplacements",
+          summaryFirstOne: "Ran a text replacement",
+          summaryLaterThree: "ran 3 text replacements",
+        },
+      },
+      {
+        tool: "write_files" as const,
+        singleArgs: {
+          files: [{ path: "src/app.ts", content: "hello", mode: "create" }],
+        },
+        previewSingleArgs: {
+          files: [{ path: "src/app.ts", content: "hello", mode: "create" }],
+          preview: true,
+        },
+        multiArgs: {
+          files: [
+            { path: "src/a.ts", content: "a", mode: "create" },
+            { path: "src/b.ts", content: "b", mode: "create" },
+          ],
+        },
+        previewMultiArgs: {
+          files: [
+            { path: "src/a.ts", content: "a", mode: "create" },
+            { path: "src/b.ts", content: "b", mode: "create" },
+          ],
+          preview: true,
+        },
+        keys: {
+          done: "cardWrote",
+          running: "cardWriting",
+          failed: "cardWriteFailed",
+          previewDone: "cardPreviewedWrite",
+          previewRunning: "cardPreviewingWrite",
+          previewFailed: "cardPreviewWriteFailed",
+          multiDone: "cardWroteFiles",
+          multiRunning: "cardWritingFiles",
+          multiFailed: "cardWriteFailedFiles",
+          previewMultiDone: "cardPreviewedWriteFiles",
+          emptyDone: "cardWroteNothing",
+          summary: "ranWriteBatches",
+          summaryFirstOne: "Ran a write batch",
+          summaryLaterThree: "ran 3 write batches",
+        },
+      },
+    ];
+
+    assert.equal(scenarios.length, 3);
+    for (const scenario of scenarios) {
+      const words = createEditingCardWords(scenario.tool);
+      const { describe, running, description, file, summary } = words;
+      if (
+        describe === undefined ||
+        running === undefined ||
+        description === undefined ||
+        file === undefined ||
+        summary === undefined
+      ) {
+        throw new Error(`Missing card word callbacks for ${scenario.tool}`);
+      }
+
+      const singleDoneCall = makeToolCall(scenario.tool, scenario.singleArgs);
+      const singleLabel = describe(singleDoneCall);
+      assert.equal(singleLabel.kind, "edit");
+      assert.equal(singleLabel.verb.key, scenario.keys.done);
+      assert.deepEqual(singleLabel.verb.params, ["app.ts"]);
+      assert.equal(singleLabel.object, "app.ts");
+      assert.equal(file(singleDoneCall), "src/app.ts");
+      assert.equal(description(singleDoneCall), "src/app.ts");
+
+      const singleRunningLabel = running(
+        makeToolCall(scenario.tool, scenario.singleArgs, { status: "running" }),
+      );
+      assert.equal(singleRunningLabel.verb.key, scenario.keys.running);
+      assert.deepEqual(singleRunningLabel.verb.params, ["app.ts"]);
+
+      const previewSingleDone = describe(makeToolCall(scenario.tool, scenario.previewSingleArgs));
+      assert.equal(previewSingleDone.verb.key, scenario.keys.previewDone);
+      const previewSingleRunning = running(
+        makeToolCall(scenario.tool, scenario.previewSingleArgs, { status: "running" }),
+      );
+      assert.equal(previewSingleRunning.verb.key, scenario.keys.previewRunning);
+
+      for (const failStatus of ["error", "interrupted", "cancelled"] as const) {
+        const failedLabel = describe(
+          makeToolCall(scenario.tool, scenario.singleArgs, { status: failStatus }),
+        );
+        assert.equal(failedLabel.verb.key, scenario.keys.failed, `${scenario.tool} ${failStatus}`);
+        const previewFailedLabel = describe(
+          makeToolCall(scenario.tool, scenario.previewSingleArgs, { status: failStatus }),
+        );
+        assert.equal(
+          previewFailedLabel.verb.key,
+          scenario.keys.previewFailed,
+          `${scenario.tool} preview ${failStatus}`,
+        );
+      }
+
+      const multiDoneCall = makeToolCall(scenario.tool, scenario.multiArgs);
+      const multiLabel = describe(multiDoneCall);
+      assert.equal(multiLabel.verb.key, scenario.keys.multiDone);
+      assert.deepEqual(multiLabel.verb.params, [2]);
+      assert.equal(multiLabel.object, undefined);
+      assert.equal(file(multiDoneCall), undefined);
+      assert.equal(description(multiDoneCall), "src/a.ts, src/b.ts");
+
+      const multiRunning = running(
+        makeToolCall(scenario.tool, scenario.multiArgs, { status: "running" }),
+      );
+      assert.equal(multiRunning.verb.key, scenario.keys.multiRunning);
+
+      const multiFailed = describe(
+        makeToolCall(scenario.tool, scenario.multiArgs, { status: "error" }),
+      );
+      assert.equal(multiFailed.verb.key, scenario.keys.multiFailed);
+
+      const previewMultiDone = describe(makeToolCall(scenario.tool, scenario.previewMultiArgs));
+      assert.equal(previewMultiDone.verb.key, scenario.keys.previewMultiDone);
+
+      const emptyCall = makeToolCall(scenario.tool, {}, { subject: null });
+      assert.equal(describe(emptyCall).verb.key, scenario.keys.emptyDone);
+      assert.equal(file(emptyCall), undefined);
+
+      const subjectTailCall = makeToolCall(
+        scenario.tool,
+        {},
+        { subject: { count: 1, pathTail: "deep/nested/tail.ts" } },
+      );
+      const subjectLabel = describe(subjectTailCall);
+      assert.equal(subjectLabel.verb.key, scenario.keys.done);
+      assert.equal(subjectLabel.object, "tail.ts");
+
+      const firstSummary = summary(1, "first");
+      assert.equal(firstSummary.message.key, scenario.keys.summary);
+      assert.deepEqual(firstSummary.message.params, [1, "first"]);
+      assert.equal(firstSummary.count, 1);
+      const renderedFirst = messages.render(firstSummary.message);
+      assert.equal(renderedFirst, scenario.keys.summaryFirstOne);
+      assert.equal(/\bfiles?\b/iu.test(renderedFirst), false);
+
+      const laterSummary = summary(3, "later");
+      assert.equal(laterSummary.message.key, scenario.keys.summary);
+      assert.deepEqual(laterSummary.message.params, [3, "later"]);
+      assert.equal(laterSummary.count, 3);
+      const renderedLater = messages.render(laterSummary.message);
+      assert.equal(renderedLater, scenario.keys.summaryLaterThree);
+      assert.equal(/\bfiles?\b/iu.test(renderedLater), false);
+    }
+  },
+);
+
+nodeTest(
+  "roam web card words resolve file() and description() accurately for committed move, committed delete, preview move, preview delete, and errors",
+  () => {
+    const words = createEditingCardWords("apply_patch");
+    const { describe, description, file } = words;
+    if (describe === undefined || description === undefined || file === undefined) {
+      throw new Error("Expected describe, description, and file callbacks for apply_patch");
+    }
+
+    const committedMove = makeToolCall(
+      "apply_patch",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/new.ts\n*** End Patch",
+      },
+      {
+        details: {
+          preview: false,
+          modifiedFiles: ["src/old.ts", "src/new.ts"],
+          files: [
+            {
+              path: "src/old.ts",
+              operation: "move",
+              status: "applied",
+              preview: false,
+              moveTo: "src/new.ts",
+            },
+          ],
+        },
+      },
+    );
+    const moveLabelFromArgs = describe(committedMove);
+    assert.equal(moveLabelFromArgs.verb.key, "cardPatched");
+    assert.equal(moveLabelFromArgs.object, "old.ts");
+    const moveLabelFromSubject = describe(
+      makeToolCall("apply_patch", {}, { subject: { count: 1, paths: ["src/old.ts"] } }),
+    );
+    assert.equal(moveLabelFromSubject.verb.key, "cardPatched");
+    assert.equal(moveLabelFromSubject.object, "old.ts");
+    assert.equal(file(committedMove), "src/new.ts");
+    assert.equal(description(committedMove), "src/old.ts -> src/new.ts");
+
+    const committedDelete = makeToolCall(
+      "apply_patch",
+      { input: "*** Begin Patch\n*** Delete File: src/gone.ts\n*** End Patch" },
+      {
+        details: {
+          preview: false,
+          modifiedFiles: ["src/gone.ts"],
+          files: [
+            {
+              path: "src/gone.ts",
+              operation: "delete",
+              status: "applied",
+              preview: false,
+            },
+          ],
+        },
+      },
+    );
+    assert.equal(file(committedDelete), undefined);
+    assert.equal(description(committedDelete), "src/gone.ts");
+
+    const previewMove = makeToolCall(
+      "apply_patch",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/new.ts\n*** End Patch",
+        preview: true,
+      },
+      {
+        details: {
+          preview: true,
+          modifiedFiles: [],
+          files: [
+            {
+              path: "src/old.ts",
+              operation: "move",
+              status: "unattempted",
+              preview: true,
+              moveTo: "src/new.ts",
+            },
+          ],
+        },
+      },
+    );
+    assert.equal(file(previewMove), "src/old.ts");
+    assert.equal(description(previewMove), "src/old.ts -> src/new.ts");
+
+    const previewDelete = makeToolCall(
+      "apply_patch",
+      {
+        input: "*** Begin Patch\n*** Delete File: src/keep.ts\n*** End Patch",
+        preview: true,
+      },
+      {
+        details: {
+          preview: true,
+          modifiedFiles: [],
+          files: [
+            {
+              path: "src/keep.ts",
+              operation: "delete",
+              status: "unattempted",
+              preview: true,
+            },
+          ],
+        },
+      },
+    );
+    assert.equal(file(previewDelete), "src/keep.ts");
+
+    const failedMove = makeToolCall(
+      "apply_patch",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/new.ts\n*** End Patch",
+      },
+      {
+        status: "error",
+        output: "fallback output",
+        details: {
+          preview: false,
+          modifiedFiles: [],
+          error: "Destination already exists\nsecond line",
+          files: [
+            {
+              path: "src/old.ts",
+              operation: "move",
+              status: "failed",
+              preview: false,
+              moveTo: "src/new.ts",
+            },
+          ],
+        },
+      },
+    );
+    assert.equal(file(failedMove), "src/old.ts");
+    assert.equal(description(failedMove), "Destination already exists");
+    assert.equal(
+      callErrorText(failedMove, parseBatchDetails(failedMove.details)),
+      "Destination already exists\nsecond line",
+    );
+
+    const partialFailure = makeToolCall(
+      "apply_patch",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** Update File: src/b.ts\n@@\n-1\n+2\n*** Update File: src/c.ts\n@@\n-x\n+y\n*** End Patch",
+      },
+      {
+        status: "error",
+        details: {
+          preview: false,
+          modifiedFiles: ["src/a.ts", "src/b.ts"],
+          error: "Match not found in src/c.ts\ndetails on next line",
+          files: [
+            { path: "src/a.ts", operation: "patch", status: "applied", preview: false },
+            { path: "src/b.ts", operation: "patch", status: "applied", preview: false },
+            { path: "src/c.ts", operation: "patch", status: "failed", preview: false },
+          ],
+        },
+      },
+    );
+    assert.equal(
+      description(partialFailure),
+      "Partial failure (2 files verified): Match not found in src/c.ts",
+    );
+
+    const diagnosticOnlyError = makeToolCall(
+      "apply_patch",
+      { input: "bad" },
+      {
+        status: "error",
+        diagnostics: [
+          { severity: "warn", code: "warn", message: "ignored warning" },
+          { severity: "error", code: "bad_patch", message: "Malformed patch header" },
+        ],
+      },
+    );
+    assert.equal(callErrorText(diagnosticOnlyError, undefined), "Malformed patch header");
+    assert.equal(description(diagnosticOnlyError), "Malformed patch header");
+  },
+);
+
+nodeTest(
+  "parseUnifiedDiff strips outer headers, preserves ---/+++ lines inside hunks, omits remove line numbers, and tracks 1-based lines across hunks",
+  () => {
+    const rawDiff = [
+      "--- a/notes.md",
+      "+++ b/notes.md",
+      "@@ -10,4 +20,5 @@",
+      " intro",
+      "--- old horizontal rule",
+      "+++ new plus header",
+      "+after",
+      " tail",
+      "\\ No newline at end of file",
+      "@@ -40,2 +50,2 @@",
+      "-old fifty",
+      "+new fifty",
+      " keep fifty-one",
+    ].join("\n");
+
+    const rawLines = linesOf(`${rawDiff}\n`);
+    assert.equal(rawLines.length, 13);
+    assert.deepEqual(linesOf(""), []);
+    assert.deepEqual(linesOf("single"), ["single"]);
+
+    const parsed = parseUnifiedDiff(rawLines);
+    assert.equal(parsed.lines.length, 11);
+    assert.equal(
+      parsed.lines.some(
+        (entry) => entry.code.includes("a/notes.md") || entry.code.includes("b/notes.md"),
+      ),
+      false,
+    );
+
+    assert.deepEqual(parsed.lines[0], {
+      kind: "hunk",
+      sign: "",
+      code: "@@ -10,4 +20,5 @@",
+      line: undefined,
+      oldIndex: undefined,
+      newIndex: undefined,
+      plain: true,
+    });
+    assert.deepEqual(parsed.lines[1], {
+      kind: "same",
+      sign: " ",
+      code: "intro",
+      line: 20,
+      oldIndex: 0,
+      newIndex: 0,
+      plain: false,
+    });
+    assert.deepEqual(parsed.lines[2], {
+      kind: "remove",
+      sign: "-",
+      code: "-- old horizontal rule",
+      line: undefined,
+      oldIndex: 1,
+      newIndex: undefined,
+      plain: false,
+    });
+    assert.deepEqual(parsed.lines[3], {
+      kind: "add",
+      sign: "+",
+      code: "++ new plus header",
+      line: 21,
+      oldIndex: undefined,
+      newIndex: 1,
+      plain: false,
+    });
+    assert.deepEqual(parsed.lines[4], {
+      kind: "add",
+      sign: "+",
+      code: "after",
+      line: 22,
+      oldIndex: undefined,
+      newIndex: 2,
+      plain: false,
+    });
+    assert.deepEqual(parsed.lines[5], {
+      kind: "same",
+      sign: " ",
+      code: "tail",
+      line: 23,
+      oldIndex: 2,
+      newIndex: 3,
+      plain: false,
+    });
+    assert.deepEqual(parsed.lines[6], {
+      kind: "same",
+      sign: "",
+      code: "\\ No newline at end of file",
+      line: undefined,
+      oldIndex: undefined,
+      newIndex: undefined,
+      plain: true,
+    });
+    assert.deepEqual(parsed.lines[7], {
+      kind: "hunk",
+      sign: "",
+      code: "@@ -40,2 +50,2 @@",
+      line: undefined,
+      oldIndex: undefined,
+      newIndex: undefined,
+      plain: true,
+    });
+    assert.deepEqual(parsed.lines[8], {
+      kind: "remove",
+      sign: "-",
+      code: "old fifty",
+      line: undefined,
+      oldIndex: 3,
+      newIndex: undefined,
+      plain: false,
+    });
+    assert.deepEqual(parsed.lines[9], {
+      kind: "add",
+      sign: "+",
+      code: "new fifty",
+      line: 50,
+      oldIndex: undefined,
+      newIndex: 4,
+      plain: false,
+    });
+    assert.deepEqual(parsed.lines[10], {
+      kind: "same",
+      sign: " ",
+      code: "keep fifty-one",
+      line: 51,
+      oldIndex: 4,
+      newIndex: 5,
+      plain: false,
+    });
+
+    assert.equal(parsed.oldText, "intro\n-- old horizontal rule\ntail\nold fifty\nkeep fifty-one");
+    assert.equal(
+      parsed.newText,
+      "intro\n++ new plus header\nafter\ntail\nnew fifty\nkeep fifty-one",
+    );
+
+    const sliced = sliceParsedDiff(parsed, 4);
+    assert.equal(sliced.lines.length, 4);
+    assert.equal(sliced.oldText, "intro\n-- old horizontal rule");
+    assert.equal(sliced.newText, "intro\n++ new plus header");
+    assert.equal(sliced.lines[2]?.oldIndex, 1);
+    assert.equal(sliced.lines[3]?.newIndex, 1);
+  },
+);

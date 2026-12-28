@@ -1,7 +1,7 @@
+import { addAbortListener } from "node:events";
 import { lstat, readlink, realpath } from "node:fs/promises";
 import { basename, dirname, join, sep, win32 } from "node:path";
-import * as pi from "@earendil-works/pi-coding-agent";
-import { isMissingPathError } from "../fs/errors.ts";
+import { isMissingPathError, throwIfAborted } from "../fs/errors.ts";
 import {
   assertNotDanglingSymbolicLink,
   nativeRealpath,
@@ -12,14 +12,23 @@ import {
 } from "../native-path.ts";
 import { required } from "./contracts.ts";
 
-interface MutationQueues {
-  readonly withFileMutationQueue: typeof pi.withFileMutationQueue;
+export interface MutationQueueAdapter {
+  readonly withFileMutationQueue: <T>(filePath: string, fn: () => Promise<T>) => Promise<T>;
   readonly withFileMutationQueues?: <T>(
     filePaths: readonly string[],
     fn: () => Promise<T>,
   ) => Promise<T>;
 }
-const queues: MutationQueues = pi;
+const standaloneQueues = new Map<string, Promise<void>>();
+const standalone: MutationQueueAdapter = {
+  withFileMutationQueue: (path, fn) => reserve(standaloneQueues, [hostMutationKey(path)], fn),
+  withFileMutationQueues: (paths, fn) => reserve(standaloneQueues, paths.map(hostMutationKey), fn),
+};
+let defaultQueues = standalone;
+
+export function setDefaultMutationQueueAdapter(adapter: MutationQueueAdapter | undefined): void {
+  defaultQueues = adapter ?? standalone;
+}
 
 export interface QueueTarget {
   readonly inputPath: string;
@@ -188,11 +197,35 @@ export function registerMutation<T>(
 }
 const createMutationKey = Symbol("create");
 const pendingMutations = new Map<string | symbol, Promise<void>>();
-export function withMutationLocks<T>(
+function reserve<K, T>(
+  pending: Map<K, Promise<void>>,
+  keys: readonly K[],
+  operation: (contended: boolean) => Promise<T>,
+): Promise<T> {
+  const previous = keys.flatMap((key) => pending.get(key) ?? []);
+  const run = Promise.all(previous).then(() => operation(previous.length > 0));
+  const release = (): void => {
+    for (const key of keys) {
+      if (pending.get(key) === settled) {
+        pending.delete(key);
+      }
+    }
+  };
+  const settled = run.then(release, release);
+  for (const key of keys) {
+    pending.set(key, settled);
+  }
+  return run;
+}
+
+export async function withMutationLocks<T>(
   targets: readonly QueueTarget[],
   operation: () => Promise<T>,
   refresh: () => Promise<readonly string[]>,
+  signal?: AbortSignal,
 ): Promise<T> {
+  throwIfAborted(signal);
+  const queues = defaultQueues;
   const paths = targets.flatMap((target) => target.queueKeys);
   const keys: (string | symbol)[] = [
     ...new Set([...paths.map(hostMutationKey), ...targets.map((target) => target.targetKey)]),
@@ -200,29 +233,41 @@ export function withMutationLocks<T>(
   if (targets.some((target) => target.needsCreateLock)) {
     keys.push(createMutationKey);
   }
-  const previous = keys.flatMap((key) => pendingMutations.get(key) ?? []);
-  const run = Promise.all(previous).then(async () =>
-    withOrderedFileLocks(previous.length > 0 ? await refresh() : paths, operation),
-  );
-  const release = (): void => {
-    for (const key of keys) {
-      if (pendingMutations.get(key) === settled) {
-        pendingMutations.delete(key);
-      }
-    }
-  };
-  const settled = run.then(release, release);
-  for (const key of keys) {
-    pendingMutations.set(key, settled);
+  const aborted: PromiseWithResolvers<void> = Promise.withResolvers();
+  using listener = signal && addAbortListener(signal, () => aborted.resolve());
+  const run = reserve(pendingMutations, keys, async (contended) => {
+    throwIfAborted(signal);
+    const current = contended ? await refresh() : paths;
+    throwIfAborted(signal);
+    return withOrderedFileLocks(queues, current, () => {
+      // Publication owns cancellation once it starts, including cleanup and partial receipts.
+      listener?.[Symbol.dispose]();
+      throwIfAborted(signal);
+      return operation();
+    });
+  });
+  if (signal === undefined) {
+    return await run;
   }
-  return run;
+  // Race only the caller. The reservation still drains its predecessors before releasing keys.
+  return await Promise.race([
+    run,
+    aborted.promise.then(() => {
+      throwIfAborted(signal);
+      return run;
+    }),
+  ]);
 }
 async function withOrderedFileLocks<T>(
+  queues: MutationQueueAdapter,
   unordered: readonly string[],
   operation: () => Promise<T>,
 ): Promise<T> {
   const byKey = new Map(unordered.map((path) => [hostMutationKey(path), path]));
   const paths = [...byKey.keys()].sort().map((key) => required(byKey.get(key)));
+  if (paths.length === 0) {
+    return operation();
+  }
   if (typeof queues.withFileMutationQueues === "function") {
     return queues.withFileMutationQueues(paths, operation);
   }

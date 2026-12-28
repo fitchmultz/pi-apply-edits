@@ -10,6 +10,7 @@ import {
 } from "../editing/ambiguity.ts";
 import { MAX_REPORTED_FAILURES } from "../editing/contracts.ts";
 import { failedMatchPercentage } from "../editing/similarity.ts";
+import { utf8ByteLength } from "../editing/text.ts";
 import { closestPatchWindow } from "./similarity.ts";
 
 const NUMERIC_HEADER_HINT =
@@ -273,7 +274,7 @@ function uniqueAnchor(
     line !== undefined &&
     DISTINCTIVE_ANCHOR.test(line) &&
     !UNIFIED_DIFF_ANCHOR.test(line.trim()) &&
-    Buffer.byteLength(line) <= EXCERPT_BYTES &&
+    utf8ByteLength(line) <= EXCERPT_BYTES &&
     source.indexOf(line, scopeStart) === index &&
     source.lastIndexOf(line) === index
   );
@@ -327,7 +328,7 @@ export function missingPatchMessage(
       ? findNearestScopeWindow(source, pattern, scope, sizeLimited)
       : undefined;
   const request =
-    nearest?.excerpt.complete === true && Buffer.byteLength(nearest.excerpt.text) > EXCERPT_BYTES
+    nearest?.excerpt.complete === true && utf8ByteLength(nearest.excerpt.text) > EXCERPT_BYTES
       ? renderExcerpt(pattern, 0, pattern.length, EXCERPT_BYTES / 3)
       : renderExcerpt(pattern, 0, pattern.length);
   const retry =

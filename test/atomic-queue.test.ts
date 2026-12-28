@@ -1,19 +1,17 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
+import { applyPatchToFiles, replaceTextInFiles } from "../src/apply-edits.ts";
+import { setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
 
 // Model Pi's request-order reservation: enqueue on every key before waiting on any.
 const pending = new Map<string, Promise<unknown>>();
 const requests: (readonly string[])[] = [];
 let registered: PromiseWithResolvers<void> = Promise.withResolvers();
 
-export function withFileMutationQueues<T>(
-  paths: readonly string[],
-  fn: () => Promise<T>,
-): Promise<T> {
+function withFileMutationQueues<T>(paths: readonly string[], fn: () => Promise<T>): Promise<T> {
   const run = Promise.all(paths.map((path) => pending.get(path) ?? Promise.resolve())).then(fn);
   for (const path of paths) {
     pending.set(path, run);
@@ -23,31 +21,18 @@ export function withFileMutationQueues<T>(
   return run;
 }
 
-export function withFileMutationQueue<T>(path: string, fn: () => Promise<T>): Promise<T> {
+function withFileMutationQueue<T>(path: string, fn: () => Promise<T>): Promise<T> {
   return withFileMutationQueues([path], fn);
 }
 
-async function loadEditingTools() {
+function resetQueues(): void {
   pending.clear();
   requests.length = 0;
-  const queueModule = import.meta.resolve("../src/editing/queue.ts");
-  const hooks = registerHooks({
-    resolve(specifier, context, next) {
-      if (specifier === "@earendil-works/pi-coding-agent" && context.parentURL === queueModule) {
-        return { shortCircuit: true, url: import.meta.url };
-      }
-      return next(specifier, context);
-    },
-  });
-  try {
-    return await import("../src/apply-edits.ts");
-  } finally {
-    hooks.deregister();
-  }
+  setDefaultMutationQueueAdapter({ withFileMutationQueue, withFileMutationQueues });
 }
 
 nodeTest("two link entries sharing a target reserve one physical queue", async (t) => {
-  const { applyPatchToFiles } = await loadEditingTools();
+  resetQueues();
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-link-queue-")));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const target = join(cwd, "target");
@@ -72,7 +57,7 @@ for (const first of ["batch", "native edit"]) {
     `overlapping spelling queues complete with ${first} first`,
     { timeout: 5000 },
     async (t) => {
-      const { replaceTextInFiles } = await loadEditingTools();
+      resetQueues();
       const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-atomic-queue-")));
       t.after(() => rm(cwd, { recursive: true, force: true }));
       const plain = join(cwd, "A B.txt");

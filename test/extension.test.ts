@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { TSchema } from "typebox";
-import { createEditingTools, EDITING_TOOL_NAMES } from "../src/tools.ts";
+import { createEditingCallTracker, createEditingTools, EDITING_TOOL_NAMES } from "../src/tools.ts";
 import { toolResult } from "../src/tool-results.ts";
 import {
   maySupportExistingFileReplacement,
@@ -269,8 +269,11 @@ nodeTest(
       { cwd, selectedTools: [...fixture.state.active] },
     );
     assert.deepEqual(fixture.state.active, ["read", ...EDITING_TOOL_NAMES]);
+    // The runner emits a snapshot. Editing it would override later live selections in Pi.
     assert.deepEqual(reactivated.systemPromptOptions.selectedTools, [
       "read",
+      "edit",
+      "write",
       ...EDITING_TOOL_NAMES,
     ]);
 
@@ -280,7 +283,16 @@ nodeTest(
       { cwd, selectedTools: ["read", "edit", "write", "replace_text"] },
     );
     assert.equal(fixture.state.active, activeBefore);
-    assert.deepEqual(promptReactivated.systemPromptOptions.selectedTools, ["read", "replace_text"]);
+    assert.deepEqual(promptReactivated.systemPromptOptions.selectedTools, [
+      "read",
+      "edit",
+      "write",
+      "replace_text",
+    ]);
+    assert.match(
+      promptReactivated.systemPromptOptions.toolGuidelines.apply_patch?.[0] ?? "",
+      /Use apply_patch.*replace_text.*write_files/,
+    );
   },
 );
 
@@ -330,6 +342,37 @@ nodeTest("nested patch forms bind once and reject ambiguous or mistyped input", 
   assert.throws(() => prepare({ patch: input, input }), /both input and patch/);
   assert.throws(() => prepare({ patch: input, input: null }), /both input and patch/);
   assert.throws(() => prepare({ patch: input, preview: "false" }), /preview must be a boolean/);
+});
+
+nodeTest("raw-string apply_patch keeps its admission cwd across change_dir", async (t) => {
+  const { session } = await harness(t);
+  const ctx = session.extensionRunner.createToolContext("raw", undefined);
+  const other = join(ctx.cwd, "other");
+  await mkdir(other);
+  for (const dir of [ctx.cwd, other]) {
+    await writeFile(join(dir, "target"), "before\n");
+  }
+  let cwd = ctx.cwd;
+  const getCwd = t.mock.fn(() => cwd);
+  const tracker = createEditingCallTracker();
+  const [apply] = createEditingTools(getCwd, tracker);
+  assert(apply.prepareArguments);
+  const input = patch("target");
+  // A call that ends before preparation must not claim the next identical patch.
+  tracker.start("cancelled", input);
+  tracker.end("cancelled");
+  tracker.start("raw", input);
+  const prepared = apply.prepareArguments(input);
+  assert.equal(prepared.input, patch(join(ctx.cwd, "target")));
+  cwd = other;
+  // Pi validates a clone, and approval hooks can redirect a target to a relative path.
+  const result = await apply.execute("raw", { input }, undefined, undefined, ctx);
+  tracker.end("raw");
+  assert.equal(getCwd.mock.callCount(), 1);
+  assert.equal(result.details?.error, undefined);
+  assert.deepEqual(result.details?.modifiedFiles, [join(ctx.cwd, "target")]);
+  assert.equal(await readFile(join(ctx.cwd, "target"), "utf8"), "after\n");
+  assert.equal(await readFile(join(other, "target"), "utf8"), "before\n");
 });
 
 nodeTest("local edit targets follow prepared paths and preview flags after approval hooks", () => {
@@ -468,6 +511,35 @@ nodeTest(
     );
   },
 );
+
+nodeTest("details and structuredContent omit undefined fields at every level", () => {
+  const result = toolResult({
+    summary: "ok",
+    details: {
+      error: undefined,
+      modifiedFiles: ["/work/file"],
+      files: [
+        {
+          path: "/work/file",
+          moveTo: undefined,
+          operation: "edit",
+          status: "applied",
+          editsRequested: 1,
+          editsApplied: 1,
+          matches: [
+            { index: 0, strategy: "exact", replacements: 1, lines: [1], linesTruncated: undefined },
+          ],
+          diff: "-before\n+after",
+          diffTruncated: false,
+          warnings: [],
+        },
+      ],
+    },
+  });
+  for (const value of [result.details, result.structuredContent]) {
+    assert.deepEqual(value, JSON.parse(JSON.stringify(value)));
+  }
+});
 
 nodeTest(
   "bounded preview is byte-for-byte Pi truncateHead across file, line and UTF-8 boundaries",
@@ -1366,7 +1438,7 @@ nodeTest(
 const execFile = promisify(execFileCallback);
 
 nodeTest(
-  "session_start defers the editing engine, native addon and probes until first edit",
+  "startup loads the editing engine once and defers native addons and probes until first edit",
   async (t) => {
     const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-lazy-start-")));
     t.after(() => rm(cwd, { recursive: true, force: true }));
@@ -1472,7 +1544,7 @@ nodeTest(
     const { stdout } = await execFile(process.execPath, ["--input-type=module", "-e", script]);
     const observed: unknown = JSON.parse(stdout);
     assert.partialDeepStrictEqual(observed, {
-      afterStart: { engineLoads: 0, dlopened: [], spawned: [] },
+      afterStart: { engineLoads: 1, dlopened: [], spawned: [] },
       afterFirstEdit: { engineLoads: 1 },
       afterSecondEdit: { engineLoads: 1 },
     });
@@ -1507,7 +1579,7 @@ nodeTest(
 );
 
 nodeTest(
-  "failed lazy probe during planning restores suppressed built-in writers on initial and cached reads",
+  "initial and cached probe refusals restore built-in writers only in the executing session",
   { skip: !new Set(["darwin", "linux"]).has(process.platform) },
   async (t) => {
     const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-lazy-restore-")));
@@ -1571,10 +1643,14 @@ nodeTest(
 
       const ctx = { cwd: ${JSON.stringify(cwd)}, sessionManager: {} };
       const first = attachSession();
-      for (const handler of first.handlers.get("session_start") ?? []) {
-        await handler({ type: "session_start", reason: "new" }, ctx);
+      const second = attachSession();
+      for (const session of [first, second]) {
+        for (const handler of session.handlers.get("session_start") ?? []) {
+          await handler({ type: "session_start", reason: "new" }, ctx);
+        }
       }
       const firstAfterStart = first.getActive();
+      const secondAfterStart = second.getActive();
       const firstResult = await first.tools.get("replace_text").execute(
         "fail-1",
         { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
@@ -1584,12 +1660,8 @@ nodeTest(
       );
       const firstAfterFail = first.getActive();
 
-      // A second session hits the cached unsupported probe result and must also restore writers.
-      const second = attachSession();
-      for (const handler of second.handlers.get("session_start") ?? []) {
-        await handler({ type: "session_start", reason: "new" }, ctx);
-      }
-      const secondAfterStart = second.getActive();
+      // A cached refusal belongs to the second session only when it runs its own edit.
+      const secondAfterFirstFail = second.getActive();
       const secondResult = await second.tools.get("replace_text").execute(
         "fail-2",
         { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
@@ -1603,6 +1675,7 @@ nodeTest(
         firstIsError: firstResult.isError === true,
         firstAfterFail,
         secondAfterStart,
+        secondAfterFirstFail,
         secondIsError: secondResult.isError === true,
         secondAfterFail,
       }));
@@ -1614,6 +1687,7 @@ nodeTest(
       firstIsError: true,
       firstAfterFail: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
       secondAfterStart: ["read", ...EDITING_TOOL_NAMES],
+      secondAfterFirstFail: ["read", ...EDITING_TOOL_NAMES],
       secondIsError: true,
       secondAfterFail: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
     });

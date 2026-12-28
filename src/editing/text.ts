@@ -7,8 +7,9 @@ export interface TextLine {
   readonly ending: LineEnding | "";
   readonly number: number;
 }
-const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+const UTF8_BOM = new Uint8Array([0xef, 0xbb, 0xbf]);
 const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 export function splitLines(text: string): TextLine[] {
   const lines: TextLine[] = [];
@@ -202,16 +203,30 @@ export function countLeadingBomCharacters(text: string): number {
   }
   return count;
 }
+function hasUtf8Bom(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= UTF8_BOM.byteLength &&
+    bytes[0] === UTF8_BOM[0] &&
+    bytes[1] === UTF8_BOM[1] &&
+    bytes[2] === UTF8_BOM[2]
+  );
+}
+export function encodeUtf8(text: string): Uint8Array {
+  return UTF8_ENCODER.encode(text);
+}
+export function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
 export function decodeText(
-  bytes: Buffer,
+  bytes: Uint8Array,
   path: string,
 ): { readonly text: string; readonly body: string; readonly hadBom: boolean } {
-  const hadBom = bytes.subarray(0, 3).equals(UTF8_BOM);
+  const hadBom = hasUtf8Bom(bytes);
   const content = hadBom ? bytes.subarray(3) : bytes;
   let body: string;
   try {
     // Only the encoding BOM is removed; a second U+FEFF is ordinary content.
-    body = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
+    body = UTF8_DECODER.decode(content);
   } catch (cause) {
     throw new Error(`Cannot edit non-UTF-8 file: ${path}`, { cause });
   }

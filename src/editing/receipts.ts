@@ -1,11 +1,11 @@
-import type { BatchDiffs } from "./diff-runner.ts";
-import type { BoundedPatch } from "./diff.ts";
-import { PublicationError } from "../file-system.ts";
-import { displayPathFor, resolveInputPath } from "../native-path.ts";
+import type { BoundedPatch, DiffExecutor } from "./diff.ts";
+import { displayRelativePath, resolvePatchPath } from "../patch/parser.ts";
 import {
+  PublicationError,
   diffTotals,
   errorMessage,
   required,
+  type ReadonlyAppliedEditDetail,
   type ReadonlyApplyEditsDetails as ApplyEditsDetails,
   type ReadonlyApplyEditsBatchDetails as ApplyEditsBatchDetails,
   type ApplyEditsBatchDetails as MutableBatchDetails,
@@ -13,9 +13,21 @@ import {
   type FileStatus,
   type EditingExecution,
   type MutationInput,
-  type PlannedMutation,
   type UnreachedFile,
 } from "./contracts.ts";
+
+/** Portable receipt projection of a planned file mutation, shared by native and env engines. */
+export interface ReceiptPlan {
+  readonly inputPath: string;
+  readonly displayPath: string;
+  readonly operation: ApplyEditsDetails["operation"];
+  readonly matches: readonly ReadonlyAppliedEditDetail[];
+  readonly bytesBefore: number;
+  readonly bytesAfter: number;
+  readonly committedPaths: readonly string[];
+  readonly moveTo?: string | undefined;
+  readonly skipDiff?: boolean | undefined;
+}
 
 export class BatchPublicationError extends Error {
   readonly details: ApplyEditsBatchDetails;
@@ -72,7 +84,7 @@ function unchangedEdits(matches: ApplyEditsDetails["matches"]): ApplyEditsDetail
   return matches.filter((match) => match.replacements === 0);
 }
 /** Names edits that changed nothing, so one written by mistake is not missed. */
-function unchangedEditWarnings(plan: PlannedMutation): string[] {
+function unchangedEditWarnings(plan: ReceiptPlan): string[] {
   const unchanged = unchangedEdits(plan.matches);
   if (unchanged.length === 0) {
     return [];
@@ -83,34 +95,41 @@ function unchangedEditWarnings(plan: PlannedMutation): string[] {
 export function stripNoWritesSuffix(message: string): string {
   return message.replace(/(?:\n| )No changes were written\./g, "");
 }
+function resolveReceiptPath(
+  input: string,
+  cwd: string,
+  resolvePath?: (path: string, cwd: string) => string,
+): string {
+  if (typeof input !== "string" || input.length === 0) {
+    throw new Error("path must be a non-empty string");
+  }
+  return resolvePath === undefined ? resolvePatchPath(input, cwd) : resolvePath(input, cwd);
+}
 async function receiptContent(
-  plan: PlannedMutation,
+  plan: ReceiptPlan,
   oldText: string,
   newText: string,
-  diffs: BatchDiffs,
+  diffs: DiffExecutor,
 ): Promise<BoundedPatch & Required<Pick<ApplyEditsDetails, "bytesBefore" | "bytesAfter">>> {
-  if (plan.operation === "delete" || (plan.operation === "move" && plan.snapshot === undefined)) {
-    const entry = plan.operation === "delete" ? plan.entry : plan.movePlan.entry;
-    const bytesBefore = Number(entry.stats.size);
+  if (plan.skipDiff === true) {
     return {
-      bytesBefore,
-      bytesAfter: plan.operation === "delete" ? 0 : bytesBefore,
+      bytesBefore: plan.bytesBefore,
+      bytesAfter: plan.bytesAfter,
       diff: "",
       diffTruncated: false,
-      addedLines: undefined,
-      deletedLines: undefined,
     };
   }
-  const bytesBefore = plan.operation === "create" ? 0 : required(plan.snapshot).bytes.length;
-  const bytesAfter = plan.nextBytes.length;
   return {
-    bytesBefore,
-    bytesAfter,
-    ...(await diffs.patch({ path: plan.displayPath, oldText, newText }, bytesBefore + bytesAfter)),
+    bytesBefore: plan.bytesBefore,
+    bytesAfter: plan.bytesAfter,
+    ...(await diffs.patch(
+      { path: plan.displayPath, oldText, newText },
+      plan.bytesBefore + plan.bytesAfter,
+    )),
   };
 }
 function receiptForPlan(
-  plan: PlannedMutation,
+  plan: ReceiptPlan,
   preview: boolean,
   editsRequested: number,
   content: Awaited<ReturnType<typeof receiptContent>>,
@@ -127,7 +146,7 @@ function receiptForPlan(
       : content.diff,
     warnings: unchangedEditWarnings(plan),
     ...(preview ? { preview: true } : {}),
-    ...(plan.operation === "move" ? { moveTo: plan.movePlan.destination.inputPath } : {}),
+    ...(plan.moveTo === undefined ? {} : { moveTo: plan.moveTo }),
   };
 }
 /** Validation failures can include a malformed edits field. */
@@ -148,7 +167,7 @@ function unreachedMutation(input: MutationInput): UnreachedFile {
       return {
         path: input.path,
         operation: input.patch.moveTo === undefined ? "patch" : "move",
-        moveTo: input.patch.moveTo,
+        ...(input.patch.moveTo === undefined ? {} : { moveTo: input.patch.moveTo }),
         editsRequested: Math.max(1, input.patch.chunks.length),
       };
     case "write":
@@ -164,9 +183,13 @@ export function unreachedMutations(inputs: readonly MutationInput[]): UnreachedF
     .filter((input) => typeof input.path === "string" && input.path.length > 0)
     .map(unreachedMutation);
 }
-function emptyReceipt(input: UnreachedFile, cwd: string): ReceiptEvidence {
+function emptyReceipt(
+  input: UnreachedFile,
+  cwd: string,
+  resolvePath?: (path: string, cwd: string) => string,
+): ReceiptEvidence {
   return {
-    path: resolveInputPath(input.path, cwd),
+    path: resolveReceiptPath(input.path, cwd, resolvePath),
     operation: input.operation,
     editsRequested: input.editsRequested,
     matches: [],
@@ -175,7 +198,9 @@ function emptyReceipt(input: UnreachedFile, cwd: string): ReceiptEvidence {
     diff: "",
     diffTruncated: false,
     warnings: [],
-    ...(input.moveTo === undefined ? {} : { moveTo: resolveInputPath(input.moveTo, cwd) }),
+    ...(input.moveTo === undefined
+      ? {}
+      : { moveTo: resolveReceiptPath(input.moveTo, cwd, resolvePath) }),
   };
 }
 function mutableDetails(details: ApplyEditsBatchDetails): MutableBatchDetails {
@@ -194,6 +219,7 @@ export function failedExecution(
   preview: boolean,
   files: readonly UnreachedFile[] = [],
   cwd?: string,
+  resolvePath?: (path: string, cwd: string) => string,
 ): EditingExecution {
   const message = errorMessage(error);
   const details: ApplyEditsBatchDetails =
@@ -204,7 +230,7 @@ export function failedExecution(
             cwd !== undefined
               ? files.map((file) =>
                   serializeReceipt(
-                    { stage: "unreached", evidence: emptyReceipt(file, cwd) },
+                    { stage: "unreached", evidence: emptyReceipt(file, cwd, resolvePath) },
                     preview,
                   ),
                 )
@@ -223,27 +249,13 @@ export function failedExecution(
     corrections === "" ? message : `${message}\n\nApplied corrections: ${corrections}.`;
   return { summary, details: mutableDetails({ ...details, error: summary }) };
 }
-function committedPaths(plan: PlannedMutation): string[] {
-  switch (plan.operation) {
-    case "move":
-      return [plan.movePlan.entry.actualPath, plan.movePlan.destination.targetPath];
-    case "delete":
-      return [plan.entry.actualPath];
-    case "create":
-      return [plan.createPlan.targetPath];
-    case "edit":
-    case "rewrite":
-    case "patch":
-    case "no_change":
-      return [plan.snapshot.actualPath];
-  }
-}
 function correctionSummary(files: readonly ApplyEditsDetails[], pathBase?: string): string {
   const notes = files.flatMap((file) =>
     file.matches
       .filter((match) => match.strategy !== "exact" && match.replacements > 0)
       .map((match) => {
-        const prefix = pathBase === undefined ? "" : `${displayPathFor(file.path, pathBase)}: `;
+        const prefix =
+          pathBase === undefined ? "" : `${displayRelativePath(file.path, pathBase)}: `;
         const noun = file.operation === "patch" || file.operation === "move" ? "matches" : "edits";
         const more = match.lines.length > 8 || match.linesTruncated === true ? ", …" : "";
         return `${prefix}${noun}[${match.index}] used ${match.strategy} matching (start line${match.lines.length === 1 ? "" : "s"} ${match.lines.slice(0, 8).join(", ")}${more})`;
@@ -299,8 +311,8 @@ function warningSummary(files: readonly FileReceipt[]): string {
 export function describeBatch(details: ApplyEditsBatchDetails, cwd: string): EditingExecution {
   const displayFiles = details.files.map((file) => ({
     ...file,
-    path: displayPathFor(file.path, cwd),
-    moveTo: file.moveTo === undefined ? undefined : displayPathFor(file.moveTo, cwd),
+    path: displayRelativePath(file.path, cwd),
+    ...(file.moveTo === undefined ? {} : { moveTo: displayRelativePath(file.moveTo, cwd) }),
   }));
   const changed = displayFiles.filter((item) => item.operation !== "no_change");
   const preview = details.preview === true;
@@ -324,10 +336,15 @@ export class BatchReceipts {
   private readonly paths = new Map<string, "verified" | "uncertain">();
   private readonly cwd: string;
   private readonly preview: boolean;
-  constructor(inputs: readonly MutationInput[], cwd: string, preview: boolean) {
+  constructor(
+    inputs: readonly MutationInput[],
+    cwd: string,
+    preview: boolean,
+    resolvePath?: (path: string, cwd: string) => string,
+  ) {
     this.files = inputs.map((input) => ({
       stage: "unreached",
-      evidence: emptyReceipt(unreachedMutation(input), cwd),
+      evidence: emptyReceipt(unreachedMutation(input), cwd, resolvePath),
     }));
     this.cwd = cwd;
     this.preview = preview;
@@ -362,10 +379,10 @@ export class BatchReceipts {
   }
   async prepare(
     index: number,
-    plan: PlannedMutation,
+    plan: ReceiptPlan,
     oldText: string,
     newText: string,
-    diffs: BatchDiffs,
+    diffs: DiffExecutor,
   ): Promise<ReceiptEvidence> {
     const { editsRequested } = required(this.files[index]).evidence;
     const content = await receiptContent(plan, oldText, newText, diffs);
@@ -405,10 +422,10 @@ export class BatchReceipts {
       evidence: { ...file.evidence, warnings: [...file.evidence.warnings, ...warnings] },
     };
   }
-  complete(index: number, plan: PlannedMutation): void {
+  complete(index: number, plan: ReceiptPlan): void {
     this.recordCompleted(index, plan.operation === "no_change" ? "unchanged" : "applied");
     if (plan.operation !== "no_change") {
-      this.recordEvidence(committedPaths(plan), []);
+      this.recordEvidence(plan.committedPaths, []);
     }
   }
   private recordCompleted(index: number, outcome: "applied" | "unchanged"): void {
@@ -423,7 +440,7 @@ export class BatchReceipts {
   private recordPublicationFailure(
     error: unknown,
     group: readonly number[],
-    plans: ReadonlyMap<number, PlannedMutation>,
+    plans: ReadonlyMap<number, ReceiptPlan>,
   ): readonly string[] {
     const verified = error instanceof PublicationError ? error.modifiedFiles : [];
     const uncertain = error instanceof PublicationError ? error.uncertainFiles : [];
@@ -432,7 +449,7 @@ export class BatchReceipts {
       if (this.hasCompleted(index)) {
         continue;
       }
-      const paths = committedPaths(required(plans.get(index)));
+      const { committedPaths: paths } = required(plans.get(index));
       if (paths.some((path) => this.paths.get(path) === "uncertain")) {
         this.files[index] = {
           stage: "failed",
@@ -464,7 +481,7 @@ export class BatchReceipts {
     error: unknown,
     index: number,
     group: readonly number[],
-    plans: ReadonlyMap<number, PlannedMutation>,
+    plans: ReadonlyMap<number, ReceiptPlan>,
   ): BatchPublicationError {
     const uncertain = this.recordPublicationFailure(error, group, plans);
     const completed = this.completedIndices();
@@ -475,7 +492,7 @@ export class BatchReceipts {
             .map(
               (item) =>
                 plans.get(item)?.displayPath ??
-                displayPathFor(required(this.files[item]).evidence.path, this.cwd),
+                displayRelativePath(required(this.files[item]).evidence.path, this.cwd),
             )
             .join(", ")
         : "none";

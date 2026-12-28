@@ -1,6 +1,5 @@
 import { Worker } from "node:worker_threads";
-import { computeDiff, OMITTED_DIFF, type BoundedPatch, type DiffInput } from "./diff.ts";
-import { countTextLines } from "./text.ts";
+import { computeDiff, precheckDiff, type BoundedPatch, type DiffInput } from "./diff.ts";
 
 // Share the limit across simultaneous calls. No idle workers survive the last planning window.
 const workers: (DiffWorker | undefined)[] = [];
@@ -145,18 +144,11 @@ export class BatchDiffs {
   }
 
   async patch(input: DiffInput, bytes: number): Promise<BoundedPatch> {
-    const { oldText, newText } = input;
-    if (oldText === newText) {
-      return { diff: "", diffTruncated: false, addedLines: 0, deletedLines: 0 };
+    const precheck = precheckDiff(input, bytes);
+    if (typeof precheck !== "number") {
+      return precheck;
     }
-    if (bytes > 1024 * 1024) {
-      return OMITTED_DIFF;
-    }
-    const lines = countTextLines(oldText) + countTextLines(newText);
-    if (lines > 20_000) {
-      return OMITTED_DIFF;
-    }
-    if (lines < 1000 && bytes < 64 * 1024) {
+    if (precheck < 1000 && bytes < 64 * 1024) {
       return computeDiff(input);
     }
     this.activate();

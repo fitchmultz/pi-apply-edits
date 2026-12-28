@@ -4,6 +4,7 @@ import {
   FUZZY_PATTERN_BYTES,
   FUZZY_PATTERN_LINES,
 } from "../editing/contracts.ts";
+import { utf8ByteLength } from "../editing/text.ts";
 import type { MatchStrategy, PatchMatch } from "./source.ts";
 import {
   ambiguousPatchChunk,
@@ -117,7 +118,7 @@ const passes: readonly NormalizationPass[] = [
 function withinCorrectionLimits(pattern: readonly string[], lines: number, chars: number): boolean {
   return (
     pattern.length <= FUZZY_PATTERN_LINES &&
-    Buffer.byteLength(pattern.join("\n")) <= FUZZY_PATTERN_BYTES &&
+    utf8ByteLength(pattern.join("\n")) <= FUZZY_PATTERN_BYTES &&
     lines <= FUZZY_CONTENT_LINES &&
     chars <= FUZZY_CONTENT_CHARS
   );

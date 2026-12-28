@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { getEventListeners } from "node:events";
 import { test as nodeTest } from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { setDefaultMutationQueueAdapter, withMutationLocks } from "../src/editing/queue.ts";
 
 const failure = new Error("first reservation cancelled");
 const registrationFailure = new Error("second registration failed");
@@ -11,7 +12,7 @@ let drained: PromiseWithResolvers<void>;
 // A distinct host Promise constructor makes await adopt the reservation via an extra job.
 class HostPromise<T> extends Promise<T> {}
 
-export function withFileMutationQueue<T>(path: string, hold: () => Promise<T>): Promise<T> {
+function withFileMutationQueue<T>(path: string, hold: () => Promise<T>): Promise<T> {
   if (path === "a-held") {
     return hold().finally(drained.resolve);
   }
@@ -37,27 +38,62 @@ export function withFileMutationQueue<T>(path: string, hold: () => Promise<T>): 
   return reservation;
 }
 
-async function loadFallbackQueue() {
-  const queueModule = import.meta.resolve("../src/editing/queue.ts");
-  const hooks = registerHooks({
-    resolve(specifier, context, next) {
-      if (specifier === "@earendil-works/pi-coding-agent" && context.parentURL === queueModule) {
-        return { shortCircuit: true, url: import.meta.url };
-      }
-      return next(specifier, context);
-    },
-  });
-  try {
-    return await import("../src/editing/queue.ts");
-  } finally {
-    hooks.deregister();
-  }
-}
+setDefaultMutationQueueAdapter({ withFileMutationQueue });
+
+nodeTest("a batch without queue paths runs immediately on a single-key host", async () => {
+  const result = await withMutationLocks(
+    [],
+    () => Promise.resolve("ran"),
+    () => assert.fail(),
+  );
+  assert.equal(result, "ran");
+});
+
+nodeTest(
+  "an aborted waiter exits immediately without letting the next mutation pass its predecessor",
+  async (t) => {
+    setDefaultMutationQueueAdapter(undefined);
+    t.after(() => setDefaultMutationQueueAdapter({ withFileMutationQueue }));
+    const targets = [
+      { inputPath: "a", targetKey: "a", queueKeys: ["a"], needsCreateLock: false, index: 0 },
+    ];
+    const refresh = t.mock.fn(() => Promise.resolve(["a"]));
+    const entered: PromiseWithResolvers<void> = Promise.withResolvers();
+    const release: PromiseWithResolvers<void> = Promise.withResolvers();
+    const cancelled = t.mock.fn(() => Promise.resolve());
+    const preAborted = withMutationLocks(targets, cancelled, refresh, AbortSignal.abort());
+    const first = withMutationLocks(
+      targets,
+      () => {
+        entered.resolve();
+        return release.promise;
+      },
+      refresh,
+    );
+    await assert.rejects(preAborted, /Operation aborted/);
+    await entered.promise;
+    const controller = new AbortController();
+    const middle = withMutationLocks(targets, cancelled, refresh, controller.signal);
+    const last = withMutationLocks(targets, () => Promise.resolve("last"), refresh);
+    try {
+      controller.abort();
+      await assert.rejects(middle, /Operation aborted/);
+      await setImmediate();
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+      assert.equal(refresh.mock.callCount(), 0);
+    } finally {
+      release.resolve();
+    }
+    await first;
+    assert.equal(await last, "last");
+    assert.equal(refresh.mock.callCount(), 1);
+    assert.equal(cancelled.mock.callCount(), 0);
+  },
+);
 
 async function reservePair(first: string, operation: () => Promise<void>, second = "b") {
   writer = Promise.withResolvers();
   drained = Promise.withResolvers();
-  const { withMutationLocks } = await loadFallbackQueue();
   const targets = [first, second].map((path, index) => ({
     inputPath: path,
     targetKey: path,

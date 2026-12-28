@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { constants } from "node:os";
 import { getSystemErrorMessage, getSystemErrorName } from "node:util";
 import { throwIfAborted } from "./errors.ts";
+import { nativeAddonSpecifier } from "./support.ts";
 
 export interface LinuxAddon {
   readonly sourceDigest: string;
@@ -29,9 +30,7 @@ export function linuxAddon(): LinuxAddon | undefined {
     return;
   }
   try {
-    const loaded: unknown = createRequire(import.meta.url)(
-      `../../native/${process.platform}-${process.arch}.node`,
-    );
+    const loaded: unknown = createRequire(import.meta.url)(nativeAddonSpecifier(import.meta.url));
     return isLinuxAddon(loaded) ? loaded : undefined;
   } catch {
     // Optional prebuild: absent or incompatible libc/loader uses the existing tools.

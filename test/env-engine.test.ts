@@ -1,0 +1,1076 @@
+import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  readlink,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { isBuiltin } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test as nodeTest } from "node:test";
+import { pathToFileURL } from "node:url";
+import { FileError } from "@earendil-works/pi-durable/env";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { parseSync, Visitor } from "oxc-parser";
+import type { EditingExecution, FileStatus } from "../src/editing/contracts.ts";
+import {
+  applyPatchInEnv,
+  createDefaultEnvContext,
+  replaceTextInEnv,
+  runEnvToolExecution,
+  withEnvMutationQueue,
+  writeFilesInEnv,
+  type EnvExecutionEnv,
+} from "../src/env/index.ts";
+
+const before = "header\nold\nfooter\n";
+const after = "header\nnew\nfooter\n";
+const edit = (path: string, oldText = "old") => ({ path, edits: [{ oldText, newText: "new" }] });
+const patch = (body: string) => `*** Begin Patch\n${body}\n*** End Patch`;
+const move = patch("*** Update File: src\n*** Move to: dst\n@@\n-old\n+new");
+
+async function setup(t: nodeTest.TestContext) {
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "apply-edits-env-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const local = new NodeExecutionEnv({ cwd });
+  const calls: { method: string; args: unknown[] }[] = [];
+  const env = new Proxy(local, {
+    get(target, key): unknown {
+      const value: unknown = Reflect.get(target, key);
+      if (typeof value !== "function") {
+        return value;
+      }
+      return (...args: unknown[]): unknown => {
+        calls.push({ method: String(key), args });
+        return Reflect.apply(value, target, args);
+      };
+    },
+  });
+  const publications = () =>
+    calls
+      .filter(({ method }) =>
+        ["writeFile", "createDir", "remove", "renameFile", "flushFile", "flushDir"].includes(
+          method,
+        ),
+      )
+      .map(({ method, args }) => [method, args[0]]);
+  return { cwd, env, local, calls, publications };
+}
+
+function receipt(
+  { details, summary }: EditingExecution,
+  statuses: FileStatus[],
+  modified: string[],
+  error?: RegExp,
+) {
+  assert.deepEqual(
+    details.files.map((file) => file.status),
+    statuses,
+    summary,
+  );
+  assert.deepEqual(details.modifiedFiles, modified, summary);
+  assert.equal(
+    error === undefined ? details.error === undefined : error.test(details.error ?? ""),
+    true,
+    summary,
+  );
+}
+
+nodeTest(
+  "node:local operations use the supplied environment for reads, publication, and sync",
+  async (t) => {
+    const { env, cwd, calls, publications } = await setup(t);
+    assert.equal(env.id, "node:local");
+    const path = join(cwd, "a");
+    const dst = join(cwd, "b");
+    const written = [
+      ["writeFile", path],
+      ["flushFile", path],
+      ["flushDir", cwd],
+    ];
+    function check(expected: string[][], reads: boolean) {
+      assert(calls.some((call) => call.method === "absolutePath"));
+      assert(calls.some((call) => call.method === "fileInfo" && call.args[0] === expected[0]?.[1]));
+      const opens = calls.filter((call) => call.method === "openBinaryReader");
+      assert.equal(opens.length > 0, reads);
+      assert.deepEqual(
+        opens.map(({ args }) => args.slice(0, 2)),
+        opens.map(() => [path, { noFollow: true }]),
+      );
+      assert.deepEqual(publications(), expected);
+      calls.length = 0;
+    }
+    receipt(
+      await writeFilesInEnv(env, { files: [{ path: "a", content: before, mode: "create" }] }),
+      ["applied"],
+      [path],
+    );
+    check(written, false);
+    assert.equal(await readFile(path, "utf8"), before);
+    receipt(await replaceTextInEnv(env, { files: [edit("a")] }), ["applied"], [path]);
+    check(written, true);
+    assert.equal(await readFile(path, "utf8"), after);
+    receipt(
+      await applyPatchInEnv(env, patch("*** Update File: a\n@@\n-new\n+old")),
+      ["applied"],
+      [path],
+    );
+    check(written, true);
+    assert.equal(await readFile(path, "utf8"), before);
+    receipt(
+      await applyPatchInEnv(env, patch("*** Update File: a\n*** Move to: b")),
+      ["applied"],
+      [path, dst],
+    );
+    assert.equal(calls.find((call) => call.method === "renameFile")?.args[1], dst);
+    check(
+      [
+        ["renameFile", path],
+        ["flushDir", cwd],
+      ],
+      false,
+    );
+    await assert.rejects(lstat(path), { code: "ENOENT" });
+    assert.equal(await readFile(dst, "utf8"), before);
+    receipt(await applyPatchInEnv(env, patch("*** Delete File: b")), ["applied"], [dst]);
+    check(
+      [
+        ["remove", dst],
+        ["flushDir", cwd],
+      ],
+      false,
+    );
+    await assert.rejects(lstat(dst), { code: "ENOENT" });
+    receipt(
+      await applyPatchInEnv(env, patch("*** Add File: a\n+header\n+old\n+footer")),
+      ["applied"],
+      [path],
+    );
+    check(written, false);
+    assert.equal(await readFile(path, "utf8"), before);
+    receipt(
+      await writeFilesInEnv(env, { files: [{ path, content: after, mode: "replace" }] }),
+      ["applied"],
+      [path],
+    );
+    check(written, true);
+    assert.equal(await readFile(path, "utf8"), after);
+  },
+);
+
+nodeTest("targeted edits and whole-file replacements retain executable mode", async (t) => {
+  const { env, cwd } = await setup(t);
+  const path = join(cwd, "script");
+  const script = (word: string) => `#!/bin/sh\necho ${word}\nexit 0\n`;
+  await writeFile(path, script("old"));
+  await chmod(path, 0o755);
+  receipt(await replaceTextInEnv(env, { files: [edit(path)] }), ["applied"], [path]);
+  assert.equal((await stat(path)).mode & 0o777, 0o755);
+  assert.equal(await readFile(path, "utf8"), script("new"));
+  receipt(
+    await writeFilesInEnv(env, {
+      files: [{ path, mode: "replace", content: script("rewritten") }],
+    }),
+    ["applied"],
+    [path],
+  );
+  assert.equal((await stat(path)).mode & 0o777, 0o755);
+  assert.equal(await readFile(path, "utf8"), script("rewritten"));
+});
+
+async function refuseNonFile(env: EnvExecutionEnv, reason: RegExp) {
+  receipt(await replaceTextInEnv(env, { files: [edit("src")] }), ["failed"], [], reason);
+  receipt(
+    await writeFilesInEnv(env, { files: [{ path: "src", mode: "replace", content: after }] }),
+    ["failed"],
+    [],
+    reason,
+  );
+  receipt(
+    await writeFilesInEnv(env, { files: [{ path: "src", mode: "create", content: after }] }),
+    ["failed"],
+    [],
+    reason,
+  );
+  receipt(await applyPatchInEnv(env, move), ["failed"], [], reason);
+  receipt(
+    await applyPatchInEnv(env, patch("*** Update File: src\n*** Move to: dst")),
+    ["failed"],
+    [],
+    reason,
+  );
+  await assert.rejects(lstat(join(env.cwd, "dst")), { code: "ENOENT" });
+}
+
+nodeTest("a final symlink is never opened for editing or moved as its referent", async (t) => {
+  const { env, cwd, calls, publications } = await setup(t);
+  const target = join(cwd, "target");
+  await writeFile(target, before);
+  await symlink("target", join(cwd, "src"));
+  await refuseNonFile(env, /symbolic link/i);
+  assert.deepEqual(publications(), []);
+  assert.equal(
+    calls.some((call) => call.method === "openBinaryReader"),
+    false,
+  );
+  assert.equal(await readlink(join(cwd, "src")), "target");
+  assert.equal(await readFile(target, "utf8"), before);
+});
+
+nodeTest("a directory and its children survive every file operation", async (t) => {
+  const { env, cwd, publications } = await setup(t);
+  await mkdir(join(cwd, "src"));
+  const child = join(cwd, "src", "child");
+  await writeFile(child, before);
+  await refuseNonFile(env, /directory/i);
+  receipt(await applyPatchInEnv(env, patch("*** Delete File: src")), ["failed"], [], /directory/i);
+  assert.deepEqual(publications(), []);
+  assert.equal(await readFile(child, "utf8"), before);
+});
+
+nodeTest("a move can traverse a symbolic link to a destination directory", async (t) => {
+  const { env, cwd } = await setup(t);
+  const src = join(cwd, "src");
+  await writeFile(src, before);
+  await mkdir(join(cwd, "real"));
+  await symlink("real", join(cwd, "alias"), "dir");
+  const result = await applyPatchInEnv(env, patch("*** Update File: src\n*** Move to: alias/dst"));
+  receipt(result, ["applied"], [src, join(cwd, "real", "dst")]);
+  await assert.rejects(lstat(src), { code: "ENOENT" });
+  assert.equal(await readlink(join(cwd, "alias")), "real");
+  assert.equal(await readFile(join(cwd, "real", "dst"), "utf8"), before);
+});
+
+nodeTest(
+  "a newer on-disk version between planning and publication is not overwritten",
+  async (t) => {
+    const { env, local, cwd, publications } = await setup(t);
+    const path = join(cwd, "a");
+    await writeFile(path, before);
+    const info = local.fileInfo.bind(local);
+    const open = local.openBinaryReader.bind(local);
+    const newer = "external version\n";
+    local.openBinaryReader = async (...args) => {
+      const snapshot = await open(...args);
+      local.fileInfo = async (...params) => {
+        local.fileInfo = info;
+        await writeFile(path, newer);
+        return info(...params);
+      };
+      return snapshot;
+    };
+    receipt(
+      await replaceTextInEnv(env, { files: [edit(path)] }),
+      ["failed"],
+      [],
+      /changed on disk/i,
+    );
+    assert.deepEqual(publications(), []);
+    assert.equal(await readFile(path, "utf8"), newer);
+  },
+);
+
+nodeTest("failed file sync leaves bytes on disk but no verified paths", async (t) => {
+  const { env, local, cwd } = await setup(t);
+  const path = join(cwd, "a");
+  await writeFile(path, before);
+  local.flushFile = async () => ({ ok: false, error: new FileError("unknown", "lost sync") });
+  const result = await runEnvToolExecution("replace_text", { files: [edit(path)] }, { env });
+  assert.equal(result.isError, true);
+  assert.match(result.details.error ?? "", /lost sync/);
+  assert.deepEqual(
+    result.details.files.map((file) => file.status),
+    ["uncertain"],
+  );
+  assert.deepEqual(result.details.modifiedFiles, []);
+  assert.equal(await readFile(path, "utf8"), after);
+});
+
+for (const method of ["flushFile", "flushDir"] as const) {
+  nodeTest(`a rejected ${method} leaves the written file uncertain`, async (t) => {
+    const { env, local, cwd } = await setup(t);
+    const path = join(cwd, "a");
+    await writeFile(path, before);
+    local[method] = async () => {
+      throw new Error("transport dropped");
+    };
+    const result = await replaceTextInEnv(env, { files: [edit(path)] });
+    receipt(result, ["uncertain"], [], /transport dropped/);
+    assert.equal(await readFile(path, "utf8"), after);
+  });
+}
+
+nodeTest("unsupported directory sync warns without retracting the committed edit", async (t) => {
+  const { env, local, cwd } = await setup(t);
+  const path = join(cwd, "a");
+  local.flushDir = async () => ({
+    ok: false,
+    error: new FileError("not_supported", "no directory sync"),
+  });
+  const result = await runEnvToolExecution(
+    "write_files",
+    { files: [{ path, mode: "create", content: before }] },
+    { env },
+  );
+  assert.equal(result.isError, false);
+  assert.equal(result.details.error, undefined);
+  assert.deepEqual(
+    result.details.files.map((file) => file.status),
+    ["applied"],
+  );
+  assert.deepEqual(result.details.modifiedFiles, [path]);
+  assert.match(result.details.files[0]?.warnings.join(" ") ?? "", /flushDir.*not supported/);
+  assert.equal(await readFile(path, "utf8"), before);
+});
+
+nodeTest(
+  "edited moves flush complete content before publishing with the source mode",
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    const src = join(cwd, "src");
+    const dst = join(cwd, "dst");
+    const script = "#!/bin/sh\nold\n";
+    await writeFile(src, script);
+    await chmod(src, 0o755);
+    const original = await stat(src);
+    receipt(await applyPatchInEnv(env, move), ["applied"], [src, dst]);
+    assert.deepEqual(publications(), [
+      ["writeFile", src],
+      ["flushFile", src],
+      ["renameFile", src],
+      ["flushDir", cwd],
+    ]);
+    const moved = await stat(dst);
+    assert.equal(moved.mode & 0o777, 0o755);
+    assert.equal(moved.ino, original.ino);
+    assert.equal(await readFile(dst, "utf8"), "#!/bin/sh\nnew\n");
+    await assert.rejects(lstat(src), { code: "ENOENT" });
+  },
+);
+
+for (const fault of ["write", "partial", "flush", "rename", "rollback"] as const) {
+  nodeTest(
+    `edited move restores the source or reports uncertainty after failed ${fault}`,
+    async (t) => {
+      const { env, local, cwd } = await setup(t);
+      const src = join(cwd, "src");
+      await writeFile(src, before);
+      await chmod(src, 0o600);
+      const failure = { ok: false, error: new FileError("unknown", "fault") } as const;
+      const write = local.writeFile.bind(local);
+      const flush = local.flushFile.bind(local);
+      if (fault === "write" || fault === "partial") {
+        local.writeFile = async () => {
+          local.writeFile = write;
+          if (fault === "partial") {
+            await writeFile(src, "partial");
+          }
+          return failure;
+        };
+      } else if (fault === "flush") {
+        local.flushFile = async () => {
+          local.flushFile = flush;
+          return failure;
+        };
+      } else {
+        local.renameFile = async () => {
+          if (fault === "rollback") {
+            local.writeFile = async () => failure;
+          }
+          return failure;
+        };
+      }
+      receipt(
+        await applyPatchInEnv(env, move),
+        [fault === "rollback" || fault === "partial" ? "uncertain" : "failed"],
+        [],
+        /fault/,
+      );
+      assert.deepEqual(await readdir(cwd), ["src"]);
+      const expected = fault === "partial" ? "partial" : before;
+      assert.equal(await readFile(src, "utf8"), fault === "rollback" ? after : expected);
+      assert.equal((await stat(src)).mode & 0o777, 0o600);
+    },
+  );
+}
+
+for (const sync of ["failed", "successful"] as const) {
+  nodeTest(
+    `a ${sync} source flush never moves or rolls back an external replacement`,
+    async (t) => {
+      const { env, local, cwd } = await setup(t);
+      const src = join(cwd, "src");
+      await writeFile(src, before);
+      const flush = local.flushFile.bind(local);
+      local.flushFile = async (...args) => {
+        local.flushFile = flush;
+        const result = await flush(...args);
+        await writeFile(src, "external replacement");
+        return sync === "successful"
+          ? result
+          : { ok: false, error: new FileError("unknown", "lost sync") };
+      };
+      receipt(
+        await applyPatchInEnv(env, move),
+        ["uncertain"],
+        [],
+        sync === "successful" ? /changed/ : /lost sync.*changed/,
+      );
+      assert.deepEqual(await readdir(cwd), ["src"]);
+      assert.equal(await readFile(src, "utf8"), "external replacement");
+    },
+  );
+}
+
+nodeTest(
+  "deleted directory links cannot be used by another target in the same batch",
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    await mkdir(join(cwd, "actual"));
+    await symlink("actual", join(cwd, "alias"), "dir");
+    await writeFile(join(cwd, "src"), before);
+    for (const operation of [
+      "*** Add File: alias/new.txt\n+new",
+      "*** Update File: src\n*** Move to: alias/new.txt",
+    ]) {
+      receipt(
+        await applyPatchInEnv(env, patch("*** Delete File: alias\n" + operation)),
+        ["unattempted", "unattempted"],
+        [],
+        /ancestor/,
+      );
+    }
+    assert.deepEqual(publications(), []);
+    assert.equal(await readlink(join(cwd, "alias")), "actual");
+    assert.deepEqual(await readdir(join(cwd, "actual")), []);
+    assert.equal(await readFile(join(cwd, "src"), "utf8"), before);
+  },
+);
+
+nodeTest("case-only moves work with and without content changes", async (t) => {
+  const { env, cwd } = await setup(t);
+  const from = join(cwd, "a.txt");
+  const to = join(cwd, "A.txt");
+  await writeFile(from, before);
+  receipt(
+    await applyPatchInEnv(env, patch("*** Update File: a.txt\n*** Move to: A.txt")),
+    ["applied"],
+    [from, to],
+  );
+  assert.deepEqual(await readdir(cwd), ["A.txt"]);
+  assert.equal(await readFile(to, "utf8"), before);
+  receipt(
+    await applyPatchInEnv(env, patch("*** Update File: A.txt\n*** Move to: a.txt\n@@\n-old\n+new")),
+    ["applied"],
+    [to, from],
+  );
+  assert.deepEqual(await readdir(cwd), ["a.txt"]);
+  assert.equal(await readFile(from, "utf8"), after);
+});
+
+nodeTest(
+  "prospective sibling aliases follow the volume's case and normalization rules",
+  async (t) => {
+    const { env, cwd, calls, publications } = await setup(t);
+    for (const [first, second] of [
+      ["new.txt", "NEW.txt"],
+      ["café.txt", "cafe\u0301.txt"],
+    ] as const) {
+      await writeFile(join(cwd, first), before);
+      const aliases = await stat(join(cwd, second)).then(
+        () => true,
+        () => false,
+      );
+      await rm(join(cwd, first));
+      const result = await writeFilesInEnv(env, {
+        files: [first, second].map((path) => ({ path, content: path, mode: "create" })),
+      });
+      const expected = aliases ? [] : [join(cwd, first), join(cwd, second)];
+      receipt(
+        result,
+        aliases ? ["unattempted", "unattempted"] : ["applied", "applied"],
+        expected,
+        aliases ? /same file/ : undefined,
+      );
+      assert.deepEqual(
+        publications()
+          .filter(([name]) => name === "writeFile")
+          .map(([, path]) => path),
+        expected,
+      );
+      for (const path of expected) {
+        assert.equal(await readFile(path, "utf8"), path.slice(cwd.length + 1));
+        await rm(path);
+      }
+      assert.deepEqual(await readdir(cwd), []);
+      calls.length = 0;
+    }
+  },
+);
+
+nodeTest(
+  "invalid move ancestors and directory creates fail the whole batch even in preview",
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    await writeFile(join(cwd, "src"), before);
+    await mkdir(join(cwd, "dir"));
+    await symlink("missing", join(cwd, "dangling"));
+    for (const preview of [false, true]) {
+      for (const [operation, reason] of [
+        ["*** Update File: src\n*** Move to: dangling/dst", /dangling symbolic link/i],
+        ["*** Update File: src\n*** Move to: src/dst", /not a directory/i],
+        ["*** Add File: dir\n+wrong", /directory/i],
+      ] as const) {
+        const result = await applyPatchInEnv(
+          env,
+          patch("*** Add File: first\n+new\n" + operation),
+          preview,
+        );
+        receipt(result, ["unattempted", "failed"], [], reason);
+      }
+    }
+    assert.deepEqual(publications(), []);
+    assert.deepEqual((await readdir(cwd)).sort(), ["dangling", "dir", "src"]);
+    assert.equal(await readFile(join(cwd, "src"), "utf8"), before);
+  },
+);
+
+nodeTest("nested creates and moves sync every new directory and the existing parent", async (t) => {
+  const { env, cwd, publications, calls, local } = await setup(t);
+  const path = join(cwd, "a", "b", "c.txt");
+  receipt(
+    await applyPatchInEnv(env, patch("*** Add File: a/b/c.txt\n+hello")),
+    ["applied"],
+    [path],
+  );
+  assert.deepEqual(publications().slice(-3), [
+    ["flushDir", dirname(path)],
+    ["flushDir", join(cwd, "a")],
+    ["flushDir", cwd],
+  ]);
+  calls.length = 0;
+  local.flushDir = async () => ({
+    ok: false,
+    error: new FileError("not_supported", "unsupported"),
+  });
+  const dst = join(cwd, "x", "y", "dst");
+  const result = await applyPatchInEnv(
+    env,
+    patch("*** Update File: a/b/c.txt\n*** Move to: x/y/dst"),
+  );
+  receipt(result, ["applied"], [path, dst]);
+  assert.deepEqual(publications().slice(-4), [
+    ["flushDir", dirname(dst)],
+    ["flushDir", join(cwd, "x")],
+    ["flushDir", cwd],
+    ["flushDir", dirname(path)],
+  ]);
+  assert.equal(result.details.files[0]?.warnings.length, 1);
+  assert.equal(await readFile(dst, "utf8"), "hello\n");
+});
+
+nodeTest("failed and unreached targets retain the environment's resolved paths", async (t) => {
+  const { env, cwd, publications } = await setup(t);
+  const paths = ["~/missing.txt", pathToFileURL(join(cwd, "missing file")).href];
+  const resolved = await Promise.all(
+    paths.map(async (path) => {
+      const result = await env.absolutePath(path, createDefaultEnvContext());
+      assert(result.ok);
+      return result.value;
+    }),
+  );
+  const result = await replaceTextInEnv(env, { files: paths.map((path) => edit(path)) });
+  receipt(result, ["failed", "failed"], [], /missing/);
+  assert.deepEqual(
+    result.details.files.map((file) => file.path),
+    resolved,
+  );
+  const malformed = await runEnvToolExecution(
+    "replace_text",
+    { files: paths.map((path) => ({ path, edits: null })) },
+    { env },
+  );
+  assert.deepEqual(
+    malformed.details.files.map((file) => file.path),
+    resolved,
+  );
+  assert.deepEqual(publications(), []);
+});
+
+nodeTest("a stale pure move creates no destination directories", async (t) => {
+  const { env, cwd, publications, local } = await setup(t);
+  const src = join(cwd, "src");
+  await writeFile(src, before);
+  const info = local.fileInfo.bind(local);
+  const result = await applyPatchInEnv(
+    env,
+    patch("*** Update File: src\n*** Move to: x/y/dst"),
+    false,
+    {
+      onProgress(summary) {
+        if (summary.startsWith("Publishing")) {
+          local.fileInfo = async (...args) => {
+            local.fileInfo = info;
+            await writeFile(src, "newer");
+            return info(...args);
+          };
+        }
+      },
+    },
+  );
+  receipt(result, ["failed"], [], /changed on disk/);
+  assert.deepEqual(publications(), []);
+  assert.deepEqual(await readdir(cwd), ["src"]);
+  assert.equal(await readFile(src, "utf8"), "newer");
+});
+
+nodeTest(
+  "all preview paths read through env and leave no files, directories, or syncs behind",
+  async (t) => {
+    const { env, cwd, calls, publications } = await setup(t);
+    const path = join(cwd, "src");
+    await writeFile(path, before);
+    function preview(result: EditingExecution, operations: string[]) {
+      receipt(
+        result,
+        operations.map((op) => (op === "no_change" ? "unchanged" : "unattempted")),
+        [],
+      );
+      assert.deepEqual(
+        result.details.files.map((file) => file.operation),
+        operations,
+      );
+      assert.equal(result.details.preview, true);
+      assert(calls.some((call) => call.method === "fileInfo" && call.args[0] === path));
+      assert.equal(
+        calls.some((call) => call.method === "openBinaryReader"),
+        operations[0] !== "delete",
+      );
+      assert.deepEqual(publications(), []);
+      calls.length = 0;
+      for (const file of result.details.files) {
+        assert.equal(file.preview, true);
+        assert.equal(file.editsApplied, 0);
+      }
+    }
+    preview(
+      await writeFilesInEnv(env, {
+        preview: true,
+        files: [
+          { path, content: before, mode: "replace" },
+          { path: "new/file", content: after, mode: "create" },
+        ],
+      }),
+      ["no_change", "create"],
+    );
+    preview(await replaceTextInEnv(env, { preview: true, files: [edit(path)] }), ["edit"]);
+    preview(await applyPatchInEnv(env, move, true), ["move"]);
+    preview(await applyPatchInEnv(env, patch("*** Delete File: src"), true), ["delete"]);
+    assert.deepEqual(await readdir(cwd), ["src"]);
+    assert.equal(await readFile(path, "utf8"), before);
+  },
+);
+
+nodeTest(
+  "one missing literal fails only its file, including earlier edits to that file",
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const good = join(cwd, "good");
+    const bad = join(cwd, "bad");
+    await writeFile(good, before);
+    await writeFile(bad, before);
+    const result = await runEnvToolExecution(
+      "replace_text",
+      {
+        files: [
+          edit(good),
+          { path: bad, edits: [...edit(bad).edits, ...edit(bad, "absent").edits] },
+        ],
+      },
+      { env },
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.details.error ?? "", /oldText/);
+    assert.deepEqual(result.details.modifiedFiles, [good]);
+    assert.deepEqual(
+      result.details.files.map((f) => [f.path, f.status]),
+      [
+        [good, "applied"],
+        [bad, "failed"],
+      ],
+    );
+    assert.equal(await readFile(good, "utf8"), after);
+    assert.equal(await readFile(bad, "utf8"), before);
+  },
+);
+
+// Observe the queue's abort subscription instead of relying on a particular resolution syscall.
+async function enqueue<T>(run: (signal: AbortSignal) => Promise<T>) {
+  const controller = new AbortController();
+  const resolved: PromiseWithResolvers<void> = Promise.withResolvers();
+  const { signal } = controller;
+  const add = signal.addEventListener.bind(signal);
+  signal.addEventListener = (...args) => {
+    add(...args);
+    if (args[0] === "abort") {
+      resolved.resolve();
+    }
+  };
+  const result = run(signal);
+  await resolved.promise;
+  assert.equal(
+    getEventListeners(controller.signal, "abort").length,
+    1,
+    "waiter has not reached a held queue slot",
+  );
+  return { result, controller };
+}
+
+for (const mode of ["create", "replace"] as const) {
+  nodeTest(
+    `different environment IDs never contend for the same ${mode} path`,
+    { timeout: 5000 },
+    async (t) => {
+      const { env, cwd } = await setup(t);
+      const path = join(cwd, "a");
+      if (mode === "replace") {
+        await writeFile(path, before);
+      }
+      const other = new Proxy(env, {
+        get(target, key): unknown {
+          return key === "id" ? "remote:other" : Reflect.get(target, key);
+        },
+      });
+      const result = await withEnvMutationQueue(env, [path], () =>
+        writeFilesInEnv(other, { files: [{ path, content: after, mode }] }),
+      );
+      receipt(result, ["applied"], [path]);
+      assert.equal(await readFile(path, "utf8"), after);
+    },
+  );
+}
+
+nodeTest(
+  "nested locks allow reentry and free paths but reject expansion behind a queued batch",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const x = join(cwd, "x");
+    const y = join(cwd, "y");
+    await writeFile(x, before);
+    await writeFile(y, before);
+    const context = createDefaultEnvContext(t.signal);
+    const pending = await withEnvMutationQueue(
+      env,
+      [x],
+      async () => {
+        await withEnvMutationQueue(env, [y], () => writeFile(y, after), context);
+        const batch = await enqueue((signal) =>
+          withEnvMutationQueue(
+            env,
+            [x, y],
+            () => readFile(x, "utf8"),
+            createDefaultEnvContext(signal),
+          ),
+        );
+        await withEnvMutationQueue(env, [x], () => writeFile(x, after), context);
+        await assert.rejects(
+          withEnvMutationQueue(env, [y], () => writeFile(y, before), context),
+          /contended file lock/,
+        );
+        return batch;
+      },
+      context,
+    );
+    assert.equal(await pending.result, after);
+    assert.equal(await readFile(y, "utf8"), after);
+  },
+);
+
+nodeTest(
+  "canonical aliases in separate local environments serialize queue, rewrite, and targeted edit",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const other = new NodeExecutionEnv({ cwd });
+    await mkdir(join(cwd, "real"));
+    await symlink("real", join(cwd, "alias"), "dir");
+    const path = join(cwd, "real", "file");
+    const alias = join(cwd, "alias", "file");
+    await writeFile(path, "initial\n");
+    const pending = await withEnvMutationQueue(env, [alias], async () => {
+      const write = await enqueue((signal) =>
+        writeFilesInEnv(
+          other,
+          { files: [{ path, mode: "replace", content: before }] },
+          { context: createDefaultEnvContext(signal) },
+        ),
+      );
+      const replace = await enqueue((signal) =>
+        replaceTextInEnv(
+          env,
+          { files: [edit(alias)] },
+          { context: createDefaultEnvContext(signal) },
+        ),
+      );
+      assert.equal(await readFile(path, "utf8"), "initial\n");
+      return { write, replace };
+    });
+    receipt(await pending.write.result, ["applied"], [path]);
+    receipt(await pending.replace.result, ["applied"], [path]);
+    assert.equal(await readFile(path, "utf8"), after);
+  },
+);
+
+nodeTest(
+  "distinct missing paths within one environment share the create lock",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const path = join(cwd, "new");
+    const pending = await withEnvMutationQueue(env, ["another"], async () => {
+      const waiter = await enqueue((signal) =>
+        writeFilesInEnv(
+          env,
+          { files: [{ path, mode: "create", content: before }] },
+          { context: createDefaultEnvContext(signal) },
+        ),
+      );
+      await assert.rejects(lstat(path), { code: "ENOENT" });
+      return waiter;
+    });
+    receipt(await pending.result, ["applied"], [path]);
+    assert.equal(await readFile(path, "utf8"), before);
+  },
+);
+
+nodeTest(
+  "aborting a queued waiter rejects before release but never lets a follower bypass the writer",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const path = join(cwd, "file");
+    await writeFile(path, before);
+    const order: string[] = [];
+    const follower = await withEnvMutationQueue(env, [path], async () => {
+      const queued = () =>
+        enqueue((signal) =>
+          withEnvMutationQueue(
+            env,
+            [path],
+            async () => {
+              order.push("entered");
+              return readFile(path, "utf8");
+            },
+            createDefaultEnvContext(signal),
+          ),
+        );
+      const waiter = await queued();
+      waiter.controller.abort(new Error("cancel queued edit"));
+      await assert.rejects(waiter.result, /cancel queued edit/);
+      const next = await queued();
+      assert.equal(order.length, 0);
+      await writeFile(path, after);
+      order.push("published");
+      return next;
+    });
+    assert.equal(await follower.result, after);
+    assert.deepEqual(order, ["published", "entered"]);
+    assert.equal(await readFile(path, "utf8"), after);
+  },
+);
+
+const hostImports = /^(?:@earendil-works\/pi-(?:coding-agent|tui|ai|roam)|typebox|react)(?:\/|$)/u;
+const sourceImports =
+  /^(?:@earendil-works\/pi-(?:durable|schema|coding-agent|ai)|typebox)(?:\/|$)/u;
+
+async function violations(entries: string[], kind: "native" | "durable" | "source") {
+  const pending = new Set(entries.map((path) => resolve(path)));
+  const failures: string[] = [];
+  for (const path of pending) {
+    const parsed = parseSync(path, await readFile(path, "utf8"));
+    assert.deepEqual(parsed.errors, [], path);
+    const dependency = (name: string) => {
+      if (name.startsWith(".") && !name.endsWith(".css")) {
+        pending.add(resolve(dirname(path), name));
+      }
+      const forbidden = kind === "source" ? sourceImports : hostImports;
+      if (
+        forbidden.test(name) ||
+        (kind !== "native" && (name.startsWith("node:") || isBuiltin(name)))
+      ) {
+        failures.push(`${path}: ${name}`);
+      }
+    };
+    new Visitor({
+      ImportDeclaration: (node) => dependency(node.source.value),
+      TSImportType: (node) => dependency(node.source.value),
+      TSExternalModuleReference: (node) => dependency(node.expression.value),
+      ExportAllDeclaration: (node) => dependency(node.source.value),
+      ExportNamedDeclaration(node) {
+        if (node.source !== null) {
+          dependency(node.source.value);
+        }
+      },
+      ImportExpression(node) {
+        if (
+          kind === "source" ||
+          node.source.type !== "Literal" ||
+          typeof node.source.value !== "string"
+        ) {
+          failures.push(`${path}: import()`);
+        } else {
+          dependency(node.source.value);
+        }
+      },
+      CallExpression(node) {
+        const arg = node.arguments[0];
+        if (
+          node.callee.type === "Identifier" &&
+          node.callee.name === "require" &&
+          arg?.type === "Literal" &&
+          typeof arg.value === "string"
+        ) {
+          dependency(arg.value);
+        }
+      },
+      MetaProperty(node) {
+        if (kind === "source" && node.meta.name === "import") {
+          failures.push(`${path}: import.meta`);
+        }
+      },
+      Identifier(node) {
+        if (kind === "source" && ["Buffer", "__dirname", "__filename"].includes(node.name)) {
+          failures.push(`${path}: ${node.name}`);
+        }
+      },
+    }).visit(parsed.program);
+  }
+  return failures;
+}
+
+nodeTest(
+  "built entry points and their chunks isolate host packages and keep Durable free of Node imports",
+  async () => {
+    assert.deepEqual(await violations(["dist/index.js"], "native"), []);
+    assert.deepEqual(await violations(["dist/durable/index.js"], "durable"), []);
+  },
+);
+
+nodeTest(
+  "ExecutionEnv rejects files over the 16 MiB read budget before allocating or streaming bytes",
+  async (t) => {
+    const { cwd, local } = await setup(t);
+    await writeFile(join(cwd, "huge.txt"), before, "utf8");
+    let readCalls = 0;
+    const wrapped = new Proxy(local, {
+      get(target, prop): unknown {
+        if (prop === "openBinaryReader") {
+          return async (
+            path: string,
+            options: { noFollow?: boolean } | undefined,
+            context: Parameters<EnvExecutionEnv["openBinaryReader"]>[2],
+          ) => {
+            const opened = await target.openBinaryReader(path, options, context);
+            if (!opened.ok) {
+              return opened;
+            }
+            return {
+              ok: true as const,
+              value: {
+                info: () =>
+                  Promise.resolve({
+                    ok: true as const,
+                    value: {
+                      name: "huge.txt",
+                      path,
+                      kind: "file" as const,
+                      size: 16 * 1024 * 1024 + 1,
+                      mtimeMs: 1,
+                    },
+                  }),
+                read: (
+                  offset: number,
+                  length: number,
+                  ctx: Parameters<EnvExecutionEnv["openBinaryReader"]>[2],
+                ) => {
+                  readCalls += 1;
+                  return opened.value.read(offset, length, ctx);
+                },
+                close: (ctx: Parameters<EnvExecutionEnv["openBinaryReader"]>[2]) =>
+                  opened.value.close(ctx),
+              },
+            };
+          };
+        }
+        const value: unknown = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const result = await replaceTextInEnv(
+      wrapped,
+      { files: [edit("huge.txt")], preview: true },
+      { context: createDefaultEnvContext() },
+    );
+    assert.equal(readCalls, 0);
+    receipt(result, ["failed"], [], /16777216-byte limit/u);
+  },
+);
+
+nodeTest(
+  "ExecutionEnv rejects an edited move that grows past the 16 MiB budget before mutating the source",
+  async (t) => {
+    const { cwd, env } = await setup(t);
+    const tail = "\nend\n";
+    const prefix = "a".repeat(16 * 1024 * 1024 - tail.length);
+    const original = `${prefix}${tail}`;
+    const src = join(cwd, "big.txt");
+    const dst = join(cwd, "big-moved.txt");
+    await writeFile(src, original, "utf8");
+    const growingMove = patch(
+      "*** Update File: big.txt\n*** Move to: big-moved.txt\n@@\n-end\n+end-overflow",
+    );
+    const preview = await applyPatchInEnv(env, growingMove, true, {
+      context: createDefaultEnvContext(),
+    });
+    receipt(preview, ["failed"], [], /16777216-byte limit/u);
+    const live = await applyPatchInEnv(env, growingMove, false, {
+      context: createDefaultEnvContext(),
+    });
+    receipt(live, ["failed"], [], /16777216-byte limit/u);
+    assert.equal(await readFile(src, "utf8"), original);
+    await assert.rejects(lstat(dst), { code: "ENOENT" });
+  },
+);
+
+nodeTest(
+  "Roam and the portable source graph contain no Node globals, host dependencies, or dynamic loading",
+  async () => {
+    const roots = ["roam/plugin.ts", "roam/server.ts", "roam/worker.ts", "roam/web.tsx"];
+    const nativeOnly = new Set([
+      "batch.ts",
+      "planning.ts",
+      "queue.ts",
+      "diff-runner.ts",
+      "diff-worker.ts",
+    ]);
+    for (const dir of ["src/env", "src/editing", "src/patch"]) {
+      for (const name of await readdir(dir)) {
+        if (name.endsWith(".ts") && !(dir === "src/editing" && nativeOnly.has(name))) {
+          roots.push(join(dir, name));
+        }
+      }
+    }
+    assert.deepEqual(await violations(roots, "source"), []);
+  },
+);

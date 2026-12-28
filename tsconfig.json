@@ -22,6 +22,7 @@
     "verbatimModuleSyntax": true,
     "erasableSyntaxOnly": true,
     "skipLibCheck": true,
+    "jsx": "react-jsx",
     "types": ["node"],
     "paths": {
       "@earendil-works/pi-ai": [
@@ -29,9 +30,12 @@
       ]
     }
   },
+  "files": ["./node_modules/@earendil-works/pi-roam/src/api/v1/web/css.d.ts"],
   "include": [
     "extensions/**/*.ts",
     "src/**/*.ts",
+    "roam/**/*.ts",
+    "roam/**/*.tsx",
     "test/**/*.ts",
     "scripts/**/*.ts",
     "scripts/**/*.mjs"

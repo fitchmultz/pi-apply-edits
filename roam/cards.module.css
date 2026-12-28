@@ -1,0 +1,374 @@
+/*
+ * Apply Edits transcript tool cards (`cards.tsx`), matching Pi Roam's first-party coding steps
+ * (`code-block.module.css`, `step-code.module.css`) and file diff headers (`vcs.module.css`).
+ * Elanor semantic tokens only.
+ */
+
+.detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--semantic-dimension-space-gap-small);
+  min-inline-size: 0;
+}
+
+.previewBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--semantic-dimension-space-gap-x-small);
+  min-inline-size: 0;
+}
+
+.fileSingle {
+  display: flex;
+  flex-direction: column;
+  gap: var(--semantic-dimension-space-gap-x-small);
+  min-inline-size: 0;
+}
+
+.fileSingleHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--semantic-dimension-space-gap-x-small) var(--semantic-dimension-space-gap-small);
+  min-inline-size: 0;
+}
+
+.fileCard {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  border: var(--semantic-dimension-border-width-default) solid
+    var(--semantic-color-border-secondary);
+  border-radius: var(--semantic-dimension-radius-medium);
+}
+
+.fileCardHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--semantic-dimension-space-gap-x-small) var(--semantic-dimension-space-gap-small);
+  min-inline-size: 0;
+  padding: var(--semantic-dimension-space-padding-x-small)
+    var(--semantic-dimension-space-padding-small);
+  background: var(--semantic-color-background-surface);
+  border-start-start-radius: var(--semantic-dimension-radius-medium);
+  border-start-end-radius: var(--semantic-dimension-radius-medium);
+}
+
+.fileCardHeader:only-child {
+  border-end-start-radius: var(--semantic-dimension-radius-medium);
+  border-end-end-radius: var(--semantic-dimension-radius-medium);
+}
+
+.fileCardBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--semantic-dimension-space-gap-x-small);
+  min-inline-size: 0;
+  padding: var(--semantic-dimension-space-padding-small);
+  border-block-start: var(--semantic-dimension-border-width-default) solid
+    var(--semantic-color-border-secondary);
+}
+
+.pathGroup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  flex: 1 1 auto;
+  gap: var(--semantic-dimension-space-gap-x-small);
+  min-inline-size: 0;
+  color: var(--semantic-color-text-primary);
+  font: var(--semantic-typography-code-secondary);
+}
+
+.pathText {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.moveArrow {
+  flex: none;
+  color: var(--semantic-color-text-secondary);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.metaGroup {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  flex: none;
+  gap: var(--semantic-dimension-space-gap-x-small);
+  margin-inline-start: auto;
+}
+
+.counts {
+  display: inline-flex;
+  flex: none;
+  align-items: baseline;
+  gap: var(--semantic-dimension-space-gap-xx-small);
+  font: var(--semantic-typography-code-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.added {
+  color: var(--semantic-color-text-positive);
+}
+
+.removed {
+  color: var(--semantic-color-text-negative);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: var(--semantic-dimension-space-padding-xx-small)
+    var(--semantic-dimension-space-padding-small);
+  border-radius: var(--semantic-dimension-radius-full);
+  font: var(--semantic-typography-ui-tertiary);
+  font-weight: var(--semantic-font-weight-ui-selected);
+  white-space: nowrap;
+}
+
+.badge[data-tone="positive"] {
+  background: var(--semantic-color-background-fill-secondary-positive);
+  color: var(--semantic-color-text-on-secondary-fill-positive);
+}
+
+.badge[data-tone="negative"] {
+  background: var(--semantic-color-background-fill-secondary-negative);
+  color: var(--semantic-color-text-on-secondary-fill-negative);
+}
+
+.badge[data-tone="warning"] {
+  background: var(--semantic-color-background-fill-secondary-warning);
+  color: var(--semantic-color-text-on-secondary-fill-warning);
+}
+
+.badge[data-tone="information"] {
+  background: var(--semantic-color-background-fill-secondary-information);
+  color: var(--semantic-color-text-on-secondary-fill-information);
+}
+
+.badge[data-tone="neutral"] {
+  background: var(--semantic-color-background-fill-secondary);
+  color: var(--semantic-color-text-on-secondary-fill);
+}
+
+.warnings {
+  margin: 0;
+  padding: var(--semantic-dimension-space-padding-x-small)
+    var(--semantic-dimension-space-padding-small);
+  padding-inline-start: calc(
+    var(--semantic-dimension-space-padding-medium) + var(--semantic-dimension-space-padding-small)
+  );
+  border-radius: var(--semantic-dimension-radius-small);
+  background: var(--semantic-color-background-fill-secondary-warning);
+  color: var(--semantic-color-text-on-secondary-fill-warning);
+  font: var(--semantic-typography-ui-tertiary);
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--semantic-dimension-space-gap-small);
+  margin-block-end: var(--semantic-dimension-space-gap-x-small);
+}
+
+.label {
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-tertiary);
+}
+
+/*
+ * Match Roam's code-block.module.css token-for-token: secondary code typography, 2-column tabs,
+ * wrapped lines at every viewport width, and a 3lh fade mask when collapsed to the first 12 lines.
+ */
+.snippet {
+  --semantic-typography-code-primary: var(--semantic-typography-code-secondary);
+  min-inline-size: 0;
+  font: var(--semantic-typography-code-secondary);
+  tab-size: 2;
+  border-radius: var(--semantic-dimension-radius-small);
+}
+
+/* Elanor's snippet keeps each line whole (`white-space: pre` on its `code`): wrap here instead. */
+.snippet code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.lines {
+  display: block;
+  min-inline-size: 100%;
+}
+
+.snippet[data-apply-edits-state="cut"] .lines {
+  mask-image: linear-gradient(to bottom, black calc(100% - 3lh), transparent);
+}
+
+.section[data-apply-edits-error] .label {
+  color: var(--semantic-color-text-negative);
+}
+
+.section[data-apply-edits-error] .snippet {
+  background: var(--semantic-color-background-fill-secondary-negative);
+  color: var(--semantic-color-text-on-secondary-fill-negative);
+}
+
+/* Each line a block of its own so its fill spans the line; an empty line keeps its height. */
+.diffLine {
+  display: block;
+  min-block-size: 1lh;
+}
+
+.diffLine[data-diff="add"] {
+  background: var(--semantic-color-background-fill-secondary-positive);
+  color: var(--semantic-color-text-on-secondary-fill-positive);
+}
+
+.diffLine[data-diff="remove"] {
+  background: var(--semantic-color-background-fill-secondary-negative);
+  color: var(--semantic-color-text-on-secondary-fill-negative);
+}
+
+.diffLine[data-diff="hunk"] {
+  color: var(--semantic-color-text-secondary);
+}
+
+.gutter {
+  display: inline-block;
+  margin-inline-end: var(--semantic-dimension-space-padding-x-small);
+  color: inherit;
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.diffLine[data-diff="same"] .gutter,
+.diffLine[data-diff="same"] .lineLink {
+  color: var(--semantic-color-text-secondary);
+}
+
+/*
+ * Dotted-to-solid hover underline matching Roam's code-block.module.css: file paths stay
+ * selectable with surrounding text; diff line gutter triggers stay excluded from code selection.
+ */
+.pathLink,
+.lineLink {
+  padding: 0;
+  border: 0;
+  border-radius: var(--semantic-dimension-radius-small);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.pathLink,
+.lineNumber {
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 0.2em;
+}
+
+@media (hover: hover) {
+  .pathLink:hover,
+  .lineLink:hover .lineNumber {
+    text-decoration-style: solid;
+  }
+}
+
+.pathLink:focus-visible,
+.lineLink:focus-visible {
+  outline: var(--semantic-dimension-border-width-focus-ring) solid var(--semantic-color-focus-ring);
+  outline-offset: 0;
+  box-shadow: 0 0 0
+    calc(
+      var(--semantic-dimension-border-width-focus-ring) +
+        var(--semantic-dimension-border-width-focus-halo)
+    )
+    var(--semantic-color-focus-halo);
+}
+
+.pathLink {
+  min-inline-size: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.lineLink {
+  display: inline-block;
+  margin-inline-end: var(--semantic-dimension-space-padding-x-small);
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.toggle {
+  --semantic-color-background-fill-ghost-hover: var(
+    --semantic-color-background-fill-ghost-neutral-hover
+  );
+  --semantic-color-background-fill-ghost-active: var(
+    --semantic-color-background-fill-ghost-neutral-active
+  );
+  align-self: flex-start;
+  margin-block: var(--semantic-dimension-space-gap-xx-small)
+    var(--semantic-dimension-space-gap-small);
+  gap: var(--semantic-dimension-space-gap-xx-small);
+  padding-inline: 0;
+  min-block-size: var(--semantic-dimension-size-small);
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-secondary);
+}
+
+/* Extend the compact target into its bottom margin, not over the selectable code. */
+.toggle::after {
+  inset-block: 0 calc(-1 * var(--semantic-dimension-space-gap-small));
+}
+
+@media (width < 48rem) {
+  .toggle {
+    min-block-size: var(--semantic-dimension-size-x-large);
+    margin-block-end: 0;
+  }
+
+  .toggle::after {
+    inset-block: 0;
+  }
+}
+
+@media (hover: hover) {
+  .toggle:hover {
+    color: var(--semantic-color-text-primary);
+  }
+}
+
+.note {
+  margin: 0;
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-tertiary);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  -webkit-user-select: text;
+  user-select: text;
+}
