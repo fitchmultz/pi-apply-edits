@@ -14,7 +14,7 @@ import {
 } from "./source.ts";
 
 const DRIVE_ROOT = /^[A-Za-z]:[\\/]/u;
-const UNC_ROOT = /^(?:\\\\|\/\/)[^\\/]+([\\/])[^\\/]+(?:[\\/]|$)/u;
+const UNC_ROOT = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/u;
 
 export function windowsRootLength(path: string): number {
   if (DRIVE_ROOT.test(path)) {
@@ -26,7 +26,7 @@ export function windowsRootLength(path: string): number {
 
 export function isWindowsPathStyle(path: string): boolean {
   // A leading // is also valid POSIX syntax. Only infer unambiguous roots.
-  return DRIVE_ROOT.test(path) || (path.startsWith("\\\\") && UNC_ROOT.exec(path)?.[1] === "\\");
+  return DRIVE_ROOT.test(path) || (path.startsWith("\\\\") && UNC_ROOT.test(path));
 }
 
 /** Pure POSIX + Windows absolute-path check; Windows syntax only applies when `windows` is true. */

@@ -1325,10 +1325,12 @@ nodeTest(
           { hostFileMutationQueues },
         ),
       );
-      const replace = replaceTextInEnv(
-        env,
-        { files: [edit(a), edit(b)] },
-        { hostFileMutationQueues },
+      const replace = await enqueue((signal) =>
+        replaceTextInEnv(
+          env,
+          { files: [edit(a), edit(b)] },
+          { context: createDefaultEnvContext(signal), hostFileMutationQueues },
+        ),
       );
       assert.deepEqual(reservations, [[b, a]]);
       assert.deepEqual(publications(), []);
@@ -1337,10 +1339,8 @@ nodeTest(
       return { write, replace };
     });
     receipt(await pending.write.result, ["applied", "applied"], [b, a]);
-    receipt(await pending.replace, ["applied", "applied"], [a, b]);
+    receipt(await pending.replace.result, ["applied", "applied"], [a, b]);
     assert.deepEqual(reservations, [
-      // The host created both files while the first batch held the local create lock.
-      [b, a],
       [b, a],
       [a, b],
     ]);

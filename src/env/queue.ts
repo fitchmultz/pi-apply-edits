@@ -202,8 +202,23 @@ type QueueAttemptResult<TState, TResult> =
   | { readonly refreshed: true; readonly nextPlan: EnvLockPlan<TState> }
   | { readonly refreshed: false; readonly value: TResult };
 
-function lockSignature({ pathKeys, hostPaths, needsCreateLock }: EnvLockPlan<unknown>): string {
-  return JSON.stringify([needsCreateLock, [...new Set(pathKeys)].sort(compareStrings), hostPaths]);
+function samePathSet(left: readonly string[], right: readonly string[]): boolean {
+  const orderedLeft = [...new Set(left)].sort(compareStrings);
+  const orderedRight = [...new Set(right)].sort(compareStrings);
+  return (
+    orderedLeft.length === orderedRight.length &&
+    orderedLeft.every((item, index) => item === orderedRight[index])
+  );
+}
+
+function locksCover(held: EnvLockPlan<unknown>, needed: EnvLockPlan<unknown>): boolean {
+  if (!held.needsCreateLock && needed.needsCreateLock) {
+    return false;
+  }
+  return (
+    samePathSet(held.pathKeys, needed.pathKeys) &&
+    samePathSet(held.hostPaths ?? [], needed.hostPaths ?? [])
+  );
 }
 
 async function resolvePathKeys(
@@ -246,7 +261,7 @@ export async function withEnvRefreshedLocks<TEnv extends EnvExecutionEnv, TState
       throwIfEnvAborted(ctx.abortSignal);
       const current = refresh ? await resolve() : plan;
       throwIfEnvAborted(ctx.abortSignal);
-      if (refresh && lockSignature(current) !== lockSignature(plan)) {
+      if (refresh && !locksCover(plan, current)) {
         return { refreshed: true, nextPlan: current };
       }
       const { hostPaths } = current;
