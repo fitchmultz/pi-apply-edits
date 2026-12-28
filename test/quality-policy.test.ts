@@ -24,17 +24,28 @@ nodeTest("profile policy rejects weaker base settings and stripped plugins", () 
   }
 });
 
-nodeTest("profile policy rejects disabled production rules", () => {
-  for (const rule of [
-    "max-lines",
-    "typescript/no-floating-promises",
-    "typescript/no-unsafe-type-assertion",
-    "typescript/no-non-null-assertion",
-    "array-callback-return",
-    "no-void",
-  ]) {
+nodeTest("profile policy rejects disabling every enabled production rule", () => {
+  const enabled = Object.entries(config.rules)
+    .filter(([, setting]) => setting !== "off")
+    .map(([rule]) => rule);
+  assert(enabled.includes("typescript/no-unsafe-assignment"));
+  assert(enabled.includes("typescript/strict-boolean-expressions"));
+  for (const rule of enabled) {
     const rules = { ...config.rules, [rule]: "off" };
-    assert.equal(checkLintProfiles(JSON.stringify({ ...config, rules })).length, 1, rule);
+    const findings = checkLintProfiles(JSON.stringify({ ...config, rules }));
+    assert.equal(findings.length, 1, rule);
+    assert.equal(findings[0]?.message.includes(rule), true, rule);
+  }
+});
+
+nodeTest("profile policy rejects missing, weakened, and additional production rules", () => {
+  for (const change of [
+    { "typescript/no-unsafe-assignment": undefined },
+    { "typescript/strict-boolean-expressions": ["error", { allowAny: true }] },
+    { "eslint/no-debugger": "off" },
+  ]) {
+    const rules = { ...config.rules, ...change };
+    assert.equal(checkLintProfiles(JSON.stringify({ ...config, rules })).length, 1);
   }
 });
 

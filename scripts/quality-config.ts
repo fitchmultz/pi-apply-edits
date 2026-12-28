@@ -1,86 +1,33 @@
+import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { isRecord } from "../src/editing/contracts.ts";
+import appendixA from "./oxlint-v6.2-appendix-a.json" with { type: "json" };
 import type { PolicyFinding } from "./suppression-policy.ts";
 
 const formatCoverage = Type.Object({
   ignorePatterns: Type.Optional(Type.Array(Type.Literal("package-lock.json"))),
 });
 
-const promiseOptions = {
-  checkThenables: true,
-  ignoreIIFE: false,
-  ignoreVoid: false,
-  allowForKnownSafePromises: [],
-};
-const tsComments = { "ts-check": false, "ts-ignore": true, "ts-nocheck": true };
-const productionRules = {
-  "typescript/no-explicit-any": "error",
-  "typescript/no-unsafe-type-assertion": "error",
-  "typescript/no-non-null-assertion": "error",
-  "typescript/no-floating-promises": ["error", { ...promiseOptions, allowForKnownSafeCalls: [] }],
-  "typescript/ban-ts-comment": ["error", { ...tsComments, "ts-expect-error": true }],
-  "array-callback-return": ["error", { checkForEach: true, allowVoid: false }],
-  "no-void": ["error", { allowAsStatement: true }],
-  "no-param-reassign": ["error", { props: false }],
-  "import/no-cycle": ["error", { ignoreTypes: true }],
-  "unicorn/require-post-message-target-origin": "off",
-  "no-empty-function": "error",
-  complexity: ["error", { max: 15, variant: "modified" }],
-  "max-depth": ["error", { max: 4 }],
-  "max-params": ["error", { max: 7 }],
-  "max-lines": ["error", { max: 1000, skipBlankLines: true, skipComments: true }],
-};
-
-const testRules = {
-  "no-empty-function": "off",
-  "typescript/no-unnecessary-condition": [
-    "error",
-    { checkTypePredicates: false, allowConstantLoopConditions: "only-allowed-literals" },
-  ],
-  complexity: ["error", { max: 20, variant: "modified" }],
-  "max-depth": ["error", { max: 5 }],
-  "max-params": ["error", { max: 8 }],
-  "max-lines": "off",
-};
-
-// Overrides are ordered. A later matching profile can undo every earlier rule.
+// https://fitchhub.com/standards/oxlint-oxfmt/v6.2.md#appendix-a-base-oxlint-configuration
+// Keep the snapshot unmodified and apply only the reviewed Node and node:test deltas here.
+const { rules: productionRules, overrides, ...base } = appendixA;
+const [tests, ...remainingOverrides] = overrides;
+const [, promiseOptions] = productionRules["typescript/no-floating-promises"];
+assert(tests);
+assert(isRecord(promiseOptions));
 const lintProfiles = {
-  plugins: ["eslint", "typescript", "unicorn", "oxc", "import", "promise", "node"],
+  ...base,
+  plugins: [...base.plugins, "node"],
+  env: { node: true },
   jsPlugins: [{ name: "node-test", specifier: "./scripts/node-test-plugin.ts" }],
-  options: {
-    typeAware: true,
-    typeCheck: false,
-    denyWarnings: true,
-    reportUnusedDisableDirectives: "error",
-    respectEslintDisableDirectives: false,
-  },
-  categories: {
-    correctness: "error",
-    suspicious: "error",
-    perf: "error",
-    pedantic: "off",
-    style: "off",
-    restriction: "off",
-    nursery: "off",
-  },
   overrides: [
     {
-      files: [
-        "**/*.test",
-        "**/*.spec",
-        "**/__tests__/**/*",
-        "**/test/**/*",
-        "**/tests/**/*",
-        "**/test-support/**/*",
-        "**/test-fixtures/**/*",
-        "**/*.test-fixtures",
-        "**/*.test-support",
-      ].map((pattern) => `${pattern}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}`),
+      ...tests,
       rules: {
-        ...testRules,
+        ...tests.rules,
         "node-test/expect-assertions": "error",
         "node-test/valid-exceptions": "error",
         "node-test/no-conditional-assertions": "error",
@@ -98,26 +45,18 @@ const lintProfiles = {
         ],
       },
     },
-    {
-      files: ["**/*.d.{ts,mts,cts}"],
-      rules: { complexity: "off", "max-depth": "off", "max-params": "off", "max-lines": "off" },
-    },
-    {
-      files: ["**/*.test-d.{ts,mts,cts}", "**/*.spec-d.{ts,mts,cts}"],
-      rules: {
-        ...testRules,
-        "typescript/ban-ts-comment": [
-          "error",
-          {
-            ...tsComments,
-            "ts-expect-error": "allow-with-description",
-            minimumDescriptionLength: 10,
-          },
-        ],
-      },
-    },
+    ...remainingOverrides,
   ],
 };
+
+function firstMismatch(
+  actual: Readonly<Record<string, unknown>>,
+  expected: Readonly<Record<string, unknown>>,
+): string | undefined {
+  return Object.keys({ ...expected, ...actual }).find(
+    (key) => !isDeepStrictEqual(actual[key], expected[key]),
+  );
+}
 
 export function checkLintProfiles(source: string): readonly PolicyFinding[] {
   const config: unknown = JSON.parse(source);
@@ -127,17 +66,9 @@ export function checkLintProfiles(source: string): readonly PolicyFinding[] {
   if (!isRecord(config) || !isRecord(config.rules)) {
     return mismatch("rules");
   }
-  for (const [key, expected] of Object.entries(lintProfiles)) {
-    if (!isDeepStrictEqual(config[key], expected)) {
-      return mismatch(key);
-    }
-  }
-  for (const [rule, expected] of Object.entries(productionRules)) {
-    if (!isDeepStrictEqual(config.rules[rule], expected)) {
-      return mismatch(rule);
-    }
-  }
-  return [];
+  const { rules, ...profile } = config;
+  const key = firstMismatch(profile, lintProfiles) ?? firstMismatch(rules, productionRules);
+  return key === undefined ? [] : mismatch(key);
 }
 
 export function checkQualityConfig(files: readonly string[]): readonly PolicyFinding[] {
