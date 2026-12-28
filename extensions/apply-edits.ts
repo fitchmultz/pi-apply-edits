@@ -72,30 +72,33 @@ export default function editingExtension(pi: ExtensionAPI): void {
     );
   registerCallTracking(pi, ownsTool, tracker);
 
-  const start = (ctx: ExtensionContext) => {
+  let allowPersistedAdoption = true;
+  const start = (ctx: ExtensionContext, adoptPersisted: boolean) => {
     nativeContext = ctx;
     if (writerReplacement === undefined) {
       writerReplacement = builtinWriterReplacement(
         pi,
         ownsTool,
-        persistedSuppressedWriters(pi, ctx),
+        adoptPersisted ? persistedSuppressedWriters(pi, ctx) : [],
       );
+      allowPersistedAdoption = false;
     }
     writerReplacement.suppress();
   };
   pi.on("session_start", (_event, ctx) => {
-    start(ctx);
+    start(ctx, true);
   });
   pi.on("session_shutdown", (event) => {
     if (event.reason === "reload") {
       writerReplacement?.restore(false);
     }
     writerReplacement = undefined;
+    allowPersistedAdoption = false;
   });
   pi.on("before_agent_start", (event, ctx) => {
     // Bare SDK prompts omit session_start, and later tool changes can re-activate built-in writers.
     // Editing the prompt's selectedTools would override even a later peer's setActiveTools.
-    start(ctx);
+    start(ctx, allowPersistedAdoption);
     const active = pi.getActiveTools();
     const { hiddenTools, toolGuidelines } = event.systemPromptOptions;
     const visible = (name: string) => active.includes(name) && !hiddenTools.includes(name);
