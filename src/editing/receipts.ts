@@ -266,9 +266,7 @@ export function failedExecution(
   );
   const warnings = [
     ...new Set(
-      details.files
-        .filter((file) => file.status === "applied" || file.status === "unchanged")
-        .flatMap((file) => file.warnings),
+      details.files.filter((file) => file.status === "applied").flatMap((file) => file.warnings),
     ),
   ].filter((warning) => !message.includes(warning));
   const warningNote = warnings.length > 0 ? `\n\nWarnings: ${joinWarnings(warnings)}` : "";

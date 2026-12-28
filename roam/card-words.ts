@@ -966,7 +966,7 @@ function replaceDisplayPaths(
       `(?<![\\w./\\\\-])${from.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?![\\w/\\\\-]|\\.[\\w-])`,
       "gu",
     );
-    result = result.replace(pattern, to);
+    result = result.replace(pattern, () => to);
   }
   return result;
 }
