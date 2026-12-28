@@ -124,6 +124,8 @@ type FacetKind = keyof typeof ROAM_FACET_SPECS;
 interface CompiledFacetSummary {
   readonly digest: string;
   readonly sourceLength: number;
+  readonly cssName: string | undefined;
+  readonly cssText: string | undefined;
   readonly inputFiles: readonly string[];
   readonly copiedCount: number;
   readonly evaluatedType: string;
@@ -280,6 +282,8 @@ async function compileAndEvaluateAllFacets(pluginsRoot: string): Promise<{
     return {
       digest: script.digest,
       sourceLength: script.source.length,
+      cssName: script.css?.name,
+      cssText: script.css?.text,
       inputFiles: script.inputs.map((input) => input.file),
       copiedCount: script.copied.length,
       evaluatedType: typeof evaluated,
@@ -619,6 +623,49 @@ nodeTest(
     assert.equal(
       localBuild.compiled.web.inputFiles.some((file) => file.endsWith("/roam/web.tsx")),
       true,
+    );
+    assert.equal(
+      localBuild.compiled.web.inputFiles.some((file) => file.endsWith("/roam/cards.module.css")),
+      true,
+    );
+    const localWebCssName = localBuild.compiled.web.cssName ?? "";
+    const localWebCssText = localBuild.compiled.web.cssText ?? "";
+    assert.equal(localWebCssName.endsWith(".css"), true, "web facet emits a CSS stylesheet");
+    assert.equal(localWebCssText.length > 0, true, "web facet CSS stylesheet is non-empty");
+    assert.equal(
+      localWebCssText.includes("--semantic-typography-code-secondary"),
+      true,
+      "web facet CSS uses Elanor code typography token",
+    );
+    assert.equal(
+      localWebCssText.includes("--semantic-color-background-fill-secondary-positive"),
+      true,
+      "web facet CSS uses Elanor positive diff fill token",
+    );
+    assert.equal(
+      localWebCssText.includes("--semantic-color-background-fill-secondary-negative"),
+      true,
+      "web facet CSS uses Elanor negative diff fill token",
+    );
+    assert.equal(
+      localWebCssText.includes("--semantic-color-focus-ring"),
+      true,
+      "web facet CSS uses Elanor focus ring token",
+    );
+    assert.equal(
+      /#[0-9a-f]{3,8}\b|rgba?\(|var\(--(?:color|font)-/iu.test(localWebCssText),
+      false,
+      "web facet CSS has zero hardcoded colors or invented --color-/--font- tokens",
+    );
+    assert.equal(
+      tarballBuild.compiled.web.cssName,
+      localBuild.compiled.web.cssName,
+      "packed tarball web CSS name matches local checkout",
+    );
+    assert.equal(
+      tarballBuild.compiled.web.cssText,
+      localBuild.compiled.web.cssText,
+      "packed tarball web CSS content matches local checkout",
     );
   },
 );

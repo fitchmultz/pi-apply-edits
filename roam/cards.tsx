@@ -3,13 +3,12 @@ import {
   CodeSnippet,
   CopyButton,
   type HighlightedLines,
-  Stack,
 } from "@earendil-works/elanor-react";
+import { formatNumber } from "@earendil-works/pi-roam/v1";
 import {
   type CodeColors,
   codeLanguage,
   CodeLines,
-  ErrorLine,
   ExpandLessIcon,
   ExpandMoreIcon,
   type ShownLines,
@@ -18,7 +17,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { FileLinks, useFileLink } from "@earendil-works/pi-roam/v1/web/files";
 import type { ToolCall, ToolCard } from "@earendil-works/pi-roam/v1/web/transcript";
-import { type CSSProperties, type ReactNode, useCallback, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useMemo, useState } from "react";
 import type { FileStatus } from "../src/editing/contracts.ts";
 import {
   callErrorText,
@@ -31,10 +30,30 @@ import {
   parseUnifiedDiff,
   sliceParsedDiff,
 } from "./card-words.ts";
+import styles from "./cards.module.css";
 import type { ApplyEditsTool } from "./contract.ts";
 import { messages } from "./messages.ts";
 
 const DEFAULT_COLLAPSED_LINES = 12;
+
+type BadgeTone = "positive" | "negative" | "warning" | "information" | "neutral";
+
+function resolveSnippetState(expanded: boolean, cut: boolean): "open" | "cut" | "whole" {
+  if (expanded) {
+    return "open";
+  }
+  return cut ? "cut" : "whole";
+}
+
+function maxLineNumberWidth(lines: readonly ParsedDiffLine[]): number {
+  let maxLine = 0;
+  for (const entry of lines) {
+    if (entry.line !== undefined && entry.line > maxLine) {
+      maxLine = entry.line;
+    }
+  }
+  return maxLine > 0 ? String(maxLine).length : 0;
+}
 
 function sideShown(
   diff: ParsedUnifiedDiff,
@@ -79,171 +98,55 @@ function tokensForLine(
   return undefined;
 }
 
-const CARD_STYLE: CSSProperties = {
-  border: "1px solid var(--color-border-subtle, rgba(128, 128, 128, 0.25))",
-  borderRadius: "8px",
-  padding: "8px 10px",
-  display: "flex",
-  flexDirection: "column",
-  gap: "6px",
-};
-
-const HEADER_ROW_STYLE: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: "6px",
-  fontSize: "12px",
-};
-
-const PATH_GROUP_STYLE: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  alignItems: "center",
-  gap: "4px",
-  minWidth: 0,
-};
-
-const PATH_BUTTON_STYLE: CSSProperties = {
-  background: "none",
-  border: "none",
-  padding: 0,
-  margin: 0,
-  fontFamily: "var(--font-mono, monospace)",
-  fontSize: "12px",
-  color: "inherit",
-  textDecoration: "underline",
-  textUnderlineOffset: "2px",
-  cursor: "pointer",
-  textAlign: "left",
-  wordBreak: "break-all",
-};
-
-const PATH_TEXT_STYLE: CSSProperties = {
-  fontFamily: "var(--font-mono, monospace)",
-  fontSize: "12px",
-  wordBreak: "break-all",
-};
-
-const META_GROUP_STYLE: CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: "6px",
-  flexShrink: 0,
-};
-
-const BADGE_BASE_STYLE: CSSProperties = {
-  borderRadius: "999px",
-  padding: "1px 7px",
-  fontSize: "11px",
-  fontWeight: 500,
-  lineHeight: 1.4,
-};
-
-const WARNING_LIST_STYLE: CSSProperties = {
-  margin: 0,
-  paddingLeft: "16px",
-  fontSize: "12px",
-  color: "var(--color-text-warning, #b45309)",
-};
-
-const PREVIEW_BANNER_STYLE: CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: "8px",
-  fontSize: "12px",
-  color: "var(--color-text-secondary, inherit)",
-};
-
-const DIFF_HEAD_STYLE: CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "space-between",
-  fontSize: "11px",
-  color: "var(--color-text-secondary, inherit)",
-};
-
-const DIFF_LINE_BASE: CSSProperties = {
-  display: "block",
-  whiteSpace: "pre-wrap",
-  overflowWrap: "anywhere",
-};
-
-const DIFF_LINE_STYLES: Readonly<Record<ParsedDiffLine["kind"], CSSProperties>> = {
-  add: { ...DIFF_LINE_BASE, backgroundColor: "var(--color-diff-add-bg, rgba(34, 197, 94, 0.14))" },
-  remove: {
-    ...DIFF_LINE_BASE,
-    backgroundColor: "var(--color-diff-remove-bg, rgba(239, 68, 68, 0.14))",
-  },
-  hunk: { ...DIFF_LINE_BASE, color: "var(--color-text-secondary, rgba(128, 128, 128, 0.9))" },
-  same: DIFF_LINE_BASE,
-};
-
-const LINE_GUTTER_BUTTON_STYLE: CSSProperties = {
-  background: "none",
-  border: "none",
-  padding: "0 6px 0 2px",
-  margin: 0,
-  fontFamily: "inherit",
-  fontSize: "inherit",
-  color: "inherit",
-  opacity: 0.75,
-  cursor: "pointer",
-};
-
-const LINE_GUTTER_TEXT_STYLE: CSSProperties = {
-  padding: "0 6px 0 2px",
-  opacity: 0.75,
-};
-
-const PREVIEW_BADGE_STYLE: CSSProperties = {
-  ...BADGE_BASE_STYLE,
-  backgroundColor: "rgba(59, 130, 246, 0.14)",
-  color: "var(--color-text-info, #2563eb)",
-};
-
-function statusBadgeStyle(status: FileStatus): CSSProperties {
+function statusBadgeTone(status: FileStatus): BadgeTone {
   switch (status) {
     case "applied": {
-      return {
-        ...BADGE_BASE_STYLE,
-        backgroundColor: "rgba(34, 197, 94, 0.15)",
-        color: "var(--color-text-positive, #15803d)",
-      };
+      return "positive";
     }
-    case "failed":
+    case "failed": {
+      return "negative";
+    }
     case "uncertain": {
-      return {
-        ...BADGE_BASE_STYLE,
-        backgroundColor: "rgba(239, 68, 68, 0.15)",
-        color: "var(--color-text-negative, #b91c1c)",
-      };
+      return "warning";
     }
     case "unchanged":
     case "unattempted": {
-      return {
-        ...BADGE_BASE_STYLE,
-        backgroundColor: "rgba(128, 128, 128, 0.16)",
-        color: "var(--color-text-secondary, inherit)",
-      };
+      return "neutral";
     }
   }
+}
+
+function LineCounts({
+  addedLines,
+  deletedLines,
+}: {
+  readonly addedLines: number | undefined;
+  readonly deletedLines: number | undefined;
+}): ReactNode {
+  if (addedLines === undefined && deletedLines === undefined) {
+    return null;
+  }
+  return (
+    <span className={styles.counts}>
+      <span className={styles.added}>{`+${formatNumber(addedLines ?? 0)}`}</span>
+      <span className={styles.removed}>{`−${formatNumber(deletedLines ?? 0)}`}</span>
+    </span>
+  );
 }
 
 function LinkedPath({ path }: { readonly path: string }): ReactNode {
   const { t } = useMessages(messages);
   const open = useFileLink(path);
   if (open === undefined) {
-    return <span style={PATH_TEXT_STYLE}>{path}</span>;
+    return <span className={styles.pathText}>{path}</span>;
   }
   return (
     <button
       aria-label={t("openFile", path)}
+      className={styles.pathLink}
       onClick={(event) => {
         open(undefined, event.currentTarget);
       }}
-      style={PATH_BUTTON_STYLE}
       type="button"
     >
       {path}
@@ -254,31 +157,85 @@ function LinkedPath({ path }: { readonly path: string }): ReactNode {
 function DiffGutter({
   sign,
   line,
+  lineWidth,
   file,
+  linkLines,
 }: {
   readonly sign: string;
   readonly line: number | undefined;
+  readonly lineWidth: number;
   readonly file: string;
+  readonly linkLines: boolean;
 }): ReactNode {
   const { t } = useMessages(messages);
   const open = useFileLink(file);
   if (sign.length === 0) {
     return null;
   }
-  if (open === undefined || line === undefined) {
-    return <span style={LINE_GUTTER_TEXT_STYLE}>{sign}</span>;
+  if (line === undefined) {
+    const pad = lineWidth > 0 ? " ".repeat(lineWidth) : "";
+    return <span className={styles.gutter}>{`${sign}${pad}`}</span>;
+  }
+  const numberText = String(line);
+  const pad = " ".repeat(Math.max(0, lineWidth - numberText.length));
+  if (!linkLines || open === undefined) {
+    return <span className={styles.gutter}>{`${sign}${pad}${numberText}`}</span>;
   }
   return (
     <button
       aria-label={t("openLine", line)}
+      className={styles.lineLink}
+      data-apply-edits-line={line}
       onClick={(event) => {
         open(line, event.currentTarget);
       }}
-      style={LINE_GUTTER_BUTTON_STYLE}
       type="button"
     >
-      {sign}
+      {`${sign}${pad}`}
+      <span className={styles.lineNumber}>{numberText}</span>
     </button>
+  );
+}
+
+function ErrorBlock({ text }: { readonly text: string }): ReactNode {
+  const { t } = useMessages(messages);
+  const [expanded, setExpanded] = useState(false);
+  const lines = useMemo(() => linesOf(text), [text]);
+  const cut = lines.length > DEFAULT_COLLAPSED_LINES;
+  const visibleText = useMemo(() => {
+    if (expanded || !cut) {
+      return text;
+    }
+    return lines.slice(0, DEFAULT_COLLAPSED_LINES).join("\n");
+  }, [cut, expanded, lines, text]);
+  const snippetState = resolveSnippetState(expanded, cut);
+
+  return (
+    <section className={styles.section} data-apply-edits-error="">
+      <div className={styles.head}>
+        <span className={styles.label}>{t("error")}</span>
+        <CopyButton aria-label={t("copy")} density="compact" value={text} />
+      </div>
+      <CodeSnippet className={styles.snippet} data-apply-edits-state={snippetState}>
+        <span className={styles.lines}>{visibleText}</span>
+      </CodeSnippet>
+      {cut ? (
+        <Button
+          aria-expanded={expanded}
+          className={styles.toggle}
+          density="compact"
+          hierarchy="tertiary"
+          iconEnd={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
+          onClick={() => {
+            setExpanded((current) => !current);
+          }}
+        >
+          {expanded
+            ? t("showFirstLines", DEFAULT_COLLAPSED_LINES)
+            : t("showAllLines", lines.length)}
+        </Button>
+      ) : null}
+    </section>
   );
 }
 
@@ -303,6 +260,8 @@ function FileDiffBlock({
     }
     return sliceParsedDiff(parsed, DEFAULT_COLLAPSED_LINES);
   }, [cut, expanded, parsed]);
+  const lineWidth = useMemo(() => maxLineNumberWidth(visible.lines), [visible.lines]);
+  const snippetState = resolveSnippetState(expanded, cut);
 
   const language = codeLanguage(filePath);
   const oldColors = useCodeColors(visible.oldText, language, sideShown(visible, "oldIndex", shown));
@@ -326,31 +285,45 @@ function FileDiffBlock({
       const entry = visible.lines[index];
       const kind = entry?.kind ?? "same";
       return (
-        <span data-diff={kind} style={DIFF_LINE_STYLES[kind]}>
+        <span className={styles.diffLine} data-diff={kind}>
           <DiffGutter
             file={filePath}
-            line={linkLines ? entry?.line : undefined}
+            line={entry?.line}
+            lineWidth={lineWidth}
+            linkLines={linkLines}
             sign={entry?.sign ?? ""}
           />
           {content}
         </span>
       );
     },
-    [filePath, linkLines, visible],
+    [filePath, lineWidth, linkLines, visible],
   );
 
   return (
-    <Stack gap="xxSmall">
-      <div style={DIFF_HEAD_STYLE}>
-        <span>{t("changes")}</span>
+    <section className={styles.section}>
+      <div className={styles.head}>
+        <span className={styles.label}>{t("changes")}</span>
         <CopyButton aria-label={t("copy")} density="compact" value={diffText} />
       </div>
-      <CodeSnippet data-language="diff">
-        <CodeLines colors={colors} line={renderLine} lines={visible.contents} onShown={setShown} />
+      <CodeSnippet
+        className={styles.snippet}
+        data-apply-edits-state={snippetState}
+        data-language="diff"
+      >
+        <span className={styles.lines} data-apply-edits-lines="">
+          <CodeLines
+            colors={colors}
+            line={renderLine}
+            lines={visible.contents}
+            onShown={setShown}
+          />
+        </span>
       </CodeSnippet>
       {cut ? (
         <Button
           aria-expanded={expanded}
+          className={styles.toggle}
           density="compact"
           hierarchy="tertiary"
           iconEnd={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
@@ -363,7 +336,7 @@ function FileDiffBlock({
             : t("showAllLines", parsed.lines.length)}
         </Button>
       ) : null}
-    </Stack>
+    </section>
   );
 }
 
@@ -376,19 +349,21 @@ function FilePathHeader({
 }): ReactNode {
   const sourceRemoved = committed && (file.operation === "delete" || file.operation === "move");
   return (
-    <div style={PATH_GROUP_STYLE}>
+    <div className={styles.pathGroup}>
       {sourceRemoved ? (
-        <span style={PATH_TEXT_STYLE}>{file.path}</span>
+        <span className={styles.pathText}>{file.path}</span>
       ) : (
         <LinkedPath path={file.path} />
       )}
       {file.moveTo === undefined ? null : (
         <>
-          <span aria-hidden="true">{"->"}</span>
+          <span aria-hidden="true" className={styles.moveArrow}>
+            {"→"}
+          </span>
           {committed ? (
             <LinkedPath path={file.moveTo} />
           ) : (
-            <span style={PATH_TEXT_STYLE}>{file.moveTo}</span>
+            <span className={styles.pathText}>{file.moveTo}</span>
           )}
         </>
       )}
@@ -396,42 +371,95 @@ function FilePathHeader({
   );
 }
 
-function FileReceiptCard({ file }: { readonly file: ParsedFileReceipt }): ReactNode {
+function FileMeta({
+  file,
+  showPreviewBadge,
+}: {
+  readonly file: ParsedFileReceipt;
+  readonly showPreviewBadge: boolean;
+}): ReactNode {
   const { t } = useMessages(messages);
-  const hasCounts = file.addedLines !== undefined || file.deletedLines !== undefined;
-  const committed = file.status === "applied" && !file.preview;
+  return (
+    <div className={styles.metaGroup}>
+      <LineCounts addedLines={file.addedLines} deletedLines={file.deletedLines} />
+      {showPreviewBadge ? (
+        <span className={styles.badge} data-tone="information">
+          {t("preview")}
+        </span>
+      ) : null}
+      <span className={styles.badge} data-tone={statusBadgeTone(file.status)}>
+        {t(file.status)}
+      </span>
+    </div>
+  );
+}
+
+function FileBodyContent({
+  file,
+  committed,
+}: {
+  readonly file: ParsedFileReceipt;
+  readonly committed: boolean;
+}): ReactNode {
+  const { t } = useMessages(messages);
   const linkTarget = file.moveTo ?? file.path;
 
   return (
-    <div data-apply-edits-file={file.path} style={CARD_STYLE}>
-      <div style={HEADER_ROW_STYLE}>
-        <FilePathHeader committed={committed} file={file} />
-        <div style={META_GROUP_STYLE}>
-          {hasCounts ? (
-            <span style={PATH_TEXT_STYLE}>
-              {`+${file.addedLines ?? 0}/-${file.deletedLines ?? 0}`}
-            </span>
-          ) : null}
-          {file.preview ? <span style={PREVIEW_BADGE_STYLE}>{t("preview")}</span> : null}
-          <span style={statusBadgeStyle(file.status)}>{t(file.status)}</span>
-        </div>
-      </div>
-
+    <>
       {file.warnings.length > 0 ? (
-        <ul aria-label={t("warnings")} style={WARNING_LIST_STYLE}>
+        <ul aria-label={t("warnings")} className={styles.warnings}>
           {file.warnings.map((warning, index) => (
             <li key={`${file.path}-warn-${index}`}>{warning}</li>
           ))}
         </ul>
       ) : null}
-
       {file.diff.length > 0 ? (
         <FileDiffBlock diffText={file.diff} filePath={linkTarget} linkLines={committed} />
       ) : null}
       {file.diff.length === 0 && file.diffTruncated ? (
-        <span style={DIFF_HEAD_STYLE}>{t("diffTruncated")}</span>
+        <p className={styles.note}>{t("diffTruncated")}</p>
       ) : null}
-    </div>
+    </>
+  );
+}
+
+function FileReceiptItem({
+  file,
+  single,
+  batchPreview,
+}: {
+  readonly file: ParsedFileReceipt;
+  readonly single: boolean;
+  readonly batchPreview: boolean;
+}): ReactNode {
+  const committed = file.status === "applied" && !file.preview;
+  const hasBody = file.warnings.length > 0 || file.diff.length > 0 || file.diffTruncated;
+  const showPreviewBadge = file.preview && !batchPreview;
+
+  if (single) {
+    return (
+      <div className={styles.fileSingle} data-apply-edits-file={file.path}>
+        <div className={styles.fileSingleHeader}>
+          <FilePathHeader committed={committed} file={file} />
+          <FileMeta file={file} showPreviewBadge={showPreviewBadge} />
+        </div>
+        <FileBodyContent committed={committed} file={file} />
+      </div>
+    );
+  }
+
+  return (
+    <article className={styles.fileCard} data-apply-edits-file={file.path}>
+      <div className={styles.fileCardHeader}>
+        <FilePathHeader committed={committed} file={file} />
+        <FileMeta file={file} showPreviewBadge={showPreviewBadge} />
+      </div>
+      {hasBody ? (
+        <div className={styles.fileCardBody}>
+          <FileBodyContent committed={committed} file={file} />
+        </div>
+      ) : null}
+    </article>
   );
 }
 
@@ -440,26 +468,37 @@ function EditBatchDetail({ call }: { readonly call: ToolCall }): ReactNode {
   const parsed = useMemo(() => parseBatchDetails(call.details), [call.details]);
   const error = callErrorText(call, parsed);
   const hasFiles = parsed !== undefined && parsed.files.length > 0;
+  const singleFile = parsed !== undefined && parsed.files.length === 1;
+  const batchPreview = parsed?.preview === true;
 
   return (
     <FileLinks session={call.session}>
-      <Stack data-apply-edits-detail="" gap="xSmall">
-        {parsed?.preview === true ? (
-          <div style={PREVIEW_BANNER_STYLE}>
-            <span style={PREVIEW_BADGE_STYLE}>{t("preview")}</span>
-            <span>{t("previewNote")}</span>
+      <div className={styles.detail} data-apply-edits-detail="">
+        {batchPreview ? (
+          <div className={styles.previewBanner}>
+            <span className={styles.badge} data-tone="information">
+              {t("preview")}
+            </span>
+            <p className={styles.note}>{t("previewNote")}</p>
           </div>
         ) : null}
-        {error === undefined ? null : <ErrorLine text={error} />}
+        {error === undefined ? null : <ErrorBlock text={error} />}
         {hasFiles
           ? parsed.files.map((file, index) => (
-              <FileReceiptCard file={file} key={`${file.path}-${index}`} />
+              <FileReceiptItem
+                batchPreview={batchPreview}
+                file={file}
+                key={`${file.path}-${index}`}
+                single={singleFile}
+              />
             ))
           : null}
         {!hasFiles && error === undefined && call.output.length > 0 ? (
-          <CodeSnippet>{call.output}</CodeSnippet>
+          <CodeSnippet className={styles.snippet}>
+            <span className={styles.lines}>{call.output}</span>
+          </CodeSnippet>
         ) : null}
-      </Stack>
+      </div>
     </FileLinks>
   );
 }

@@ -901,7 +901,7 @@ async function violations(entries: string[], kind: "native" | "durable" | "sourc
     const parsed = parseSync(path, await readFile(path, "utf8"));
     assert.deepEqual(parsed.errors, [], path);
     const dependency = (name: string) => {
-      if (name.startsWith(".")) {
+      if (name.startsWith(".") && !name.endsWith(".css")) {
         pending.add(resolve(dirname(path), name));
       }
       const forbidden = kind === "source" ? sourceImports : hostImports;

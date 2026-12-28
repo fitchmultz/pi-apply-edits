@@ -7,8 +7,6 @@ import {
   type EnvFileInfo,
 } from "./types.ts";
 
-/** Maximum file size read into memory for an `ExecutionEnv` edit (16 MiB). */
-const MAX_ENV_FILE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 1024 * 1024;
 
 export interface EnvFileSnapshot {
@@ -111,11 +109,6 @@ export async function readRegularFileBytes(
     if (initial.value.kind !== "file") {
       throw new Error(`Target is not a regular file: ${displayPath}. No changes were written.`);
     }
-    if (initial.value.size > MAX_ENV_FILE_BYTES) {
-      throw new Error(
-        `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${initial.value.size} bytes): ${displayPath}. No changes were written.`,
-      );
-    }
     const chunks: Uint8Array[] = [];
     let totalBytes = 0;
     while (totalBytes < initial.value.size) {
@@ -129,11 +122,6 @@ export async function readRegularFileBytes(
         break;
       }
       totalBytes += read.value.byteLength;
-      if (totalBytes > MAX_ENV_FILE_BYTES) {
-        throw new Error(
-          `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit: ${displayPath}. No changes were written.`,
-        );
-      }
       chunks.push(read.value);
     }
     const after = await reader.info(context);

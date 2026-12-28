@@ -1,5 +1,5 @@
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
-import { EditIcon } from "@earendil-works/pi-roam/v1/web";
+import { CheckRow, EditIcon } from "@earendil-works/pi-roam/v1/web";
 import { switchesPage } from "@earendil-works/pi-roam/v1/web/harness";
 import { toolCard } from "@earendil-works/pi-roam/v1/web/transcript";
 import { APPLY_EDITS_CARDS } from "./cards.tsx";
@@ -8,6 +8,7 @@ import { messages } from "./messages.ts";
 
 export default defineFacet((_host, self) => {
   switchesPage(self, ApplyEditsToolsKind, {
+    makeRow: CheckRow,
     title: messages.message("kindTitle"),
     icon: EditIcon,
     note: messages.message("toolsNote"),
