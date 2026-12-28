@@ -401,6 +401,13 @@ function retryReplacementIsFaithful(content: string, start: number, newText: str
   return uniform === local;
 }
 
+function prefixedReplacement(content: string, item: Replacement, rawPrefix: string): string {
+  // The original replacement consumes the CR before a matched LF when it supplies a newline.
+  const joinsCrLf = rawPrefix.endsWith("\r") && content[item.matchStart] === "\n";
+  const prefix = joinsCrLf && /^[\r\n]/.test(item.text) ? rawPrefix.slice(0, -1) : rawPrefix;
+  return prefix + item.text;
+}
+
 function prefixRetryIsFaithful(
   scope: TargetedScope,
   item: Replacement,
@@ -411,7 +418,9 @@ function prefixRetryIsFaithful(
   }
   const rawPrefix = scope.content.slice(anchor.start, item.matchStart);
   const newText =
-    scope.mode === "replace" || scope.mode === "range-start" ? rawPrefix + item.text : item.text;
+    scope.mode === "replace" || scope.mode === "range-start"
+      ? prefixedReplacement(scope.content, item, rawPrefix)
+      : item.text;
   return retryReplacementIsFaithful(scope.content, anchor.start, newText);
 }
 
@@ -537,7 +546,7 @@ function formatPrefix(
   const retry = `Retry for line ${line}: ${anchor}`;
   const recipe =
     scope.mode === "replace" || scope.mode === "range-start"
-      ? `${retry}\n${boundedNewTextRecipe(match, line, rawPrefix + item.text, "prefix")}`
+      ? `${retry}\n${boundedNewTextRecipe(match, line, prefixedReplacement(scope.content, item, rawPrefix), "prefix")}`
       : retry;
   return depth === 0 || utf8ByteLength(prefix) + utf8ByteLength(anchor) > EXCERPT_BYTES
     ? recipe

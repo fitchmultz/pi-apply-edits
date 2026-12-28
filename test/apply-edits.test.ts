@@ -1024,6 +1024,35 @@ for (const fixture of [
   });
 }
 
+nodeTest("a prefix retry starting on the LF of a CRLF replaces the whole line ending", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "file.ts");
+    const original = "header\r\nx\r\nmid\r\nx\r\ntail";
+    await writeFile(path, original);
+    const replace = (edit: TargetedEdit) =>
+      replaceTextInFiles({ files: [{ path, edits: [edit] }] }, directory);
+    const refused = await replace({ oldText: "\nx", newText: "\ny" });
+    const error = refused.details.error ?? "";
+    assert.match(error, /oldText matched 2 locations/);
+    assert.deepEqual(refused.details.modifiedFiles, []);
+    assert.equal(await readFile(path, "utf8"), original);
+    const recipe = (label: string): string => {
+      const line = error.split("\n").find((entry) => entry.startsWith(label));
+      assert(line !== undefined, error);
+      const value: unknown = JSON.parse(line.slice(label.length));
+      assert(typeof value === "string");
+      return value;
+    };
+    const retry = await replace({
+      oldText: recipe("Retry for line 1: "),
+      newText: recipe("newText for line 1: "),
+    });
+    assert.equal(retry.details.error, undefined, retry.summary);
+    assert.deepEqual(retry.details.modifiedFiles, [await realpath(path)]);
+    assert.deepEqual(await readFile(path), Buffer.from("header\r\ny\r\nmid\r\nx\r\ntail"));
+  });
+});
+
 nodeTest("ambiguous exact matches in half a million lines fit in a small heap", async () => {
   await inTemporaryDirectory(async (directory) => {
     const path = join(directory, "file.txt");

@@ -3,7 +3,7 @@ import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { applyPatchToFiles, replaceTextInFiles } from "../src/apply-edits.ts";
+import { applyPatchToFiles, replaceTextInFiles, writeFiles } from "../src/apply-edits.ts";
 import { setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
 
 // Model Pi's request-order reservation: enqueue on every key before waiting on any.
@@ -30,6 +30,21 @@ function resetQueues(): void {
   requests.length = 0;
   setDefaultMutationQueueAdapter({ withFileMutationQueue, withFileMutationQueues });
 }
+
+nodeTest("an atomic host reserves both spellings of a prospective create", async (t) => {
+  resetQueues();
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-atomic-create-")));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await symlink(".", join(cwd, "alias"), "dir");
+  const target = join(cwd, "file");
+  const result = await writeFiles(
+    { files: [{ path: "alias/file", content: "ours", mode: "create" }] },
+    cwd,
+  );
+  assert.equal(result.details.error, undefined, result.summary);
+  assert.deepEqual(requests, [[join(cwd, "alias/file"), target]]);
+  assert.equal(await readFile(target, "utf8"), "ours");
+});
 
 nodeTest("two link entries sharing a target reserve one physical queue", async (t) => {
   resetQueues();

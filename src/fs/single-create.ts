@@ -69,8 +69,6 @@ class SingleCreation {
   private publication: CreatePublication = { kind: "not-visible" };
   /** `pending` means uncommitted cleanup still owns the private source; nothing else may touch it. */
   private sourceCleanup: "pending" | "finished" = "pending";
-  private temporaryCleanupSettled = false;
-  private temporaryCleanupFailed = false;
   private readonly warnings: string[] = [];
 
   constructor(
@@ -180,7 +178,7 @@ class SingleCreation {
       if (!fallbackAllowed(error)) {
         throw error;
       }
-      await this.cleanupPrivateSource();
+      await this.cleanupUnpublishedSource("before-fallback");
       const outcome = await publishExclusiveCreate(
         this.plan,
         this.bytes,
@@ -298,44 +296,35 @@ class SingleCreation {
 
   private async cleanupCommittedSource(): Promise<void> {
     this.sourceCleanup = "finished";
-    await this.cleanupPrivateSource();
-  }
-
-  private async cleanupPrivateSource(): Promise<void> {
-    if (!this.temporaryCleanupSettled) {
-      this.temporaryCleanupSettled = true;
-      if (this.temporaryIdentity) {
-        try {
-          const outcome = await unlinkOwnedPath(
-            this.temporary,
-            this.temporaryIdentity,
-            "Temporary create file",
-          );
-          if (outcome.kind === "unlinked") {
-            this.temporaryIdentity = undefined;
-          } else {
-            this.warnings.push(
-              `The file was created, but its temporary link is no longer at ${this.temporary}; its location is uncertain and the created file may remain hard-linked to it.`,
-            );
-          }
-        } catch (error) {
-          this.temporaryCleanupFailed = true;
+    const stats = this.temporaryDirectoryStats;
+    if (!stats) {
+      return;
+    }
+    if (this.temporaryIdentity) {
+      try {
+        const outcome = await unlinkOwnedPath(
+          this.temporary,
+          this.temporaryIdentity,
+          "Temporary create file",
+        );
+        if (outcome.kind !== "unlinked") {
           this.warnings.push(
-            `The file was created, but its temporary link's cleanup failed and its final state is unknown; it may remain at ${this.temporary} or elsewhere, possibly hard-linked to the created file, or only leftover temporary directories may remain: ${errorMessage(error)}`,
+            `The file was created, but its temporary link is no longer at ${this.temporary}; its location is uncertain and the created file may remain hard-linked to it.`,
           );
         }
-      }
-    }
-    if (this.temporaryDirectoryStats && !this.temporaryCleanupFailed) {
-      const stats = this.temporaryDirectoryStats;
-      try {
-        await rmdirOwnedPath(this.temporaryDirectory, stats, "Temporary create directory");
-        this.temporaryDirectoryStats = undefined;
       } catch (error) {
         this.warnings.push(
-          `The file was created, but its temporary directory remains at ${this.temporaryDirectory}: ${errorMessage(error)}`,
+          `The file was created, but its temporary link's cleanup failed and its final state is unknown; it may remain at ${this.temporary} or elsewhere, possibly hard-linked to the created file, or only leftover temporary directories may remain: ${errorMessage(error)}`,
         );
+        return;
       }
+    }
+    try {
+      await rmdirOwnedPath(this.temporaryDirectory, stats, "Temporary create directory");
+    } catch (error) {
+      this.warnings.push(
+        `The file was created, but its temporary directory remains at ${this.temporaryDirectory}: ${errorMessage(error)}`,
+      );
     }
   }
 
@@ -346,22 +335,8 @@ class SingleCreation {
     if (this.sourceCleanup !== "pending") {
       return;
     }
-    const failures: string[] = [];
-    const temporaryFailure = await this.removeTemporary();
-    if (temporaryFailure !== undefined) {
-      failures.push(temporaryFailure);
-    }
-    if (this.temporaryDirectoryStats && !this.temporaryCleanupFailed) {
-      try {
-        await rmdirOwnedPath(
-          this.temporaryDirectory,
-          this.temporaryDirectoryStats,
-          "Temporary create directory",
-        );
-      } catch (error) {
-        failures.push(`${this.temporaryDirectory}: ${errorMessage(error)}`);
-      }
-    }
+    await this.cleanupUnpublishedSource("failed");
+    const failures = this.warnings;
     try {
       await this.traversal.remove();
     } catch (error) {
@@ -375,23 +350,42 @@ class SingleCreation {
     }
   }
 
-  private async removeTemporary(): Promise<string | undefined> {
-    if (!this.temporaryIdentity) {
+  private async cleanupUnpublishedSource(reason: "before-fallback" | "failed"): Promise<void> {
+    const stats = this.temporaryDirectoryStats;
+    if (!stats) {
       return;
     }
-    try {
-      const outcome = await unlinkOwnedPath(
-        this.temporary,
-        this.temporaryIdentity,
-        "Temporary create file",
-      );
-      if (outcome.kind !== "unlinked") {
-        return `the temporary create file is no longer at ${this.temporary}; its location is uncertain and its content may remain elsewhere`;
+    // Consume cleanup ownership before fallback, even if an entry has moved or cleanup fails.
+    this.temporaryDirectoryStats = undefined;
+    if (this.temporaryIdentity) {
+      try {
+        const outcome = await unlinkOwnedPath(
+          this.temporary,
+          this.temporaryIdentity,
+          "Temporary create file",
+        );
+        if (outcome.kind === "unlinked") {
+          this.temporaryIdentity = undefined;
+        } else {
+          this.warnings.push(
+            `the temporary create file is no longer at ${this.temporary}; its location is uncertain and its content may remain elsewhere`,
+          );
+        }
+      } catch (error) {
+        const label =
+          reason === "before-fallback"
+            ? "the unpublished temporary link"
+            : "the temporary create file";
+        this.warnings.push(
+          `${label}'s cleanup failed and its final state is unknown; it may remain at ${this.temporary} or elsewhere, or only leftover temporary directories may remain: ${errorMessage(error)}`,
+        );
+        return;
       }
-    } catch (error) {
-      this.temporaryCleanupFailed = true;
-      return `the temporary create file's cleanup failed and its final state is unknown; it may remain at ${this.temporary} or elsewhere, or only leftover temporary directories may remain: ${errorMessage(error)}`;
     }
-    return;
+    try {
+      await rmdirOwnedPath(this.temporaryDirectory, stats, "Temporary create directory");
+    } catch (error) {
+      this.warnings.push(`${this.temporaryDirectory}: ${errorMessage(error)}`);
+    }
   }
 }

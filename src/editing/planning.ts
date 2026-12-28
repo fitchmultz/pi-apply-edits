@@ -19,6 +19,7 @@ import type {
   ReadonlyFileSnapshot,
   ReadonlyNewFilePlan,
 } from "../fs/contracts.ts";
+import { assertNewFilePublishable } from "../fs/planning.ts";
 import {
   assertPlannedPathBudget,
   assertReplacementPathBudget,
@@ -271,7 +272,9 @@ async function assertPublicationSupported(
   switch (plan.operation) {
     case "delete":
     case "no_change":
+      return;
     case "create":
+      await assertNewFilePublishable(plan.createPlan, false);
       return;
     case "move":
       if (plan.snapshot !== undefined) {

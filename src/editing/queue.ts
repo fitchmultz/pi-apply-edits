@@ -2,7 +2,6 @@ import { addAbortListener } from "node:events";
 import type { BigIntStats } from "node:fs";
 import { lstat, opendir, readlink, realpath } from "node:fs/promises";
 import { basename, dirname, join, sep, win32 } from "node:path";
-import { foldName } from "../fs/entry-respelling.ts";
 import { isMissingPathError, throwIfAborted } from "../fs/errors.ts";
 import {
   assertNotDanglingSymbolicLink,
@@ -13,6 +12,7 @@ import {
   relativePath,
 } from "../native-path.ts";
 import { required } from "./contracts.ts";
+import { foldName } from "./text.ts";
 
 export interface MutationQueueAdapter {
   readonly withFileMutationQueue: <T>(filePath: string, fn: () => Promise<T>) => Promise<T>;
@@ -263,7 +263,9 @@ async function contentQueueKeys(key: string, needsCreateLock: boolean): Promise<
 async function prospectiveQueueKeys(canonical: string, resolvedPath: string): Promise<QueueKeys> {
   const targetKey = await normalizeLockKey(canonical);
   const lexicalPath = join(resolvedPath);
-  if (lexicalPath === canonical) {
+  // If the file appears before Pi resolves the paths, both spellings can become
+  // one key. Only an atomic host reservation can deduplicate them without waiting on itself.
+  if (lexicalPath === canonical || typeof defaultQueues.withFileMutationQueues !== "function") {
     return { targetKey, queueKeys: [canonical], needsCreateLock: true };
   }
   return { targetKey, queueKeys: [canonical, lexicalPath], needsCreateLock: true };

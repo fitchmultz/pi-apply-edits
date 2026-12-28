@@ -222,7 +222,7 @@ nodeTest(
       assert.deepEqual(toolGuidelines.apply_patch, ["foreign rule"]);
       assert.equal(toolGuidelines.write_files, undefined);
       assert.deepEqual(toolGuidelines.replace_text, [
-        "Use replace_text for repeats or ranges. Preview only when needed. Raw patch text always applies immediately without preview.",
+        "Use replace_text for repeats or ranges. Preview only when needed.",
         "existing rule",
       ]);
     }
@@ -362,7 +362,7 @@ nodeTest(
           preserveFormatting: "false",
         },
       ],
-      preview: "true",
+      preview: true,
     });
     assert.throws(
       () =>
@@ -412,11 +412,29 @@ nodeTest("nested patch forms bind once and reject ambiguous or mistyped input", 
   }
   assert.throws(() => prepare({ patch: input, input }), /both input and patch/);
   assert.throws(() => prepare({ patch: input, input: null }), /both input and patch/);
-  assert.deepEqual(prepare({ patch: input, preview: "false" }), {
-    ...canonical,
-    preview: "false",
-  });
-  assert.deepEqual(prepare({ patch: input, preview: 0 }), { ...canonical, preview: 0 });
+  for (const preview of [false, "false", "FALSE", "0", 0]) {
+    assert.deepEqual(prepare({ patch: input, preview }), { ...canonical, preview: false });
+  }
+  assert.deepEqual(prepare({ patch: input, preview: undefined }), canonical);
+});
+
+nodeTest("preview coercion protects writes even without host validation", async (t) => {
+  const { session } = await harness(t);
+  const ctx = session.extensionRunner.createToolContext("preview", undefined);
+  const [, , write] = createEditingTools(() => ctx.cwd);
+  assert(write.prepareArguments);
+  const files = [{ path: "preview.txt", content: "preview", mode: "create" }];
+  for (const preview of [true, "true", "TRUE", "1", 1]) {
+    const args = write.prepareArguments({ files, preview });
+    const result = await write.execute("preview", args, undefined, undefined, ctx);
+    assert.equal(result.details?.error, undefined);
+    assert.partialDeepStrictEqual(result.details, {
+      preview: true,
+      modifiedFiles: [],
+      files: [{ status: "unattempted" }],
+    });
+    await assert.rejects(readFile(join(ctx.cwd, "preview.txt")), { code: "ENOENT" });
+  }
 });
 
 nodeTest("raw-string apply_patch keeps its admission cwd across change_dir", async (t) => {
@@ -1340,8 +1358,12 @@ nodeTest("render headers mirror host preview coercion", async (t) => {
   const patchInput = "*** Begin Patch\n*** Update File: a.txt\n@@\n-a\n+b\n*** End Patch";
   const edits = [{ path: "a.txt", edits: [{ oldText: "a", newText: "b" }] }];
   const files = [{ path: "a.txt", content: "x", mode: "create" }];
+  assert.equal(label(renderApply, patchInput), "apply_patch a.txt");
+  assert.equal(label(renderApply, { patch: patchInput }), "apply_patch a.txt");
+  assert.equal(label(renderApply, { input: patchInput, patch: patchInput }), "apply_patch patch");
   for (const preview of [true, "true", "TRUE", "1", 1]) {
     assert.equal(label(renderApply, { input: patchInput, preview }), "apply_patch preview; a.txt");
+    assert.equal(label(renderApply, { patch: patchInput, preview }), "apply_patch preview; a.txt");
     assert.equal(label(renderReplace, { files: edits, preview }), "replace_text preview; a.txt");
     assert.equal(label(renderWrite, { files, preview }), "write_files preview; a.txt");
   }

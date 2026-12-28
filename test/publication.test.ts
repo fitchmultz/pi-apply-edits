@@ -2859,6 +2859,66 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "exclusive-create fallback attempts private directory cleanup only once",
+  { skip: process.platform === "android" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const originalLink = nodeFs.promises.link;
+      const originalRmdir = nodeFs.promises.rmdir;
+      let privateDirectory = "";
+      let attempts = 0;
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "link",
+            async (...args: Readonly<Parameters<typeof originalLink>>) => {
+              const source = filePath(args[0]);
+              if (basename(source) === "create") {
+                privateDirectory = dirname(source);
+                throw Object.assign(new Error("forced link failure"), { code: "EACCES" });
+              }
+              return originalLink(...args);
+            },
+          );
+          mock.method(
+            nodeFs.promises,
+            "rmdir",
+            async (...args: Readonly<Parameters<typeof originalRmdir>>) => {
+              if (filePath(args[0]) === privateDirectory) {
+                attempts++;
+                throw Object.assign(new Error("forced directory cleanup failure"), {
+                  code: "EACCES",
+                });
+              }
+              return originalRmdir(...args);
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.writeFiles(
+            { files: [{ path: "file", content: "ok\n", mode: "create" }] },
+            directory,
+          );
+          assert.equal(result.details.error, undefined, result.summary);
+          const file = singleDetails(result.details);
+          assert.equal(result.details.files[0]?.status, "applied");
+          assert.equal(attempts, 1);
+          assert.equal(
+            file.warnings.filter((warning) => warning.includes("forced directory cleanup failure"))
+              .length,
+            1,
+          );
+          assert.doesNotMatch(result.summary, /The file was created|hard-linked/);
+          assert.deepEqual(await readdir(privateDirectory), []);
+          assert.equal(await readFile(join(directory, "file"), "utf8"), "ok\n");
+        },
+      );
+    });
+  },
+);
+
 for (const linkCode of ["EIO", "EACCES"]) {
   nodeTest(
     `${linkCode === "EIO" ? "create failure" : "exclusive-create fallback success"} discloses an unverifiable temporary file`,
@@ -2899,6 +2959,8 @@ for (const linkCode of ["EIO", "EACCES"]) {
               { files: [{ path: "file", content: "secret\n", mode: "create" }] },
               directory,
             );
+            const result = await operation;
+            assert.doesNotMatch(result.summary, /The file was created|hard-linked/);
             if (linkCode === "EIO") {
               // Exhaustive link-error variants reject EIO without publishing, or verify the EACCES fallback below.
               // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
@@ -2910,7 +2972,6 @@ for (const linkCode of ["EIO", "EACCES"]) {
               // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
               await assert.rejects(lstat(join(directory, "file")), /ENOENT/);
             } else {
-              const result = await operation;
               // Exhaustive link-error variants verify the exclusive-write fallback's published bytes.
               // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
               assert.equal(await readFile(join(directory, "file"), "utf8"), "secret\n");

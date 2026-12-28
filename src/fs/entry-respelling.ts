@@ -1,6 +1,7 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, readdir, rename, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { foldName } from "../editing/text.ts";
 import type {
   MoveReplacement,
   ReadonlyEntryMovePlan,
@@ -17,23 +18,6 @@ import {
 } from "./observation.ts";
 import { publishReplacement } from "./replacement.ts";
 import { assertEntryCurrent, assertEntryParentCurrent } from "./snapshot.ts";
-
-/** APFS-faithful case folding for respelling checks and mutation queue keys. */
-export function foldName(name: string): string {
-  return Array.from(name.normalize("NFC"))
-    .map((character) => {
-      // APFS distinguishes dotless i; both sharp-S spellings fold to ss.
-      if (character === "ı") {
-        return character;
-      }
-      if (character === "ẞ") {
-        return "ss";
-      }
-      return character.toUpperCase().toLowerCase();
-    })
-    .join("")
-    .normalize("NFC");
-}
 
 /** Some filesystems, such as Linux vfat, treat a respelling as a rename onto itself and keep the old name. */
 class SpellingKeptError extends Error {}

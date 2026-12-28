@@ -20,6 +20,41 @@ import { setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
 
 setDefaultMutationQueueAdapter(pi);
 
+nodeTest(
+  "a single-key host cannot deadlock if a missing file appears under a directory symlink",
+  { timeout: 5000 },
+  async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-create-race-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await symlink(".", join(cwd, "alias"), "dir");
+    const target = join(cwd, "file");
+    const requests: string[] = [];
+    setDefaultMutationQueueAdapter({
+      withFileMutationQueue(path, hold) {
+        // Between discovery and Pi's realpath lookup both spellings become one queue key.
+        if (requests.length === 0) {
+          nodeFs.writeFileSync(target, "concurrent", { flag: "wx" });
+        }
+        requests.push(path);
+        return pi.withFileMutationQueue(path, hold);
+      },
+    });
+    t.after(() => setDefaultMutationQueueAdapter(pi));
+    const result = await writeFiles(
+      { files: [{ path: "alias/file", content: "ours", mode: "create" }] },
+      cwd,
+    );
+    assert.deepEqual(requests, [target]);
+    assert.match(result.details.error ?? "", /File now exists/);
+    assert.deepEqual(result.details.modifiedFiles, []);
+    assert.deepEqual(
+      result.details.files.map((file) => file.status),
+      ["failed"],
+    );
+    assert.equal(await readFile(target, "utf8"), "concurrent");
+  },
+);
+
 for (const operation of ["delete", "move"] as const) {
   nodeTest(
     `entry ${operation} queues a self-referential link without resolving its target`,

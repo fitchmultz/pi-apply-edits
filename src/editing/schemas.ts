@@ -335,28 +335,33 @@ export type PreparedStructuredArguments<Files extends readonly unknown[] = reado
     preview?: boolean | null | undefined;
   };
 
-function copyWithoutUndefinedPreview(
-  args: Readonly<Record<string, unknown>>,
-): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(args)) {
-    if (key === "preview" && value === undefined) {
-      continue;
-    }
-    Object.defineProperty(result, key, {
-      value,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+function normalizePreview(value: unknown): unknown {
+  const key = typeof value === "string" ? value.toLowerCase() : value;
+  if (key === "true" || key === "1" || key === 1) {
+    return true;
   }
-  return result;
+  if (key === "false" || key === "0" || key === 0) {
+    return false;
+  }
+  return value;
 }
 
-function withOptionalPreview(
+export function previewRequested(value: unknown): boolean {
+  return normalizePreview(value) === true;
+}
+
+function preparePreview(
   args: Readonly<Record<string, unknown>>,
-): Record<string, unknown> & { preview?: boolean | null | undefined } {
-  return copyWithoutUndefinedPreview(args);
+): Record<string, unknown> & { preview?: boolean | null } {
+  const { preview, ...fields } = args;
+  if (preview === undefined) {
+    return fields;
+  }
+  const normalized = normalizePreview(preview);
+  if (normalized !== null && typeof normalized !== "boolean") {
+    throw new Error("preview must be a boolean");
+  }
+  return { ...fields, preview: normalized };
 }
 
 export function normalizeStructuredArray(
@@ -398,7 +403,7 @@ export function preparePatchArguments(raw: unknown): PreparedPatchArguments {
   if (!isRecord(args) || typeof args.input !== "string") {
     throw new Error("input must be a patch string");
   }
-  return { ...withOptionalPreview(args), input: args.input };
+  return { ...preparePreview(args), input: args.input };
 }
 
 function prepareStructuredInput(raw: unknown): PreparedStructuredArguments {
@@ -409,7 +414,7 @@ function prepareStructuredInput(raw: unknown): PreparedStructuredArguments {
   if (files === undefined) {
     throw new Error("files must be an array");
   }
-  return { ...withOptionalPreview(raw), files };
+  return { ...preparePreview(raw), files };
 }
 
 function prepareFilePath(
@@ -503,9 +508,10 @@ export function prepareWriteFilesArguments(
 
 export function editingGuideline(writers: readonly string[], model: string, grep: boolean): string {
   const replace = writers.includes("replace_text");
+  const patch = writers.includes("apply_patch");
   const gemini = replace && /(?:^|\/)gemini(?:(?:-live)?-4(?:$|[.-])|-helium$)/i.test(model);
   const choices: string[] = [];
-  if (writers.includes("apply_patch")) {
+  if (patch) {
     choices.push(
       gemini
         ? "apply_patch for moves/deletes"
@@ -524,7 +530,10 @@ export function editingGuideline(writers: readonly string[], model: string, grep
   const lead = gemini
     ? `${locate}When sites are specified, leave related code alone even for consistency. Include distinctive text for repeats. Prefer`
     : "Use";
-  return `${lead} ${choices.join(", ")}. Preview only when needed. Raw patch text always applies immediately without preview.`;
+  const guideline = `${lead} ${choices.join(", ")}. Preview only when needed.`;
+  return patch
+    ? `${guideline} Raw patch text always applies immediately without preview.`
+    : guideline;
 }
 
 function extractSubjectTarget(
@@ -542,7 +551,7 @@ function extractSubjectTarget(
     return {
       count: operations.length,
       paths: paths.map((span) => span.path),
-      preview: normalized.preview === true,
+      preview: previewRequested(normalized.preview),
     };
   }
   if (!isRecord(args) || !Array.isArray(args.files)) {
@@ -555,7 +564,7 @@ function extractSubjectTarget(
     }
     paths.push(file.path);
   }
-  return { paths, count: paths.length, preview: args.preview === true };
+  return { paths, count: paths.length, preview: previewRequested(args.preview) };
 }
 
 function boundedPathTail(base: EditingSubject, firstPath: string): EditingSubject {

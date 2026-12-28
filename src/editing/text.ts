@@ -41,6 +41,23 @@ export function splitLines(text: string): TextLine[] {
   }
   return lines;
 }
+/** APFS-faithful case folding for respelling checks and mutation queue keys. */
+export function foldName(name: string): string {
+  return Array.from(name.normalize("NFC"))
+    .map((character) => {
+      // APFS distinguishes dotless i; both sharp-S spellings fold to ss.
+      if (character === "ı") {
+        return character;
+      }
+      if (character === "ẞ") {
+        return "ss";
+      }
+      return character.toUpperCase().toLowerCase();
+    })
+    .join("")
+    .normalize("NFC");
+}
+
 /** Normalize typographic punctuation and spaces without trimming content. */
 export function normalizeTypography(text: string): string {
   return text

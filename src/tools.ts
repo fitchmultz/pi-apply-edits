@@ -12,10 +12,12 @@ import {
 import { isRecord } from "./editing/contracts.ts";
 import {
   patchSchema,
+  normalizePatchArguments,
   normalizeStructuredArray,
   preparePatchArguments,
   prepareReplaceTextArguments,
   prepareWriteFilesArguments,
+  previewRequested,
   replaceTextSchema,
   writeFilesSchema,
 } from "./editing/schemas.ts";
@@ -239,9 +241,10 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
     renderCall(args, theme, context) {
       let paths = "patch";
       let parsed = false;
-      const rawArgs: unknown = args;
-      if (isRecord(rawArgs) && typeof rawArgs.input === "string") {
-        try {
+      let rawArgs: unknown = args;
+      try {
+        rawArgs = normalizePatchArguments(args);
+        if (isRecord(rawArgs) && typeof rawArgs.input === "string") {
           const operations = readPatch(rawArgs.input).operations;
           if (operations.length > 0) {
             const shown = operations.slice(0, 3).map((operation) => {
@@ -258,9 +261,9 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
             paths = `${shown.join(", ")}${overflow}`;
             parsed = true;
           }
-        } catch {
-          // Streaming input can be incomplete.
         }
+      } catch {
+        // Streaming input can be incomplete.
       }
       const previewPrefix =
         isRecord(rawArgs) && previewRequested(rawArgs.preview) ? "preview; " : "";
@@ -386,20 +389,6 @@ function structuredCallLabel(
     .join(", ");
   const overflow = files.length > 3 ? `, … ${files.length - 3} more` : "";
   return { label: `${previewPrefix}${paths}${overflow}`, hasPaths };
-}
-
-/** Match the host's boolean schema coercion used after prepareArguments. */
-function previewRequested(value: unknown): boolean {
-  if (typeof value === "boolean") {
-    return value;
-  }
-  if (typeof value === "number") {
-    return value === 1;
-  }
-  if (typeof value === "string") {
-    return value.toLowerCase() === "true" || value === "1";
-  }
-  return false;
 }
 
 function renderStructuredCall(
