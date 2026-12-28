@@ -589,8 +589,8 @@ function insertBeforeRetry(match: MatchResult, item: Replacement, anchor: Verifi
 function insertBeforeGuidance(match: MatchResult, suffixOnly: boolean): string {
   if (match.strategy === "indent-normalized") {
     return suffixOnly
-      ? 'Use a suffix retry string as oldText with insert: "before" and the emitted newText for line N:'
-      : 'Use each suffix Retry for line N directly as oldText with insert: "before" and the emitted newText for line N:';
+      ? 'Use a suffix retry string as oldText with insert: "before" and follow the newText guidance for line N:'
+      : 'Use each suffix Retry for line N directly as oldText with insert: "before" and follow the newText guidance for line N:';
   }
   return suffixOnly
     ? 'Use a suffix retry string as oldText with insert: "before" without changing newText:'

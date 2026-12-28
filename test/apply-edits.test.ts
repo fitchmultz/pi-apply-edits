@@ -2497,7 +2497,7 @@ nodeTest("indent-normalized insert-before suffix retries emit newText", () => {
   assert.match(error, /oldText matched 2 locations/);
   assert.match(
     error,
-    /Use a suffix retry string as oldText with insert: "before" and the emitted newText for line N:/,
+    /Use a suffix retry string as oldText with insert: "before" and follow the newText guidance for line N:/,
   );
   assert.doesNotMatch(error, /without changing newText/);
   const lines = error.split("\n");
