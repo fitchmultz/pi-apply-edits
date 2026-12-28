@@ -34,5 +34,5 @@ Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is 
 
 - Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) and [ISO C23 Engineering Standard](https://fitchhub.com/standards/c23.md) for native code and verification.
 - Docs: `npm run format:check`. Full gate: `PI_OFFLINE=1 npm run check:compat`.
-- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) and [adoption and exception record](docs/quality-qualification.md). `npm run check:compat` enforces policy, type-aware lint, formatting, build, compiler, `check:roam`, tests, and `npm pack --dry-run`.
+- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) and [adoption and exception record](docs/quality-qualification.md). `npm run check:compat` enforces policy, type-aware lint, formatting, build, compiler, `check:roam` (on Node `>=26.15.1`, matching `@earendil-works/pi-roam`), tests, and `npm pack --dry-run`. Run on Node `>=26.15.1` for full Roam CLI validation.
 - Reserve `nodeTest` for top-level `node:test` registration in `test/*.test.ts`; await or return nested subtests. Keep negative type cases in `*.test-d.ts` or `*.spec-d.ts`.

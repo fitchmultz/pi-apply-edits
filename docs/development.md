@@ -14,7 +14,7 @@ PI_OFFLINE=1 npm run check:compat
 `npm run check:compat` runs both phases of `scripts/check.ts`:
 
 - `npm run check:static` checks native C formatting (and Linux addon ELF/glibc constraints on Linux), then runs `policy:check`, `lint`, `format:check`, `quality:probes`, and `pack:check` (`npm pack --dry-run`) once.
-- `npm run check:runtime` runs native C23 static analysis and sanitizer/optimized fixtures on macOS and Linux, then executes gates in order: `build`, `typecheck`, `check:roam`, and finally the runtime test suites (`test/*.test.ts` excluding `quality*.test.ts`, ordered largest-first and run concurrently).
+- `npm run check:runtime` runs native C23 static analysis and sanitizer/optimized fixtures on macOS and Linux, then executes gates in order: `build`, `typecheck`, `check:roam` (when running Node `>=26.15.1`, matching `@earendil-works/pi-roam`; earlier Node releases skip only the CLI check and its CLI subtest), and finally the runtime test suites (`test/*.test.ts` excluding `quality*.test.ts`, ordered largest-first and run concurrently). Run `PI_OFFLINE=1 npm run check:compat` on Node `>=26.15.1` for full Roam CLI validation.
 
 Use `npm run lint:agent`, `npm run lint:fix`, `npm run format`, and `npm run check:roam` (`pi-roam plugin check .`) during iteration.
 
