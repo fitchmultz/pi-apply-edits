@@ -114,11 +114,11 @@ function createDirectEditingTool(
         await settled(held.ref.state, context);
       }
       if (!inEffect(held.thing)) {
-        throw forbidden(`apply-edits: ${name} comes from Apply Edits tools no longer in effect`);
+        throw forbidden(`apply-edits: ${name} is no longer available here`);
       }
       const liveUse = held.ref.state.value.kind === "live" ? withTicks(held.ref, "use") : undefined;
       if (liveUse === undefined) {
-        throw forbidden(`apply-edits: ${name} is no longer given here`);
+        throw forbidden(`apply-edits: ${name} is no longer available here`);
       }
       if (liveUse.disabled.value.some((entry) => entry === name)) {
         throw forbidden(`apply-edits: ${name} is switched off here`);
@@ -170,12 +170,15 @@ function createEditingPromptSection(
   return {
     key: "fitchmultz.apply-edits",
     tag: false,
-    render: ({ agent }) =>
-      renderEditingPromptSection(
-        agent.tools.map((tool) => tool.name),
-        agent.model?.modelId ?? "",
-        (toolName) => ownsEditingTool(agent, toolName, ownTools),
-      ),
+    render: ({ agent }) => {
+      const offered = agent.tools.map((tool) => tool.name);
+      const visible = offered.includes(roamWorker.CODEMODE_TOOL_NAME)
+        ? [...offered, ...agent.callable.map((tool) => tool.name)]
+        : offered;
+      return renderEditingPromptSection(visible, agent.model?.modelId ?? "", (toolName) =>
+        ownsEditingTool(agent, toolName, ownTools),
+      );
+    },
   };
 }
 

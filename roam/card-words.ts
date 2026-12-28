@@ -9,10 +9,10 @@ import type {
 import { type FileStatus, isRecord } from "../src/editing/contracts.ts";
 import { normalizePatchArguments } from "../src/editing/schemas.ts";
 import { readPatch } from "../src/patch/parser.ts";
+import type { ReadonlyPatchChunk } from "../src/patch/source.ts";
 import type { ApplyEditsTool } from "./contract.ts";
 import { messages } from "./messages.ts";
 
-const HUNK_HEADER = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/u;
 const FILE_STATUSES = new Set<string>([
   "applied",
   "unchanged",
@@ -24,7 +24,7 @@ const FILE_STATUSES = new Set<string>([
 export interface ParsedFileReceipt {
   readonly path: string;
   readonly operation: string | undefined;
-  readonly status: FileStatus;
+  readonly status: FileStatus | undefined;
   readonly preview: boolean;
   readonly moveTo: string | undefined;
   readonly addedLines: number | undefined;
@@ -32,9 +32,11 @@ export interface ParsedFileReceipt {
   readonly diff: string;
   readonly diffTruncated: boolean;
   readonly warnings: readonly string[];
+  readonly content: string | undefined;
+  readonly requested: boolean;
 }
 
-export interface ParsedBatchDetails {
+interface ParsedBatchDetails {
   readonly preview: boolean;
   readonly modifiedFiles: readonly string[];
   readonly files: readonly ParsedFileReceipt[];
@@ -48,134 +50,122 @@ interface TargetInfo {
   readonly pathTail: string | undefined;
 }
 
-export interface ParsedDiffLine {
-  readonly kind: "add" | "remove" | "same" | "hunk";
-  readonly sign: string;
-  readonly code: string;
-  readonly line: number | undefined;
-  readonly oldIndex: number | undefined;
-  readonly newIndex: number | undefined;
-  readonly plain: boolean;
-}
+export {
+  linesOf,
+  parseUnifiedDiff,
+  sliceParsedDiff,
+  type ParsedDiffLine,
+  type ParsedUnifiedDiff,
+} from "./diff-parser.ts";
 
-export interface ParsedUnifiedDiff {
-  readonly lines: readonly ParsedDiffLine[];
-  readonly contents: readonly string[];
-  readonly oldText: string;
-  readonly newText: string;
-}
+type EditingCardWords = Pick<ToolCard, "describe" | "running" | "description" | "file" | "summary">;
 
-export type EditingCardWords = Pick<
-  ToolCard,
-  "describe" | "running" | "description" | "file" | "summary"
->;
-
-type LabelMode = "done" | "running" | "failed";
+type LabelMode = "done" | "running" | "neutral";
 type ModeKeys<K extends string> = Readonly<Record<LabelMode, K>>;
 type ModePair<K extends string> = { readonly normal: ModeKeys<K>; readonly preview: ModeKeys<K> };
 
 const CARD_MESSAGES = {
   apply_patch: {
     single: {
-      normal: { done: "cardPatched", running: "cardPatching", failed: "cardPatchFailed" },
+      normal: { done: "cardPatched", running: "cardPatching", neutral: "cardPatch" },
       preview: {
         done: "cardPreviewedPatch",
         running: "cardPreviewingPatch",
-        failed: "cardPreviewPatchFailed",
+        neutral: "cardPreviewPatch",
       },
     },
     multi: {
       normal: {
         done: "cardPatchedFiles",
         running: "cardPatchingFiles",
-        failed: "cardPatchFailedFiles",
+        neutral: "cardPatchFiles",
       },
       preview: {
         done: "cardPreviewedPatchFiles",
         running: "cardPreviewingPatchFiles",
-        failed: "cardPreviewPatchFailedFiles",
+        neutral: "cardPreviewPatchFiles",
       },
     },
     empty: {
       normal: {
         done: "cardPatchedNothing",
         running: "cardPatchingNothing",
-        failed: "cardPatchFailedNothing",
+        neutral: "cardPatchNothing",
       },
       preview: {
         done: "cardPreviewedPatchNothing",
         running: "cardPreviewingPatchNothing",
-        failed: "cardPreviewPatchFailedNothing",
+        neutral: "cardPreviewPatchNothing",
       },
     },
     summaryKey: "appliedPatches",
   },
   replace_text: {
     single: {
-      normal: { done: "cardEdited", running: "cardEditing", failed: "cardEditFailed" },
+      normal: { done: "cardEdited", running: "cardEditing", neutral: "cardEdit" },
       preview: {
         done: "cardPreviewedEdit",
         running: "cardPreviewingEdit",
-        failed: "cardPreviewEditFailed",
+        neutral: "cardPreviewEdit",
       },
     },
     multi: {
       normal: {
         done: "cardEditedFiles",
         running: "cardEditingFiles",
-        failed: "cardEditFailedFiles",
+        neutral: "cardEditFiles",
       },
       preview: {
         done: "cardPreviewedEditFiles",
         running: "cardPreviewingEditFiles",
-        failed: "cardPreviewEditFailedFiles",
+        neutral: "cardPreviewEditFiles",
       },
     },
     empty: {
       normal: {
         done: "cardEditedNothing",
         running: "cardEditingNothing",
-        failed: "cardEditFailedNothing",
+        neutral: "cardEditNothing",
       },
       preview: {
         done: "cardPreviewedEditNothing",
         running: "cardPreviewingEditNothing",
-        failed: "cardPreviewEditFailedNothing",
+        neutral: "cardPreviewEditNothing",
       },
     },
     summaryKey: "ranTextReplacements",
   },
   write_files: {
     single: {
-      normal: { done: "cardWrote", running: "cardWriting", failed: "cardWriteFailed" },
+      normal: { done: "cardWrote", running: "cardWriting", neutral: "cardWrite" },
       preview: {
         done: "cardPreviewedWrite",
         running: "cardPreviewingWrite",
-        failed: "cardPreviewWriteFailed",
+        neutral: "cardPreviewWrite",
       },
     },
     multi: {
       normal: {
         done: "cardWroteFiles",
         running: "cardWritingFiles",
-        failed: "cardWriteFailedFiles",
+        neutral: "cardWriteFiles",
       },
       preview: {
         done: "cardPreviewedWriteFiles",
         running: "cardPreviewingWriteFiles",
-        failed: "cardPreviewWriteFailedFiles",
+        neutral: "cardPreviewWriteFiles",
       },
     },
     empty: {
       normal: {
         done: "cardWroteNothing",
         running: "cardWritingNothing",
-        failed: "cardWriteFailedNothing",
+        neutral: "cardWriteNothing",
       },
       preview: {
         done: "cardPreviewedWriteNothing",
         running: "cardPreviewingWriteNothing",
-        failed: "cardPreviewWriteFailedNothing",
+        neutral: "cardPreviewWriteNothing",
       },
     },
     summaryKey: "ranWriteBatches",
@@ -183,7 +173,7 @@ const CARD_MESSAGES = {
 } as const;
 
 function callFailed(status: CallStatus): boolean {
-  return status === "error" || status === "interrupted" || status === "cancelled";
+  return status === "error" || status === "interrupted";
 }
 
 function isFileStatus(value: unknown): value is FileStatus {
@@ -220,6 +210,8 @@ function parseFileReceipt(raw: unknown): ParsedFileReceipt | undefined {
   if (path === undefined || !isFileStatus(status)) {
     return undefined;
   }
+  const diffTruncated = raw.diffTruncated === true;
+  const diff = diffTruncated || typeof raw.diff !== "string" ? "" : raw.diff;
   return {
     path,
     operation: nonEmptyString(raw.operation),
@@ -228,9 +220,11 @@ function parseFileReceipt(raw: unknown): ParsedFileReceipt | undefined {
     moveTo: nonEmptyString(raw.moveTo),
     addedLines: finiteNumber(raw.addedLines),
     deletedLines: finiteNumber(raw.deletedLines),
-    diff: typeof raw.diff === "string" ? raw.diff : "",
-    diffTruncated: raw.diffTruncated === true,
+    diff,
+    diffTruncated,
     warnings: stringList(raw.warnings),
+    content: undefined,
+    requested: false,
   };
 }
 
@@ -251,6 +245,365 @@ export function parseBatchDetails(details: unknown): ParsedBatchDetails | undefi
     files,
     error: nonEmptyString(details.error),
   };
+}
+
+type RequestedOperation = "edit" | "rewrite" | "create" | "patch" | "delete" | "move";
+
+interface RequestedFile {
+  readonly path: string;
+  readonly operation: RequestedOperation;
+  readonly moveTo: string | undefined;
+  readonly diff: string;
+  readonly content: string | undefined;
+}
+
+interface RequestedBatch {
+  readonly preview: boolean;
+  readonly files: readonly RequestedFile[];
+}
+
+function textLines(text: string): readonly string[] {
+  if (text.length === 0) {
+    return [];
+  }
+  const normalized = text.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+  return trimmed.split("\n");
+}
+
+function signedReplacementDiff(oldText: string, newText: string): string {
+  const removed = textLines(oldText).map((line) => `-${line}`);
+  const added = textLines(newText).map((line) => `+${line}`);
+  return ["@@", ...removed, ...added].join("\n");
+}
+
+function patchAddDiff(content: string): string {
+  const lines = textLines(content);
+  if (lines.length === 0) {
+    return "";
+  }
+  return [`@@ -0,0 +1,${lines.length} @@`, ...lines.map((line) => `+${line}`)].join("\n");
+}
+
+function patchUpdateDiff(chunks: readonly ReadonlyPatchChunk[]): string {
+  const parts: string[] = [];
+  for (const chunk of chunks) {
+    const lines = chunk.anchors.length > 0 ? chunk.anchors.map((anchor) => `@@ ${anchor}`) : ["@@"];
+    for (const line of chunk.lines) {
+      lines.push(`${PATCH_LINE_SIGNS[line.kind]}${line.text}`);
+    }
+    parts.push(lines.join("\n"));
+  }
+  return parts.join("\n");
+}
+
+const PATCH_LINE_SIGNS: Readonly<Record<ReadonlyPatchChunk["lines"][number]["kind"], string>> = {
+  context: " ",
+  add: "+",
+  delete: "-",
+};
+
+function parsePatchRequest(args: Readonly<Record<string, unknown>>): RequestedBatch | undefined {
+  try {
+    const normalized = normalizePatchArguments(args);
+    if (!isRecord(normalized) || typeof normalized.input !== "string") {
+      return undefined;
+    }
+    const files: RequestedFile[] = [];
+    for (const operation of readPatch(normalized.input).operations) {
+      switch (operation.kind) {
+        case "add": {
+          files.push({
+            path: operation.path,
+            operation: "create",
+            moveTo: undefined,
+            diff: patchAddDiff(operation.content),
+            content: undefined,
+          });
+          break;
+        }
+        case "delete": {
+          files.push({
+            path: operation.path,
+            operation: "delete",
+            moveTo: undefined,
+            diff: "",
+            content: undefined,
+          });
+          break;
+        }
+        case "update": {
+          files.push({
+            path: operation.path,
+            operation: operation.moveTo === undefined ? "patch" : "move",
+            moveTo: operation.moveTo,
+            diff: patchUpdateDiff(operation.chunks),
+            content: undefined,
+          });
+          break;
+        }
+      }
+    }
+    return { preview: normalized.preview === true, files };
+  } catch {
+    return undefined;
+  }
+}
+
+function parseReplaceTextRequest(
+  args: Readonly<Record<string, unknown>>,
+): RequestedBatch | undefined {
+  if (!Array.isArray(args.files)) {
+    return undefined;
+  }
+  const files: RequestedFile[] = [];
+  for (const entry of args.files) {
+    if (!isRecord(entry)) {
+      continue;
+    }
+    const path = nonEmptyString(entry.path);
+    if (path === undefined || !Array.isArray(entry.edits)) {
+      continue;
+    }
+    const diffs: string[] = [];
+    for (const edit of entry.edits) {
+      if (!isRecord(edit) || typeof edit.oldText !== "string" || typeof edit.newText !== "string") {
+        continue;
+      }
+      diffs.push(signedReplacementDiff(edit.oldText, edit.newText));
+    }
+    files.push({
+      path,
+      operation: "edit",
+      moveTo: undefined,
+      diff: diffs.join("\n"),
+      content: undefined,
+    });
+  }
+  return { preview: args.preview === true, files };
+}
+
+function parseWriteFilesRequest(
+  args: Readonly<Record<string, unknown>>,
+): RequestedBatch | undefined {
+  if (!Array.isArray(args.files)) {
+    return undefined;
+  }
+  const files: RequestedFile[] = [];
+  for (const entry of args.files) {
+    if (!isRecord(entry)) {
+      continue;
+    }
+    const path = nonEmptyString(entry.path);
+    if (path === undefined || typeof entry.content !== "string") {
+      continue;
+    }
+    files.push({
+      path,
+      operation: entry.mode === "replace" ? "rewrite" : "create",
+      moveTo: undefined,
+      diff: "",
+      content: entry.content,
+    });
+  }
+  return { preview: args.preview === true, files };
+}
+
+function parseRequestedBatch(
+  tool: ApplyEditsTool,
+  args: Readonly<Record<string, unknown>>,
+): RequestedBatch | undefined {
+  switch (tool) {
+    case "apply_patch": {
+      return parsePatchRequest(args);
+    }
+    case "replace_text": {
+      return parseReplaceTextRequest(args);
+    }
+    case "write_files": {
+      return parseWriteFilesRequest(args);
+    }
+  }
+}
+
+export function reconstructBatchDetails(
+  tool: ApplyEditsTool,
+  call: ToolCall,
+): ParsedBatchDetails | undefined {
+  if (call.args.kind !== "object") {
+    return undefined;
+  }
+  const requested = parseRequestedBatch(tool, call.args.value);
+  if (requested === undefined || requested.files.length === 0) {
+    return undefined;
+  }
+  const files: ParsedFileReceipt[] = requested.files.map((file) => ({
+    path: file.path,
+    operation: file.operation,
+    status: undefined,
+    preview: requested.preview,
+    moveTo: file.moveTo,
+    addedLines: undefined,
+    deletedLines: undefined,
+    diff: file.diff,
+    diffTruncated: false,
+    warnings: [],
+    content: file.content,
+    requested: true,
+  }));
+  return {
+    preview: requested.preview,
+    modifiedFiles: [],
+    files,
+    error: undefined,
+  };
+}
+
+export type FileOutcomeKey =
+  | "applied"
+  | "unchanged"
+  | "failed"
+  | "unattempted"
+  | "uncertain"
+  | "preview"
+  | "deleted"
+  | "created"
+  | "moved"
+  | "rewritten"
+  | "updated"
+  | "wouldDelete"
+  | "wouldCreate"
+  | "wouldMove"
+  | "wouldRewrite"
+  | "wouldUpdate"
+  | "requested"
+  | "deleteRequested"
+  | "createRequested"
+  | "moveRequested"
+  | "rewriteRequested"
+  | "updateRequested";
+
+const PREVIEW_OUTCOMES: Readonly<Record<string, FileOutcomeKey>> = {
+  delete: "wouldDelete",
+  create: "wouldCreate",
+  move: "wouldMove",
+  rewrite: "wouldRewrite",
+  edit: "wouldUpdate",
+  patch: "wouldUpdate",
+};
+
+const APPLIED_OUTCOMES: Readonly<Record<string, FileOutcomeKey>> = {
+  delete: "deleted",
+  create: "created",
+  move: "moved",
+  rewrite: "rewritten",
+  edit: "updated",
+  patch: "updated",
+};
+
+const REQUESTED_OUTCOMES: Readonly<Record<string, FileOutcomeKey>> = {
+  delete: "deleteRequested",
+  create: "createRequested",
+  move: "moveRequested",
+  rewrite: "rewriteRequested",
+  edit: "updateRequested",
+  patch: "updateRequested",
+};
+
+function previewOutcomeKey(operation: string | undefined): FileOutcomeKey {
+  return operation === undefined ? "preview" : (PREVIEW_OUTCOMES[operation] ?? "preview");
+}
+
+function appliedOutcomeKey(operation: string | undefined): FileOutcomeKey {
+  return operation === undefined ? "applied" : (APPLIED_OUTCOMES[operation] ?? "applied");
+}
+
+function requestedOutcomeKey(operation: string | undefined): FileOutcomeKey {
+  return operation === undefined ? "requested" : (REQUESTED_OUTCOMES[operation] ?? "requested");
+}
+
+export function fileStatusKey(
+  file: Pick<ParsedFileReceipt, "operation" | "preview" | "status">,
+): FileOutcomeKey {
+  if (file.status === undefined) {
+    return file.preview ? previewOutcomeKey(file.operation) : requestedOutcomeKey(file.operation);
+  }
+  if (file.status === "failed") {
+    return "failed";
+  }
+  if (file.status === "uncertain") {
+    return "uncertain";
+  }
+  if (file.status === "unchanged" || file.operation === "no_change") {
+    return "unchanged";
+  }
+  if (file.preview) {
+    return previewOutcomeKey(file.operation);
+  }
+  if (file.status === "applied") {
+    return appliedOutcomeKey(file.operation);
+  }
+  return "unattempted";
+}
+
+export function fileSectionLabelKey(
+  file: Pick<ParsedFileReceipt, "preview" | "status">,
+): "changes" | "plannedChanges" {
+  return !file.preview && file.status !== "applied" && file.status !== "unchanged"
+    ? "plannedChanges"
+    : "changes";
+}
+
+export function visibleFileWarnings(
+  file: ParsedFileReceipt,
+  diagnostics: ToolCall["diagnostics"],
+): readonly string[] {
+  if (file.warnings.length === 0 || diagnostics.length === 0) {
+    return file.warnings;
+  }
+  const shown = new Set(diagnostics.map((item) => item.message));
+  return file.warnings.filter((warning) => !shown.has(warning));
+}
+
+interface FilePathRules {
+  readonly primaryPath: string | undefined;
+  readonly linkSource: boolean;
+  readonly linkTarget: boolean;
+}
+
+export function filePathRules(
+  file: Pick<
+    ParsedFileReceipt,
+    "path" | "operation" | "status" | "preview" | "moveTo" | "requested"
+  >,
+): FilePathRules {
+  if (file.status === "applied" && !file.preview) {
+    if (file.operation === "move" && file.moveTo !== undefined) {
+      return { primaryPath: file.moveTo, linkSource: false, linkTarget: true };
+    }
+    if (file.operation === "delete") {
+      return { primaryPath: undefined, linkSource: false, linkTarget: false };
+    }
+    return { primaryPath: file.path, linkSource: true, linkTarget: false };
+  }
+  if (file.preview) {
+    if (file.operation === "create") {
+      return { primaryPath: undefined, linkSource: false, linkTarget: false };
+    }
+    return { primaryPath: file.path, linkSource: true, linkTarget: false };
+  }
+  if (file.operation === "create") {
+    if (file.status === "failed" || file.status === "unattempted") {
+      return { primaryPath: undefined, linkSource: false, linkTarget: false };
+    }
+    return { primaryPath: file.path, linkSource: true, linkTarget: false };
+  }
+  if (file.operation === "move") {
+    const linkTarget =
+      file.moveTo !== undefined && (file.status === "uncertain" || file.status === undefined);
+    return { primaryPath: file.path, linkSource: true, linkTarget };
+  }
+  return { primaryPath: file.path, linkSource: true, linkTarget: false };
 }
 
 function extractPathsFromPatchArg(args: Readonly<Record<string, unknown>>): string[] {
@@ -328,6 +681,9 @@ export function callErrorText(
   call: ToolCall,
   parsed: ParsedBatchDetails | undefined,
 ): string | undefined {
+  if (call.status === "cancelled") {
+    return undefined;
+  }
   if (parsed?.error !== undefined) {
     return parsed.error;
   }
@@ -343,15 +699,15 @@ export function callErrorText(
   return errors.length > 0 ? errors.join("\n") : undefined;
 }
 
+function pickVariant<K extends string>(preview: boolean, mode: LabelMode, pair: ModePair<K>): K {
+  return preview ? pair.preview[mode] : pair.normal[mode];
+}
+
 function resolveLabelMode(running: boolean, status: CallStatus): LabelMode {
   if (running) {
     return "running";
   }
-  return callFailed(status) ? "failed" : "done";
-}
-
-function pickVariant<K extends string>(preview: boolean, mode: LabelMode, pair: ModePair<K>): K {
-  return preview ? pair.preview[mode] : pair.normal[mode];
+  return status === "done" ? "done" : "neutral";
 }
 
 function buildLabel(tool: ApplyEditsTool, call: CardCall, running: boolean): Label {
@@ -373,28 +729,82 @@ function buildLabel(tool: ApplyEditsTool, call: CardCall, running: boolean): Lab
   return { kind: "edit", verb: messages.message(key) };
 }
 
+function parsedSingleTargetPath(parsed: ParsedBatchDetails): string | undefined {
+  if (parsed.files.length !== 1) {
+    return undefined;
+  }
+  const only = parsed.files[0];
+  if (only === undefined) {
+    return undefined;
+  }
+  return filePathRules(only).primaryPath;
+}
+
+function requestedSingleTargetPath(requested: RequestedBatch): string | undefined {
+  if (requested.files.length !== 1) {
+    return undefined;
+  }
+  const only = requested.files[0];
+  if (only === undefined) {
+    return undefined;
+  }
+  return filePathRules({
+    path: only.path,
+    operation: only.operation,
+    status: undefined,
+    preview: requested.preview,
+    moveTo: only.moveTo,
+    requested: true,
+  }).primaryPath;
+}
+
+function targetSinglePath(target: TargetInfo): string | undefined {
+  if (target.count !== 1) {
+    return undefined;
+  }
+  if (target.paths.length === 1) {
+    const path = target.paths[0];
+    if (path === undefined) {
+      return undefined;
+    }
+    return filePathRules({
+      path,
+      operation: undefined,
+      status: undefined,
+      preview: target.preview,
+      moveTo: undefined,
+      requested: true,
+    }).primaryPath;
+  }
+  if (target.paths.length === 2) {
+    const [from, to] = target.paths;
+    if (from === undefined || to === undefined) {
+      return undefined;
+    }
+    return filePathRules({
+      path: from,
+      operation: "move",
+      status: undefined,
+      preview: target.preview,
+      moveTo: to,
+      requested: true,
+    }).primaryPath;
+  }
+  return undefined;
+}
+
 function buildSingleTargetPath(tool: ApplyEditsTool, call: ToolCall): string | undefined {
   const parsed = parseBatchDetails(call.details);
   if (parsed !== undefined) {
-    if (parsed.files.length !== 1) {
-      return undefined;
-    }
-    const only = parsed.files[0];
-    if (only === undefined) {
-      return undefined;
-    }
-    if (only.status === "applied" && !only.preview) {
-      if (only.moveTo !== undefined) {
-        return only.moveTo;
-      }
-      if (only.operation === "delete") {
-        return undefined;
-      }
-    }
-    return only.path;
+    return parsedSingleTargetPath(parsed);
   }
-  const target = extractTargetInfo(tool, call);
-  return target.count === 1 && target.paths.length === 1 ? target.paths[0] : undefined;
+  if (call.args.kind === "object") {
+    const requested = parseRequestedBatch(tool, call.args.value);
+    if (requested !== undefined) {
+      return requestedSingleTargetPath(requested);
+    }
+  }
+  return targetSinglePath(extractTargetInfo(tool, call));
 }
 
 function formatPartialFailurePrefix(parsed: ParsedBatchDetails): string | undefined {
@@ -411,40 +821,86 @@ function formatPartialFailurePrefix(parsed: ParsedBatchDetails): string | undefi
   return `Partial failure (${pathCount} ${unit} verified)`;
 }
 
-function buildDescription(tool: ApplyEditsTool, call: ToolCall): string | undefined {
-  const parsed = parseBatchDetails(call.details);
-  const error = callErrorText(call, parsed);
-  if (error !== undefined) {
-    const firstError = firstNonEmptyLine(error);
-    const prefix = parsed === undefined ? undefined : formatPartialFailurePrefix(parsed);
-    if (prefix !== undefined) {
-      return firstError === undefined ? prefix : `${prefix}: ${firstError}`;
-    }
+function errorDescription(
+  error: string,
+  parsed: ParsedBatchDetails | undefined,
+): string | undefined {
+  const firstError = firstNonEmptyLine(error);
+  const prefix = parsed === undefined ? undefined : formatPartialFailurePrefix(parsed);
+  if (prefix === undefined) {
     return firstError;
   }
-  if (parsed !== undefined) {
-    if (parsed.files.length === 1) {
-      const only = parsed.files[0];
-      if (only !== undefined) {
-        return only.moveTo === undefined ? only.path : `${only.path} -> ${only.moveTo}`;
-      }
-    }
-    const outputLine = firstNonEmptyLine(call.output);
-    if (outputLine !== undefined) {
-      return outputLine;
-    }
-    if (parsed.files.length > 1) {
-      return parsed.files.map((file) => file.path).join(", ");
+  return firstError === undefined ? prefix : `${prefix}: ${firstError}`;
+}
+
+function batchDescription(parsed: ParsedBatchDetails, output: string): string | undefined {
+  const outputLine = firstNonEmptyLine(output);
+  if (outputLine !== undefined) {
+    return outputLine;
+  }
+  if (parsed.files.length === 1) {
+    const only = parsed.files[0];
+    if (only !== undefined) {
+      return fileTargetLabel(only);
     }
   }
-  const target = extractTargetInfo(tool, call);
+  return parsed.files.length > 1 ? parsed.files.map(fileTargetLabel).join(", ") : undefined;
+}
+
+function requestedDescription(requested: RequestedBatch): string | undefined {
+  if (requested.files.length === 1) {
+    const only = requested.files[0];
+    if (only !== undefined) {
+      return fileTargetLabel(only);
+    }
+  }
+  return requested.files.length > 1 ? requested.files.map(fileTargetLabel).join(", ") : undefined;
+}
+
+function targetDescription(target: TargetInfo, output: string): string | undefined {
+  if (target.count === 1 && target.paths.length === 2) {
+    const [from, to] = target.paths;
+    if (from !== undefined && to !== undefined) {
+      return `${from} -> ${to}`;
+    }
+  }
   if (target.paths.length === 1) {
     return target.paths[0];
   }
   if (target.paths.length > 1) {
     return target.paths.join(", ");
   }
-  return firstNonEmptyLine(call.output);
+  return firstNonEmptyLine(output);
+}
+
+function buildDescription(tool: ApplyEditsTool, call: ToolCall): string | undefined {
+  const parsed = parseBatchDetails(call.details);
+  const error = callErrorText(call, parsed);
+  if (error !== undefined) {
+    return errorDescription(error, parsed);
+  }
+  if (parsed !== undefined) {
+    const described = batchDescription(parsed, call.output);
+    if (described !== undefined) {
+      return described;
+    }
+  } else if (call.args.kind === "object") {
+    const requested = parseRequestedBatch(tool, call.args.value);
+    if (requested !== undefined) {
+      const described = requestedDescription(requested);
+      if (described !== undefined) {
+        return described;
+      }
+    }
+  }
+  return targetDescription(extractTargetInfo(tool, call), call.output);
+}
+
+function fileTargetLabel(file: {
+  readonly path: string;
+  readonly moveTo: string | undefined;
+}): string {
+  return file.moveTo === undefined ? file.path : `${file.path} -> ${file.moveTo}`;
 }
 
 export function createEditingCardWords(tool: ApplyEditsTool): EditingCardWords {
@@ -458,127 +914,5 @@ export function createEditingCardWords(tool: ApplyEditsTool): EditingCardWords {
       message: messages.message(summaryKey, count, place),
       count,
     }),
-  };
-}
-
-export function linesOf(text: string): readonly string[] {
-  if (text.length === 0) {
-    return [];
-  }
-  const trimmed = text.endsWith("\n") ? text.slice(0, -1) : text;
-  return trimmed.split("\n");
-}
-
-export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff {
-  const lines: ParsedDiffLine[] = [];
-  const contents: string[] = [];
-  const oldLines: string[] = [];
-  const newLines: string[] = [];
-  let inHunk = false;
-  let newLine = 1;
-
-  const pushLine = (entry: ParsedDiffLine): void => {
-    lines.push(entry);
-    contents.push(entry.code);
-  };
-
-  for (const raw of rawLines) {
-    if (!inHunk && (raw.startsWith("--- ") || raw.startsWith("+++ "))) {
-      continue;
-    }
-    const hunkMatch = HUNK_HEADER.exec(raw);
-    if (hunkMatch !== null) {
-      inHunk = true;
-      newLine = Number.parseInt(hunkMatch[2] ?? "1", 10);
-      pushLine({
-        kind: "hunk",
-        sign: "",
-        code: raw,
-        line: undefined,
-        oldIndex: undefined,
-        newIndex: undefined,
-        plain: true,
-      });
-      continue;
-    }
-    if (raw.startsWith("+")) {
-      const code = raw.slice(1);
-      const newIndex = newLines.length;
-      newLines.push(code);
-      pushLine({
-        kind: "add",
-        sign: "+",
-        code,
-        line: newLine,
-        oldIndex: undefined,
-        newIndex,
-        plain: false,
-      });
-      newLine++;
-      continue;
-    }
-    if (raw.startsWith("-")) {
-      const code = raw.slice(1);
-      const oldIndex = oldLines.length;
-      oldLines.push(code);
-      pushLine({
-        kind: "remove",
-        sign: "-",
-        code,
-        line: undefined,
-        oldIndex,
-        newIndex: undefined,
-        plain: false,
-      });
-      continue;
-    }
-    if (raw.startsWith(" ")) {
-      const code = raw.slice(1);
-      const oldIndex = oldLines.length;
-      const newIndex = newLines.length;
-      oldLines.push(code);
-      newLines.push(code);
-      pushLine({ kind: "same", sign: " ", code, line: newLine, oldIndex, newIndex, plain: false });
-      newLine++;
-      continue;
-    }
-    pushLine({
-      kind: "same",
-      sign: "",
-      code: raw,
-      line: undefined,
-      oldIndex: undefined,
-      newIndex: undefined,
-      plain: true,
-    });
-  }
-
-  return { lines, contents, oldText: oldLines.join("\n"), newText: newLines.join("\n") };
-}
-
-export function sliceParsedDiff(diff: ParsedUnifiedDiff, maxLines: number): ParsedUnifiedDiff {
-  const lines = diff.lines.slice(0, maxLines);
-  const contents = diff.contents.slice(0, maxLines);
-  const oldLines: string[] = [];
-  const newLines: string[] = [];
-  const remapped: ParsedDiffLine[] = [];
-  for (const entry of lines) {
-    let oldIndex: number | undefined;
-    let newIndex: number | undefined;
-    if (!entry.plain && entry.oldIndex !== undefined) {
-      oldIndex = oldLines.length;
-      oldLines.push(entry.code);
-    }
-    if (!entry.plain && entry.newIndex !== undefined) {
-      newIndex = newLines.length;
-      newLines.push(entry.code);
-    }
-    remapped.push({ ...entry, oldIndex, newIndex });
-  }
-  return {
-    lines: remapped,
-    contents,
-    oldText: oldLines.join("\n"),
-    newText: newLines.join("\n"),
   };
 }
