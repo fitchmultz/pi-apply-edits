@@ -150,6 +150,12 @@ async function withEnvMutationLocks<T>(
     return existing === undefined ? [] : [existing];
   });
   const contended = previous.length > 0;
+  // A queued batch may already be waiting for one of this context's held keys.
+  if (contended && held !== undefined && held.size > 0) {
+    throw new Error(
+      "Cannot acquire a contended file lock while holding another lock in the same context. Reserve all paths together upfront.",
+    );
+  }
   const gate = Promise.all(previous).then(() => undefined);
   let release = (): void => {
     // Replaced synchronously by the Promise executor below.

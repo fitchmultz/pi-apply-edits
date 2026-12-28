@@ -7,6 +7,7 @@ import { spec } from "node:test/reporters";
 import { sourceDigest as linuxDigest } from "./build-linux-addon.mjs";
 import { sourceDigest as macosDigest } from "./build-macos-addon.mjs";
 import { cCompiler, cFlags, nodeHeaders } from "./native.mjs";
+import { roamCliSkip } from "./roam-cli.ts";
 
 const phase = process.argv[2];
 const gates = [];
@@ -18,7 +19,12 @@ if (phase === undefined || phase === "runtime") {
   if (process.platform === "darwin" || process.platform === "linux") {
     checkNative();
   }
-  gates.push("build", "typecheck", "check:roam");
+  gates.push("build", "typecheck");
+  if (roamCliSkip === false) {
+    gates.push("check:roam");
+  } else {
+    process.stdout.write(`Skipping check:roam: ${roamCliSkip}\n`);
+  }
 }
 if (phase === "native") {
   checkNative();

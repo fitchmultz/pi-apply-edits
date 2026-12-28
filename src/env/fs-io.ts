@@ -182,17 +182,21 @@ export async function flushDirectories(
 ): Promise<string[]> {
   let unsupported = false;
   for (const dirPath of new Set(directories)) {
-    const flushed = await env.flushDir(dirPath, context);
-    if (!flushed.ok) {
-      if (flushed.error.code === "not_supported") {
-        unsupported = true;
-        continue;
+    try {
+      const flushed = await env.flushDir(dirPath, context);
+      if (!flushed.ok) {
+        if (flushed.error.code === "not_supported") {
+          unsupported = true;
+          continue;
+        }
+        throw flushed.error;
       }
+    } catch (error) {
       throw new PublicationError(
-        `Failed to sync parent directory ${dirPath} after modifying ${displayPath}: ${flushed.error.message}`,
+        `Failed to sync parent directory ${dirPath} after modifying ${displayPath}: ${errorMessage(error)}`,
         [],
         uncertainPaths,
-        flushed.error,
+        error,
       );
     }
   }
@@ -222,13 +226,17 @@ export async function writeAndFlushFile(
     );
   }
   onWritten?.();
-  const flushed = await env.flushFile(path, context);
-  if (!flushed.ok) {
+  try {
+    const flushed = await env.flushFile(path, context);
+    if (!flushed.ok) {
+      throw flushed.error;
+    }
+  } catch (error) {
     throw new PublicationError(
-      `Failed to flush ${displayPath}: ${flushed.error.message}`,
+      `Failed to flush ${displayPath}: ${errorMessage(error)}`,
       [],
       [canonicalTarget],
-      flushed.error,
+      error,
     );
   }
 }

@@ -75,6 +75,7 @@ import {
   type ApplyEditsTool,
 } from "../roam/contract.ts";
 import serverFacet from "../roam/server.ts";
+import { roamCliSkip } from "../scripts/roam-cli.ts";
 import { isRecord } from "../src/editing/contracts.ts";
 import { receiptSchema } from "../src/editing/schemas.ts";
 import {
@@ -541,30 +542,34 @@ nodeTest("roam manifest, package metadata, contract export, and README stay alig
   assert.equal(firstParagraph !== undefined && !firstParagraph.startsWith("#"), true);
 });
 
-nodeTest("pi-roam plugin check . succeeds offline with zero error findings", () => {
-  const cliPath = join(
-    REPO_ROOT,
-    "node_modules",
-    "@earendil-works",
-    "pi-roam",
-    "dist",
-    "pi-roam.js",
-  );
-  const run = spawnSync(process.execPath, [cliPath, "plugin", "check", ".", "--json"], {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-    env: { ...process.env, PI_OFFLINE: "1" },
-  });
-  assert.equal(run.error, undefined);
-  assert.equal(run.status, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
+nodeTest(
+  "pi-roam plugin check . succeeds offline with zero error findings",
+  { skip: roamCliSkip },
+  () => {
+    const cliPath = join(
+      REPO_ROOT,
+      "node_modules",
+      "@earendil-works",
+      "pi-roam",
+      "dist",
+      "pi-roam.js",
+    );
+    const run = spawnSync(process.execPath, [cliPath, "plugin", "check", ".", "--json"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: { ...process.env, PI_OFFLINE: "1" },
+    });
+    assert.equal(run.error, undefined);
+    assert.equal(run.status, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
 
-  const parsed: unknown = JSON.parse(run.stdout);
-  if (!Array.isArray(parsed)) {
-    throw new Error(`Expected JSON array from pi-roam plugin check --json, got: ${run.stdout}`);
-  }
-  const errors = parsed.filter((entry) => isRecord(entry) && entry.level === "error");
-  assert.deepEqual(errors, []);
-});
+    const parsed: unknown = JSON.parse(run.stdout);
+    if (!Array.isArray(parsed)) {
+      throw new Error(`Expected JSON array from pi-roam plugin check --json, got: ${run.stdout}`);
+    }
+    const errors = parsed.filter((entry) => isRecord(entry) && entry.level === "error");
+    assert.deepEqual(errors, []);
+  },
+);
 
 nodeTest(
   "Chord stages, compiles, and evaluates server, worker, and web facets from both local checkout and packed npm tarball",

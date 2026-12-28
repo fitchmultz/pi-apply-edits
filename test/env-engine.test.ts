@@ -296,6 +296,20 @@ nodeTest("failed file sync leaves bytes on disk but no verified paths", async (t
   assert.equal(await readFile(path, "utf8"), after);
 });
 
+for (const method of ["flushFile", "flushDir"] as const) {
+  nodeTest(`a rejected ${method} leaves the written file uncertain`, async (t) => {
+    const { env, local, cwd } = await setup(t);
+    const path = join(cwd, "a");
+    await writeFile(path, before);
+    local[method] = async () => {
+      throw new Error("transport dropped");
+    };
+    const result = await replaceTextInEnv(env, { files: [edit(path)] });
+    receipt(result, ["uncertain"], [], /transport dropped/);
+    assert.equal(await readFile(path, "utf8"), after);
+  });
+}
+
 nodeTest("unsupported directory sync warns without retracting the committed edit", async (t) => {
   const { env, local, cwd } = await setup(t);
   const path = join(cwd, "a");
@@ -745,6 +759,43 @@ for (const mode of ["create", "replace"] as const) {
     },
   );
 }
+
+nodeTest(
+  "nested locks allow reentry and free paths but reject expansion behind a queued batch",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const x = join(cwd, "x");
+    const y = join(cwd, "y");
+    await writeFile(x, before);
+    await writeFile(y, before);
+    const context = createDefaultEnvContext(t.signal);
+    const pending = await withEnvMutationQueue(
+      env,
+      [x],
+      async () => {
+        await withEnvMutationQueue(env, [y], () => writeFile(y, after), context);
+        const batch = await enqueue((signal) =>
+          withEnvMutationQueue(
+            env,
+            [x, y],
+            () => readFile(x, "utf8"),
+            createDefaultEnvContext(signal),
+          ),
+        );
+        await withEnvMutationQueue(env, [x], () => writeFile(x, after), context);
+        await assert.rejects(
+          withEnvMutationQueue(env, [y], () => writeFile(y, before), context),
+          /contended file lock/,
+        );
+        return batch;
+      },
+      context,
+    );
+    assert.equal(await pending.result, after);
+    assert.equal(await readFile(y, "utf8"), after);
+  },
+);
 
 nodeTest(
   "canonical aliases in separate local environments serialize queue, rewrite, and targeted edit",
