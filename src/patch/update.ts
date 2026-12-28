@@ -69,7 +69,7 @@ type ContextPlanResult =
   | { readonly kind: "error"; readonly message: () => string };
 
 /** Each call allocates a fresh result; ownership transfers to the caller. */
-export interface PatchUpdateResult {
+interface PatchUpdateResult {
   text: string;
   matches: PatchMatch[];
 }
@@ -144,6 +144,7 @@ class PatchUpdater {
     this.#matcher = new PatchMatcher(
       this.#lines.map((line) => line.text),
       this.#bom,
+      (line) => this.#body.length - this.offsetAt(line),
     );
     this.#sequence = new SequencePlanner({
       lineCount: this.#lines.length,
@@ -409,6 +410,9 @@ class PatchUpdater {
       case "none":
         return { kind: "error", message: this.#matcher.missing(primary.pattern, scope) };
       case "empty-addition":
+        if (!retryLines.some((line) => line.kind === "add")) {
+          return { kind: "error", message: this.#matcher.missing(primary.pattern, scope) };
+        }
         return {
           kind: "matched",
           step: {

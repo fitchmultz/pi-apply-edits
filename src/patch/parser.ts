@@ -30,7 +30,7 @@ export function isWindowsPathStyle(path: string): boolean {
 }
 
 /** Pure POSIX + Windows absolute-path check; Windows syntax only applies when `windows` is true. */
-export function isAbsolutePath(path: string, windows = false): boolean {
+function isAbsolutePath(path: string, windows = false): boolean {
   if (windows) {
     return windowsRootLength(path) > 0;
   }
@@ -118,11 +118,27 @@ class PatchParser {
   constructor(input: string) {
     validateText(input, "Patch");
     this.#lines = splitLines(input);
-    if (
-      this.#lines[0]?.text !== "*** Begin Patch" ||
-      this.#lines.at(-1)?.text !== "*** End Patch"
-    ) {
-      throw new Error("Patch must start with '*** Begin Patch' and end with '*** End Patch'");
+    const begin = this.#lines[0];
+    if (begin?.text !== "*** Begin Patch") {
+      this.failAt(0, `expected '*** Begin Patch', found ${foundLine(begin?.text)}`);
+    }
+    const lastIndex = this.#lines.length - 1;
+    const last = this.#lines[lastIndex];
+    if (last?.text !== "*** End Patch") {
+      const earlierEnd = this.#lines.findIndex(
+        (line, index) => index > 0 && index < lastIndex && line.text === "*** End Patch",
+      );
+      if (earlierEnd >= 0) {
+        const followingIndex = earlierEnd + 1;
+        this.failAt(followingIndex, unexpectedContentAfterEnd(this.#lines[followingIndex]?.text));
+      }
+      if (lastIndex > 0) {
+        this.failAt(lastIndex, `expected '*** End Patch', found ${foundLine(last?.text)}`);
+      }
+      this.failAt(
+        lastIndex + 1,
+        "expected '*** End Patch' after '*** Begin Patch', found end of patch",
+      );
     }
   }
 
@@ -140,8 +156,12 @@ class PatchParser {
     return { operations, paths: this.#paths };
   }
 
+  private failAt(index: number, message: string): never {
+    throw new Error(`Invalid patch at line ${index + 1}: ${message}`);
+  }
+
   private fail(message: string): never {
-    throw new Error(`Invalid patch at line ${this.#index + 1}: ${message}`);
+    return this.failAt(this.#index, message);
   }
 
   private current(): SourceLine {
@@ -187,6 +207,7 @@ class PatchParser {
   }
 
   private readOperation(): PatchOperation {
+    const headerIndex = this.#index;
     const header = this.current().text;
     if (header.startsWith("*** Add File: ")) {
       return this.readAdd();
@@ -197,7 +218,22 @@ class PatchParser {
     if (header.startsWith("*** Update File: ")) {
       return this.readUpdate();
     }
-    return this.fail("expected Add File, Delete File, or Update File header");
+    if (header.startsWith("*** Move to:")) {
+      return this.failAt(
+        headerIndex,
+        "'*** Move to:' must immediately follow an '*** Update File:' header",
+      );
+    }
+    if (header === "*** End Patch") {
+      return this.failAt(
+        headerIndex + 1,
+        unexpectedContentAfterEnd(this.#lines[headerIndex + 1]?.text),
+      );
+    }
+    if (header === "*** End of File") {
+      return this.failAt(headerIndex, "'*** End of File' must follow a non-empty update chunk");
+    }
+    return this.failAt(headerIndex, "expected Add File, Delete File, or Update File header");
   }
 
   private readAdd(): PatchOperation {
@@ -217,6 +253,7 @@ class PatchParser {
   }
 
   private readUpdate(): PatchOperation {
+    const headerIndex = this.#index;
     const path = this.readPath("*** Update File: ");
     const moveTo =
       this.#lines.at(this.#index)?.text.startsWith("*** Move to: ") === true
@@ -229,17 +266,15 @@ class PatchParser {
       }
       const chunk = this.readChunk();
       chunks.push(chunk);
-      if (chunk.endOfFile && this.hasBody()) {
-        this.fail("End of File must be the last line of an update");
-      }
     }
     if (chunks.length === 0 && moveTo === undefined) {
-      this.fail("Update File requires changes or Move to");
+      this.failAt(headerIndex, "Update File requires changes or Move to");
     }
     return { kind: "update", path, chunks, ...(moveTo === undefined ? {} : { moveTo }) };
   }
 
   private readChunk(): PatchChunk {
+    const chunkIndex = this.#index;
     const anchors: string[] = [];
     const lines: Array<PatchChunk["lines"][number]> = [];
     let endOfFile = false;
@@ -250,10 +285,14 @@ class PatchParser {
         break;
       }
       if (text === "*** End of File") {
+        const eofIndex = this.#index;
         if (lines.length === 0) {
-          this.fail("End of File requires a non-empty chunk");
+          this.failAt(eofIndex, "End of File requires a non-empty chunk");
         }
         this.consume();
+        if (this.hasBody()) {
+          this.failAt(eofIndex, "End of File must be the last line of an update");
+        }
         endOfFile = true;
         break;
       }
@@ -268,7 +307,7 @@ class PatchParser {
       this.consume();
     }
     if (lines.length === 0) {
-      this.fail("update chunk must contain lines after its anchors");
+      this.failAt(chunkIndex, "update chunk must contain lines after its anchors");
     }
     return { anchors, lines, endOfFile };
   }
@@ -277,10 +316,11 @@ class PatchParser {
     if (text === "@@") {
       return;
     }
-    if (text.length === 3) {
+    const anchor = text.slice(3);
+    if (anchor.trim().length === 0) {
       this.fail("named @@ anchor must be non-empty");
     }
-    return text.slice(3);
+    return anchor;
   }
 
   private readChangeLine(text: string): PatchChunk["lines"][number] {
@@ -295,6 +335,14 @@ class PatchParser {
     }
     return this.fail("Update File lines must start with ' ', '+', or '-'");
   }
+}
+
+function foundLine(text: string | undefined): string {
+  return text === undefined ? "end of patch" : JSON.stringify(text);
+}
+
+function unexpectedContentAfterEnd(text: string | undefined): string {
+  return `unexpected content after earlier '*** End Patch': found ${foundLine(text)}`;
 }
 
 /** Path spans are UTF-16 offsets into untouched input, excluding header syntax/EOL. */

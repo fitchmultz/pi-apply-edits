@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { applyPatchToFiles, resolveInputPath } from "../src/apply-edits.ts";
+import { normalizeTypography } from "../src/editing/text.ts";
 import { applyPatchUpdate, bindPatchPaths, parsePatch, type PatchOperation } from "../src/patch.ts";
 import { readPatch } from "../src/patch/parser.ts";
 
@@ -215,9 +216,81 @@ nodeTest("body parse failures name the offending line", () => {
     () => parsePatch(wrap("*** Update File: f\n@@ \n-old\n+new")),
     /Invalid patch at line 3: named @@ anchor must be non-empty/,
   );
+  for (const anchor of ["@@   ", "@@ \t"]) {
+    assert.throws(
+      () => parsePatch(wrap(`*** Update File: f\n${anchor}\n-old\n+new`)),
+      /Invalid patch at line 3: named @@ anchor must be non-empty/,
+    );
+  }
+  assert.throws(
+    () => apply("head\n  \nold\n  \nold\n", "@@   \n-old\n+new"),
+    /Invalid patch at line 3: named @@ anchor must be non-empty/,
+  );
   assert.throws(
     () => parsePatch(wrap("*** Update File: f\n*** End of File")),
     /Invalid patch at line 3: End of File requires a non-empty chunk/,
+  );
+  assert.throws(
+    () => parsePatch(wrap("*** Update File: f")),
+    /Invalid patch at line 2: Update File requires changes or Move to/,
+  );
+  assert.throws(
+    () => parsePatch(wrap("*** Update File: f\n@@")),
+    /Invalid patch at line 3: update chunk must contain lines after its anchors/,
+  );
+  assert.throws(
+    () => parsePatch(wrap("*** Update File: f\n@@ a\n@@ b")),
+    /Invalid patch at line 3: update chunk must contain lines after its anchors/,
+  );
+  assert.throws(
+    () => parsePatch(wrap("*** Update File: f\n-old\n+new\n*** End of File\n@@\n+extra")),
+    /Invalid patch at line 5: End of File must be the last line of an update/,
+  );
+});
+
+nodeTest("reports patch boundary failures with line numbers and offending text", () => {
+  assert.throws(
+    () => parsePatch(""),
+    /Invalid patch at line 1: expected '\*\*\* Begin Patch', found end of patch/,
+  );
+  assert.throws(
+    () => parsePatch("*** Add File: f\n+x\n*** End Patch"),
+    /Invalid patch at line 1: expected '\*\*\* Begin Patch', found "\*\*\* Add File: f"/,
+  );
+  assert.throws(
+    () => parsePatch("*** Begin Patch"),
+    /Invalid patch at line 2: expected '\*\*\* End Patch' after '\*\*\* Begin Patch', found end of patch/,
+  );
+  assert.throws(
+    () => parsePatch("*** Begin Patch\n*** Add File: f\n+x"),
+    /Invalid patch at line 3: expected '\*\*\* End Patch', found "\+x"/,
+  );
+  assert.throws(
+    () => parsePatch(wrap("*** Delete File: f") + "\n*** End Patch"),
+    /Invalid patch at line 4: unexpected content after earlier '\*\*\* End Patch': found "\*\*\* End Patch"/,
+  );
+  assert.throws(
+    () => parsePatch(wrap("*** Delete File: f") + "\nextra"),
+    /Invalid patch at line 4: unexpected content after earlier '\*\*\* End Patch': found "extra"/,
+  );
+  assert.throws(
+    () => parsePatch(wrap("*** Delete File: f") + "\n\n"),
+    /Invalid patch at line 4: unexpected content after earlier '\*\*\* End Patch': found ""/,
+  );
+});
+
+nodeTest("rejects misplaced structural markers with the offending line", () => {
+  assert.throws(
+    () => parsePatch(wrap("*** Move to: f")),
+    /Invalid patch at line 2: '\*\*\* Move to:' must immediately follow an '\*\*\* Update File:' header/,
+  );
+  assert.throws(
+    () => parsePatch(wrap("*** Update File: f\n@@\n-old\n+new\n*** Move to: g")),
+    /Invalid patch at line 6: '\*\*\* Move to:' must immediately follow an '\*\*\* Update File:' header/,
+  );
+  assert.throws(
+    () => parsePatch(wrap("*** End of File")),
+    /Invalid patch at line 2: '\*\*\* End of File' must follow a non-empty update chunk/,
   );
 });
 
@@ -614,8 +687,14 @@ for (const fixture of [
       /Could not find context in chunk 1/,
       /Search scope: original source lines 1-400\./,
       /Closest match in scope \(lines 300-300, 60% similar\):\n  area/,
+      /Retry with the context above, adding distinguishing lines if it repeats\./,
     ],
-    forbidden: [/Current scoped context/, /const row_1 = 1;/],
+    forbidden: [
+      /Current scoped context/,
+      /const row_1 = 1;/,
+      /unique context/,
+      /Re-read the target area/,
+    ],
   },
   {
     name: "named anchor mismatch deep in file finds closest function signature",
@@ -651,11 +730,14 @@ for (const fixture of [
     expected: [
       /Could not find context in chunk 2/,
       /Last consumed original line: 15\./,
-      /Merge overlapping chunks or reorder.*original file/i,
       /Search scope: original source lines 16-40\./,
       /Current scoped context \(first lines\):\nconst unrelated_16 = 16;/,
     ],
-    forbidden: [/renderTextarea\(\)/, /Closest match in scope/],
+    forbidden: [
+      /renderTextarea\(\)/,
+      /Closest match in scope/,
+      /Merge overlapping chunks or reorder/,
+    ],
   },
   {
     name: "large in-limit scope finds a closest match by its distinctive lines",
@@ -697,11 +779,38 @@ for (const fixture of [
     body: `@@\n${" same\n".repeat(200)}-old\n+new`,
     preview: false,
     expected: [
-      /Corrected matching was skipped because its size limits were exceeded/,
-      /closest-match scan was also skipped for the same reason/,
+      /Corrected matching was skipped because the requested text exceeds the corrected-matching size limits/,
+      /closest-match scan was also skipped because the requested text exceeds its size limit/,
       /Current scoped context \(first lines\)/,
     ],
     forbidden: [/Closest match in scope/],
+  },
+  {
+    name: "long EOF mismatch focuses the aligned tail around its first difference",
+    original:
+      [
+        ...Array.from({ length: 5 }, (_, i) => `// header ${i + 1}`),
+        ...Array.from({ length: 20 }, (_, i) =>
+          i === 14 ? "const step15 = loadActual(15);" : `const step${i + 1} = load(${i + 1});`,
+        ),
+      ].join("\n") + "\n",
+    body:
+      "@@\n" +
+      Array.from({ length: 20 }, (_, i) =>
+        i === 14
+          ? `-const step${i + 1} = loadExpected(${i + 1});`
+          : `-const step${i + 1} = load(${i + 1});`,
+      ).join("\n") +
+      "\n+updated\n*** End of File",
+    preview: false,
+    expected: [
+      /Could not find context in chunk 1 at end of file/,
+      /Search scope: original source lines 6-25\./,
+      /Current scoped context \(at the tail\):\nconst step13 = load\(13\);\nconst step14 = load\(14\);\nconst step15 = loadActual/,
+      /\[Showing lines 18-25 of original source lines 6-25\.\]/,
+      /First difference at line 20\./,
+    ],
+    forbidden: [/Current scoped context \(at the tail\):\nconst step1 = load\(1\);/],
   },
   {
     name: "out-of-order chunk identifies an earlier normalized exact match",
@@ -710,6 +819,7 @@ for (const fixture of [
     preview: false,
     expected: [
       /Could not find context in chunk 2/,
+      /Merge overlapping chunks or reorder them against the original file\./,
       /matched earlier in the original file at lines 2-3 \(before last consumed line 4\)/,
       /Search scope: original source lines 5-5\./,
     ],
@@ -771,8 +881,13 @@ for (const fixture of [
       /Closest match in scope \(lines 56-63, \d+% similar\):\n  const step6 = load\(6\);/,
       /  const step10 = loadActual\(10\);/,
       /\[Showing lines 56-63 of matched lines 50-63\.\]/,
+      /Re-read the target area and retry using exact context from the file\./,
     ],
-    forbidden: [/Closest match in scope[^\n]*\nfunction computeTotal\(\)/, /\/\/ filler 1\b/],
+    forbidden: [
+      /Closest match in scope[^\n]*\nfunction computeTotal\(\)/,
+      /\/\/ filler 1\b/,
+      /Retry with the context above/,
+    ],
   },
   {
     name: "completely unrelated request falls back to current scoped context",
@@ -783,8 +898,9 @@ for (const fixture of [
     expected: [
       /Search scope: original source lines 1-30\./,
       /Current scoped context \(first lines\):\nconst alpha_1 = 1;/,
+      /Re-read the target area and retry using exact context from the file\./,
     ],
-    forbidden: [/Closest match in scope/],
+    forbidden: [/Closest match in scope/, /Retry with the context above/],
   },
   {
     name: "long Unicode nearest match stays well-formed and within message budget",
@@ -881,7 +997,7 @@ nodeTest("an ambiguity error names lines that select each match when added", asy
   assert.equal(
     refused.details.error,
     "files[0]: Ambiguous context in chunk 1: matches at lines 2, 5. " +
-      "Context above:\n" +
+      "Distinguishing context:\n" +
       "Above line 2 (line 1):\nfunction load() {\n" +
       "Above line 5 (line 4):\nfunction save() {\n" +
       "Add unique context above or below the intended match, or use a unique @@ anchor. No changes were written.",
@@ -1026,6 +1142,21 @@ nodeTest("fuzzy context survives byte-for-byte; inserted indentation stays liter
   assert.deepEqual(result.matches, [{ line: 1, strategy: "typography" }]);
 });
 
+nodeTest("typography normalization matches every Unicode spacing variant", () => {
+  for (const space of [
+    "\u00a0",
+    ...Array.from({ length: 11 }, (_, index) => String.fromCharCode(0x2000 + index)),
+    "\u202f",
+    "\u205f",
+    "\u3000",
+  ]) {
+    assert.equal(normalizeTypography(`a${space}b`), "a b");
+    const result = apply(`a${space}b\n`, "@@\n-a b\n+updated");
+    assert.equal(result.text, "updated\n");
+    assert.deepEqual(result.matches, [{ line: 1, strategy: "typography" }]);
+  }
+});
+
 nodeTest("BOM, local mixed line endings and missing terminal newline survive updates", () => {
   const original = "\uFEFFone\r\ntwo\nthree\rfour";
   assert.equal(
@@ -1136,6 +1267,15 @@ nodeTest("a final empty old line can stand for the terminating newline, as in Co
   // line left, the chunk follows this parser's additions-only rule and appends.
   assert.equal(apply("a\nb\n", "@@\n \n+c").text, "a\nb\n\nc\n");
   assert.throws(() => apply("a\n", "@@\n-missing\n+new\n "), /Requested text:\nmissing\n\n/);
+  assert.throws(
+    () => apply("x\n", "@@\n "),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Could not find context in chunk 1 in the original source\./);
+      assert.doesNotMatch(error.message, /Ambiguous/);
+      return true;
+    },
+  );
 });
 
 nodeTest("pure additions append, including empty files and absent terminal newlines", () => {
@@ -1168,6 +1308,37 @@ nodeTest("EOF matches the actual tail and never falls back to an unrelated inter
   assert.equal(apply("old\n\n", "@@\n-old\n+new\n \n*** End of File").text, "new\n\n");
 });
 
+nodeTest("truncated EOF tails report the actual final source line", () => {
+  assert.throws(
+    () =>
+      apply(
+        "line1\nline2\nline3\nline4\n",
+        "@@\n-line1\n-line2\n-line3\n-line4\n-line5\n+new\n*** End of File",
+      ),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Search scope: original source lines 1-4\./);
+      assert.match(error.message, /Source ended after line 4\./);
+      assert.doesNotMatch(error.message, /First difference at line 5/);
+      return true;
+    },
+  );
+  assert.throws(
+    () =>
+      apply(
+        "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+        "@@ l8\n-l9\n-l10\n-l11\n+new\n*** End of File",
+      ),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Search scope: original source lines 9-10\./);
+      assert.match(error.message, /Source ended after line 10\./);
+      assert.doesNotMatch(error.message, /First difference at line 11/);
+      return true;
+    },
+  );
+});
+
 nodeTest("actual edits and context-only chunks consume original lines in source order", () => {
   for (const patch of [
     "@@\n-b\n+B\n@@\n-a\n+A", // reversed
@@ -1193,7 +1364,7 @@ nodeTest("bounded corrections do not restrict exact matching on a 150,000-line f
   assert.deepEqual(result.matches, [{ line: 150_000, strategy: "exact" }]);
   assert.throws(
     () => apply(original, "@@\n- export const value_149999 = 149999;\n+changed"),
-    /Corrected matching was skipped because its size limits were exceeded/,
+    /Corrected matching was skipped because the remaining source scope exceeds the corrected-matching size limits/,
   );
   // Exact anchoring narrows a large file to a small corrected-match suffix.
   assert.equal(
@@ -1202,6 +1373,78 @@ nodeTest("bounded corrections do not restrict exact matching on a 150,000-line f
       "@@ export const value_149998 = 149998;\n- export const value_149999 = 149999;\n+changed",
     ).text,
     rows.slice(0, -1).join("") + "changed\n",
+  );
+});
+
+nodeTest("EOF tail corrections work beyond the full-file correction budget", () => {
+  const rows = Array.from({ length: 60_000 }, (_, i) => `export const value_${i} = ${i};\n`);
+  const original = rows.join("");
+  const result = apply(
+    original,
+    "@@\n- export const value_59999 = 59999;\n+changed\n*** End of File",
+  );
+  assert.equal(result.text, rows.slice(0, -1).join("") + "changed\n");
+  assert.deepEqual(result.matches, [{ line: 60_000, strategy: "whitespace" }]);
+
+  const wide = `${"x".repeat(1_000_001)}\n  old\n`;
+  const corrected = apply(wide, "@@\n-old\n+new\n*** End of File");
+  assert.equal(corrected.text, `${"x".repeat(1_000_001)}\nnew\n`);
+  assert.deepEqual(corrected.matches, [{ line: 2, strategy: "whitespace" }]);
+});
+
+nodeTest("large source scopes still run bounded closest-match scans and name scope limits", () => {
+  const source = `${"x\n".repeat(50_000)}const targetValue = loadActual();\n`;
+  assert.throws(
+    () => apply(source, "@@\n-const targetValue = loadExpected();\n+changed"),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(
+        error.message,
+        /Corrected matching was skipped because the remaining source scope exceeds the corrected-matching size limits/,
+      );
+      assert.match(error.message, /Closest match in scope \(lines 50001-50001/);
+      assert.doesNotMatch(error.message, /closest-match scan was also skipped/);
+      return true;
+    },
+  );
+});
+
+nodeTest("missing context names the original source for chunk 1 at offset 0", () => {
+  assert.throws(
+    () => apply("alpha\n", "@@\n-missing\n+x"),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /^Could not find context in chunk 1 in the original source\./);
+      assert.doesNotMatch(error.message, /after the preceding chunk\/anchor/);
+      return true;
+    },
+  );
+  assert.throws(
+    () => apply("", "@@\n-missing\n+x"),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /^Could not find context in chunk 1 in the original source\./);
+      assert.match(error.message, /The original-source search scope is empty\./);
+      assert.match(
+        error.message,
+        /Check the target file, or use an additions-only chunk if appending\./,
+      );
+      assert.doesNotMatch(error.message, /re-read/i);
+      assert.doesNotMatch(error.message, /after the preceding chunk\/anchor/);
+      return true;
+    },
+  );
+  assert.throws(
+    () => apply("anchor\n", "@@ anchor\n-missing\n+x"),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /in chunk 1 after the preceding chunk\/anchor\./);
+      assert.match(error.message, /no original lines remain after that boundary/);
+      assert.match(error.message, /Adjust or remove the preceding anchor or chunk/);
+      assert.match(error.message, /additions-only chunk to append/);
+      assert.doesNotMatch(error.message, /re-read the original source and retry/i);
+      return true;
+    },
   );
 });
 

@@ -4,7 +4,7 @@ import {
   FUZZY_PATTERN_BYTES,
   FUZZY_PATTERN_LINES,
 } from "../editing/contracts.ts";
-import { utf8ByteLength } from "../editing/text.ts";
+import { normalizeTypography, utf8ByteLength } from "../editing/text.ts";
 import type { MatchStrategy, PatchMatch } from "./source.ts";
 import {
   ambiguousPatchChunk,
@@ -16,11 +16,7 @@ import {
 const trimEnd = (text: string): string => text.replace(/\p{White_Space}+$/u, "");
 const trim = (text: string): string => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
 function typography(text: string): string {
-  return trim(text)
-    .replace(/[\u2010-\u2015\u2212]/g, "-")
-    .replace(/[\u2018-\u201b]/g, "'")
-    .replace(/[\u201c-\u201f]/g, '"')
-    .replace(/[\u00a0\u2002-\u200a\u202f\u205f\u3000]/g, " ");
+  return trim(normalizeTypography(text));
 }
 
 function prefixTable(pattern: readonly string[]): Uint32Array {
@@ -115,10 +111,16 @@ const passes: readonly NormalizationPass[] = [
   { normalize: typography, strategy: "typography" },
 ];
 
-function withinCorrectionLimits(pattern: readonly string[], lines: number, chars: number): boolean {
+function patternWithinCorrectionLimits(pattern: readonly string[]): boolean {
   return (
     pattern.length <= FUZZY_PATTERN_LINES &&
-    utf8ByteLength(pattern.join("\n")) <= FUZZY_PATTERN_BYTES &&
+    utf8ByteLength(pattern.join("\n")) <= FUZZY_PATTERN_BYTES
+  );
+}
+
+function withinCorrectionLimits(pattern: readonly string[], lines: number, chars: number): boolean {
+  return (
+    patternWithinCorrectionLimits(pattern) &&
     lines <= FUZZY_CONTENT_LINES &&
     chars <= FUZZY_CONTENT_CHARS
   );
@@ -128,13 +130,15 @@ function withinCorrectionLimits(pattern: readonly string[], lines: number, chars
 export class PatchMatcher {
   readonly #source: readonly string[];
   readonly #bom: string;
+  readonly #charsFromLine: ((line: number) => number) | undefined;
   readonly #exact: SourceLineAt;
   readonly #normalized = new Map<NormalizationPass, SourceLineAt>();
   readonly #results = new Map<string, MatchCandidates | undefined>();
 
-  constructor(source: readonly string[], bom: string) {
+  constructor(source: readonly string[], bom: string, charsFromLine?: (line: number) => number) {
     this.#source = source;
     this.#bom = bom;
+    this.#charsFromLine = charsFromLine;
     this.#exact = (index) => source[index] ?? "";
   }
 
@@ -196,11 +200,14 @@ export class PatchMatcher {
   }
 
   missing(pattern: readonly string[], scope: MatchScope): () => string {
-    return () =>
-      missingPatchMessage(this.#source, pattern, scope, {
-        sizeLimited: !this.normalizationAllowed(pattern, scope),
+    return () => {
+      const limits = this.correctionLimits(pattern, scope);
+      return missingPatchMessage(this.#source, pattern, scope, {
+        patternLimited: limits.pattern,
+        scopeLimited: limits.scope,
         earlierMatch: this.earlierMatch(pattern, scope),
       });
+    };
   }
 
   private earlierMatch(pattern: readonly string[], scope: MatchScope): number | undefined {
@@ -266,7 +273,26 @@ export class PatchMatcher {
   }
 
   private normalizationAllowed(pattern: readonly string[], scope: MatchScope): boolean {
-    return withinCorrectionLimits(pattern, this.#source.length - scope.start, scope.scopedChars);
+    const limits = this.correctionLimits(pattern, scope);
+    return !limits.pattern && !limits.scope;
+  }
+
+  private correctionLimits(
+    pattern: readonly string[],
+    scope: MatchScope,
+  ): { readonly pattern: boolean; readonly scope: boolean } {
+    const start = scope.eof
+      ? Math.max(scope.start, this.#source.length - pattern.length)
+      : scope.start;
+    const lines = this.#source.length - start;
+    let chars = scope.scopedChars;
+    if (start !== scope.start && this.#charsFromLine !== undefined) {
+      chars = this.#charsFromLine(start);
+    }
+    return {
+      pattern: !patternWithinCorrectionLimits(pattern),
+      scope: lines > FUZZY_CONTENT_LINES || chars > FUZZY_CONTENT_CHARS,
+    };
   }
 
   private matchesBom(
