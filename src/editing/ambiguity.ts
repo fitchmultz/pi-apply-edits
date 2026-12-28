@@ -305,54 +305,49 @@ function verifiedAnchor(
   return unique && utf8ByteLength(encoded) <= EXCERPT_BYTES ? { encoded, start, end } : undefined;
 }
 
-function precedingCodePointStart(text: string, end: number, lower: number): number {
+function trailingCodePointWidth(text: string, end: number, lower: number): number {
   const index = end - 1;
   if (index < lower) {
-    return end;
+    return 0;
   }
   const code = text.charCodeAt(index);
-  if (code >= 0xdc00 && code <= 0xdfff) {
-    if (index > lower) {
-      const prior = text.charCodeAt(index - 1);
-      if (prior >= 0xd800 && prior <= 0xdbff) {
-        return index - 1;
-      }
-    }
-    return end;
+  if (code < 0xdc00 || code > 0xdfff) {
+    return 1;
   }
-  return index;
+  if (index > lower) {
+    const prior = text.charCodeAt(index - 1);
+    if (prior >= 0xd800 && prior <= 0xdbff) {
+      return 2;
+    }
+  }
+  return 0;
 }
 
-function precedingCodePointEnd(text: string, index: number, upper: number): number {
+function leadingCodePointWidth(text: string, index: number, upper: number): number {
   const code = text.charCodeAt(index);
   if (code >= 0xd800 && code <= 0xdbff) {
     if (index + 1 >= upper) {
-      return index;
+      return 0;
     }
     const next = text.charCodeAt(index + 1);
-    if (next < 0xdc00 || next > 0xdfff) {
-      return index;
-    }
-    return index + 2;
+    return next >= 0xdc00 && next <= 0xdfff ? 2 : 0;
   }
   if (code >= 0xdc00 && code <= 0xdfff) {
-    return index;
+    return 0;
   }
-  return index + 1;
+  return 1;
 }
 
 function boundedAnchorStart(scope: TargetedScope, item: Replacement, lower: number): number {
   const { content } = scope;
-  let bytes = utf8ByteLength(JSON.stringify(content.slice(item.matchStart, item.matchEnd)));
-  if (bytes > EXCERPT_BYTES) {
-    return item.matchStart;
-  }
   let start = item.matchStart;
+  let bytes = utf8ByteLength(JSON.stringify(content.slice(start, item.matchEnd)));
   while (start > lower) {
-    const next = precedingCodePointStart(content, start, lower);
-    if (next === start) {
+    const width = trailingCodePointWidth(content, start, lower);
+    if (width === 0) {
       break;
     }
+    const next = start - width;
     const cost = utf8ByteLength(JSON.stringify(content.slice(next, start))) - 2;
     if (bytes + cost > EXCERPT_BYTES) {
       break;
@@ -365,16 +360,14 @@ function boundedAnchorStart(scope: TargetedScope, item: Replacement, lower: numb
 
 function boundedAnchorEnd(scope: TargetedScope, item: Replacement, upper: number): number {
   const { content } = scope;
-  let bytes = utf8ByteLength(JSON.stringify(content.slice(item.matchStart, item.matchEnd)));
-  if (bytes > EXCERPT_BYTES) {
-    return item.matchEnd;
-  }
   let end = item.matchEnd;
+  let bytes = utf8ByteLength(JSON.stringify(content.slice(item.matchStart, end)));
   while (end < upper) {
-    const next = precedingCodePointEnd(content, end, upper);
-    if (next === end) {
+    const width = leadingCodePointWidth(content, end, upper);
+    if (width === 0) {
       break;
     }
+    const next = end + width;
     const cost = utf8ByteLength(JSON.stringify(content.slice(end, next))) - 2;
     if (bytes + cost > EXCERPT_BYTES) {
       break;
@@ -402,7 +395,7 @@ function prefixRetryIsFaithful(
   item: Replacement,
   anchor: VerifiedAnchor,
 ): boolean {
-  if (scope.mode === "insert-before") {
+  if (scope.mode === "insert-before" || scope.mode === "endText") {
     return true;
   }
   const rawPrefix = scope.content.slice(anchor.start, item.matchStart);
@@ -558,6 +551,24 @@ function ambiguityGuidance(mode: AmbiguityMode): string {
   }
 }
 
+function insertBeforeRetry(match: MatchResult, item: Replacement, anchor: VerifiedAnchor): string {
+  const retry = `Retry for line ${item.line}: ${anchor.encoded}`;
+  return match.strategy === "indent-normalized"
+    ? `${retry}\nnewText for line ${item.line}: ${JSON.stringify(item.text)}`
+    : retry;
+}
+
+function insertBeforeGuidance(match: MatchResult, suffixOnly: boolean): string {
+  if (match.strategy === "indent-normalized") {
+    return suffixOnly
+      ? 'Use a suffix retry string as oldText with insert: "before" and the emitted newText for line N:'
+      : 'Use each suffix Retry for line N directly as oldText with insert: "before" and the emitted newText for line N:';
+  }
+  return suffixOnly
+    ? 'Use a suffix retry string as oldText with insert: "before" without changing newText:'
+    : 'Use each suffix Retry for line N directly as oldText with insert: "before" without changing newText:';
+}
+
 export function targetedAmbiguity(
   content: string,
   match: MatchResult,
@@ -581,7 +592,7 @@ export function targetedAmbiguity(
   const hints = listed.map((item, index) => {
     const suffix = suffixes[index];
     if (suffixOnly && suffix !== undefined) {
-      return `Retry for line ${item.line}: ${suffix.encoded}`;
+      return insertBeforeRetry(match, item, suffix);
     }
     const lines = context[index];
     const minimumDepth =
@@ -593,13 +604,11 @@ export function targetedAmbiguity(
             (other, depth) => depth < lines.length && lines[depth] === context[other]?.[depth],
           ) + 1;
     const hint = prefixHint(scope, match, item, minimumDepth);
-    return suffix === undefined ? hint : `${hint}\nRetry for line ${item.line}: ${suffix.encoded}`;
+    return suffix === undefined ? hint : `${hint}\n${insertBeforeRetry(match, item, suffix)}`;
   });
-  let guidance = suffixOnly
-    ? 'Use a suffix retry string as oldText with insert: "before" without changing newText:'
-    : ambiguityGuidance(mode);
+  let guidance = suffixOnly ? insertBeforeGuidance(match, true) : ambiguityGuidance(mode);
   if (!suffixOnly && hasSuffix && mode === "insert-before") {
-    guidance = `${ambiguityGuidance(mode)}\nUse each suffix Retry for line N directly as oldText with insert: "before" without changing newText:`;
+    guidance = `${ambiguityGuidance(mode)}\n${insertBeforeGuidance(match, false)}`;
   }
   return (
     `\n${guidance}\n${hints.join("\n")}` + (more > 0 ? `\n${more} more matches not shown.` : "")

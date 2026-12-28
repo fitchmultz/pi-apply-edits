@@ -12,7 +12,7 @@ import {
   type EditingExecution,
   type TargetedEdit,
 } from "../src/apply-edits.ts";
-import { matchExcerpt } from "../src/editing/ambiguity.ts";
+import { matchExcerpt, targetedAmbiguity } from "../src/editing/ambiguity.ts";
 import { FUZZY_CONTENT_LINES } from "../src/editing/contracts.ts";
 import { missingEditMessage } from "../src/editing/diagnostics.ts";
 
@@ -2451,4 +2451,70 @@ nodeTest("excerpt diffs point to the first missing line", () => {
   const excerpt = matchExcerpt(["same"], ["same", "missing"], 0.8);
   assert.equal(excerpt.diff, 1);
   assert.equal(excerpt.complete, true);
+});
+
+nodeTest("endText retries do not validate against the extended anchor line ending", () => {
+  const advice = targetedAmbiguity(
+    "head\nA\nA\n",
+    {
+      strategy: "exact",
+      replacements: [
+        { start: 5, end: 6, matchStart: 5, matchEnd: 6, text: "changed\r\n", line: 2 },
+        { start: 7, end: 8, matchStart: 7, matchEnd: 8, text: "changed\r\n", line: 3 },
+      ],
+    },
+    0,
+    "endText",
+  );
+  assert.match(advice, /Retry for line 3:/);
+});
+
+nodeTest("indent-normalized insert-before suffix retries emit newText", () => {
+  const original = [
+    "function a() {",
+    "    if (ready) {",
+    "      run();",
+    "    }",
+    "    tail one",
+    "}",
+    "function b() {",
+    "      if (ready) {",
+    "        run();",
+    "      }",
+    "      tail two",
+    "}",
+  ].join("\n");
+  const edit = {
+    oldText: "if (ready) {\n  run();\n}",
+    newText: "// inserted\n",
+    insert: "before" as const,
+  };
+  const error = errorMessageOf(() => applyTargetedEdits(original, [edit], "file.ts"));
+  assert.match(error, /oldText matched 2 locations/);
+  assert.match(
+    error,
+    /Use a suffix retry string as oldText with insert: "before" and the emitted newText for line N:/,
+  );
+  assert.doesNotMatch(error, /without changing newText/);
+  const lines = error.split("\n");
+  const anchorLine = lines.find((line) => line.startsWith("Retry for line 2: "));
+  const newTextLine = lines.find((line) => line.startsWith("newText for line 2: "));
+  assert(anchorLine !== undefined && newTextLine !== undefined, error);
+  const anchor: unknown = JSON.parse(anchorLine.slice("Retry for line 2: ".length));
+  const newText: unknown = JSON.parse(newTextLine.slice("newText for line 2: ".length));
+  assert(typeof anchor === "string");
+  assert(typeof newText === "string");
+  assert.equal(newText, "// inserted\n");
+  const retried = applyTargetedEdits(
+    original,
+    [{ oldText: anchor, newText, insert: "before" }],
+    "file.ts",
+  );
+  assert.equal(
+    retried.text,
+    original.replace(
+      "    if (ready) {\n      run();\n    }",
+      "// inserted\n    if (ready) {\n      run();\n    }",
+    ),
+  );
 });
