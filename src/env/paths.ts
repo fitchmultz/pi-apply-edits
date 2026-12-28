@@ -1,4 +1,5 @@
 import { inspectEntryInfo } from "./fs-io.ts";
+import { foldName } from "../editing/text.ts";
 import { displayRelativePath, isWindowsPathStyle, windowsRootLength } from "../patch/parser.ts";
 import type { EnvContext, EnvExecutionEnv, EnvFileInfo } from "./types.ts";
 
@@ -313,21 +314,6 @@ async function foldsCase(
       ancestor = parent;
     }
   });
-}
-
-function foldName(name: string): string {
-  return Array.from(name.normalize("NFC"))
-    .map((character) => {
-      if (character === "ı") {
-        return character;
-      }
-      if (character === "ẞ") {
-        return "ss";
-      }
-      return character.toUpperCase().toLowerCase();
-    })
-    .join("")
-    .normalize("NFC");
 }
 
 export interface EnvTarget {
