@@ -955,21 +955,25 @@ nodeTest("sibling creates reject alias-spelled missing roots before publication"
       return;
     }
 
-    await assertFailure(
-      () =>
-        writeFiles(
-          {
-            files: [
-              { path: "Shared/a.txt", content: "A\n", mode: "create" },
-              { path: "shared/b.txt", content: "B\n", mode: "create" },
-            ],
-          },
-          directory,
-        ),
-      /alias spellings/,
+    const result = await writeFiles(
+      {
+        files: [
+          { path: "Shared/a.txt", content: "A\n", mode: "create" },
+          { path: "shared/b.txt", content: "B\n", mode: "create" },
+          { path: "other/c.txt", content: "C\n", mode: "create" },
+        ],
+      },
+      directory,
+    );
+    assert(result.details.error !== undefined);
+    assert.match(result.details.error, /files\[0, 1\] use alias spellings/);
+    assert.deepEqual(
+      result.details.files.map((file) => file.status),
+      ["failed", "failed", "unattempted"],
     );
     await assert.rejects(() => readFile(join(directory, "shared/a.txt"), "utf8"), /ENOENT/);
     await assert.rejects(() => readFile(join(directory, "Shared/b.txt"), "utf8"), /ENOENT/);
+    await assert.rejects(() => readFile(join(directory, "other/c.txt"), "utf8"), /ENOENT/);
   });
 });
 

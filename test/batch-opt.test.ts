@@ -76,7 +76,7 @@ nodeTest(
     await Promise.all(paths.map((path) => writeFile(path, oldText)));
     const updates = files.map((file, i) => ({
       ...file,
-      content: oldText.replaceAll(/before (\d*50)\r\n/g, `after ${i} $1\r\n`),
+      content: oldText.replaceAll(/before (\d*7)\r\n/g, `after ${i} $1\r\n`),
     }));
     const preview = await writeFiles({ files: updates, preview: true }, cwd);
     assert.equal(preview.details.error, undefined);
@@ -91,15 +91,14 @@ nodeTest(
       const name = path.slice(cwd.length + 1);
       const expected = structuredPatch(name, name, oldText, content, undefined, undefined, {
         context: 3,
-        timeout: 100,
         maxEditLength: 4000,
       });
       assert(expected);
       const receipt = preview.details.files[index];
       assert.equal(receipt?.status, "unattempted");
       assert.equal(receipt.diff, formatPatch(expected, FILE_HEADERS_ONLY));
-      assert.equal(receipt.addedLines, 13);
-      assert.equal(receipt.deletedLines, 13);
+      assert.equal(receipt.addedLines, 130);
+      assert.equal(receipt.deletedLines, 130);
       assert.equal(await readFile(path, "utf8"), oldText);
     }
   },

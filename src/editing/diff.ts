@@ -2,7 +2,7 @@ import { FILE_HEADERS_ONLY, formatPatch, structuredPatch, type StructuredPatch }
 import type { ReadonlyApplyEditsDetails as ApplyEditsDetails } from "./contracts.ts";
 import { countTextLines } from "./text.ts";
 
-const PATCH_OPTIONS = { context: 3, timeout: 100, maxEditLength: 4_000 };
+const PATCH_OPTIONS = { context: 3, maxEditLength: 4_000 };
 const MAX_DIFF_BYTES = 1024 * 1024;
 export const MAX_DIFF_LINES = 20_000;
 const OMITTED_DIFF: BoundedPatch = {

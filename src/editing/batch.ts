@@ -512,34 +512,36 @@ class EditingBatch {
     const result: CreateGroup[] = [];
     for (const [root, entries] of groups) {
       const indices = entries.map((entry) => entry.index);
-      const spellings = new Map<string, string>();
-      let conflict = false;
-      for (const index of indices) {
-        const create = required(plannedCreate(required(plans.get(index)).plan));
-        let cumulative = create.ancestorPath;
-        for (const part of create.missingDirectories) {
-          cumulative = join(cumulative, part);
-          const normalized = await normalizeLockKey(cumulative);
-          const prior = spellings.get(normalized);
-          if (prior !== undefined && prior !== cumulative) {
-            conflict = true;
-            break;
-          }
-          spellings.set(normalized, cumulative);
-        }
-        if (conflict) {
-          break;
-        }
-      }
-      if (conflict) {
-        this.receipts.fail(indices);
-        throw this.receipts.failure(
-          `files[${indices.join(", ")}] use alias spellings for one missing directory. Use one consistent path spelling so the batch can publish it safely.`,
-        );
-      }
+      await this.assertGroupSpellings(plans, indices);
       result.push({ root, indices });
     }
     return result;
+  }
+  private async assertGroupSpellings(
+    plans: ReadonlyMap<number, PlannedEntry>,
+    indices: readonly number[],
+  ): Promise<void> {
+    const spellings = new Map<string, { readonly path: string; readonly index: number }>();
+    for (const index of indices) {
+      const create = required(plannedCreate(required(plans.get(index)).plan));
+      let cumulative = create.ancestorPath;
+      for (const part of create.missingDirectories) {
+        cumulative = join(cumulative, part);
+        const normalized = await normalizeLockKey(cumulative);
+        const prior = spellings.get(normalized);
+        if (prior !== undefined) {
+          if (prior.path === cumulative) {
+            continue;
+          }
+          const conflicts = [prior.index, index];
+          this.receipts.fail(conflicts);
+          throw this.receipts.failure(
+            `files[${conflicts.join(", ")}] use alias spellings for one missing directory. Use one consistent path spelling so the batch can publish it safely.`,
+          );
+        }
+        spellings.set(normalized, { path: cumulative, index });
+      }
+    }
   }
   private async prepareGroup(
     plans: ReadonlyMap<number, PlannedEntry>,

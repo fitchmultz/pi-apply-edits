@@ -122,7 +122,12 @@ async function probeMountRootEntries(
         }
         throw error;
       });
-      if (stats === undefined || stats.isSymbolicLink() || stats.dev !== device) {
+      if (
+        stats === undefined ||
+        stats.isSymbolicLink() ||
+        stats.dev !== device ||
+        (!stats.isDirectory() && stats.nlink > 1n)
+      ) {
         continue;
       }
       try {
@@ -162,6 +167,11 @@ async function probeCaseInsensitivity(existing: {
       return currentStats.isDirectory()
         ? probeMountRootEntries(current, currentStats.dev)
         : undefined;
+    }
+    if (currentStats.isSymbolicLink() || (!currentStats.isDirectory() && currentStats.nlink > 1n)) {
+      current = parent;
+      currentStats = parentStats;
+      continue;
     }
     const name = basename(current);
     const flipped = flipComponentCase(name);
