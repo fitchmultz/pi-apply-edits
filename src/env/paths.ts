@@ -135,6 +135,132 @@ export async function joinEnvPath(
   return result.value;
 }
 
+interface FoldProbeState {
+  readonly authoritative: Map<string, Promise<boolean>>;
+  readonly fallback: Map<string, Promise<boolean>>;
+  readonly fallbackSettled: Set<string>;
+  readonly authoritativeSettled: Set<string>;
+}
+
+const foldProbeStates = new WeakMap<Map<string, boolean>, FoldProbeState>();
+
+function foldStateFor(cache: Map<string, boolean>): FoldProbeState {
+  let state = foldProbeStates.get(cache);
+  if (state === undefined) {
+    state = {
+      authoritative: new Map(),
+      fallback: new Map(),
+      fallbackSettled: new Set(),
+      authoritativeSettled: new Set(),
+    };
+    foldProbeStates.set(cache, state);
+  }
+  return state;
+}
+
+function flipFirstAsciiLetter(name: string): string | undefined {
+  const flipped = name.replace(/[A-Za-z]/u, (letter) =>
+    letter === letter.toUpperCase() ? letter.toLowerCase() : letter.toUpperCase(),
+  );
+  return flipped === name ? undefined : flipped;
+}
+
+async function probeCaseFold(
+  env: EnvExecutionEnv,
+  context: EnvContext,
+  parent: string,
+  flippedName: string,
+  existingPath: string,
+): Promise<boolean> {
+  const probe = await joinEnvPath(env, [parent, flippedName], context);
+  const resolved = await env.canonicalPath(probe, context);
+  return resolved.ok && resolved.value === existingPath;
+}
+
+async function probeChildCase(
+  env: EnvExecutionEnv,
+  directory: string,
+  context: EnvContext,
+  name: string,
+  flipped: string,
+): Promise<boolean> {
+  const existing = await joinEnvPath(env, [directory, name], context);
+  return probeCaseFold(env, context, directory, flipped, existing);
+}
+
+async function resolveAuthoritativeFold(
+  directory: string,
+  cache: Map<string, boolean>,
+  state: FoldProbeState,
+  probe: () => Promise<boolean>,
+): Promise<boolean> {
+  const pending = state.authoritative.get(directory);
+  if (pending !== undefined) {
+    return pending;
+  }
+  const running = (async (): Promise<boolean> => {
+    const insensitive = await probe();
+    state.authoritativeSettled.add(directory);
+    state.fallbackSettled.delete(directory);
+    cache.set(directory, insensitive);
+    return insensitive;
+  })();
+  state.authoritative.set(directory, running);
+  try {
+    return await running;
+  } finally {
+    state.authoritative.delete(directory);
+  }
+}
+
+async function resolveFallbackFold(
+  directory: string,
+  cache: Map<string, boolean>,
+  state: FoldProbeState,
+  probe: () => Promise<boolean>,
+): Promise<boolean> {
+  const pending = state.fallback.get(directory);
+  if (pending !== undefined) {
+    return pending;
+  }
+  const running = (async (): Promise<boolean> => {
+    const insensitive = await probe();
+    if (!state.authoritativeSettled.has(directory)) {
+      state.fallbackSettled.add(directory);
+      cache.set(directory, insensitive);
+    }
+    return insensitive;
+  })();
+  state.fallback.set(directory, running);
+  try {
+    return await running;
+  } finally {
+    state.fallback.delete(directory);
+  }
+}
+
+async function listChildFold(
+  env: EnvExecutionEnv,
+  directory: string,
+  context: EnvContext,
+): Promise<boolean> {
+  const children = await env.listDir?.(directory, context);
+  if (children?.ok !== true) {
+    return false;
+  }
+  const child = children.value.find(
+    (item) => item.kind !== "symlink" && /[A-Za-z]/u.test(item.name),
+  );
+  if (child === undefined) {
+    return false;
+  }
+  const flipped = flipFirstAsciiLetter(child.name);
+  if (flipped === undefined) {
+    return false;
+  }
+  return probeChildCase(env, directory, context, child.name, flipped);
+}
+
 /** Probe only existing names. Cache within a resolution pass, never beyond a remount. */
 async function foldsCase(
   env: EnvExecutionEnv,
@@ -143,34 +269,41 @@ async function foldsCase(
   cache: Map<string, boolean>,
   knownChild: string | undefined,
 ): Promise<boolean> {
+  const state = foldStateFor(cache);
+  const knownFlipped = knownChild === undefined ? undefined : flipFirstAsciiLetter(knownChild);
+  if (knownChild !== undefined && knownFlipped !== undefined) {
+    if (!state.fallbackSettled.has(directory)) {
+      const cached = cache.get(directory);
+      if (cached !== undefined) {
+        return cached;
+      }
+    }
+    return resolveAuthoritativeFold(directory, cache, state, () =>
+      probeChildCase(env, directory, context, knownChild, knownFlipped),
+    );
+  }
   const cached = cache.get(directory);
   if (cached !== undefined) {
     return cached;
   }
-  // Existing canonical targets are themselves probes. Node's listDir stats every child.
-  const children = knownChild === undefined ? await env.listDir?.(directory, context) : undefined;
-  const child =
-    children?.ok === true
-      ? children.value.find((item) => item.kind !== "symlink" && /[A-Za-z]/u.test(item.name))
-      : undefined;
-  const candidate = knownChild ?? child?.name;
-  const name = candidate ?? envBaseName(directory, false);
-  const flipped = name.replace(/[A-Za-z]/u, (letter) =>
-    letter === letter.toUpperCase() ? letter.toLowerCase() : letter.toUpperCase(),
-  );
-  const parent = candidate === undefined ? envParentDir(directory, false) : directory;
-  let insensitive = false;
-  if (flipped !== name) {
-    const probe = await joinEnvPath(env, [parent, flipped], context);
-    const resolved = await env.canonicalPath(probe, context);
-    if (resolved.ok) {
-      const existing =
-        candidate === undefined ? directory : await joinEnvPath(env, [parent, name], context);
-      insensitive = resolved.value === existing;
+  let ancestor = directory;
+  for (;;) {
+    const flipped = flipFirstAsciiLetter(envBaseName(ancestor, false));
+    if (flipped !== undefined) {
+      const parent = envParentDir(ancestor, false);
+      return resolveFallbackFold(directory, cache, state, () =>
+        probeCaseFold(env, context, parent, flipped, ancestor),
+      );
     }
-    cache.set(directory, insensitive);
+    const parent = envParentDir(ancestor, false);
+    if (parent === ancestor) {
+      break;
+    }
+    ancestor = parent;
   }
-  return insensitive;
+  return resolveAuthoritativeFold(directory, cache, state, () =>
+    listChildFold(env, directory, context),
+  );
 }
 
 export interface EnvTarget {
@@ -179,6 +312,7 @@ export interface EnvTarget {
   readonly targetKey: string;
   readonly needsCreateLock: boolean;
   readonly windows: boolean;
+  readonly entryInfo?: EnvFileInfo | undefined;
 }
 
 async function canonicalExistingPath(
@@ -223,6 +357,7 @@ export async function resolveCanonicalEnvPath(
   const names: string[] = [];
   let current = inputPath;
   let info = await inspectEntryInfo(env, current, current, context);
+  const entryInfo = info;
   const needsCreateLock = info === undefined;
   if (entry === true && info?.kind === "symlink") {
     info = undefined;
@@ -249,5 +384,6 @@ export async function resolveCanonicalEnvPath(
     targetKey: insensitive ? key.normalize("NFC").toLowerCase() : key,
     windows,
     needsCreateLock,
+    entryInfo,
   };
 }

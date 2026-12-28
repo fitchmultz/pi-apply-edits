@@ -429,7 +429,7 @@ nodeTest("a Durable write wrapper can already own the queue", { timeout: 5000 },
           return withEnvMutationQueue(
             api.env,
             [args.path],
-            () => base.execute(args, api, ctx),
+            (scopedContext) => base.execute(args, api, scopedContext),
             ctx,
           );
         },

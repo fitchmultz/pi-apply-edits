@@ -20,7 +20,7 @@ export type EditingToolName = (typeof EDITING_TOOL_NAMES)[number];
 
 export const EDITING_TOOL_DESCRIPTIONS: Readonly<Record<EditingToolName, string>> = {
   apply_patch:
-    "Codex patch; one section per path. Add/move never overwrite. Commits per file; matching files apply. Give EACH @@ unique remaining source context, never just `}` or `});`. Insert +lines BEFORE the next unique context line. Append: bare @@ then +lines only. Keeps BOM, EOLs and untouched bytes; added indent is literal.",
+    "Codex patch; one section per path. Add/move never overwrite. Commits per file; matching files apply. Give EACH @@ unique remaining source context, never just `}` or `});`. Insert +lines BEFORE the next unique context line. Append: bare @@ then +lines only. Keeps BOM, EOLs and untouched bytes; added indent is literal. Raw patch text applies immediately without preview.",
   replace_text:
     "Use short unique literals; insert or endText avoids copying blocks, all:true replaces every match. Exact first, then unambiguous whole-line typography, trailing-space or uniform-indent correction. Match failures skip only that file's edits.",
   write_files:
@@ -48,13 +48,13 @@ export function getHostFileMutationQueues(
   return isHostFileMutationQueues(queue) ? queue : undefined;
 }
 
-export interface EnvToolExecutionApi<TEnv extends EnvExecutionEnv = EnvExecutionEnv> {
+interface EnvToolExecutionApi<TEnv extends EnvExecutionEnv = EnvExecutionEnv> {
   readonly env?: TEnv | undefined;
   readonly hostFileMutationQueues?: HostFileMutationQueues<TEnv> | undefined;
   readonly output?: ((text: string) => void) | undefined;
 }
 
-export interface EnvToolExecutionOutput {
+interface EnvToolExecutionOutput {
   readonly output: Array<{ readonly type: "text"; readonly text: string }>;
   readonly details: StructuredBatchDetails;
   readonly structuredOutput: StructuredReceipt;
@@ -77,6 +77,34 @@ function formatExecution(execution: EditingExecution): EnvToolExecutionOutput {
     ...(formatted.diagnostics.length === 0 ? {} : { diagnostics: formatted.diagnostics }),
     isError: formatted.isError,
   };
+}
+
+/** Project a tool-runner outcome into the tool-result fields Durable and Roam hosts return. */
+export function projectEnvToolExecution(result: EnvToolExecutionOutput): EnvToolExecutionOutput {
+  return {
+    output: result.output,
+    details: result.details,
+    structuredOutput: result.structuredOutput,
+    isError: result.isError,
+    ...(result.diagnostics === undefined ? {} : { diagnostics: result.diagnostics }),
+  };
+}
+
+/** Return whether the last extension registering `name` matches the caller's own tool. */
+export function ownsToolInExtensions<TTool extends { readonly name: string }>(
+  extensions: readonly { readonly tools?: readonly TTool[] | undefined }[],
+  name: string,
+  isOwn: (provider: TTool) => boolean,
+): boolean {
+  let lastProvider: TTool | undefined;
+  for (const extension of extensions) {
+    for (const tool of extension.tools ?? []) {
+      if (tool.name === name) {
+        lastProvider = tool;
+      }
+    }
+  }
+  return lastProvider !== undefined && isOwn(lastProvider);
 }
 
 export async function runEnvToolExecution<TEnv extends EnvExecutionEnv>(

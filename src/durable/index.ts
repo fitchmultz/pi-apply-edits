@@ -13,6 +13,7 @@ import * as durableTools from "@earendil-works/pi-durable/tools";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { resolveEnvAbsolutePath } from "../env/paths.ts";
 import {
+  EDITING_TOOL_NAMES,
   isRecord,
   type ApplyEditsBatchDetails,
   type EditingExecution,
@@ -39,6 +40,8 @@ import {
   JSON_SCHEMA_CONSTRAINED_SAMPLING,
   applyPatchInEnv,
   getHostFileMutationQueues,
+  ownsToolInExtensions,
+  projectEnvToolExecution,
   renderEditingPromptSection,
   replaceTextInEnv,
   runEnvToolExecution,
@@ -97,13 +100,7 @@ async function executeDurableEditingTool(
     { env: api.env, output: api.output, hostFileMutationQueues },
     context,
   );
-  return {
-    output: result.output,
-    details: result.details,
-    structuredOutput: result.structuredOutput,
-    isError: result.isError,
-    ...(result.diagnostics === undefined ? {} : { diagnostics: result.diagnostics }),
-  };
+  return projectEnvToolExecution(result);
 }
 
 function ownsEditingTool(
@@ -112,18 +109,25 @@ function ownsEditingTool(
   ownTools: ReadonlyMap<string, EditingTool>,
 ): boolean {
   const own = ownTools.get(name);
-  if (own === undefined) {
-    return false;
+  return own !== undefined && ownsToolInExtensions(agent.extensions, name, (tool) => tool === own);
+}
+
+const EDITING_TOOL_NAME_SET: ReadonlySet<string> = new Set(EDITING_TOOL_NAMES);
+
+function usableSectionTools(agent: Agent, ownTools: ReadonlyMap<string, EditingTool>): string[] {
+  const names = new Set(agent.tools.map((tool) => tool.name));
+  if (!names.has("codemode")) {
+    return [...names];
   }
-  let lastProvider: ToolRegistration | undefined;
-  for (const extension of agent.extensions) {
-    for (const tool of extension.tools ?? []) {
-      if (tool.name === name) {
-        lastProvider = tool;
-      }
+  for (const tool of agent.callable) {
+    if (
+      tool.name === "grep" ||
+      (EDITING_TOOL_NAME_SET.has(tool.name) && ownsEditingTool(agent, tool.name, ownTools))
+    ) {
+      names.add(tool.name);
     }
   }
-  return lastProvider === own;
+  return [...names];
 }
 
 export function createApplyPatchTool(): EditingTool {
@@ -259,12 +263,16 @@ function queueBuiltin(base: ToolRegistration): ToolRegistration {
     ...base,
     async execute(args, api, context) {
       const { env } = api;
-      const run = () => base.execute(args, api, context);
       if (env === undefined || !isRecord(args) || typeof args.path !== "string") {
-        return run();
+        return base.execute(args, api, context);
       }
       const paths = base.name === "edit" ? await editPaths(env, args.path, context) : [args.path];
-      return withEnvMutationQueue(env, paths, run, context);
+      return withEnvMutationQueue(
+        env,
+        paths,
+        (scopedContext) => base.execute(args, api, scopedContext),
+        context,
+      );
     },
   };
 }
@@ -282,7 +290,7 @@ export function createApplyEditsExtension(options?: ApplyEditsExtensionOptions):
     sections: [
       section("apply-edits", ({ agent }) =>
         renderEditingPromptSection(
-          agent.tools.map((tool) => tool.name),
+          usableSectionTools(agent, ownTools),
           agent.model?.modelId ?? "",
           (name) => ownsEditingTool(agent, name, ownTools),
         ),

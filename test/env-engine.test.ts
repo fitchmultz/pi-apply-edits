@@ -868,6 +868,105 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "failed edited move preserves created destination directories and discloses them",
+  async (t) => {
+    const { env, local, cwd, publications } = await setup(t);
+    const src = join(cwd, "src");
+    await writeFile(src, before);
+    local.renameFile = async () => ({
+      ok: false,
+      error: new FileError("unknown", "fault"),
+    });
+    const result = await applyPatchInEnv(
+      env,
+      patch("*** Update File: src\n*** Move to: deep/nested/dst\n@@\n-old\n+new"),
+    );
+    receipt(
+      result,
+      ["failed"],
+      [],
+      /fault.*Destination directories were left in place: .*deep.*nested/,
+    );
+    assert.equal(await readFile(src, "utf8"), before);
+    assert.deepEqual(await readdir(join(cwd, "deep")), ["nested"]);
+    assert.deepEqual(await readdir(join(cwd, "deep", "nested")), []);
+    assert(!publications().some(([method]) => method === "remove"));
+  },
+);
+
+nodeTest(
+  "respelling listing failure reports the move as uncertain without claiming the modified path",
+  async (t) => {
+    const { env, local, cwd } = await setup(t);
+    const src = join(cwd, "src");
+    const dst = join(cwd, "SRC");
+    await writeFile(src, before);
+    const info = local.fileInfo.bind(local);
+    const canonical = local.canonicalPath.bind(local);
+    local.fileInfo = async (path, context) => {
+      if (path === dst) {
+        const result = await info(src, context);
+        return result.ok
+          ? { ok: true, value: { ...result.value, name: "SRC", path: dst } }
+          : result;
+      }
+      return info(path, context);
+    };
+    local.canonicalPath = async (path, context) =>
+      path === dst ? canonical(src, context) : canonical(path, context);
+    local.listDir = async () => ({
+      ok: false as const,
+      error: new FileError("unknown", "listing denied"),
+    });
+    const result = await applyPatchInEnv(
+      env,
+      patch("*** Update File: src\n*** Move to: SRC\n@@\n-old\n+new"),
+    );
+    receipt(result, ["uncertain"], [], /could not be verified.*listing denied/);
+    assert.equal(await readFile(dst, "utf8"), after);
+  },
+);
+
+nodeTest(
+  "respelling kept-name verification reports edited source committed under the original name",
+  async (t) => {
+    const { env, local, cwd } = await setup(t);
+    const src = join(cwd, "src");
+    const dst = join(cwd, "SRC");
+    await writeFile(src, before);
+    const info = local.fileInfo.bind(local);
+    const canonical = local.canonicalPath.bind(local);
+    const sourceInfo = await env.fileInfo(src, createDefaultEnvContext());
+    assert(sourceInfo.ok);
+    const canonicalSource = await env.canonicalPath(src, createDefaultEnvContext());
+    assert(canonicalSource.ok);
+    local.fileInfo = async (path, context) => {
+      if (path === dst) {
+        return { ok: true, value: { ...sourceInfo.value, name: "SRC", path: dst } };
+      }
+      return info(path, context);
+    };
+    local.canonicalPath = async (path, context) =>
+      path === dst ? canonical(src, context) : canonical(path, context);
+    local.listDir = async () => ({
+      ok: true,
+      value: [{ ...sourceInfo.value, name: "src", path: src }],
+    });
+    const result = await applyPatchInEnv(
+      env,
+      patch("*** Update File: src\n*** Move to: SRC\n@@\n-old\n+new"),
+    );
+    receipt(
+      result,
+      ["failed"],
+      [canonicalSource.value],
+      /kept the name.*published under the original name/,
+    );
+    assert.equal(await readFile(dst, "utf8"), after);
+  },
+);
+
 nodeTest("case-only moves work with and without content changes", async (t) => {
   const { env, cwd } = await setup(t);
   const from = join(cwd, "a.txt");
@@ -1406,11 +1505,220 @@ nodeTest(
     await withEnvMutationQueue(
       env,
       [path],
-      () => withEnvMutationQueue(env, [path], write, context),
+      (scopedContext) => withEnvMutationQueue(env, [path], write, scopedContext),
       context,
     );
     assert.deepEqual(reservations, [[path], [path]]);
     assert.equal(await readFile(path, "utf8"), after);
+  },
+);
+
+nodeTest(
+  "independent calls sharing one reusable context serialize and nested scoped work reenters",
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const path = join(cwd, "shared");
+    await writeFile(path, before);
+    const context = createDefaultEnvContext(t.signal);
+    const entered: PromiseWithResolvers<void> = Promise.withResolvers();
+    const release: PromiseWithResolvers<void> = Promise.withResolvers();
+    const order: string[] = [];
+    const first = withEnvMutationQueue(
+      env,
+      [path],
+      async (scopedContext) => {
+        order.push("first-enter");
+        entered.resolve();
+        await release.promise;
+        await withEnvMutationQueue(
+          env,
+          [path],
+          async () => {
+            order.push("nested");
+          },
+          scopedContext,
+        );
+        order.push("first-exit");
+      },
+      context,
+    );
+    await entered.promise;
+    const second = withEnvMutationQueue(
+      env,
+      [path],
+      async () => {
+        order.push("second-enter");
+      },
+      context,
+    );
+    await delay(25);
+    assert.deepEqual(order, ["first-enter"]);
+    release.resolve();
+    await Promise.all([first, second]);
+    assert.deepEqual(order, ["first-enter", "nested", "first-exit", "second-enter"]);
+    assert.equal(await readFile(path, "utf8"), before);
+  },
+);
+
+nodeTest(
+  "concurrent edits using one callback scoped context serialize on locked and unrelated files",
+  async (t) => {
+    const { env, local, cwd } = await setup(t);
+    const locked = join(cwd, "locked");
+    const other = join(cwd, "other");
+    await writeFile(locked, before);
+    await writeFile(other, before);
+    const write = local.writeFile.bind(local);
+    const lockedWriteEntered: PromiseWithResolvers<void> = Promise.withResolvers();
+    const releaseLockedWrite: PromiseWithResolvers<void> = Promise.withResolvers();
+    let lockedWrites = 0;
+    local.writeFile = async (path, content, context) => {
+      if (path === locked) {
+        lockedWrites += 1;
+        if (lockedWrites === 1) {
+          lockedWriteEntered.resolve();
+          await releaseLockedWrite.promise;
+        }
+      }
+      return write(path, content, context);
+    };
+    await withEnvMutationQueue(
+      env,
+      [locked],
+      async (scopedContext) => {
+        const first = replaceTextInEnv(
+          env,
+          { files: [{ path: "locked", edits: [{ oldText: "old", newText: "first" }] }] },
+          { context: scopedContext },
+        );
+        await lockedWriteEntered.promise;
+        const second = replaceTextInEnv(
+          env,
+          { files: [{ path: "locked", edits: [{ oldText: "first", newText: "second" }] }] },
+          { context: scopedContext },
+        );
+        const otherEdit = replaceTextInEnv(
+          env,
+          { files: [{ path: "other", edits: [{ oldText: "old", newText: "other-new" }] }] },
+          { context: scopedContext },
+        );
+        receipt(await otherEdit, ["applied"], [other]);
+        await delay(25);
+        assert.equal(lockedWrites, 1);
+        releaseLockedWrite.resolve();
+        receipt(await first, ["applied"], [locked]);
+        receipt(await second, ["applied"], [locked]);
+      },
+      createDefaultEnvContext(t.signal),
+    );
+    assert.equal(lockedWrites, 2);
+    assert.equal(await readFile(locked, "utf8"), "header\nsecond\nfooter\n");
+    assert.equal(await readFile(other, "utf8"), "header\nother-new\nfooter\n");
+  },
+);
+
+nodeTest("reusing an expired scoped context does not bypass file locks", async (t) => {
+  const { env, local, cwd } = await setup(t);
+  const path = join(cwd, "expired");
+  await writeFile(path, before);
+  let expiredContext = createDefaultEnvContext(t.signal);
+  await withEnvMutationQueue(
+    env,
+    [path],
+    async (scopedContext) => {
+      expiredContext = scopedContext;
+    },
+    createDefaultEnvContext(t.signal),
+  );
+  const write = local.writeFile.bind(local);
+  const entered: PromiseWithResolvers<void> = Promise.withResolvers();
+  const release: PromiseWithResolvers<void> = Promise.withResolvers();
+  let writes = 0;
+  local.writeFile = async (target, content, context) => {
+    if (target === path) {
+      writes += 1;
+      if (writes === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+    }
+    return write(target, content, context);
+  };
+  const first = replaceTextInEnv(
+    env,
+    { files: [{ path: "expired", edits: [{ oldText: "old", newText: "first" }] }] },
+    { context: expiredContext },
+  );
+  await entered.promise;
+  const second = replaceTextInEnv(
+    env,
+    { files: [{ path: "expired", edits: [{ oldText: "first", newText: "second" }] }] },
+    { context: expiredContext },
+  );
+  await delay(25);
+  assert.equal(writes, 1);
+  release.resolve();
+  receipt(await first, ["applied"], [path]);
+  receipt(await second, ["applied"], [path]);
+  assert.equal(writes, 2);
+  assert.equal(await readFile(path, "utf8"), "header\nsecond\nfooter\n");
+});
+
+nodeTest(
+  "inherited-key claims serialize across branches that first acquire another lock",
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const x = join(cwd, "x");
+    const y = join(cwd, "y");
+    await writeFile(x, before);
+    await writeFile(y, before);
+    const order: string[] = [];
+    const aEntered: PromiseWithResolvers<void> = Promise.withResolvers();
+    const releaseA: PromiseWithResolvers<void> = Promise.withResolvers();
+    const bEntered: PromiseWithResolvers<void> = Promise.withResolvers();
+    await withEnvMutationQueue(
+      env,
+      [x],
+      async (outerScoped) => {
+        const a = withEnvMutationQueue(
+          env,
+          [x],
+          async () => {
+            order.push("a-enter");
+            aEntered.resolve();
+            await releaseA.promise;
+            order.push("a-exit");
+          },
+          outerScoped,
+        );
+        await aEntered.promise;
+        const b = withEnvMutationQueue(
+          env,
+          [y],
+          async (yScoped) => {
+            order.push("b-y");
+            bEntered.resolve();
+            await withEnvMutationQueue(
+              env,
+              [x],
+              async () => {
+                order.push("b-x");
+              },
+              yScoped,
+            );
+          },
+          outerScoped,
+        );
+        await bEntered.promise;
+        await delay(25);
+        assert.deepEqual(order, ["a-enter", "b-y"]);
+        releaseA.resolve();
+        await Promise.all([a, b]);
+      },
+      createDefaultEnvContext(t.signal),
+    );
+    assert.deepEqual(order, ["a-enter", "b-y", "a-exit", "b-x"]);
+    assert.equal(await readFile(x, "utf8"), before);
   },
 );
 
@@ -1451,8 +1759,8 @@ nodeTest(
     const pending = await withEnvMutationQueue(
       env,
       [x],
-      async () => {
-        await withEnvMutationQueue(env, [y], () => writeFile(y, after), context);
+      async (scopedContext) => {
+        await withEnvMutationQueue(env, [y], () => writeFile(y, after), scopedContext);
         const batch = await enqueue((signal) =>
           withEnvMutationQueue(
             env,
@@ -1461,9 +1769,9 @@ nodeTest(
             createDefaultEnvContext(signal),
           ),
         );
-        await withEnvMutationQueue(env, [x], () => writeFile(x, after), context);
+        await withEnvMutationQueue(env, [x], () => writeFile(x, after), scopedContext);
         await assert.rejects(
-          withEnvMutationQueue(env, [y], () => writeFile(y, before), context),
+          withEnvMutationQueue(env, [y], () => writeFile(y, before), scopedContext),
           /contended file lock/,
         );
         return batch;
@@ -1591,7 +1899,12 @@ async function violations(entries: string[], kind: "native" | "durable" | "sourc
       }
     };
     new Visitor({
-      ImportDeclaration: (node) => dependency(node.source.value),
+      ImportDeclaration: (node) => {
+        if (kind === "source" && node.importKind === "type") {
+          return;
+        }
+        dependency(node.source.value);
+      },
       TSImportType: (node) => dependency(node.source.value),
       TSExternalModuleReference: (node) => dependency(node.expression.value),
       ExportAllDeclaration: (node) => dependency(node.source.value),
