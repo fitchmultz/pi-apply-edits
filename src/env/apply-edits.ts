@@ -26,7 +26,7 @@ import {
   assertRegularKind,
   assertSafeModeToReplace,
   bytesEqual,
-  DirectorySyncTracker,
+  flushDirectories,
   hasSetIdBits,
   writeAndFlushFile,
   inspectEntryInfo,
@@ -311,7 +311,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     }
     const dstPath = destination.inputPath;
     const dstDisplay = envDisplayPath(dstPath, env.cwd, destination.windows);
-    const dstInfo = destination.entryInfo;
+    const dstInfo = await inspectEntryInfo(env, dstPath, dstDisplay, context);
     const name = envBaseName(dstPath, destination.windows);
     const respelling =
       dstInfo?.kind === "file" &&
@@ -378,15 +378,22 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     displayPath: string,
     recordSize: (bytes: number) => void,
   ): Promise<EnvPlannedMutation> {
-    const entry = item.entryInfo;
+    const { env, context } = this.params;
+    const entry = await inspectEntryInfo(env, item.inputPath, displayPath, context);
     if (entry === undefined) {
       if (item.destination !== undefined) {
         const dstDisplay = envDisplayPath(
           item.destination.inputPath,
-          this.params.env.cwd,
+          env.cwd,
           item.destination.windows,
         );
-        if (item.destination.entryInfo !== undefined) {
+        const dstInfo = await inspectEntryInfo(
+          env,
+          item.destination.inputPath,
+          dstDisplay,
+          context,
+        );
+        if (dstInfo !== undefined) {
           throw new Error(
             `Move destination already exists: ${dstDisplay}. No changes were written.`,
           );
@@ -408,9 +415,12 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     recordSize: (bytes: number) => void,
   ): Promise<EnvPlannedMutation> {
     const { env, context } = this.params;
-    const resolved = item.entryInfo;
-    if (resolved === undefined) {
-      assertExistingSourceMode(item.file, false, displayPath);
+    const info = await inspectEntryInfo(env, item.inputPath, displayPath, context);
+    if (info !== undefined) {
+      assertRegularKind(info, displayPath, "edit");
+    }
+    assertExistingSourceMode(item.file, info !== undefined, displayPath);
+    if (info === undefined) {
       const update = computeContentUpdate(
         item.file,
         { text: "", body: "", hadBom: false },
@@ -429,10 +439,8 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
         nextText: update.text,
       };
     }
-    assertRegularKind(resolved, displayPath, "edit");
-    assertExistingSourceMode(item.file, true, displayPath);
     const snapshot = await readRegularFileBytes(env, item.inputPath, displayPath, context);
-    if (snapshot === undefined || !sameFileInfo(resolved, snapshot.info)) {
+    if (snapshot === undefined || !sameFileInfo(info, snapshot.info)) {
       throw new Error(
         `File changed while it was being read: ${displayPath}. No changes were written.`,
       );
@@ -694,7 +702,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
           plan.nextBytes,
           context,
         );
-        touch(directories, [plan.canonicalTarget]);
+        await touch(directories, [plan.canonicalTarget]);
         return;
       }
       case "delete": {
@@ -720,7 +728,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
             removed.error,
           );
         }
-        touch([envParentDir(plan.inputPath, plan.windows)], [plan.canonicalTarget]);
+        await touch([envParentDir(plan.inputPath, plan.windows)], [plan.canonicalTarget]);
         return;
       }
       case "move": {
@@ -741,67 +749,29 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
 
   private async publish(plans: ReadonlyMap<number, EnvPlannedMutation>): Promise<void> {
     const receiptPlans = receiptPlanMap(plans);
-    const directories = new DirectorySyncTracker();
-    const committed: number[] = [];
-    let failure: { readonly index: number; readonly error: unknown } | undefined;
     for (const [index, plan] of plans) {
       this.reportProgress(
-        `Publishing ${plan.displayPath} (${committed.length}/${plans.size} files complete).`,
+        `Publishing ${plan.displayPath} (${this.receipts.completedCount()}/${plans.size} files complete).`,
       );
       try {
-        await this.commitPlan(plan, (touched, paths) => {
-          directories.add(index, plan.displayPath, touched, paths);
+        await this.commitPlan(plan, async (directories, paths) => {
+          const warnings = await flushDirectories(
+            this.params.env,
+            directories,
+            paths,
+            plan.displayPath,
+            this.params.context,
+          );
+          this.receipts.warnings(index, warnings);
         });
-        committed.push(index);
-      } catch (error) {
-        failure = { index, error };
-        break;
-      }
-    }
-    const flush = await directories.flush(
-      this.params.env,
-      this.params.context,
-      (fileIndex, warnings) => {
-        this.receipts.warnings(fileIndex, warnings);
-      },
-    );
-    for (const index of committed) {
-      if (flush.affected.has(index)) {
-        continue;
-      }
-      this.receipts.complete(index, required(receiptPlans.get(index)));
-      this.reportProgress(
-        `Completed ${this.receipts.completedCount()}/${plans.size}: ${required(plans.get(index)).displayPath}.`,
-      );
-    }
-    if (failure === undefined && flush.error === undefined) {
-      return;
-    }
-    if (failure !== undefined) {
-      let finalError: unknown = failure.error;
-      if (flush.error !== undefined) {
-        const commitError = failure.error;
-        const modified = new Set<string>([
-          ...(commitError instanceof PublicationError ? commitError.modifiedFiles : []),
-          ...flush.error.modifiedFiles,
-        ]);
-        const uncertain = new Set<string>([
-          ...(commitError instanceof PublicationError ? commitError.uncertainFiles : []),
-          ...flush.error.uncertainFiles,
-        ]);
-        finalError = new PublicationError(
-          `${errorMessage(commitError)} ${errorMessage(flush.error)}`,
-          [...modified],
-          [...uncertain],
-          commitError,
+        this.receipts.complete(index, required(receiptPlans.get(index)));
+        this.reportProgress(
+          `Completed ${this.receipts.completedCount()}/${plans.size}: ${plan.displayPath}.`,
         );
+      } catch (error) {
+        throw this.receipts.publicationFailure(error, index, [index], receiptPlans);
       }
-      const group = [...new Set([failure.index, ...flush.affected])];
-      throw this.receipts.publicationFailure(finalError, failure.index, group, receiptPlans);
     }
-    const flushError = required(flush.error);
-    const group = [...flush.affected].sort((left, right) => left - right);
-    throw this.receipts.publicationFailure(flushError, required(group[0]), group, receiptPlans);
   }
 
   private async executeUnderLock(batch: ResolvedEnvBatch): Promise<EditingExecution> {

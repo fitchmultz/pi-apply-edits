@@ -10,7 +10,7 @@ type EnvListDirResult = Awaited<ReturnType<NonNullable<EnvExecutionEnv["listDir"
 export type TouchDirectories = (
   directories: readonly string[],
   uncertainPaths: readonly string[],
-) => void;
+) => Promise<void>;
 
 export interface MoveCommitOperations {
   readonly env: EnvExecutionEnv;
@@ -171,6 +171,28 @@ async function writeAndVerifyEditedMove(
   }
 }
 
+async function renameMoveSource(
+  env: EnvExecutionEnv,
+  plan: MovePlan,
+  edited: boolean,
+  movedPaths: readonly string[],
+  context: EnvContext,
+): Promise<Awaited<ReturnType<EnvExecutionEnv["renameFile"]>>> {
+  try {
+    return await env.renameFile(plan.inputPath, plan.destinationPath, context);
+  } catch (error) {
+    if (edited || error instanceof PublicationError) {
+      throw error;
+    }
+    throw new PublicationError(
+      `Failed to move ${plan.displayPath} to ${plan.destinationDisplayPath}: ${errorMessage(error)}`,
+      [],
+      movedPaths,
+      error,
+    );
+  }
+}
+
 export async function commitMove(
   ops: MoveCommitOperations,
   plan: MovePlan,
@@ -203,7 +225,7 @@ export async function commitMove(
     }
     await ops.assertMoveDestinationAbsent(plan);
     attemptedRename = true;
-    const renamed = await env.renameFile(plan.inputPath, plan.destinationPath, context);
+    const renamed = await renameMoveSource(env, plan, edited, movedPaths, context);
     if (!renamed.ok) {
       throw new PublicationError(
         `Failed to move ${plan.displayPath} to ${plan.destinationDisplayPath}: ${renamed.error.message}`,
@@ -214,7 +236,7 @@ export async function commitMove(
     }
     renameSucceeded = true;
     directories.push(envParentDir(plan.inputPath, plan.windows));
-    touch(directories, movedPaths);
+    await touch(directories, movedPaths);
     await verifyMoveRespelling(plan, edited, env, context);
   } catch (error) {
     let failure: unknown = error;

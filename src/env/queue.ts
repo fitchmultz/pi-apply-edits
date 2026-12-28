@@ -143,15 +143,19 @@ function hasActiveInherited(frame: LockFrame, envId: string): boolean {
   return false;
 }
 
-function hasAncestorClaim(frame: LockFrame, envId: string, key: LockKey): boolean {
+function nearestAncestorClaimFrame(
+  frame: LockFrame,
+  envId: string,
+  key: LockKey,
+): LockFrame | undefined {
   let ancestor = frame.parent;
   while (ancestor !== undefined) {
     if (ancestor.active && ancestor.heldClaims.get(envId)?.has(key) === true) {
-      return true;
+      return ancestor;
     }
     ancestor = ancestor.parent;
   }
-  return false;
+  return undefined;
 }
 
 function addHeldClaims(frame: LockFrame, envId: string, keys: readonly LockKey[]): () => void {
@@ -257,7 +261,7 @@ function planLockKeys(frame: LockFrame, envId: string, ordered: readonly LockKey
       freshKeys.push(key);
       continue;
     }
-    const targetFrame = hasAncestorClaim(frame, envId, key) ? (frame.parent ?? owner) : owner;
+    const targetFrame = nearestAncestorClaimFrame(frame, envId, key) ?? owner;
     let target = targetsByFrame.get(targetFrame);
     if (target === undefined) {
       target = { map: claimScopeFor(targetFrame, envId), keys: [] };

@@ -769,6 +769,20 @@ nodeTest(
   },
 );
 
+nodeTest("a pure move whose rename throws reports uncertain paths", async (t) => {
+  const { env, local, cwd } = await setup(t);
+  const src = join(cwd, "src");
+  const dst = join(cwd, "dst");
+  await writeFile(src, before);
+  local.renameFile = async () => {
+    throw new Error("rename exploded");
+  };
+  const result = await applyPatchInEnv(env, patch("*** Update File: src\n*** Move to: dst"));
+  receipt(result, ["uncertain"], [], /rename exploded/);
+  assert.equal(await readFile(src, "utf8"), before);
+  await assert.rejects(lstat(dst), { code: "ENOENT" });
+});
+
 for (const fault of ["write", "partial", "flush", "rename", "rollback"] as const) {
   nodeTest(
     `edited move restores the source or reports uncertainty after failed ${fault}`,
@@ -937,6 +951,7 @@ nodeTest(
     await writeFile(src, before);
     const info = local.fileInfo.bind(local);
     const canonical = local.canonicalPath.bind(local);
+    const rename = local.renameFile.bind(local);
     const sourceInfo = await env.fileInfo(src, createDefaultEnvContext());
     assert(sourceInfo.ok);
     const canonicalSource = await env.canonicalPath(src, createDefaultEnvContext());
@@ -949,6 +964,12 @@ nodeTest(
     };
     local.canonicalPath = async (path, context) =>
       path === dst ? canonical(src, context) : canonical(path, context);
+    local.renameFile = async (source, destination, context) => {
+      if (source === src && destination === dst) {
+        return { ok: true, value: undefined };
+      }
+      return rename(source, destination, context);
+    };
     local.listDir = async () => ({
       ok: true,
       value: [{ ...sourceInfo.value, name: "src", path: src }],
@@ -963,7 +984,9 @@ nodeTest(
       [canonicalSource.value],
       /kept the name.*published under the original name/,
     );
-    assert.equal(await readFile(dst, "utf8"), after);
+    assert.equal(result.details.files[0]?.path, canonicalSource.value);
+    assert.deepEqual(await readdir(cwd), ["src"]);
+    assert.equal(await readFile(src, "utf8"), after);
   },
 );
 

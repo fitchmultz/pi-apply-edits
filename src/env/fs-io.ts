@@ -88,7 +88,14 @@ export function assertRegularKind(info: EnvFileInfo, displayPath: string, action
   }
 }
 
-function readErrorForOpen(code: EnvFileErrorCode, displayPath: string, cause: unknown): Error {
+async function readErrorForOpen(
+  env: EnvExecutionEnv,
+  absPath: string,
+  code: EnvFileErrorCode,
+  displayPath: string,
+  cause: unknown,
+  context: EnvContext,
+): Promise<Error> {
   if (code === "is_directory") {
     return new Error(
       `Target is a directory, not a regular file: ${displayPath}. No changes were written.`,
@@ -96,6 +103,26 @@ function readErrorForOpen(code: EnvFileErrorCode, displayPath: string, cause: un
     );
   }
   if (code === "invalid") {
+    let info: EnvFileInfo | undefined;
+    try {
+      const classified = await env.fileInfo(absPath, context);
+      if (classified.ok) {
+        info = classified.value;
+      }
+    } catch {
+      // Fall back to the open error detail when metadata is unavailable.
+    }
+    if (info?.kind === "symlink") {
+      return new Error(`Refusing to edit symbolic link: ${displayPath}. No changes were written.`, {
+        cause,
+      });
+    }
+    if (info?.kind === "directory") {
+      return new Error(
+        `Target is a directory, not a regular file: ${displayPath}. No changes were written.`,
+        { cause },
+      );
+    }
     const detail = errorMessage(cause);
     return new Error(
       detail.length > 0
@@ -163,7 +190,14 @@ export async function readRegularFileBytes(
     if (opened.error.code === "not_found") {
       return;
     }
-    throw readErrorForOpen(opened.error.code, displayPath, opened.error);
+    throw await readErrorForOpen(
+      env,
+      absPath,
+      opened.error.code,
+      displayPath,
+      opened.error,
+      context,
+    );
   }
   const reader = opened.value;
   try {
@@ -225,111 +259,35 @@ export async function inspectEntryInfo(
 const UNSUPPORTED_DIRECTORY_SYNC =
   "The edit was committed, but directory sync (flushDir) is not supported by this environment.";
 
-interface DirectoryTouch {
-  readonly displayPath: string;
-  readonly files: Map<number, readonly string[]>;
-}
-
-type DirectoryFlushOutcome =
-  | { readonly kind: "ok" }
-  | { readonly kind: "unsupported" }
-  | { readonly kind: "error"; readonly error: unknown };
-
-async function flushDirectory(
+export async function flushDirectories(
   env: EnvExecutionEnv,
-  directory: string,
+  directories: readonly string[],
+  uncertainPaths: readonly string[],
+  displayPath: string,
   context: EnvContext,
-): Promise<DirectoryFlushOutcome> {
-  try {
-    const flushed = await env.flushDir(directory, context);
-    if (flushed.ok) {
-      return { kind: "ok" };
-    }
-    return flushed.error.code === "not_supported"
-      ? { kind: "unsupported" }
-      : { kind: "error", error: flushed.error };
-  } catch (error) {
-    return { kind: "error", error };
-  }
-}
-
-/** Coalesces directory flushes per batch and attributes outcomes to every affected file. */
-export class DirectorySyncTracker {
-  private readonly touched = new Map<string, DirectoryTouch>();
-
-  add(
-    index: number,
-    displayPath: string,
-    directories: readonly string[],
-    paths: readonly string[],
-  ): void {
-    const uniquePaths = [...new Set(paths)];
-    for (const directory of new Set(directories)) {
-      let touch = this.touched.get(directory);
-      if (touch === undefined) {
-        touch = { displayPath, files: new Map() };
-        this.touched.set(directory, touch);
-      }
-      touch.files.set(index, uniquePaths);
-    }
-  }
-
-  async flush(
-    env: EnvExecutionEnv,
-    context: EnvContext,
-    warn: (index: number, warnings: readonly string[]) => void,
-  ): Promise<{
-    readonly error: PublicationError | undefined;
-    readonly affected: ReadonlySet<number>;
-  }> {
-    const cleanup = createCleanupContext(context);
-    const uncertain = new Set<string>();
-    const affected = new Set<number>();
-    const messages: string[] = [];
-    const warnings = new Map<number, Set<string>>();
-    let cause: unknown;
-    for (const [directory, touch] of this.touched) {
-      const outcome = await flushDirectory(env, directory, cleanup);
-      if (outcome.kind === "ok") {
-        continue;
-      }
-      if (outcome.kind === "unsupported") {
-        this.recordUnsupported(warnings, touch);
-        continue;
-      }
-      messages.push(
-        `Failed to sync parent directory ${directory} after modifying ${touch.displayPath}: ${errorMessage(outcome.error)}`,
-      );
-      if (cause === undefined) {
-        cause = outcome.error;
-      }
-      for (const [index, paths] of touch.files) {
-        affected.add(index);
-        for (const path of paths) {
-          uncertain.add(path);
+): Promise<string[]> {
+  const cleanup = createCleanupContext(context);
+  let unsupported = false;
+  for (const dirPath of new Set(directories)) {
+    try {
+      const flushed = await env.flushDir(dirPath, cleanup);
+      if (!flushed.ok) {
+        if (flushed.error.code === "not_supported") {
+          unsupported = true;
+          continue;
         }
+        throw flushed.error;
       }
-    }
-    for (const [index, entries] of warnings) {
-      warn(index, [...entries]);
-    }
-    const error =
-      messages.length === 0
-        ? undefined
-        : new PublicationError(messages.join(" "), [], [...uncertain], cause);
-    return { error, affected };
-  }
-
-  private recordUnsupported(warnings: Map<number, Set<string>>, touch: DirectoryTouch): void {
-    for (const index of touch.files.keys()) {
-      let entries = warnings.get(index);
-      if (entries === undefined) {
-        entries = new Set();
-        warnings.set(index, entries);
-      }
-      entries.add(UNSUPPORTED_DIRECTORY_SYNC);
+    } catch (error) {
+      throw new PublicationError(
+        `Failed to sync parent directory ${dirPath} after modifying ${displayPath}: ${errorMessage(error)}`,
+        [],
+        [...new Set(uncertainPaths)],
+        error,
+      );
     }
   }
+  return unsupported ? [UNSUPPORTED_DIRECTORY_SYNC] : [];
 }
 
 export async function writeAndFlushFile(

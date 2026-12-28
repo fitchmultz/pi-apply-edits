@@ -173,6 +173,14 @@ async function probeCaseFold(
   existingPath: string,
 ): Promise<boolean> {
   const probe = await joinEnvPath(env, [parent, flippedName], context);
+  const probeInfo = await env.fileInfo(probe, context);
+  if (!probeInfo.ok || probeInfo.value.kind === "symlink") {
+    return false;
+  }
+  const existingInfo = await env.fileInfo(existingPath, context);
+  if (!existingInfo.ok || existingInfo.value.kind !== probeInfo.value.kind) {
+    return false;
+  }
   const resolved = await env.canonicalPath(probe, context);
   return resolved.ok && resolved.value === existingPath;
 }
@@ -312,7 +320,6 @@ export interface EnvTarget {
   readonly targetKey: string;
   readonly needsCreateLock: boolean;
   readonly windows: boolean;
-  readonly entryInfo?: EnvFileInfo | undefined;
 }
 
 async function canonicalExistingPath(
@@ -357,7 +364,6 @@ export async function resolveCanonicalEnvPath(
   const names: string[] = [];
   let current = inputPath;
   let info = await inspectEntryInfo(env, current, current, context);
-  const entryInfo = info;
   const needsCreateLock = info === undefined;
   if (entry === true && info?.kind === "symlink") {
     info = undefined;
@@ -384,6 +390,5 @@ export async function resolveCanonicalEnvPath(
     targetKey: insensitive ? key.normalize("NFC").toLowerCase() : key,
     windows,
     needsCreateLock,
-    entryInfo,
   };
 }
