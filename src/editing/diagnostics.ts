@@ -65,11 +65,15 @@ function alreadyPresentHint(
   if (offsets.length === 0) {
     return "";
   }
+  const trimmed = edit.newText.trim();
+  if (trimmed.length < 2) {
+    return "";
+  }
   const multiline = /[\r\n]/.test(edit.newText);
   const distinctive =
     multiline ||
     (offsets.length === 1 &&
-      (edit.newText.trim().length >= 12 ||
+      (trimmed.length >= 12 ||
         (offsets[0] !== undefined &&
           isWholeLineOccurrence(content, offsets[0], offsets[0] + edit.newText.length))));
   if (!distinctive) {

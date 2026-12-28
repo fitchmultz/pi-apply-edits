@@ -2268,6 +2268,14 @@ nodeTest("missing edit idempotence hints require replace mode and distinctive ev
     mode: "range",
   });
   assert.doesNotMatch(endText, /replacement text already appears/);
+  const whitespace = errorMessageOf(() =>
+    applyTargetedEdits(
+      "keep\n\n\n",
+      [{ oldText: "missing statement;", newText: "\n\n" }],
+      "file.ts",
+    ),
+  );
+  assert.doesNotMatch(whitespace, /replacement text already appears/);
   const legitimate = errorMessageOf(() =>
     applyTargetedEdits(
       original,

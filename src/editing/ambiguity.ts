@@ -339,6 +339,9 @@ function leadingCodePointWidth(text: string, index: number, upper: number): numb
 }
 
 function boundedAnchorStart(scope: TargetedScope, item: Replacement, lower: number): number {
+  if (item.matchEnd - item.matchStart > EXCERPT_BYTES) {
+    return item.matchStart;
+  }
   const { content } = scope;
   let start = item.matchStart;
   let bytes = utf8ByteLength(JSON.stringify(content.slice(start, item.matchEnd)));
@@ -359,6 +362,9 @@ function boundedAnchorStart(scope: TargetedScope, item: Replacement, lower: numb
 }
 
 function boundedAnchorEnd(scope: TargetedScope, item: Replacement, upper: number): number {
+  if (item.matchEnd - item.matchStart > EXCERPT_BYTES) {
+    return item.matchEnd;
+  }
   const { content } = scope;
   let end = item.matchEnd;
   let bytes = utf8ByteLength(JSON.stringify(content.slice(item.matchStart, end)));
