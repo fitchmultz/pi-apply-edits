@@ -1,21 +1,65 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test as nodeTest } from "node:test";
+import config from "../.oxlintrc.json" with { type: "json" };
 import { checkSuppressions } from "../scripts/suppression-policy.ts";
 import { checkLanguageScope, checkSourceProfiles } from "../scripts/language-policy.ts";
 import { checkLintProfiles } from "../scripts/quality-config.ts";
 import { lintProbes } from "./quality-probe-support.ts";
 
-nodeTest("profile policy distinguishes production, test, and negative type limits", () => {
-  const source = readFileSync(new URL("../.oxlintrc.json", import.meta.url), "utf8");
-  assert.deepEqual(checkLintProfiles(source), []);
+nodeTest("profile policy rejects weaker base settings and stripped plugins", () => {
+  assert.deepEqual(checkLintProfiles(JSON.stringify(config)), []);
   for (const change of [
-    source.replace('"max": 1000', '"max": 1001'),
-    source.replace('"max": 20', '"max": 21'),
-    source.replace('"**/*.spec-d.{ts,mts,cts}"', '"**/*.d.ts"'),
-    source.replace('"node-test/valid-exceptions": "error"', '"node-test/valid-exceptions": "off"'),
+    { plugins: config.plugins.filter((name) => name !== "typescript") },
+    { jsPlugins: [] },
+    { categories: { ...config.categories, correctness: "off" } },
+    ...[
+      { typeAware: false },
+      { denyWarnings: false },
+      { reportUnusedDisableDirectives: "off" },
+      { respectEslintDisableDirectives: true },
+    ].map((options) => ({ options: { ...config.options, ...options } })),
   ]) {
-    assert.equal(checkLintProfiles(change).length, 1);
+    assert.equal(checkLintProfiles(JSON.stringify({ ...config, ...change })).length, 1);
+  }
+});
+
+nodeTest("profile policy rejects disabled production rules", () => {
+  for (const rule of [
+    "max-lines",
+    "typescript/no-floating-promises",
+    "typescript/no-unsafe-type-assertion",
+    "typescript/no-non-null-assertion",
+    "array-callback-return",
+    "no-void",
+  ]) {
+    const rules = { ...config.rules, [rule]: "off" };
+    assert.equal(checkLintProfiles(JSON.stringify({ ...config, rules })).length, 1, rule);
+  }
+});
+
+nodeTest("profile policy rejects new, widened, and weakened overrides", () => {
+  const [tests, alias, declarations, types] = config.overrides;
+  assert(tests && types);
+  for (const overrides of [
+    [...config.overrides, { files: ["src/**"], rules: { complexity: "off" } }],
+    [{ ...tests, files: [...tests.files, "src/**"] }, alias, declarations, types],
+    [{ ...tests, rules: { ...tests.rules, complexity: "off" } }, alias, declarations, types],
+    [
+      { ...tests, rules: { ...tests.rules, "node-test/valid-exceptions": "off" } },
+      alias,
+      declarations,
+      types,
+    ],
+    [tests, alias, declarations, { ...types, files: ["**/*.d.ts"] }],
+    [
+      tests,
+      alias,
+      declarations,
+      { ...types, rules: { ...types.rules, "typescript/ban-ts-comment": "off" } },
+    ],
+  ]) {
+    assert.equal(checkLintProfiles(JSON.stringify({ ...config, overrides })).length, 1);
   }
 });
 

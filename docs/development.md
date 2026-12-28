@@ -28,9 +28,10 @@ For Linux x64 (glibc 2.35) and Android arm64 (Bionic API 24), run `npm run build
 ```sh
 npm run check:native
 node --test test/macos-acl.test.ts test/linux-fs.test.ts test/native-metadata.test.ts
-actionlint -shellcheck "$(command -v shellcheck)" \
-  -ignore 'unexpected key "queue" for "concurrency" section' .github/workflows/*.yml
+bash scripts/check-workflows.sh
 ```
+
+The workflow check requires actionlint, ShellCheck, and `yq`. It checks `concurrency.queue: max` in `npm-version.yml` before ignoring actionlint's unsupported-key diagnostic for that file alone. Every other `.yml` and `.yaml` workflow runs without ignores.
 
 Platform skips are not platform qualification. The `@earendil-works/pi-coding-agent` dev dependency sets the local development version and the declared official Pi target in CI. CI also tests the latest official release and `fitchmultz/pi`. See the [host requirements](reference.md#requirements) for the supported runtime floor.
 

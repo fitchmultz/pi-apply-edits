@@ -12,15 +12,15 @@
 
 ## Adoption evidence, 27 December 2026
 
-The migration based on [`7b81c9b`](https://github.com/fitchmultz/pi-apply-edits/commit/7b81c9b8ee10749ab7cc925fbcf14b8867b3f1b2) has verification input ID `035f60fff210a91b4cc59cde2a0692434abd0ff4`. Reproduce it from the checked-out revision, excluding this record:
+The migration based on [`7b81c9b`](https://github.com/fitchmultz/pi-apply-edits/commit/7b81c9b8ee10749ab7cc925fbcf14b8867b3f1b2) has verification input ID `b223c12aec128fff28911944da71070049422e1b`. Reproduce it from the checked-out revision, excluding this record:
 
 ```sh
 git ls-files --stage -- extensions src scripts test native package.json package-lock.json tsconfig.json .oxlintrc.json .oxfmtrc.json .clang-format .github/workflows | git hash-object --stdin
 ```
 
 - `npm ci --ignore-scripts` on Node 26.15.1 and npm 12.2.3 resolved Oxlint and `@oxlint/plugins` 1.99.0, Oxfmt 0.84.0, `oxc-parser` 0.163.0, tsrs 7.1.0, and TypeScript 7.1.2. The published directory companion (`npm:@fitchmultz/pi-change-working-dir@0.6.2`) passed all 22 runtime and unsupported-filesystem tests.
-- Git's maintained JS/TS inventory, `npm run --silent lint -- --debug=files`, and `tsc --listFilesOnly` agreed on 121 paths: 56 extension/source modules, 30 scripts, 28 runtime suites, four helpers, and three negative type suites. The compiler also follows the imported `package.json`. `tsc --showConfig`, `oxlint --print-config`, `npm run policy:check`, `npm run lint`, `npm run typecheck`, and `npm run format:check` passed. [Profile checks](../scripts/quality-config.ts) cover production, ordinary tests, and negative type tests. No bulk suppressions or nested configs.
-- On Apple Silicon, `node --test test/quality-*.test.ts test/native-metadata.test.ts test/linux-fs.test.ts test/macos-acl.test.ts test/runtime.test.ts test/unsupported-filesystem.test.ts` passed 94 tests, skipped 11 platform-specific cases, and failed none.
+- Git's maintained JS/TS inventory, `npm run --silent lint -- --debug=files`, and `tsc --listFilesOnly` agreed on 121 paths: 56 extension/source modules, 30 scripts, 28 runtime suites, four helpers, and three negative type suites. The compiler also follows the imported `package.json` and `.oxlintrc.json`. `tsc --showConfig`, `oxlint --print-config`, `npm run policy:check`, `npm run lint`, `npm run typecheck`, and `npm run format:check` passed. [Profile checks](../scripts/quality-config.ts) cover production, ordinary tests, and negative type tests. No bulk suppressions or nested configs.
+- On Apple Silicon, `node --test test/quality-*.test.ts test/native-metadata.test.ts test/linux-fs.test.ts test/macos-acl.test.ts test/runtime.test.ts test/unsupported-filesystem.test.ts` passed 96 tests, skipped 11 platform-specific cases, and failed none.
 
 ### Native verification (C23 Appendix B)
 
@@ -39,7 +39,7 @@ All three tracked binaries matched their source and recipe digests. On Ubuntu 22
 
 ### Workflow ownership
 
-External actions use full commit IDs. First-party `fitchmultz/.github` workflows follow `@main`; the [resolver](https://github.com/fitchmultz/.github/blob/main/.github/workflows/resolve-hosts.yml) checks out `job.workflow_sha` unless given the release's automation revision. Both lanes consume the resolved revision. The required static job verifies the [actionlint 1.7.12 archive](https://github.com/rhysd/actionlint/releases/tag/v1.7.12) by SHA-256 and runs ShellCheck through actionlint. The [local command](development.md#platform-and-host-prerequisites) passed with ShellCheck 0.12.0. Only the [unrecognized concurrency key](https://github.com/rhysd/actionlint/issues/657) is ignored so [npm version](../.github/workflows/npm-version.yml) retains `queue: max`. Remove the ignore when actionlint recognizes that key.
+External actions use full commit IDs. First-party `fitchmultz/.github` workflows follow `@main`; the [resolver](https://github.com/fitchmultz/.github/blob/main/.github/workflows/resolve-hosts.yml) checks out `job.workflow_sha` unless given the release's automation revision. Both lanes consume the resolved revision. The required static job verifies the [actionlint 1.7.12 archive](https://github.com/rhysd/actionlint/releases/tag/v1.7.12) by SHA-256 and runs ShellCheck through actionlint. The [local command](development.md#platform-and-host-prerequisites) passed with ShellCheck 0.12.0. The [workflow gate](../scripts/check-workflows.sh) verifies `concurrency.queue: max` in [npm version](../.github/workflows/npm-version.yml) and ignores the [unrecognized key](https://github.com/rhysd/actionlint/issues/657) only there. Probes rejected the same key in other `.yml` and `.yaml` files, a changed queue value, and missing ShellCheck. Remove the ignore when actionlint recognizes that key.
 
 ## Historical v6.0 evidence: [PR #193](https://github.com/fitchmultz/pi-apply-edits/pull/193)
 
