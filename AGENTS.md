@@ -23,14 +23,13 @@ Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is 
 - Exercise mutations through `replaceTextInFiles`, `writeFiles`, or `applyPatchToFiles`; do not recreate a single-file executor or upsert adapter for tests.
 - Keep text-matching tables in `test/apply-edits.test.ts` and patch grammar/context tables in `test/patch.test.ts`. Filesystem race tests may intercept syscalls to reach nondeterministic publication, metadata, and cleanup boundaries.
 - Editing functions return error receipts rather than rejecting. Assert `details.error`, the `applied`, `failed`, `unattempted`, and `uncertain` file outcomes, and actual file contents—including unchanged spans and neighboring content inside intentionally modified files; a fulfilled promise alone never proves publication.
-- `native/darwin-arm64.node` is a tracked binary that `npm run build` and `check:compat` do not regenerate. After editing `native/macos-acl.c` or `scripts/build-macos-addon.mjs`, rebuild it on Apple Silicon with `npm run build:macos` (verified by `test/macos-acl.test.ts`).
-- Rebuild both optional Linux x64 and Termux arm64 binaries after `native/linux-fs.[ch]` or `scripts/build-linux-addon.mjs` changes. See `docs/development.md` for build and sanitizer commands.
+- `npm run build` and `check:compat` never regenerate the three tracked prebuilds. Rebuild on Apple Silicon after editing `native/macos-acl.c` or `scripts/build-macos-addon.mjs`. Rebuild both Linux x64 and Termux arm64 after editing `native/linux-fs.[ch]`, `native/compat_c23.h`, or `scripts/build-linux-addon.mjs`. Changes to `scripts/native.mjs` require all three. See [native verification](docs/development.md#platform-and-host-prerequisites).
 - Preserve native filesystem, queue, metadata, work-budget, lifecycle, and transport guards. Platform skips are not platform qualification.
 - Do not edit source or tests while `npm run check:compat` is running in the same checkout.
 
 ## Verification
 
-- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) for native C23 code and verification.
+- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) and [ISO C23 Engineering Standard](https://fitchhub.com/standards/c23.md) for native code and verification.
 - Docs: `npm run format:check`. Full gate: `PI_OFFLINE=1 npm run check:compat`.
 - Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) and [adoption and exception record](docs/quality-qualification.md). `npm run check:compat` enforces policy, type-aware lint, formatting, compiler, tests, and `npm pack --dry-run`.
 - Reserve `nodeTest` for top-level `node:test` registration in `test/*.test.ts`; await or return nested subtests. Keep negative type cases in `*.test-d.ts` or `*.spec-d.ts`.

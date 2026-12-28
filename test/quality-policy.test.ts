@@ -1,9 +1,91 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test as nodeTest } from "node:test";
+import config from "../.oxlintrc.json" with { type: "json" };
 import { checkSuppressions } from "../scripts/suppression-policy.ts";
 import { checkLanguageScope, checkSourceProfiles } from "../scripts/language-policy.ts";
+import { checkLintProfiles } from "../scripts/quality-config.ts";
 import { lintProbes } from "./quality-probe-support.ts";
+
+nodeTest("profile policy rejects weaker base settings and stripped plugins", () => {
+  assert.deepEqual(checkLintProfiles(JSON.stringify(config)), []);
+  for (const change of [
+    { plugins: config.plugins.filter((name) => name !== "typescript") },
+    { jsPlugins: [] },
+    { categories: { ...config.categories, correctness: "off" } },
+    ...[
+      { typeAware: false },
+      { denyWarnings: false },
+      { reportUnusedDisableDirectives: "off" },
+      { respectEslintDisableDirectives: true },
+    ].map((options) => ({ options: { ...config.options, ...options } })),
+  ]) {
+    assert.equal(checkLintProfiles(JSON.stringify({ ...config, ...change })).length, 1);
+  }
+});
+
+nodeTest("profile policy rejects disabling every enabled production rule", () => {
+  const enabled = Object.entries(config.rules)
+    .filter(([, setting]) => setting !== "off")
+    .map(([rule]) => rule);
+  assert(enabled.includes("typescript/no-unsafe-assignment"));
+  assert(enabled.includes("typescript/strict-boolean-expressions"));
+  for (const rule of enabled) {
+    const rules = { ...config.rules, [rule]: "off" };
+    const findings = checkLintProfiles(JSON.stringify({ ...config, rules }));
+    assert.equal(findings.length, 1, rule);
+    assert.equal(findings[0]?.message.includes(rule), true, rule);
+  }
+});
+
+nodeTest("profile policy allows additional strict rules alongside the required profile", () => {
+  const rules = {
+    ...config.rules,
+    "no-alert": "error",
+    "no-console": ["error", { allow: ["warn"] }],
+    "prefer-promise-reject-errors": "error",
+  };
+  assert.deepEqual(checkLintProfiles(JSON.stringify({ ...config, rules })), []);
+});
+
+nodeTest("profile policy rejects missing, weakened, and conflicting production rules", () => {
+  for (const change of [
+    { "typescript/no-unsafe-assignment": undefined },
+    { "typescript/strict-boolean-expressions": ["error", { allowAny: true }] },
+    { "eslint/no-debugger": "off" },
+    { "@typescript-eslint/strict-boolean-expressions": ["error", { allowAny: true }] },
+    { "strict-boolean-expressions": ["error", { allowAny: true }] },
+    { "eslint/array-callback-return": "error" },
+  ]) {
+    const rules = { ...config.rules, ...change };
+    assert.equal(checkLintProfiles(JSON.stringify({ ...config, rules })).length, 1);
+  }
+});
+
+nodeTest("profile policy rejects new, widened, and weakened overrides", () => {
+  const [tests, alias, declarations, types] = config.overrides;
+  assert(tests && types);
+  for (const overrides of [
+    [...config.overrides, { files: ["src/**"], rules: { complexity: "off" } }],
+    [{ ...tests, files: [...tests.files, "src/**"] }, alias, declarations, types],
+    [{ ...tests, rules: { ...tests.rules, complexity: "off" } }, alias, declarations, types],
+    [
+      { ...tests, rules: { ...tests.rules, "node-test/valid-exceptions": "off" } },
+      alias,
+      declarations,
+      types,
+    ],
+    [tests, alias, declarations, { ...types, files: ["**/*.d.ts"] }],
+    [
+      tests,
+      alias,
+      declarations,
+      { ...types, rules: { ...types.rules, "typescript/ban-ts-comment": "off" } },
+    ],
+  ]) {
+    assert.equal(checkLintProfiles(JSON.stringify({ ...config, overrides })).length, 1);
+  }
+});
 
 const unauthorized = "Unauthorized directive: use a recorded QX ID at its exact file and operation";
 const compilerSuppression = "Compiler suppression is forbidden in maintained source";

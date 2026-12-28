@@ -1,21 +1,19 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { cFlags, nativeDigest, nodeHeaders } from "./native.mjs";
 
 const native = resolve(import.meta.dirname, "../native");
 const source = resolve(native, "linux-fs.c");
 
-/** @returns {string} SHA-256 of the implementation, header and build recipe. */
+/** @returns {string} SHA-256 of the implementation, headers, and build recipe. */
 export function sourceDigest() {
-  return createHash("sha256")
-    .update(readFileSync(source))
-    .update("\0")
-    .update(readFileSync(resolve(native, "linux-fs.h")))
-    .update("\0")
-    .update(readFileSync(import.meta.filename))
-    .digest("hex");
+  return nativeDigest(
+    source,
+    resolve(native, "linux-fs.h"),
+    resolve(native, "compat_c23.h"),
+    import.meta.filename,
+  );
 }
 
 if (import.meta.main) {
@@ -26,11 +24,7 @@ if (import.meta.main) {
   execFileSync(
     process.env.CC ?? "clang",
     [
-      "-std=c23",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      "-Wpedantic",
+      ...cFlags,
       "-O2",
       "-fPIC",
       "-shared",
@@ -38,7 +32,7 @@ if (import.meta.main) {
       "-fvisibility=hidden",
       `-DPI_APPLY_EDITS_SOURCE_DIGEST="${sourceDigest()}"`,
       "-isystem",
-      resolve(dirname(process.execPath), "../include/node"),
+      nodeHeaders,
       source,
       "-o",
       values.out ?? resolve(native, `${process.platform}-${process.arch}.node`),

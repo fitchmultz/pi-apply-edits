@@ -18,6 +18,7 @@ import { userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
+import { cCompiler, cFlags } from "../scripts/native.mjs";
 import { writeFiles, replaceTextInFiles } from "../src/apply-edits.ts";
 
 import { withRacingEditing } from "./racing.ts";
@@ -858,10 +859,9 @@ nodeTest(
       setfattr === undefined ||
       getfattr === undefined ||
       setfacl === undefined ||
-      getfacl === undefined ||
-      spawnSync("cc", ["--version"]).status !== 0
+      getfacl === undefined
     ) {
-      t.skip("native metadata test requires attr, acl, and a C compiler");
+      t.skip("native metadata test requires attr and acl");
       return;
     }
     await inTemporaryDirectory(async (directory) => {
@@ -882,7 +882,8 @@ nodeTest(
       );
 
       const library = join(directory, "reject-xattr.so");
-      await execFile("cc", [
+      await execFile(cCompiler(), [
+        ...cFlags,
         "-shared",
         "-fPIC",
         "-o",
