@@ -41,7 +41,6 @@ import {
   applyPatchInEnv,
   getHostFileMutationQueues,
   ownsToolInExtensions,
-  projectEnvToolExecution,
   renderEditingPromptSection,
   replaceTextInEnv,
   runEnvToolExecution,
@@ -94,13 +93,12 @@ async function executeDurableEditingTool(
   api: { readonly env: EnvExecutionEnv | undefined; readonly output: (chunk: string) => void },
   context: EnvContext,
 ): Promise<ToolExecutionResult<JsonObject>> {
-  const result = await runEnvToolExecution(
+  return runEnvToolExecution(
     toolName,
     args,
     { env: api.env, output: api.output, hostFileMutationQueues },
     context,
   );
-  return projectEnvToolExecution(result);
 }
 
 function ownsEditingTool(

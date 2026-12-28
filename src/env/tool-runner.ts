@@ -79,17 +79,6 @@ function formatExecution(execution: EditingExecution): EnvToolExecutionOutput {
   };
 }
 
-/** Project a tool-runner outcome into the tool-result fields Durable and Roam hosts return. */
-export function projectEnvToolExecution(result: EnvToolExecutionOutput): EnvToolExecutionOutput {
-  return {
-    output: result.output,
-    details: result.details,
-    structuredOutput: result.structuredOutput,
-    isError: result.isError,
-    ...(result.diagnostics === undefined ? {} : { diagnostics: result.diagnostics }),
-  };
-}
-
 /** Return whether the last extension registering `name` matches the caller's own tool. */
 export function ownsToolInExtensions<TTool extends { readonly name: string }>(
   extensions: readonly { readonly tools?: readonly TTool[] | undefined }[],

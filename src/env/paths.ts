@@ -98,7 +98,7 @@ function normalizeEnvComparisonKey(path: string, windows = isWindowsPathStyle(pa
   const body = isUnc
     ? `\\\\${unified.slice(2).replace(/\\+/gu, "\\")}`
     : unified.replace(/\\+/gu, "\\");
-  return stripTrailingSeparators(body, true).toLowerCase();
+  return stripTrailingSeparators(body, true).toLowerCase().normalize("NFC");
 }
 
 export function isEnvAncestorKey(
@@ -251,20 +251,20 @@ async function listChildFold(
   env: EnvExecutionEnv,
   directory: string,
   context: EnvContext,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   const children = await env.listDir?.(directory, context);
   if (children?.ok !== true) {
-    return false;
+    return;
   }
   const child = children.value.find(
     (item) => item.kind !== "symlink" && /[A-Za-z]/u.test(item.name),
   );
   if (child === undefined) {
-    return false;
+    return;
   }
   const flipped = flipFirstAsciiLetter(child.name);
   if (flipped === undefined) {
-    return false;
+    return;
   }
   return probeChildCase(env, directory, context, child.name, flipped);
 }
@@ -294,24 +294,40 @@ async function foldsCase(
   if (cached !== undefined) {
     return cached;
   }
-  let ancestor = directory;
-  for (;;) {
-    const flipped = flipFirstAsciiLetter(envBaseName(ancestor, false));
-    if (flipped !== undefined) {
+  return resolveFallbackFold(directory, cache, state, async () => {
+    // The directory may be a mount point with different rules from its parent.
+    const childFold = await listChildFold(env, directory, context);
+    if (childFold !== undefined) {
+      return childFold;
+    }
+    let ancestor = directory;
+    for (;;) {
+      const flipped = flipFirstAsciiLetter(envBaseName(ancestor, false));
       const parent = envParentDir(ancestor, false);
-      return resolveFallbackFold(directory, cache, state, () =>
-        probeCaseFold(env, context, parent, flipped, ancestor),
-      );
+      if (flipped !== undefined) {
+        return probeCaseFold(env, context, parent, flipped, ancestor);
+      }
+      if (parent === ancestor) {
+        return false;
+      }
+      ancestor = parent;
     }
-    const parent = envParentDir(ancestor, false);
-    if (parent === ancestor) {
-      break;
-    }
-    ancestor = parent;
-  }
-  return resolveAuthoritativeFold(directory, cache, state, () =>
-    listChildFold(env, directory, context),
-  );
+  });
+}
+
+function foldName(name: string): string {
+  return Array.from(name.normalize("NFC"))
+    .map((character) => {
+      if (character === "ı") {
+        return character;
+      }
+      if (character === "ẞ") {
+        return "ss";
+      }
+      return character.toUpperCase().toLowerCase();
+    })
+    .join("")
+    .normalize("NFC");
 }
 
 export interface EnvTarget {
@@ -382,12 +398,12 @@ export async function resolveCanonicalEnvPath(
     names.length === 0 ? canonical : await joinEnvPath(env, [canonical, ...names], context);
   const directory = names.length === 0 ? envParentDir(canonical, windows) : canonical;
   const existingName = names.length === 0 ? envBaseName(canonical, windows) : undefined;
-  const insensitive = windows || (await foldsCase(env, directory, context, cache, existingName));
   const key = normalizeEnvComparisonKey(canonicalTarget, windows);
+  const insensitive = !windows && (await foldsCase(env, directory, context, cache, existingName));
   return {
     inputPath,
     canonicalTarget,
-    targetKey: insensitive ? key.normalize("NFC").toLowerCase() : key,
+    targetKey: insensitive ? foldName(key) : key,
     windows,
     needsCreateLock,
   };

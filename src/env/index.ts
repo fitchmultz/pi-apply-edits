@@ -13,7 +13,6 @@ export {
   JSON_SCHEMA_CONSTRAINED_SAMPLING,
   getHostFileMutationQueues,
   ownsToolInExtensions,
-  projectEnvToolExecution,
   renderEditingPromptSection,
   runEnvToolExecution,
   type EditingToolName,

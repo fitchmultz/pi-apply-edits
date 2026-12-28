@@ -1,6 +1,5 @@
 import {
   MAX_REPORTED_FAILURES,
-  PublicationError,
   errorMessage,
   required,
   type EditingExecution,
@@ -30,7 +29,7 @@ import {
   hasSetIdBits,
   writeAndFlushFile,
   inspectEntryInfo,
-  isDefinitePreWriteError,
+  publishFileChange,
   readRegularFileBytes,
   sameFileInfo,
 } from "./fs-io.ts";
@@ -145,9 +144,6 @@ async function assertNoRemovedAncestors<TEnv extends EnvExecutionEnv>(
   }
   const checked = new Set<string>();
   for (const target of batch.targets) {
-    if (removed.some((item) => item.file.kind === "delete" && item.index === target.index)) {
-      continue;
-    }
     let parent = envParentDir(target.inputPath, target.windows);
     while (!checked.has(parent)) {
       checked.add(parent);
@@ -156,7 +152,9 @@ async function assertNoRemovedAncestors<TEnv extends EnvExecutionEnv>(
         windows: target.windows,
       });
       const conflict = removed.find(
-        (item) => item.inputPath === parent || item.targetKey === ancestor.targetKey,
+        (item) =>
+          item.index !== target.index &&
+          (item.inputPath === parent || item.targetKey === ancestor.targetKey),
       );
       if (conflict !== undefined) {
         throw new Error(
@@ -708,22 +706,9 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
             `File changed on disk during delete: ${plan.displayPath}. No changes were written.`,
           );
         }
-        const removed = await env.remove(
-          plan.inputPath,
-          { recursive: false, force: false },
-          context,
+        await publishFileChange(`delete ${plan.displayPath}`, plan.canonicalTarget, () =>
+          env.remove(plan.inputPath, { recursive: false, force: false }, context),
         );
-        if (!removed.ok) {
-          const uncertain = isDefinitePreWriteError(removed.error.code)
-            ? []
-            : [plan.canonicalTarget];
-          throw new PublicationError(
-            `Failed to delete ${plan.displayPath}: ${removed.error.message}`,
-            [],
-            uncertain,
-            removed.error,
-          );
-        }
         await touch([envParentDir(plan.inputPath, plan.windows)], [plan.canonicalTarget]);
         return;
       }

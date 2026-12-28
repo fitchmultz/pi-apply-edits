@@ -32,24 +32,20 @@ function lockFrameFrom(context: EnvContext): LockFrame | undefined {
 }
 
 function withLockFrame(context: EnvContext, frame: LockFrame): EnvContext {
-  return new Proxy(context, {
-    get(target, property): unknown {
-      if (property === "abortSignal") {
-        return target.abortSignal;
-      }
-      if (property === "telemetry") {
-        return target.telemetry;
-      }
-      if (property === "toString") {
-        return () => target.toString();
-      }
-      if (property === "value") {
-        return (key: { readonly token: symbol }) =>
-          key.token === LOCK_FRAME_KEY.token ? frame : target.value(key);
-      }
-      return undefined;
+  function value<T>(key: Parameters<typeof context.value<T>>[0]): T | undefined;
+  function value(key: { readonly token: symbol }): unknown {
+    return key.token === LOCK_FRAME_KEY.token ? frame : context.value(key);
+  }
+  return {
+    get abortSignal() {
+      return context.abortSignal;
     },
-  });
+    get telemetry() {
+      return context.telemetry;
+    },
+    value,
+    toString: () => context.toString(),
+  };
 }
 
 function createRootFrame(): LockFrame {
@@ -128,19 +124,6 @@ function addOwnedKeys(frame: LockFrame, envId: string, keys: readonly LockKey[])
       frame.owned.delete(envId);
     }
   };
-}
-
-function hasActiveInherited(frame: LockFrame, envId: string): boolean {
-  const owners = frame.inherited.get(envId);
-  if (owners === undefined) {
-    return false;
-  }
-  for (const owner of owners.values()) {
-    if (owner.active) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function nearestAncestorClaimFrame(
@@ -241,6 +224,7 @@ function waitForGateOrAbort(gate: Promise<void>, signal: AbortSignal | undefined
 }
 
 interface ClaimTarget {
+  readonly frame: LockFrame;
   readonly map: Map<LockKey, Promise<void>>;
   readonly keys: LockKey[];
 }
@@ -264,7 +248,7 @@ function planLockKeys(frame: LockFrame, envId: string, ordered: readonly LockKey
     const targetFrame = nearestAncestorClaimFrame(frame, envId, key) ?? owner;
     let target = targetsByFrame.get(targetFrame);
     if (target === undefined) {
-      target = { map: claimScopeFor(targetFrame, envId), keys: [] };
+      target = { frame: targetFrame, map: claimScopeFor(targetFrame, envId), keys: [] };
       targetsByFrame.set(targetFrame, target);
       claimTargets.push(target);
     }
@@ -325,15 +309,17 @@ function claimedKeyList(claimTargets: readonly ClaimTarget[]): LockKey[] {
   return claimTargets.flatMap((target) => target.keys);
 }
 
-function assertAcquireAllowed(contended: boolean, frame: LockFrame, envId: string): void {
-  if (!contended) {
-    return;
-  }
-  const held = hasActiveInherited(frame, envId) || (frame.owned.get(envId)?.size ?? 0) > 0;
-  if (held) {
-    throw new Error(
-      "Cannot acquire a contended file lock while holding another lock in the same context. Reserve all paths together upfront.",
-    );
+function assertAcquireAllowed(frame: LockFrame, envId: string, scope?: LockFrame): void {
+  // Siblings can queue on a shared reservation, but a branch holding a lock
+  // below that reservation cannot wait on another branch without risking a cycle.
+  let current: LockFrame | undefined = frame;
+  while (current !== undefined && current !== scope) {
+    if (current.active && (current.owned.has(envId) || current.heldClaims.has(envId))) {
+      throw new Error(
+        "Cannot acquire a contended file lock while holding another lock in the same context. Reserve all paths together upfront.",
+      );
+    }
+    current = current.parent;
   }
 }
 
@@ -354,14 +340,19 @@ async function withEnvMutationLocks<T>(
   }
   const scope = getScope(env.id);
   const freshPrevious = pendingTails(scope.pending, freshKeys);
-  const claimPrevious = claimTargets.flatMap((target) => pendingTails(target.map, target.keys));
-  const freshContended = freshPrevious.length > 0;
-  // A queued batch may already be waiting for one of this context's held keys.
-  assertAcquireAllowed(freshContended, frame, env.id);
-  const waited = freshContended || claimPrevious.length > 0;
+  if (freshPrevious.length > 0) {
+    assertAcquireAllowed(frame, env.id);
+  }
+  const claimPrevious = claimTargets.flatMap((target) => {
+    const pending = pendingTails(target.map, target.keys);
+    if (pending.length > 0) {
+      assertAcquireAllowed(frame, env.id, target.frame);
+    }
+    return pending;
+  });
   const previous = [...freshPrevious, ...claimPrevious];
-  const gate =
-    previous.length === 0 ? Promise.resolve() : Promise.all(previous).then(() => undefined);
+  const waited = previous.length > 0;
+  const gate = waited ? Promise.all(previous).then(() => undefined) : Promise.resolve();
   let release = (): void => {
     // Replaced synchronously by the Promise executor below.
   };

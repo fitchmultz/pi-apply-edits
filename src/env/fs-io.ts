@@ -88,6 +88,9 @@ export function assertRegularKind(info: EnvFileInfo, displayPath: string, action
   }
 }
 
+/** A previously readable file no longer matches the snapshot's entry, kind, or size. */
+class FileReadConflict extends Error {}
+
 async function readErrorForOpen(
   env: EnvExecutionEnv,
   absPath: string,
@@ -97,7 +100,7 @@ async function readErrorForOpen(
   context: EnvContext,
 ): Promise<Error> {
   if (code === "is_directory") {
-    return new Error(
+    return new FileReadConflict(
       `Target is a directory, not a regular file: ${displayPath}. No changes were written.`,
       { cause },
     );
@@ -113,12 +116,13 @@ async function readErrorForOpen(
       // Fall back to the open error detail when metadata is unavailable.
     }
     if (info?.kind === "symlink") {
-      return new Error(`Refusing to edit symbolic link: ${displayPath}. No changes were written.`, {
-        cause,
-      });
+      return new FileReadConflict(
+        `Refusing to edit symbolic link: ${displayPath}. No changes were written.`,
+        { cause },
+      );
     }
     if (info?.kind === "directory") {
-      return new Error(
+      return new FileReadConflict(
         `Target is a directory, not a regular file: ${displayPath}. No changes were written.`,
         { cause },
       );
@@ -132,7 +136,7 @@ async function readErrorForOpen(
     );
   }
   if (code === "not_directory") {
-    return new Error(
+    return new FileReadConflict(
       `Cannot access ${displayPath}: a parent path is not a directory. No changes were written.`,
       { cause },
     );
@@ -160,12 +164,12 @@ async function readWholeFileBytes(
     }
     const nextTotal = totalBytes + chunk.byteLength;
     if (nextTotal > MAX_ENV_FILE_BYTES) {
-      throw new Error(
+      throw new FileReadConflict(
         `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit: ${displayPath}. No changes were written.`,
       );
     }
     if (nextTotal > expectedSize) {
-      throw new Error(
+      throw new FileReadConflict(
         `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
       );
     }
@@ -206,10 +210,12 @@ export async function readRegularFileBytes(
       throw initial.error;
     }
     if (initial.value.kind !== "file") {
-      throw new Error(`Target is not a regular file: ${displayPath}. No changes were written.`);
+      throw new FileReadConflict(
+        `Target is not a regular file: ${displayPath}. No changes were written.`,
+      );
     }
     if (initial.value.size > MAX_ENV_FILE_BYTES) {
-      throw new Error(
+      throw new FileReadConflict(
         `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${initial.value.size} bytes): ${displayPath}. No changes were written.`,
       );
     }
@@ -224,7 +230,7 @@ export async function readRegularFileBytes(
       throw after.error;
     }
     if (!sameFileInfo(initial.value, after.value) || totalBytes !== after.value.size) {
-      throw new Error(
+      throw new FileReadConflict(
         `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
       );
     }
@@ -290,6 +296,35 @@ export async function flushDirectories(
   return unsupported ? [UNSUPPORTED_DIRECTORY_SYNC] : [];
 }
 
+export async function publishFileChange(
+  action: string,
+  canonicalTarget: string,
+  publish: () => ReturnType<EnvExecutionEnv["writeFile"]>,
+): Promise<void> {
+  let result;
+  try {
+    result = await publish();
+  } catch (error) {
+    if (error instanceof PublicationError) {
+      throw error;
+    }
+    throw new PublicationError(
+      `Failed to ${action}: ${errorMessage(error)}`,
+      [],
+      [canonicalTarget],
+      error,
+    );
+  }
+  if (!result.ok) {
+    throw new PublicationError(
+      `Failed to ${action}: ${result.error.message}`,
+      [],
+      isDefinitePreWriteError(result.error.code) ? [] : [canonicalTarget],
+      result.error,
+    );
+  }
+}
+
 export async function writeAndFlushFile(
   env: EnvExecutionEnv,
   path: string,
@@ -299,15 +334,9 @@ export async function writeAndFlushFile(
   context: EnvContext,
   onWritten?: () => void,
 ): Promise<void> {
-  const written = await env.writeFile(path, bytes, context);
-  if (!written.ok) {
-    throw new PublicationError(
-      `Failed to write ${displayPath}: ${written.error.message}`,
-      [],
-      isDefinitePreWriteError(written.error.code) ? [] : [canonicalTarget],
-      written.error,
-    );
-  }
+  await publishFileChange(`write ${displayPath}`, canonicalTarget, () =>
+    env.writeFile(path, bytes, context),
+  );
   onWritten?.();
   try {
     const flushed = await env.flushFile(path, context);
@@ -335,7 +364,13 @@ export async function assertRegularFileCurrent(
   try {
     current = await readRegularFileBytes(env, absPath, displayPath, context);
   } catch (error) {
-    if (context.abortSignal?.aborted === true) {
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    const conflict =
+      error instanceof FileReadConflict ||
+      code === "not_found" ||
+      code === "not_directory" ||
+      code === "is_directory";
+    if (!conflict || context.abortSignal?.aborted === true) {
       throw error;
     }
     throw new Error(`File changed on disk during edit: ${displayPath}. No changes were written.`, {

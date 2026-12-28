@@ -658,6 +658,26 @@ nodeTest("a move can traverse a symbolic link to a destination directory", async
   assert.equal(await readFile(join(cwd, "real", "dst"), "utf8"), before);
 });
 
+nodeTest("deleting a directory symlink and its child fails before either delete", async (t) => {
+  const { env, cwd, publications } = await setup(t);
+  await mkdir(join(cwd, "real"));
+  const file = join(cwd, "real", "file");
+  await writeFile(file, before);
+  await symlink("real", join(cwd, "link"), "dir");
+  const input = patch("*** Delete File: link\n*** Delete File: link/file");
+  for (const preview of [true, false]) {
+    receipt(
+      await applyPatchInEnv(env, input, preview),
+      ["unattempted", "unattempted"],
+      [],
+      /ancestor removed by files\[0\]/,
+    );
+  }
+  assert.deepEqual(publications(), []);
+  assert.equal(await readlink(join(cwd, "link")), "real");
+  assert.equal(await readFile(file, "utf8"), before);
+});
+
 nodeTest(
   "a newer on-disk version between planning and publication is not overwritten",
   async (t) => {
@@ -685,6 +705,40 @@ nodeTest(
   },
 );
 
+for (const code of [
+  "permission_denied",
+  "aborted",
+  "unknown",
+  "transport",
+  "is_directory",
+] as const) {
+  nodeTest(`the pre-write read distinguishes ${code} from other failures`, async (t) => {
+    const { env, local, cwd, publications } = await setup(t);
+    const path = join(cwd, "a");
+    await writeFile(path, before);
+    const open = local.openBinaryReader.bind(local);
+    let opens = 0;
+    local.openBinaryReader = async (...args) => {
+      opens++;
+      if (opens !== 2) {
+        return open(...args);
+      }
+      if (code === "transport") {
+        throw new Error("recheck failed");
+      }
+      return { ok: false, error: new FileError(code, "recheck failed") };
+    };
+    receipt(
+      await replaceTextInEnv(env, { files: [edit(path)] }),
+      ["failed"],
+      [],
+      code === "is_directory" ? /changed on disk during edit/ : /recheck failed/,
+    );
+    assert.deepEqual(publications(), []);
+    assert.equal(await readFile(path, "utf8"), before);
+  });
+}
+
 nodeTest("failed file sync leaves bytes on disk but no verified paths", async (t) => {
   const { env, local, cwd } = await setup(t);
   const path = join(cwd, "a");
@@ -699,6 +753,42 @@ nodeTest("failed file sync leaves bytes on disk but no verified paths", async (t
   );
   assert.deepEqual(result.details.modifiedFiles, []);
   assert.equal(await readFile(path, "utf8"), after);
+});
+
+nodeTest("a rejected write after publication leaves the target uncertain", async (t) => {
+  const { env, local, cwd } = await setup(t);
+  const path = join(cwd, "a");
+  await writeFile(path, before);
+  const write = local.writeFile.bind(local);
+  local.writeFile = async (...args) => {
+    await write(...args);
+    throw new Error("write response lost");
+  };
+  receipt(
+    await replaceTextInEnv(env, { files: [edit(path)] }),
+    ["uncertain"],
+    [],
+    /write response lost/,
+  );
+  assert.equal(await readFile(path, "utf8"), after);
+});
+
+nodeTest("a rejected remove after publication leaves the target uncertain", async (t) => {
+  const { env, local, cwd } = await setup(t);
+  const path = join(cwd, "a");
+  await writeFile(path, before);
+  const remove = local.remove.bind(local);
+  local.remove = async (...args) => {
+    await remove(...args);
+    throw new Error("delete response lost");
+  };
+  receipt(
+    await applyPatchInEnv(env, patch("*** Delete File: a")),
+    ["uncertain"],
+    [],
+    /delete response lost/,
+  );
+  await assert.rejects(lstat(path), { code: "ENOENT" });
 });
 
 for (const method of ["flushFile", "flushDir"] as const) {
@@ -1004,6 +1094,49 @@ nodeTest("case-only moves work with and without content changes", async (t) => {
   assert.deepEqual(await readdir(cwd), ["a.txt"]);
   assert.equal(await readFile(from, "utf8"), after);
 });
+
+for (const [mount, insensitive] of [
+  ["/mnt/Disk", true],
+  ["/Volumes/Disk", false],
+] as const) {
+  nodeTest(`missing names use the case rules inside ${mount}, not its parent`, async (t) => {
+    const { env, local } = await setup(t);
+    const directory = {
+      name: "Disk",
+      path: mount,
+      kind: "directory",
+      size: 0,
+      mtimeMs: 0,
+    } as const;
+    const child = { ...directory, name: "Probe", path: `${mount}/Probe`, kind: "file" } as const;
+    const entries = new Map<string, typeof directory | typeof child>([
+      [mount, directory],
+      [child.path, child],
+      insensitive ? [`${mount}/probe`, child] : [`${dirname(mount)}/disk`, directory],
+    ]);
+    local.fileInfo = async (path) => {
+      const value = entries.get(path);
+      return value === undefined
+        ? { ok: false, error: new FileError("not_found", "missing") }
+        : { ok: true, value };
+    };
+    local.canonicalPath = async (path) => ({ ok: true, value: entries.get(path)?.path ?? path });
+    local.listDir = async (path) => ({ ok: true, value: path === mount ? [child] : [] });
+    const context = createDefaultEnvContext();
+    const cache = new Map<string, boolean>();
+    const key = async (name: string) =>
+      (await resolveCanonicalEnvPath(env, `${mount}/${name}`, context, cache)).targetKey;
+    for (const [left, right] of [
+      ["New", "new"],
+      ["straße", "strasse"],
+      ["Σ", "ς"],
+      ["ẞ", "ss"],
+    ] as const) {
+      assert.equal((await key(left)) === (await key(right)), insensitive, left);
+    }
+    assert.notEqual(await key("ı"), await key("i"));
+  });
+}
 
 nodeTest(
   "prospective sibling aliases follow the volume's case and normalization rules",
@@ -1682,17 +1815,53 @@ nodeTest("reusing an expired scoped context does not bypass file locks", async (
 });
 
 nodeTest(
-  "inherited-key claims serialize across branches that first acquire another lock",
+  "parallel branches cannot deadlock by expanding opposite inherited claims",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const a = join(cwd, "a");
+    const b = join(cwd, "b");
+    await writeFile(a, before);
+    await writeFile(b, before);
+    const outcomes = await withEnvMutationQueue(env, [a, b], async (outer) => {
+      const bothEntered: PromiseWithResolvers<void> = Promise.withResolvers();
+      let entered = 0;
+      const branch = (first: string, second: string) =>
+        withEnvMutationQueue(
+          env,
+          [first],
+          async (context) => {
+            entered++;
+            if (entered === 2) {
+              bothEntered.resolve();
+            }
+            await bothEntered.promise;
+            return withEnvMutationQueue(env, [second], () => readFile(second, "utf8"), context);
+          },
+          outer,
+        );
+      return Promise.allSettled([branch(a, b), branch(b, a)]);
+    });
+    const failures = outcomes.filter((outcome) => outcome.status === "rejected");
+    assert(failures.length > 0);
+    for (const failure of failures) {
+      assert.match(String(failure.reason), /contended file lock/);
+    }
+    assert.equal(await withEnvMutationQueue(env, [a, b], () => readFile(a, "utf8")), before);
+  },
+);
+
+nodeTest(
+  "a branch owning a fresh lock cannot wait for a contended inherited claim",
+  { timeout: 5000 },
   async (t) => {
     const { env, cwd } = await setup(t);
     const x = join(cwd, "x");
     const y = join(cwd, "y");
     await writeFile(x, before);
     await writeFile(y, before);
-    const order: string[] = [];
     const aEntered: PromiseWithResolvers<void> = Promise.withResolvers();
     const releaseA: PromiseWithResolvers<void> = Promise.withResolvers();
-    const bEntered: PromiseWithResolvers<void> = Promise.withResolvers();
     await withEnvMutationQueue(
       env,
       [x],
@@ -1701,40 +1870,29 @@ nodeTest(
           env,
           [x],
           async () => {
-            order.push("a-enter");
             aEntered.resolve();
             await releaseA.promise;
-            order.push("a-exit");
           },
           outerScoped,
         );
         await aEntered.promise;
-        const b = withEnvMutationQueue(
-          env,
-          [y],
-          async (yScoped) => {
-            order.push("b-y");
-            bEntered.resolve();
-            await withEnvMutationQueue(
+        try {
+          await assert.rejects(
+            withEnvMutationQueue(
               env,
-              [x],
-              async () => {
-                order.push("b-x");
-              },
-              yScoped,
-            );
-          },
-          outerScoped,
-        );
-        await bEntered.promise;
-        await delay(25);
-        assert.deepEqual(order, ["a-enter", "b-y"]);
-        releaseA.resolve();
-        await Promise.all([a, b]);
+              [y],
+              (yScoped) => withEnvMutationQueue(env, [x], () => writeFile(x, after), yScoped),
+              outerScoped,
+            ),
+            /contended file lock/,
+          );
+        } finally {
+          releaseA.resolve();
+          await a;
+        }
       },
       createDefaultEnvContext(t.signal),
     );
-    assert.deepEqual(order, ["a-enter", "b-y", "a-exit", "b-x"]);
     assert.equal(await readFile(x, "utf8"), before);
   },
 );
