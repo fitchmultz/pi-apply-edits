@@ -41,6 +41,7 @@ export function splitLines(text: string): TextLine[] {
   }
   return lines;
 }
+/** Normalize typographic punctuation and spaces without trimming content. */
 export function normalizeTypography(text: string): string {
   return text
     .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
@@ -48,8 +49,12 @@ export function normalizeTypography(text: string): string {
     .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/g, "-")
     .replace(UNICODE_SPACES, " ");
 }
+/** Strip only matching spaces so content such as U+FEFF is never silently deleted. */
 export function normalizeLine(line: string): string {
-  return normalizeTypography(line).trimEnd();
+  return normalizeTypography(line).replace(/[ \t]+$/, "");
+}
+export function isBlankLine(line: string): boolean {
+  return /^[ \t]*$/.test(normalizeTypography(line));
 }
 export function hasFinalLineEnding(text: string): boolean {
   return text.endsWith("\n") || text.endsWith("\r");

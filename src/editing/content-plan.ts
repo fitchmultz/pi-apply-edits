@@ -16,12 +16,11 @@ import {
   uniformLineEnding,
   type decodeText,
 } from "./text.ts";
-import { snapshotEdits } from "./validation.ts";
 import type { ReadonlyPatchOperation, ReadonlyPatchUpdate } from "../patch/source.ts";
 import { applyPatchUpdate } from "../patch/update.ts";
 /**
  * Marks a per-file content or target-existence planning failure (missing/ambiguous match,
- * invalid edit options, missing edit target, or existing create target) that can be isolated
+ * missing edit target, or existing create target) that can be isolated
  * from other valid files in a multi-file batch. Filesystem, permission, security, alias, and
  * path-budget failures stay batch-fatal and write nothing.
  */
@@ -220,7 +219,7 @@ function replaceMutation(file: unknown, index: number): MutationInput {
   for (const [editIndex, rawEdit] of file.edits.entries()) {
     edits.push(parseRawTargetedEdit(rawEdit, index, editIndex));
   }
-  return { kind: "edit", path: file.path, edits: snapshotEdits(edits) };
+  return { kind: "edit", path: file.path, edits };
 }
 
 function writeMutation(file: unknown, index: number): MutationInput {

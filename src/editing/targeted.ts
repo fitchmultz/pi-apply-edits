@@ -107,9 +107,17 @@ function ambiguityHeader(
   location: EditLocation,
   field: "oldText" | "endText",
 ): string {
-  const lines = match.replacements.slice(0, 8).map((item) => item.line);
-  const suffix = match.replacements.length > lines.length ? ", …" : "";
-  return `edits[${location.index}].${field} matched ${match.replacements.length} locations in ${location.path} (lines ${lines.join(", ")}${suffix}).`;
+  const lines: number[] = [];
+  for (const item of match.replacements) {
+    if (lines.at(-1) !== item.line) {
+      lines.push(item.line);
+    }
+    if (lines.length > 8) {
+      break;
+    }
+  }
+  const suffix = lines.length > 8 ? ", …" : "";
+  return `edits[${location.index}].${field} matched ${match.replacements.length} locations in ${location.path} (lines ${lines.slice(0, 8).join(", ")}${suffix}).`;
 }
 function assertUniqueRange(
   content: string,
@@ -165,13 +173,13 @@ function endMatchAfter(
       );
       if (suffix !== undefined) {
         throw new Error(
-          `edits[${location.index}].endText already matches the end of oldText in ${location.path} (oldText line ${start.line}, endText line ${suffix.line}), with no match after oldText. Omit endText to replace oldText alone, or use a distinct endText after it. No changes were written.`,
+          `edits[${location.index}].endText already matches the end of oldText in ${location.path} (oldText line ${start.line}, endText line ${suffix.line}), with no match after oldText. Omit endText to replace oldText alone, or use a distinct endText after it.${orderedEditState(location.index)} No changes were written.`,
         );
       }
       const first = required(earlier.replacements[0]);
       if (first.matchEnd <= offset) {
         throw new Error(
-          `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${first.line}). No changes were written.`,
+          `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${first.line}).${orderedEditState(location.index)} No changes were written.`,
         );
       }
     }
@@ -181,6 +189,7 @@ function endMatchAfter(
         oldText: endText,
         newText: "",
         field: "endText",
+        mode: "range",
         correctionSkipped:
           endMatch.correctionSkipped ||
           (earlier.strategy === "missing" && earlier.correctionSkipped),
@@ -320,12 +329,7 @@ function identicalPairDetail(
   edit: ReadonlyTargetedEdit,
   location: EditLocation,
 ): AppliedEditDetail {
-  const match = document.find({
-    oldText: edit.oldText,
-    newText: edit.newText,
-    applyAll: true,
-    maxResultLength: Number.MAX_SAFE_INTEGER,
-  });
+  const match = document.findPresence(edit.oldText);
   if (match.strategy === "missing") {
     const state = location.index > 0 ? " after the preceding edits" : "";
     throw new Error(
@@ -358,6 +362,7 @@ function applyEdit(
         ...location,
         oldText: edit.oldText,
         newText: edit.newText,
+        mode: mode.kind,
         correctionSkipped: match.correctionSkipped,
       }),
     );
@@ -366,12 +371,23 @@ function applyEdit(
   document.apply(effective, maxResultLength);
   return editDetail(location.index, match.strategy, effective);
 }
-function formatEditFailures(failures: readonly string[], total: number): string {
-  const first = failures[0];
+interface EditFailure {
+  readonly index: number;
+  readonly message: string;
+}
+function formatEditFailures(
+  failures: readonly EditFailure[],
+  total: number,
+  displayPath: string,
+): string {
+  const formatted = failures.map(({ index, message }) =>
+    message.includes(`edits[${index}]`) ? message : `edits[${index}] in ${displayPath}: ${message}`,
+  );
+  const first = formatted[0];
   if (total === 1 && first !== undefined) {
     return first;
   }
-  const rest = failures.slice(1);
+  const rest = formatted.slice(1);
   const extra = total - failures.length;
   const suffix =
     extra > 0 ? `\n\n(${extra} additional edit failure${extra === 1 ? "" : "s"} omitted.)` : "";
@@ -572,7 +588,7 @@ function sequentialReplacements(
 ): TextEditResult {
   const document = new MatchingDocument(original);
   const matches: AppliedEditDetail[] = [];
-  const failures: string[] = [];
+  const failures: EditFailure[] = [];
   let totalFailures = 0;
   for (const [index, edit] of edits.entries()) {
     try {
@@ -588,16 +604,16 @@ function sequentialReplacements(
       }
       totalFailures++;
       if (failures.length < MAX_REPORTED_FAILURES) {
-        failures.push(errorMessage(error));
+        failures.push({ index, message: errorMessage(error) });
       }
     }
   }
   if (totalFailures > 0) {
-    throw new Error(formatEditFailures(failures, totalFailures));
+    throw new Error(formatEditFailures(failures, totalFailures, displayPath));
   }
   if (document.text === original && matches.some((match) => match.replacements > 0)) {
     throw new Error(
-      `The ordered edits cancel each other out in ${displayPath}; no changes were written.`,
+      `The ordered edits cancel each other out in ${displayPath}; No changes were written.`,
     );
   }
   return { text: document.text, matches };
