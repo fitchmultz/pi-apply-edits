@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { isRecord } from "../../src/editing/contracts.ts";
 import { isMutationAttempt } from "./environment.ts";
 import type { RunMetrics } from "./types.ts";
@@ -15,9 +16,13 @@ const errorPatterns: ReadonlyArray<readonly [string, RegExp]> = [
     /ambiguous|not unique|matched \d+ locations\b|matches at lines|multiple matches|matches exactly once/iu,
   ],
   ["budget", /budget|too (?:large|many)|exceeds? (?:the )?(?:maximum|limit)|token limit/iu],
+  ["missing-file", /missing file|does not exist|no such file|\bENOENT\b/iu],
+  [
+    "conflict",
+    /now exists|existing target|already exists|changed on disk|changed since|overlap|same file/iu,
+  ],
+  ["tool-not-found", /\btool\b[^.\n]*\bnot found\b|unknown tool|no such tool/iu],
   ["missing-match", /could not find|not found|no (?:exact )?match/iu],
-  ["missing-file", /does not exist|no such file|\bENOENT\b/iu],
-  ["conflict", /already exists|changed on disk|changed since|overlap|same file/iu],
   ["invalid-input", /invalid|must (?:be|contain)|malformed|required|unexpected/iu],
   ["permission", /permission|denied|\b(?:EPERM|EACCES)\b/iu],
 ];
@@ -78,6 +83,17 @@ function patchTargets(input: string): readonly string[] {
   );
 }
 
+function metricPath(cwd: string, target: string): string {
+  const trimmed = target.trim();
+  if (trimmed === "~") {
+    return resolve(cwd, homedir());
+  }
+  if (trimmed.startsWith("~/")) {
+    return resolve(cwd, join(homedir(), trimmed.slice(2)));
+  }
+  return resolve(cwd, trimmed);
+}
+
 function editTargets(args: Event | undefined, cwd: string): readonly string[] {
   if (args === undefined) {
     return [];
@@ -87,7 +103,7 @@ function editTargets(args: Event | undefined, cwd: string): readonly string[] {
     isRecord(file) && typeof file.path === "string" ? [file.path] : [],
   );
   const targets = typeof args.input === "string" ? patchTargets(args.input) : paths;
-  return targets.map((target) => resolve(cwd, target.trim()));
+  return targets.map((target) => metricPath(cwd, target));
 }
 
 /** Recognizes common shell edit fallbacks without treating reads or test commands as edits. */
@@ -322,7 +338,7 @@ export class PiMetrics {
     if (typeof path !== "string" || path.trim() === "") {
       return this.#failedTargets.size > 0;
     }
-    return this.#failedTargets.has(resolve(this.#cwd, path.trim())) || this.#failedTargets.has("");
+    return this.#failedTargets.has(metricPath(this.#cwd, path)) || this.#failedTargets.has("");
   }
 
   #startEdit(id: string, targets: readonly string[]): void {
@@ -418,8 +434,8 @@ function entryPaths(entry: Event, cwd: string): readonly string[] {
     return [];
   }
   return typeof entry.moveTo === "string"
-    ? [resolve(cwd, entry.path), resolve(cwd, entry.moveTo)]
-    : [resolve(cwd, entry.path)];
+    ? [metricPath(cwd, entry.path), metricPath(cwd, entry.moveTo)]
+    : [metricPath(cwd, entry.path)];
 }
 
 function receiptTargetOutcomes(result: unknown, cwd: string): ReceiptTargetOutcomes | undefined {

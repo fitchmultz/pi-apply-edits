@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import config from "../.oxlintrc.json" with { type: "json" };
+import { compilerProject } from "../scripts/compiler-projects.ts";
 import { checkSuppressions } from "../scripts/suppression-policy.ts";
 import { checkLanguageScope, checkSourceProfiles } from "../scripts/language-policy.ts";
 import { checkLintProfiles, checkQualityConfig } from "../scripts/quality-config.ts";
-import { lintProbes } from "./quality-probe-support.ts";
+import { isRecord } from "../src/editing/contracts.ts";
+import { inProbe, lintProbes } from "./quality-probe-support.ts";
 
 nodeTest("only the checked compiler projects can configure maintained source", () => {
   const unexpected = ["tsconfig.other.json", "roam/tsconfig.build.json", "jsconfig.json"];
@@ -70,6 +73,45 @@ nodeTest("profile policy rejects missing, weakened, and conflicting production r
     const rules = { ...config.rules, ...change };
     assert.equal(checkLintProfiles(JSON.stringify({ ...config, rules })).length, 1);
   }
+});
+
+nodeTest("profile policy canonicalizes Oxlint plugin aliases", () => {
+  for (const rule of [
+    "typescript-eslint/strict-boolean-expressions",
+    "eslint-plugin-typescript/strict-boolean-expressions",
+    "eslint-plugin-typescript-eslint/strict-boolean-expressions",
+    "eslint-plugin-@typescript-eslint/strict-boolean-expressions",
+    "eslint-plugin-eslint/array-callback-return",
+    "@typescript-eslint/prefer-promise-reject-errors",
+  ]) {
+    const rules = { ...config.rules, [rule]: "error" };
+    const findings = checkLintProfiles(JSON.stringify({ ...config, rules }));
+    assert.equal(findings.length, 1, rule);
+  }
+  const rules = { ...config.rules, "prefer-promise-reject-errors": "error" };
+  assert.deepEqual(checkLintProfiles(JSON.stringify({ ...config, rules })), []);
+});
+
+nodeTest("compiler project failures report diagnostics without dumping the file list", async () => {
+  const main: unknown = JSON.parse(
+    readFileSync(new URL("../tsconfig.json", import.meta.url), "utf8"),
+  );
+  assert(isRecord(main));
+  await inProbe(
+    {
+      "tsconfig.json": JSON.stringify({ ...main, files: ["missing.ts"], include: [] }),
+      "src/probe.ts": "export const value = 1;",
+    },
+    async (directory) => {
+      assert.throws(
+        () => compilerProject(resolve(directory, "tsconfig.json")),
+        (error: unknown) =>
+          error instanceof Error &&
+          /error TS6053/u.test(error.message) &&
+          !error.message.includes("lib.es5.d.ts"),
+      );
+    },
+  );
 });
 
 nodeTest("profile policy rejects new, widened, and weakened overrides", () => {

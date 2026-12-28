@@ -51,15 +51,31 @@ const lintProfiles: Readonly<Record<string, unknown>> = {
 
 // Oxlint accepts unqualified plugin names and ESLint-compatible prefixes. An
 // alias can replace the required options even when its severity is still error.
-const ruleAliases = new Set(
+function canonicalRule(rule: string): string {
+  const slash = rule.indexOf("/");
+  if (slash < 0) {
+    return rule;
+  }
+  let plugin = rule.slice(0, slash);
+  const name = rule.slice(slash + 1);
+  if (plugin.startsWith("eslint-plugin-")) {
+    plugin = plugin.slice("eslint-plugin-".length);
+  }
+  if (plugin === "typescript-eslint" || plugin === "@typescript-eslint") {
+    plugin = "typescript";
+  }
+  return `${plugin}/${name}`;
+}
+
+const productionRuleNames = new Set(
   Object.keys(productionRules).flatMap((rule) =>
     rule.includes("/")
-      ? [rule.slice(rule.indexOf("/") + 1), rule.replace(/^typescript\//u, "@typescript-eslint/")]
-      : [`eslint/${rule}`],
+      ? [canonicalRule(rule), rule.slice(rule.indexOf("/") + 1)]
+      : [rule, `eslint/${rule}`],
   ),
 );
 // `oxlint --rules --format=json` lists a separate ESLint core rule for this bare name.
-ruleAliases.delete("prefer-promise-reject-errors");
+productionRuleNames.delete("prefer-promise-reject-errors");
 
 function productionMismatch(rules: Readonly<Record<string, unknown>>): string | undefined {
   for (const [rule, expected] of Object.entries(productionRules)) {
@@ -72,7 +88,10 @@ function productionMismatch(rules: Readonly<Record<string, unknown>>): string | 
       continue;
     }
     const severity: unknown = Array.isArray(setting) ? setting[0] : setting;
-    if (ruleAliases.has(rule) || (severity !== "error" && severity !== "deny" && severity !== 2)) {
+    if (
+      productionRuleNames.has(canonicalRule(rule)) ||
+      (severity !== "error" && severity !== "deny" && severity !== 2)
+    ) {
       return rule;
     }
   }

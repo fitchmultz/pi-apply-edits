@@ -21,11 +21,22 @@ function compilerOutput(path: string, option: "--showConfig" | "--listFilesOnly"
     { encoding: "utf8" },
   );
   if (result.error !== undefined || result.status !== 0) {
-    throw new Error(
-      `Cannot resolve compiler scope for ${path}: ${result.error?.message ?? result.stdout + result.stderr}`,
-    );
+    const failure =
+      result.error?.message ??
+      diagnosticText(result.stdout, result.stderr) ??
+      `tsc exited with status ${String(result.status)}`;
+    throw new Error(`Cannot resolve compiler scope for ${path}: ${failure}`);
   }
   return result.stdout;
+}
+
+function diagnosticText(stdout: string, stderr: string): string | undefined {
+  const errors = stderr.trim();
+  if (errors.length > 0) {
+    return errors;
+  }
+  const diagnostics = stdout.split(/\r?\n/u).filter((line) => /(?:^|\s)error TS\d+:/u.test(line));
+  return diagnostics.length > 0 ? diagnostics.join("\n") : undefined;
 }
 
 /** Resolve inherited settings and the compiler's import closure, not merely its root-file globs. */

@@ -1,4 +1,6 @@
-import type { ExpressionView } from "./node-test-bindings.ts";
+import type { Rule, Scope } from "eslint";
+import { bindingValue, transparentExpression, type ExpressionView } from "./node-test-bindings.ts";
+import { referencesSafe } from "./node-test-arrays.ts";
 import {
   assertionCall,
   ownsAssertions,
@@ -27,6 +29,7 @@ export interface ControlView extends ExpressionView {
   readonly body?: ExpressionView | readonly ExpressionView[] | undefined;
   readonly callee?: ControlView | undefined;
   readonly arguments?: readonly ControlView[] | undefined;
+  readonly argument?: ControlView | null | undefined;
 }
 export interface ControlFacts {
   readonly controls: readonly ConditionalControl[];
@@ -36,6 +39,8 @@ export interface ControlFacts {
 }
 
 export function controlFacts(
+  scope: Scope.Scope,
+  context: Rule.RuleContext,
   nodes: readonly ControlView[],
   source: string,
   range: readonly [number, number],
@@ -45,7 +50,7 @@ export function controlFacts(
   const catches: number[] = [];
   const finalizers: number[] = [];
   for (const node of nodes) {
-    const control = conditionalControl(node, source, range[0]);
+    const control = conditionalControl(scope, context, node, source, range[0]);
     if (control !== undefined) {
       controls.push(control);
     }
@@ -81,20 +86,40 @@ function overridingFinalizer(
     : undefined;
 }
 
-export function nonemptyLiteral(node: ControlView | undefined): boolean {
-  if (node === undefined) {
+export function nonemptyLiteral(
+  scope: Scope.Scope,
+  context: Rule.RuleContext,
+  node: ControlView | undefined,
+  seen: ReadonlySet<unknown> = new Set(),
+): boolean {
+  if (node === undefined || seen.has(node)) {
     return false;
   }
-  if (["TSAsExpression", "TSSatisfiesExpression"].includes(node.type)) {
-    return typeof node.expression !== "boolean" && nonemptyLiteral(node.expression);
+  const visited = new Set(seen).add(node);
+  const expression = transparentExpression(node);
+  if (expression !== undefined) {
+    return nonemptyLiteral(scope, context, expression, visited);
+  }
+  if (node.type === "Identifier" && node.name !== undefined) {
+    const declaration = bindingValue(scope, node.name);
+    return (
+      declaration !== undefined &&
+      referencesSafe(declaration.scope, node.name, context, visited) &&
+      nonemptyLiteral(declaration.scope, context, declaration.value, visited)
+    );
   }
   if (nativeArrayIterator(node)) {
-    return nonemptyLiteral(node.callee?.object);
+    return nonemptyLiteral(scope, context, node.callee?.object, visited);
   }
   if (node.type !== "ArrayExpression" || node.elements === undefined) {
     return false;
   }
-  return node.elements.some((element) => element === null || element.type !== "SpreadElement");
+  return node.elements.some(
+    (element) =>
+      element === null ||
+      element.type !== "SpreadElement" ||
+      nonemptyLiteral(scope, context, element.argument ?? undefined, visited),
+  );
 }
 
 function nativeArrayIterator(node: ControlView): boolean {
@@ -108,6 +133,8 @@ function nativeArrayIterator(node: ControlView): boolean {
 }
 
 function conditionalControl(
+  scope: Scope.Scope,
+  context: Rule.RuleContext,
   node: ControlView,
   source: string,
   offset: number,
@@ -118,15 +145,19 @@ function conditionalControl(
   if (node.type === "SwitchStatement") {
     return switchControl(node);
   }
-  if (optionalBoundary(node)) {
+  if (optionalBoundary(scope, context, node)) {
     return { parts: [], exhaustive: false };
   }
   return;
 }
 
-function optionalBoundary(node: ControlView): boolean {
+function optionalBoundary(
+  scope: Scope.Scope,
+  context: Rule.RuleContext,
+  node: ControlView,
+): boolean {
   if (node.type === "ForOfStatement") {
-    return !nonemptyLiteral(node.right);
+    return !nonemptyLiteral(scope, context, node.right);
   }
   return [
     "ForStatement",
@@ -236,6 +267,8 @@ function hardDiscriminator(
 ): boolean {
   if (
     prior.caught ||
+    prior.conditional ||
+    prior.controls.length > 0 ||
     !prior.stableArguments ||
     !assertionCall(prior, helpers) ||
     control.compared === undefined ||
@@ -283,7 +316,15 @@ export function exhaustive(
           const exits = [
             ...region.exits,
             ...flow.returnSites
-              .filter((site) => site.offset >= region.start && site.offset <= region.end)
+              .filter((site) => {
+                if (site.offset < region.start || site.offset > region.end) {
+                  return false;
+                }
+                const target = (
+                  site as typeof site & { readonly targetLoop?: readonly [number, number] }
+                ).targetLoop;
+                return target === undefined || target[0] < region.start || target[1] > region.end;
+              })
               .flatMap((site) => site.segments),
           ];
           return proves(

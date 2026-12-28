@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { constants } from "node:fs";
 import { access, mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -8,11 +9,12 @@ import { historyTasks } from "./history.ts";
 import {
   buildReport,
   defaultThresholds,
+  formatGateFailures,
   formatJson,
   formatMarkdown,
   formatScoreboard,
 } from "./report.ts";
-import { runMatrix, type PlannedCell } from "./run.ts";
+import { resolvePiExecutable, runMatrix, type PlannedCell } from "./run.ts";
 import { evalTasks } from "./tasks.ts";
 import {
   DEFAULT_TIMEOUT_MS,
@@ -211,6 +213,34 @@ function thresholdsFrom(values: ReturnType<typeof options>): GateThresholds {
   };
 }
 
+async function prepareOutputDirectory(out: string): Promise<void> {
+  try {
+    await mkdir(out, { recursive: true });
+    await access(out, constants.W_OK);
+  } catch (error: unknown) {
+    throw new Error(`Report directory is not writable (${out}): ${errorMessage(error)}`, {
+      cause: error,
+    });
+  }
+}
+
+async function persistReports(
+  out: string,
+  reports: readonly { readonly name: string; readonly content: string }[],
+): Promise<readonly string[]> {
+  const failures = await Promise.all(
+    reports.map(async ({ name, content }) => {
+      try {
+        await writeFile(join(out, name), content);
+        return null;
+      } catch (error: unknown) {
+        return `${name}: ${errorMessage(error)}`;
+      }
+    }),
+  );
+  return failures.filter((failure): failure is string => failure !== null);
+}
+
 async function main(): Promise<void> {
   const values = options();
   if (values.help) {
@@ -239,7 +269,30 @@ async function main(): Promise<void> {
   }
   const startedAt = new Date().toISOString();
   const out = resolve(values.out ?? join(".dogfood", "eval-ab", startedAt.replaceAll(":", "-")));
-  const results = await runMatrix(plan, thinking, timeoutMs, concurrency);
+  await prepareOutputDirectory(out);
+  const piExecutable = resolvePiExecutable();
+  const controller = new AbortController();
+  let interruptedSignal: NodeJS.Signals | undefined;
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (interruptedSignal !== undefined) {
+      return;
+    }
+    interruptedSignal = signal;
+    process.stderr.write(`A/B evaluation: received ${signal}; stopping runs and cleaning up.\n`);
+    controller.abort();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  let results: Awaited<ReturnType<typeof runMatrix>>;
+  try {
+    results = await runMatrix(plan, thinking, timeoutMs, concurrency, {
+      signal: controller.signal,
+      piExecutable,
+    });
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
   const report = buildReport(results, thresholds);
   const metadata = {
     startedAt,
@@ -256,14 +309,26 @@ async function main(): Promise<void> {
       environmentKeys: Object.keys(env).toSorted(),
     })),
   };
-  await mkdir(out, { recursive: true });
-  await Promise.all([
-    writeFile(join(out, "results.json"), formatJson(report, results, metadata)),
-    writeFile(join(out, "report.md"), formatMarkdown(report)),
+  const scoreboard = formatScoreboard(report);
+  const failures = formatGateFailures(report);
+  process.stdout.write(`${failures === "" ? scoreboard : `${scoreboard}\n\n${failures}`}\n\n`);
+  const writeErrors = await persistReports(out, [
+    { name: "results.json", content: formatJson(report, results, metadata) },
+    { name: "report.md", content: formatMarkdown(report, metadata) },
   ]);
-  process.stdout.write(`${formatScoreboard(report)}\n\nReports: ${out}\n`);
+  if (writeErrors.length > 0) {
+    process.stderr.write(
+      `A/B evaluation: could not write reports to ${out}: ${writeErrors.join("; ")}\n`,
+    );
+    process.exitCode = 1;
+  } else {
+    process.stdout.write(`Reports: ${out}\n`);
+  }
   if (!report.gate.passed) {
     process.exitCode = 1;
+  }
+  if (interruptedSignal !== undefined) {
+    process.exitCode = interruptedSignal === "SIGINT" ? 130 : 143;
   }
 }
 

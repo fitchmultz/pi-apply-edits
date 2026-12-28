@@ -1,22 +1,30 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
+  chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { promisify } from "node:util";
 import { parseMetrics, PiMetrics } from "../scripts/eval/metrics.ts";
-import { buildReport, defaultThresholds } from "../scripts/eval/report.ts";
-import { runMatrix } from "../scripts/eval/run.ts";
+import {
+  buildReport,
+  defaultThresholds,
+  formatGateFailures,
+  formatMarkdown,
+} from "../scripts/eval/report.ts";
+import { resolvePiExecutable, runMatrix } from "../scripts/eval/run.ts";
 import { evalTasks } from "../scripts/eval/tasks.ts";
 import type {
   ArmName,
@@ -1239,6 +1247,7 @@ process.stdout.write(${JSON.stringify(ndjson)});\n`,
       unexpectedFiles: [],
       missingEdits: [],
     };
+    const canonicalRoot = await realpath(root);
     const cases = ["setup", "verify", "missing", "cleanup", "cli", "healthy"];
     const definitions: EvalTask[] = cases.map((stage) => ({
       id: stage,
@@ -1258,7 +1267,7 @@ process.stdout.write(${JSON.stringify(ndjson)});\n`,
         };
       },
       verify: async (dir) => {
-        if ((stage === "verify" || stage === "missing") && dir === root) {
+        if ((stage === "verify" || stage === "missing") && dir === canonicalRoot) {
           throw new Error("verify failed");
         }
         return passing;
@@ -1272,7 +1281,9 @@ process.stdout.write(${JSON.stringify(ndjson)});\n`,
       task: definition.id,
       runIndex: 1,
     }));
-    const results = await runMatrix(plan, "off", 10_000, 2);
+    const results = await runMatrix(plan, "off", 10_000, 2, {
+      piExecutable: join(bin, "pi"),
+    });
     assert.deepEqual(
       results.map(({ task, processError, metrics, verification, passed }) => [
         task,
@@ -1303,3 +1314,445 @@ process.stdout.write(${JSON.stringify(ndjson)});\n`,
     assert.equal(buildReport(results).overall.baseline.acceptedButIncorrect, 0);
   },
 );
+
+nodeTest("Pi NDJSON classifies missing files, conflicts, and tool lookup failures", () => {
+  const metrics = parseMetrics(
+    stream(
+      start("missing-file", "replace_text", {}),
+      end(
+        "missing-file",
+        "replace_text",
+        true,
+        'files[0]: Cannot edit missing file src/a.ts. Use write_files with mode: "create" to create it.',
+      ),
+      start("create-conflict", "write_files", {}),
+      end(
+        "create-conflict",
+        "write_files",
+        true,
+        "File now exists: src/b.ts. Create mode refuses to overwrite an existing target. No changes were written.",
+      ),
+      start("target-conflict", "write_files", {}),
+      end(
+        "target-conflict",
+        "write_files",
+        true,
+        "Create mode refuses to overwrite an existing target: src/c.ts. No changes were written.",
+      ),
+      start("tool", "edit", {}),
+      end("tool", "edit", true, "Tool edit not found"),
+      start("match", "apply_patch", {}),
+      end("match", "apply_patch", true, "files[0]: oldText was not found in src/e.ts."),
+    ),
+  );
+  assert.deepEqual(metrics.errorCategories, {
+    "missing-file": 1,
+    conflict: 2,
+    "tool-not-found": 1,
+    "missing-match": 1,
+  });
+});
+
+nodeTest("Pi NDJSON resolves tilde targets and receipt paths through one resolver", () => {
+  const home = homedir();
+  const metrics = parseMetrics(
+    stream(
+      { type: "turn_start" },
+      start("edit", "replace_text", { files: [{ path: "~/probe.ts" }] }),
+      {
+        type: "tool_execution_end",
+        toolCallId: "edit",
+        toolName: "replace_text",
+        isError: true,
+        result: {
+          content: [],
+          details: { files: [{ path: "~/probe.ts", status: "failed" }] },
+        },
+      },
+      { type: "turn_end" },
+      start("read", "read", { path: join(home, "probe.ts") }),
+      start("retry", "replace_text", { files: [{ path: join(home, "probe.ts") }] }),
+      end("retry", "replace_text"),
+    ),
+  );
+  assert.equal(metrics.postErrorReads, 1);
+  assert.equal(metrics.retryCount, 1);
+});
+
+nodeTest(
+  "runMatrix canonicalizes a symlinked workspace before Pi, metrics, and verification",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-symlink-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const realWorkspace = join(root, "real");
+    const linkWorkspace = join(root, "link");
+    const bin = join(root, "bin");
+    const cwdReceipt = join(root, "cwd");
+    await Promise.all([mkdir(join(realWorkspace, "src"), { recursive: true }), mkdir(bin)]);
+    await writeFile(join(realWorkspace, "src/example.ts"), "before\n");
+    await symlink(realWorkspace, linkWorkspace, "dir");
+    const canonicalWorkspace = await realpath(realWorkspace);
+    const ndjson = stream(
+      { type: "turn_start" },
+      start("e1", "replace_text", { files: [{ path: "src/example.ts" }] }),
+      {
+        type: "tool_execution_end",
+        toolCallId: "e1",
+        toolName: "replace_text",
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "Could not find edits[0].oldText in src/example.ts." }],
+          details: {
+            files: [{ path: join(canonicalWorkspace, "src/example.ts"), status: "failed" }],
+          },
+        },
+      },
+      { type: "turn_end" },
+      { type: "turn_start" },
+      start("read", "read", { path: "src/example.ts" }),
+      start("e2", "replace_text", { files: [{ path: "src/example.ts" }] }),
+      end("e2", "replace_text"),
+      { type: "message_end", message: { role: "assistant", usage: { totalTokens: 10 } } },
+      { type: "turn_end" },
+    );
+    await writeFile(
+      join(bin, "pi"),
+      `#!/usr/bin/env node
+const { writeFileSync } = require("node:fs");
+writeFileSync(process.env.SYMLINK_CWD_RECEIPT, process.cwd());
+writeFileSync(process.env.PAE_EVAL_OBSERVATION + "/observation.json", JSON.stringify({
+  host: "test", model: "test/model", thinking: "off", toolsMatch: true, extensionMatch: true,
+  mutationTurns: 2, bypassTurns: 0, unattributedTurns: 0, firstMutationShell: "none",
+  firstMutationTurn: 1,
+}));
+process.stdout.write(${JSON.stringify(ndjson)});\n`,
+      { mode: 0o700 },
+    );
+    const verified: string[] = [];
+    const definition: EvalTask = {
+      id: "symlink",
+      prompt: "symlink",
+      createWorkspace: async () => ({ workdir: linkWorkspace, clean: async () => {} }),
+      verify: async (dir) => {
+        verified.push(dir);
+        return { passed: true, behaviorPassed: true, unexpectedFiles: [], missingEdits: [] };
+      },
+    };
+    const configuration: EvalArm = {
+      name: "baseline",
+      extensionPath: "unused",
+      env: { SYMLINK_CWD_RECEIPT: cwdReceipt },
+    };
+    const results = await runMatrix(
+      [
+        {
+          arm: configuration.name,
+          model: "test/model",
+          task: definition.id,
+          runIndex: 1,
+          definition,
+          configuration,
+        },
+      ],
+      "off",
+      10_000,
+      1,
+      { piExecutable: join(bin, "pi") },
+    );
+    const result = results[0];
+    assert.ok(result);
+    assert.equal(result.passed, true);
+    assert.equal(result.metrics.postErrorReads, 1);
+    assert.equal(result.metrics.retryCount, 1);
+    assert.equal(verified[0], await realpath(realWorkspace));
+    assert.equal(await readFile(cwdReceipt, "utf8"), await realpath(realWorkspace));
+  },
+);
+
+nodeTest(
+  "Pi executable resolution records a clear failure before creating workspaces",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-pi-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const executable = join(root, "pi");
+    const notExecutable = join(root, "not-executable");
+    await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFile(notExecutable, "not executable\n", { mode: 0o644 });
+    assert.equal(resolvePiExecutable({ ...process.env, PI_HOST_CLI: executable }), executable);
+    assert.equal(resolvePiExecutable({ PATH: "" }), resolve("node_modules/.bin/pi"));
+    assert.throws(
+      () => resolvePiExecutable({ ...process.env, PI_HOST_CLI: notExecutable }),
+      /PI_HOST_CLI is not executable/u,
+    );
+    let created = false;
+    const definition: EvalTask = {
+      id: "never",
+      prompt: "never",
+      createWorkspace: async () => {
+        created = true;
+        return { workdir: root, clean: async () => {} };
+      },
+      verify: async () => ({
+        passed: true,
+        behaviorPassed: true,
+        unexpectedFiles: [],
+        missingEdits: [],
+      }),
+    };
+    await assert.rejects(
+      runMatrix(
+        [
+          {
+            arm: "baseline",
+            model: "test/model",
+            task: definition.id,
+            runIndex: 1,
+            definition,
+            configuration: { name: "baseline", extensionPath: "unused", env: {} },
+          },
+        ],
+        "off",
+        1_000,
+        1,
+        { piExecutable: notExecutable },
+      ),
+      /Pi executable is not executable/u,
+    );
+    assert.equal(created, false);
+  },
+);
+
+nodeTest("A/B CLI rejects an unwritable output directory before invoking Pi", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-eval-out-"));
+  const out = join(root, "out");
+  await mkdir(out);
+  await chmod(out, 0o555);
+  let failure: unknown;
+  try {
+    failure = await exec(
+      process.execPath,
+      [
+        "scripts/eval/ab-harness.ts",
+        "--baseline",
+        "extensions/apply-edits.ts",
+        "--candidate",
+        "extensions/apply-edits.ts",
+        "--models",
+        "test/model",
+        "--tasks",
+        "repeated-block-ambiguity",
+        "--out",
+        out,
+      ],
+      { env: { ...process.env, PI_HOST_CLI: join(root, "missing-pi") } },
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+  } finally {
+    await chmod(out, 0o755);
+    await rm(root, { recursive: true, force: true });
+  }
+  assert.ok(isRecord(failure));
+  assert.equal(failure.code, 1);
+  assert.match(
+    typeof failure.stderr === "string" ? failure.stderr : "",
+    /Report directory is not writable/u,
+  );
+});
+
+nodeTest("A/B CLI prints completed results when report persistence fails", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-eval-write-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const out = join(root, "out");
+  await mkdir(out);
+  const fakePi = join(root, "pi");
+  const ndjson = stream(
+    { type: "turn_start" },
+    { type: "message_end", message: { role: "assistant", usage: { totalTokens: 10 } } },
+    { type: "turn_end" },
+  );
+  await writeFile(
+    fakePi,
+    `#!/usr/bin/env node
+const { chmodSync, writeFileSync } = require("node:fs");
+writeFileSync(process.env.PAE_EVAL_OBSERVATION + "/observation.json", JSON.stringify({
+  host: "test", model: "test/model", thinking: "off", toolsMatch: true, extensionMatch: true,
+  mutationTurns: 0, bypassTurns: 0, unattributedTurns: 0, firstMutationShell: "none",
+  firstMutationTurn: null,
+}));
+process.stdout.write(${JSON.stringify(ndjson)});
+chmodSync(process.env.FAKE_OUT, 0o555);\n`,
+    { mode: 0o700 },
+  );
+  let failure: unknown;
+  try {
+    await exec(
+      process.execPath,
+      [
+        "scripts/eval/ab-harness.ts",
+        "--baseline",
+        "extensions/apply-edits.ts",
+        "--candidate",
+        "extensions/apply-edits.ts",
+        "--baseline-env",
+        `FAKE_OUT=${out}`,
+        "--candidate-env",
+        `FAKE_OUT=${out}`,
+        "--models",
+        "test/model",
+        "--tasks",
+        "repeated-block-ambiguity",
+        "--out",
+        out,
+      ],
+      { env: { ...process.env, PI_HOST_CLI: fakePi } },
+    );
+  } catch (error: unknown) {
+    failure = error;
+  } finally {
+    await chmod(out, 0o755);
+  }
+  assert.ok(isRecord(failure));
+  assert.equal(failure.code, 1);
+  assert.match(typeof failure.stdout === "string" ? failure.stdout : "", /\| test\/model \|/u);
+  assert.match(
+    typeof failure.stderr === "string" ? failure.stderr : "",
+    /could not write reports/u,
+  );
+});
+
+async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await new Promise<void>((complete) => {
+      setTimeout(complete, 25);
+    });
+  }
+  throw new Error("Timed out waiting for condition.");
+}
+
+function closeCode(child: ReturnType<typeof spawn>): Promise<number | null> {
+  return new Promise((complete) => {
+    child.once("close", (code: number | null) => {
+      complete(code);
+    });
+  });
+}
+
+nodeTest(
+  "A/B CLI stops active Pi process groups and cleans workspaces on SIGINT",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-signal-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const temporaryRoot = join(root, "tmp");
+    const bin = join(root, "bin");
+    const pidFile = join(root, "pids.json");
+    const out = join(root, "out");
+    await Promise.all([mkdir(temporaryRoot), mkdir(bin)]);
+    const fakePi = join(bin, "pi");
+    await writeFile(
+      fakePi,
+      `#!/usr/bin/env node
+const { writeFileSync } = require("node:fs");
+const { spawn } = require("node:child_process");
+const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ parent: process.pid, child: child.pid }));
+setInterval(() => {}, 1000);\n`,
+      { mode: 0o700 },
+    );
+    const child = spawn(
+      process.execPath,
+      [
+        "scripts/eval/ab-harness.ts",
+        "--baseline",
+        "extensions/apply-edits.ts",
+        "--candidate",
+        "extensions/apply-edits.ts",
+        "--models",
+        "test/model",
+        "--tasks",
+        "repeated-block-ambiguity",
+        "--concurrency",
+        "1",
+        "--out",
+        out,
+      ],
+      {
+        env: { ...process.env, PI_HOST_CLI: fakePi, TMPDIR: temporaryRoot },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => stdout.push(chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => stderr.push(chunk));
+    try {
+      await waitUntil(async () =>
+        lstat(pidFile).then(
+          () => true,
+          () => false,
+        ),
+      );
+      const pids: unknown = JSON.parse(await readFile(pidFile, "utf8"));
+      assert.ok(isRecord(pids));
+      const parentPid = pids.parent;
+      const childPid = pids.child;
+      assert.equal(typeof parentPid, "number");
+      assert.equal(typeof childPid, "number");
+      child.kill("SIGINT");
+      const code = await closeCode(child);
+      assert.equal(code, 130);
+      assert.match(stderr.join(""), /received SIGINT/u);
+      for (const pid of [Number(parentPid), Number(childPid)]) {
+        await waitUntil(async () => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        }, 3_000);
+      }
+      assert.deepEqual(await readdir(temporaryRoot), []);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await closeCode(child);
+      }
+    }
+  },
+);
+
+nodeTest("markdown reports include run configuration and gate failure reasons", () => {
+  const report = buildReport(fiveModelRuns(true));
+  const metadata = {
+    startedAt: "2026-12-28T00:00:00.000Z",
+    thinking: "medium",
+    tools: ["read", "replace_text"],
+    repeats: 2,
+    concurrency: 4,
+    timeoutMs: 9_000,
+    models: ["neon"],
+    tasks: ["task-a", "task-b"],
+    arms: [
+      { name: "baseline" as const, extensionPath: "/tmp/before.ts", environmentKeys: ["A"] },
+      { name: "candidate" as const, extensionPath: "/tmp/after.ts", environmentKeys: [] },
+    ],
+  };
+  const markdown = formatMarkdown(report, metadata);
+  assert.match(markdown, /## Run configuration/u);
+  assert.match(markdown, /- Baseline: `\/tmp\/before\.ts` \(env: A\)/u);
+  assert.match(markdown, /- Candidate: `\/tmp\/after\.ts`/u);
+  assert.match(markdown, /- Models: neon/u);
+  assert.match(markdown, /- Tasks: task-a, task-b/u);
+  assert.match(markdown, /- Repeats: 2/u);
+  assert.match(markdown, /- Concurrency: 4/u);
+  assert.match(markdown, /- Timeout: /u);
+  assert.match(markdown, /- Started: 2026-12-28T00:00:00\.000Z/u);
+  assert.match(markdown, /- Thresholds: .*5.*20.*10/u);
+  assert.match(formatGateFailures(report), /terra: /u);
+});

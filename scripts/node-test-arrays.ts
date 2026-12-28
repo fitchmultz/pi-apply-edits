@@ -128,7 +128,7 @@ function spreadSnapshotsSafe(
   );
 }
 
-function referencesSafe(
+export function referencesSafe(
   scope: Scope.Scope,
   name: string,
   context: Rule.RuleContext,
@@ -142,36 +142,71 @@ function referencesSafe(
     return true;
   }
   const visited = new Set(seen).add(variable);
-  return variable.references.every((reference) => {
-    if (reference.init) {
-      return true;
-    }
-    const parent = context.sourceCode
-      .getAncestors(reference.identifier)
-      .findLast(
-        (node) =>
-          ![
-            "TSAsExpression",
-            "TSSatisfiesExpression",
-            "TSNonNullExpression",
-            "TSTypeAssertion",
-          ].includes(node.type),
-      );
-    if (parent?.type === "VariableDeclarator" && parent.id.type === "Identifier") {
-      return referencesSafe(context.sourceCode.getScope(parent), parent.id.name, context, visited);
-    }
-    if (parent?.type === "SpreadElement") {
-      return true;
-    }
+  return variable.references.every((reference) => referenceSafe(context, reference, visited));
+}
+
+const transparentExpressions = new Set([
+  "TSAsExpression",
+  "TSSatisfiesExpression",
+  "TSNonNullExpression",
+  "TSTypeAssertion",
+]);
+
+function referenceSafe(
+  context: Rule.RuleContext,
+  reference: Scope.Reference,
+  seen: ReadonlySet<unknown>,
+): boolean {
+  if (reference.init) {
+    return true;
+  }
+  if (reference.isWrite()) {
+    return false;
+  }
+  const chain = context.sourceCode
+    .getAncestors(reference.identifier)
+    .filter((node) => !transparentExpressions.has(node.type));
+  return referenceContextSafe(context, reference, chain, seen);
+}
+
+function referenceContextSafe(
+  context: Rule.RuleContext,
+  reference: Scope.Reference,
+  chain: ReturnType<Rule.RuleContext["sourceCode"]["getAncestors"]>,
+  seen: ReadonlySet<unknown>,
+): boolean {
+  const parent = chain.at(-1);
+  if (parent?.type === "VariableDeclarator") {
     return (
-      parent?.type === "CallExpression" &&
-      aggregateArgument(
-        calleeBinding(context.sourceCode.getScope(parent), parent.callee),
-        parent.arguments[0]?.range,
-        reference.identifier.range,
-      )
+      parent.id.type === "Identifier" &&
+      referencesSafe(context.sourceCode.getScope(parent), parent.id.name, context, seen)
     );
-  });
+  }
+  if (parent?.type === "SpreadElement") {
+    return true;
+  }
+  if (parent?.type === "MemberExpression") {
+    return containsRange(parent.object, reference.identifier) && memberReferenceSafe(chain, parent);
+  }
+  if (parent?.type === "ForOfStatement" || parent?.type === "ForInStatement") {
+    return containsRange(parent.right, reference.identifier);
+  }
+  return aggregateCallSafe(context, parent, reference);
+}
+
+function aggregateCallSafe(
+  context: Rule.RuleContext,
+  parent: ReturnType<Rule.RuleContext["sourceCode"]["getAncestors"]>[number] | undefined,
+  reference: Scope.Reference,
+): boolean {
+  return (
+    parent?.type === "CallExpression" &&
+    aggregateArgument(
+      calleeBinding(context.sourceCode.getScope(parent), parent.callee),
+      parent.arguments[0]?.range,
+      reference.identifier.range,
+    )
+  );
 }
 
 function aggregateArgument(
@@ -187,4 +222,65 @@ function aggregateArgument(
     reference[0] >= argument[0] &&
     reference[1] <= argument[1]
   );
+}
+
+const mutatingArrayMethods = new Set([
+  "copyWithin",
+  "fill",
+  "pop",
+  "push",
+  "reverse",
+  "shift",
+  "sort",
+  "splice",
+  "unshift",
+]);
+
+type AstNode = ReturnType<Rule.RuleContext["sourceCode"]["getAncestors"]>[number];
+
+function containsRange(
+  outer: { readonly range?: readonly [number, number] | undefined } | null | undefined,
+  inner: { readonly range?: readonly [number, number] | undefined } | null | undefined,
+): boolean {
+  return (
+    outer?.range !== undefined &&
+    inner?.range !== undefined &&
+    inner.range[0] >= outer.range[0] &&
+    inner.range[1] <= outer.range[1]
+  );
+}
+
+function staticMemberName(member: AstNode): string | undefined {
+  if (member.type !== "MemberExpression") {
+    return;
+  }
+  if (member.computed) {
+    return member.property.type === "Literal" && typeof member.property.value === "string"
+      ? member.property.value
+      : undefined;
+  }
+  return member.property.type === "Identifier" ? member.property.name : undefined;
+}
+
+function memberReferenceSafe(chain: readonly AstNode[], member: AstNode): boolean {
+  const next = chain.at(-2);
+  if (next === undefined) {
+    return true;
+  }
+  if (
+    (next.type === "AssignmentExpression" && containsRange(next.left, member)) ||
+    (next.type === "UpdateExpression" && containsRange(next.argument, member)) ||
+    (next.type === "UnaryExpression" &&
+      next.operator === "delete" &&
+      containsRange(next.argument, member)) ||
+    ((next.type === "ForOfStatement" || next.type === "ForInStatement") &&
+      containsRange(next.left, member))
+  ) {
+    return false;
+  }
+  if (next.type === "CallExpression" && containsRange(next.callee, member)) {
+    const name = staticMemberName(member);
+    return name !== undefined && !mutatingArrayMethods.has(name);
+  }
+  return true;
 }

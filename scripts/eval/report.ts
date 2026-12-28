@@ -1,4 +1,5 @@
 import type {
+  ArmName,
   ArmAggregate,
   Comparison,
   EvalReport,
@@ -358,11 +359,44 @@ export function formatScoreboard(report: EvalReport): string {
   ].join("\n");
 }
 
-export function formatMarkdown(report: EvalReport): string {
+export function formatGateFailures(report: EvalReport): string {
+  return report.gate.models
+    .filter((model) => !model.passed)
+    .flatMap((model) => model.reasons.map((reason) => `${model.model}: ${reason}`))
+    .join("\n");
+}
+
+function configurationLines(report: EvalReport, metadata: EvalRunMetadata): string[] {
   const { firstTryDropPp, wallTimeIncreasePct, tokenIncreasePct } = report.gate.thresholds;
-  const failures = report.gate.models.flatMap((model) =>
-    model.reasons.map((reason) => `- ${model.model}: ${reason}`),
-  );
+  const armLine = (label: string, name: ArmName): string => {
+    const arm = metadata.arms.find((entry) => entry.name === name);
+    const environment =
+      arm !== undefined && arm.environmentKeys.length > 0
+        ? ` (env: ${arm.environmentKeys.join(", ")})`
+        : "";
+    return `- ${label}: \`${arm?.extensionPath ?? "n/a"}\`${environment}`;
+  };
+  return [
+    "## Run configuration",
+    "",
+    armLine("Baseline", "baseline"),
+    armLine("Candidate", "candidate"),
+    `- Models: ${metadata.models.join(", ")}`,
+    `- Tasks: ${metadata.tasks.join(", ")}`,
+    `- Repeats: ${metadata.repeats}`,
+    `- Concurrency: ${metadata.concurrency}`,
+    `- Timeout: ${metadata.timeoutMs} ms`,
+    `- Thinking: ${metadata.thinking}`,
+    `- Started: ${metadata.startedAt}`,
+    `- Thresholds: first-try drop ≤ ${firstTryDropPp} pp, wall time increase ≤ ${wallTimeIncreasePct}%, tokens increase ≤ ${tokenIncreasePct}%`,
+    "",
+  ];
+}
+
+export function formatMarkdown(report: EvalReport, metadata: EvalRunMetadata): string {
+  const { firstTryDropPp, wallTimeIncreasePct, tokenIncreasePct } = report.gate.thresholds;
+  const failureText = formatGateFailures(report);
+  const failures = failureText === "" ? [] : failureText.split("\n").map((line) => `- ${line}`);
   return [
     "# Pi editing tools A/B evaluation",
     "",
@@ -371,6 +405,7 @@ export function formatMarkdown(report: EvalReport): string {
     "Shell changes overlapping an editor are unattributed. Tasks passed includes shell-assisted and unattributed completions.",
     "Tokens/success divides all reported tokens (including failures and cache) by completed tasks. Missing usage or zero completions gives n/a.",
     "",
+    ...configurationLines(report, metadata),
     formatScoreboard(report),
     "",
     "## Regression gate",
