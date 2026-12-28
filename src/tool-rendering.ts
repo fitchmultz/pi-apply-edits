@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { isAbsolute, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text, type Component } from "@earendil-works/pi-tui";
@@ -23,7 +25,7 @@ interface RenderedFile {
   readonly addedLines: number | undefined;
   readonly deletedLines: number | undefined;
   readonly preview: true | undefined;
-  readonly hasWarnings: boolean;
+  readonly warnings: readonly string[];
 }
 
 interface CardReceipt {
@@ -46,7 +48,9 @@ function normalizeRenderedFile(file: Readonly<Record<string, unknown>>): Rendere
     addedLines: lineCount(file.addedLines),
     deletedLines: lineCount(file.deletedLines),
     preview: file.preview === true ? true : undefined,
-    hasWarnings: Array.isArray(file.warnings) && file.warnings.length > 0,
+    warnings: Array.isArray(file.warnings)
+      ? file.warnings.filter((warning: unknown): warning is string => typeof warning === "string")
+      : [],
   };
 }
 
@@ -74,7 +78,7 @@ function outcomeStyle(
   if (isError) {
     return { color: "error", symbol: "✗" };
   }
-  if (receipt.files.some((file) => file.hasWarnings)) {
+  if (receipt.files.some((file) => file.warnings.length > 0)) {
     return { color: "warning", symbol: "⚠" };
   }
   if (receipt.preview === true) {
@@ -119,10 +123,10 @@ function renderCounts({ added, deleted }: DiffTotals, theme: Theme): string {
 }
 
 function batchCounts(receipt: CardReceipt, failed: boolean): DiffTotals | undefined {
+  if (failed) {
+    return;
+  }
   if (receipt.preview === true) {
-    if (failed) {
-      return;
-    }
     return diffTotals(
       receipt.files.filter((file) => file.preview === true && file.status === "unattempted"),
     );
@@ -130,12 +134,34 @@ function batchCounts(receipt: CardReceipt, failed: boolean): DiffTotals | undefi
   return diffTotals(receipt.files.filter((file) => file.status === "applied"));
 }
 
+export function displayToolPath(path: string, cwd: string): string {
+  const display = displayPathFor(path, cwd);
+  if (!isAbsolute(display)) {
+    return display;
+  }
+  const home = homedir();
+  if (home === sep) {
+    return display;
+  }
+  const prefix = home.endsWith(sep) ? home : `${home}${sep}`;
+  if (display === home) {
+    return "~";
+  }
+  return display.startsWith(prefix) ? `~${sep}${display.slice(prefix.length)}` : display;
+}
+
+function renderFileWarnings(file: RenderedFile, theme: Theme): string {
+  return file.warnings
+    .map((warning) => `\n${theme.fg("warning", `Warning: ${sanitizeMultiline(warning)}`)}`)
+    .join("");
+}
+
 function renderFile(file: RenderedFile, preview: boolean, theme: Theme, cwd: string): string {
-  const path = replaceControlCharacters(displayPathFor(file.path, cwd));
+  const path = replaceControlCharacters(displayToolPath(file.path, cwd));
   const destination =
     file.moveTo === undefined
       ? ""
-      : ` → ${replaceControlCharacters(displayPathFor(file.moveTo, cwd))}`;
+      : ` → ${replaceControlCharacters(displayToolPath(file.moveTo, cwd))}`;
   const operation = replaceControlCharacters(file.operation);
   const status = replaceControlCharacters(renderFileStatus(file, preview));
   let text = `\n${theme.fg("muted", `${path}${destination} (${operation}; ${status})`)}`;
@@ -143,6 +169,7 @@ function renderFile(file: RenderedFile, preview: boolean, theme: Theme, cwd: str
   if (counts !== undefined) {
     text += ` ${renderCounts(counts, theme)}`;
   }
+  text += renderFileWarnings(file, theme);
   // Failed/unattempted diffs are plans, never evidence that those bytes were published.
   if (
     !preview &&
@@ -158,7 +185,7 @@ function renderFile(file: RenderedFile, preview: boolean, theme: Theme, cwd: str
 function sanitizeMultiline(text: string): string {
   return text
     .split(/\r\n|\r|\n/)
-    .map(replaceControlCharacters)
+    .map((line) => replaceControlCharacters(line.replaceAll("\t", "   ")))
     .join("\n");
 }
 
@@ -228,11 +255,14 @@ function formatCard({ message, receipt, isError, expanded, cwd, theme, hint }: C
       summary(message) + receipt.files.map((file) => renderFile(file, preview, theme, cwd)).join("")
     );
   }
-  const [firstLine = ""] = message.split("\n", 1);
+  const visibleLines = message
+    .split("\n")
+    .slice(0, failed ? 10 : 1)
+    .join("\n");
   if (hint === undefined) {
-    return summary(firstLine);
+    return summary(visibleLines);
   }
-  const headline = summary(firstLine, batchCounts(receipt, failed));
+  const headline = summary(visibleLines, batchCounts(receipt, failed));
   // The expanded card adds the rest of the message and every file's outcome and diff. The hint
   // has its own row, as in Pi's own cards: appended to a long summary, it breaks across rows.
   return `${headline}\n${theme.fg("muted", "(")}${hint}${theme.fg("muted", ")")}`;
@@ -250,6 +280,8 @@ export const editingResultRenderer: NonNullable<
     );
   }
   const receipt = cardReceipt(result.details);
+  const failed = context.isError || receipt.error !== undefined;
+  const messageLines = message.split("\n").length;
   const card: Card = {
     message,
     receipt,
@@ -259,7 +291,7 @@ export const editingResultRenderer: NonNullable<
     theme,
     colors: theme.colors,
     hint:
-      !options.expanded && (message.includes("\n") || receipt.files.length > 0)
+      !options.expanded && (messageLines > (failed ? 10 : 1) || receipt.files.length > 0)
         ? context.keyHint("app.tools.expand", "to expand")
         : undefined,
   };

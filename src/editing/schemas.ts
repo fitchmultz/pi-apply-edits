@@ -2,6 +2,7 @@ import { readPatch } from "../patch/parser.ts";
 import {
   MAX_BATCH_FILES,
   MAX_EDITS_PER_FILE,
+  errorMessage,
   isRecord,
   type ApplyEditsDetails,
   type FileStatus,
@@ -334,17 +335,6 @@ export type PreparedStructuredArguments<Files extends readonly unknown[] = reado
     preview?: boolean | null | undefined;
   };
 
-function optionalType(
-  value: Readonly<Record<string, unknown>>,
-  key: string,
-  type: "string" | "boolean",
-): void {
-  // Hosts normalize optional nulls before coercing primitives. Keep text/control types literal.
-  if (value[key] !== null && value[key] !== undefined && typeof value[key] !== type) {
-    throw new Error(`${key} must be a ${type}`);
-  }
-}
-
 function copyWithoutUndefinedPreview(
   args: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
@@ -366,12 +356,28 @@ function copyWithoutUndefinedPreview(
 function withOptionalPreview(
   args: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> & { preview?: boolean | null | undefined } {
-  optionalType(args, "preview", "boolean");
-  const preview = args.preview;
-  if (typeof preview === "boolean" || preview === null) {
-    return { ...args, preview };
-  }
   return copyWithoutUndefinedPreview(args);
+}
+
+function toArray(value: unknown): unknown[] | undefined {
+  return Array.isArray(value) ? value.map((item: unknown) => item) : undefined;
+}
+
+function repairArray(value: unknown, isItem: (value: unknown) => boolean): unknown[] | undefined {
+  let resolved = value;
+  if (typeof resolved === "string") {
+    try {
+      const parsed: unknown = JSON.parse(resolved);
+      resolved = parsed;
+    } catch {
+      return;
+    }
+  }
+  const array = toArray(resolved);
+  if (array !== undefined) {
+    return array;
+  }
+  return isItem(resolved) ? [resolved] : undefined;
 }
 
 /** Nested calls can mirror the freeform patch tool. Keep all other fields for host validation. */
@@ -398,10 +404,14 @@ export function preparePatchArguments(raw: unknown): PreparedPatchArguments {
 }
 
 function prepareStructuredInput(raw: unknown): PreparedStructuredArguments {
-  if (!isRecord(raw) || !Array.isArray(raw.files)) {
+  if (!isRecord(raw)) {
     throw new Error("files must be an array");
   }
-  return { ...withOptionalPreview(raw), files: raw.files };
+  const files = repairArray(raw.files, isRecord);
+  if (files === undefined) {
+    throw new Error("files must be an array");
+  }
+  return { ...withOptionalPreview(raw), files };
 }
 
 function prepareFilePath(
@@ -413,6 +423,12 @@ function prepareFilePath(
   return { ...file, path: file.path };
 }
 
+function optionalString(value: Readonly<Record<string, unknown>>, key: string): void {
+  if (value[key] !== null && value[key] !== undefined && typeof value[key] !== "string") {
+    throw new Error(`${key} must be a string`);
+  }
+}
+
 function prepareEdit(edit: unknown): Record<string, unknown> & {
   oldText: string;
   newText: string;
@@ -420,18 +436,27 @@ function prepareEdit(edit: unknown): Record<string, unknown> & {
   if (!isRecord(edit) || typeof edit.oldText !== "string" || typeof edit.newText !== "string") {
     throw new Error("Each edit needs string oldText and newText fields");
   }
-  optionalType(edit, "all", "boolean");
-  optionalType(edit, "endText", "string");
-  optionalType(edit, "insert", "string");
+  optionalString(edit, "endText");
+  optionalString(edit, "insert");
   return { ...edit, oldText: edit.oldText, newText: edit.newText };
 }
 
 function prepareReplaceFile(raw: unknown) {
   const file = prepareFilePath(raw);
-  if (!Array.isArray(file.edits)) {
+  const edits = repairArray(file.edits, isRecord);
+  if (edits === undefined) {
     throw new Error("edits must be an array");
   }
-  return { ...file, edits: file.edits.map((edit: unknown) => prepareEdit(edit)) };
+  return {
+    ...file,
+    edits: edits.map((edit: unknown, index: number) => {
+      try {
+        return prepareEdit(edit);
+      } catch (error) {
+        throw new Error(`edits[${index}]: ${errorMessage(error)}`, { cause: error });
+      }
+    }),
+  };
 }
 
 function prepareWriteFile(raw: unknown): Record<string, unknown> & {
@@ -446,28 +471,36 @@ function prepareWriteFile(raw: unknown): Record<string, unknown> & {
   if (file.mode !== "create" && file.mode !== "replace") {
     throw new Error('mode must be "create" or "replace"');
   }
-  optionalType(file, "preserveFormatting", "boolean");
   return { ...file, content: file.content, mode: file.mode };
+}
+
+function prepareStructuredFiles<File>(
+  raw: unknown,
+  prepareFile: (file: unknown) => File,
+): PreparedStructuredArguments<File[]> {
+  const input = prepareStructuredInput(raw);
+  return {
+    ...input,
+    files: input.files.map((file: unknown, index: number) => {
+      try {
+        return prepareFile(file);
+      } catch (error) {
+        throw new Error(`files[${index}]: ${errorMessage(error)}`, { cause: error });
+      }
+    }),
+  };
 }
 
 export function prepareReplaceTextArguments(
   raw: unknown,
 ): PreparedStructuredArguments<ReturnType<typeof prepareReplaceFile>[]> {
-  const input = prepareStructuredInput(raw);
-  return {
-    ...input,
-    files: input.files.map((file: unknown) => prepareReplaceFile(file)),
-  };
+  return prepareStructuredFiles(raw, prepareReplaceFile);
 }
 
 export function prepareWriteFilesArguments(
   raw: unknown,
 ): PreparedStructuredArguments<ReturnType<typeof prepareWriteFile>[]> {
-  const input = prepareStructuredInput(raw);
-  return {
-    ...input,
-    files: input.files.map((file: unknown) => prepareWriteFile(file)),
-  };
+  return prepareStructuredFiles(raw, prepareWriteFile);
 }
 
 export function editingGuideline(writers: readonly string[], model: string, grep: boolean): string {
@@ -493,7 +526,7 @@ export function editingGuideline(writers: readonly string[], model: string, grep
   const lead = gemini
     ? `${locate}When sites are specified, leave related code alone even for consistency. Include distinctive text for repeats. Prefer`
     : "Use";
-  return `${lead} ${choices.join(", ")}. Preview only when needed.`;
+  return `${lead} ${choices.join(", ")}. Preview only when needed. Raw patch text always applies immediately without preview.`;
 }
 
 function extractSubjectTarget(

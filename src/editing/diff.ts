@@ -3,9 +3,9 @@ import type { ReadonlyApplyEditsDetails as ApplyEditsDetails } from "./contracts
 import { countTextLines } from "./text.ts";
 
 const PATCH_OPTIONS = { context: 3, timeout: 100, maxEditLength: 4_000 };
-export const MAX_DIFF_BYTES = 1024 * 1024;
+const MAX_DIFF_BYTES = 1024 * 1024;
 export const MAX_DIFF_LINES = 20_000;
-export const OMITTED_DIFF: BoundedPatch = {
+const OMITTED_DIFF: BoundedPatch = {
   diff: "",
   diffTruncated: true,
 };
@@ -47,7 +47,7 @@ export function precheckDiff(input: DiffInput, bytes: number): BoundedPatch | nu
   return lines;
 }
 
-export function computeBoundedDiff(input: DiffInput, bytes: number): BoundedPatch {
+function computeBoundedDiff(input: DiffInput, bytes: number): BoundedPatch {
   const precheck = precheckDiff(input, bytes);
   if (typeof precheck !== "number") {
     return precheck;

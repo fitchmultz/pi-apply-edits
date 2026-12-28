@@ -1,5 +1,6 @@
 import { addAbortListener } from "node:events";
-import { lstat, readlink, realpath } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { lstat, opendir, readlink, realpath } from "node:fs/promises";
 import { basename, dirname, join, sep, win32 } from "node:path";
 import { isMissingPathError, throwIfAborted } from "../fs/errors.ts";
 import {
@@ -25,11 +26,19 @@ const standalone: MutationQueueAdapter = {
   withFileMutationQueues: (paths, fn) => reserve(standaloneQueues, paths.map(hostMutationKey), fn),
 };
 let defaultQueues = standalone;
-
+let canonicalLockRegistration = Promise.resolve();
+const createMutationKey = Symbol("create");
+const pendingMutations = new Map<string | symbol, Promise<void>>();
+const caseInsensitiveMounts = new Map<string, boolean>();
 export function setDefaultMutationQueueAdapter(adapter: MutationQueueAdapter | undefined): void {
   defaultQueues = adapter ?? standalone;
 }
-
+/** Install the host adapter unless a caller has already chosen an explicit custom adapter. */
+export function installDefaultMutationQueueAdapter(adapter: MutationQueueAdapter): void {
+  if (defaultQueues === standalone) {
+    defaultQueues = adapter;
+  }
+}
 export interface QueueTarget {
   readonly inputPath: string;
   readonly targetKey: string;
@@ -47,15 +56,7 @@ function hostMutationKey(path: string): string {
   // Pi folds Windows queue keys even when the file does not exist. Use the key only for comparison.
   return process.platform === "win32" ? win32.resolve(path).toLowerCase() : path;
 }
-export function normalizeLockKey(path: string): string {
-  const fullPath = join(path);
-  if (process.platform !== "darwin") {
-    return hostMutationKey(fullPath);
-  }
-  // Fold the whole prospective target so spelling remains stable as ancestors appear.
-  return fullPath.split(sep).map(normalizeLockComponent).join(sep);
-}
-function normalizeLockComponent(part: string): string {
+function foldLockComponent(part: string): string {
   return Array.from(part.normalize("NFC"))
     .map((character) => {
       // APFS distinguishes dotless i; both sharp-S spellings fold to ss.
@@ -69,6 +70,150 @@ function normalizeLockComponent(part: string): string {
     })
     .join("")
     .normalize("NFC");
+}
+function normalizeLockKeyComponents(fullPath: string): string {
+  return fullPath
+    .split(sep)
+    .map((part) => part.normalize("NFC"))
+    .join(sep);
+}
+function foldLockKey(fullPath: string): string {
+  return fullPath.split(sep).map(foldLockComponent).join(sep);
+}
+function flipComponentCase(name: string): string {
+  return name.replace(/[A-Za-z]/u, (character) =>
+    character === character.toLowerCase() ? character.toUpperCase() : character.toLowerCase(),
+  );
+}
+async function existingPath(
+  path: string,
+): Promise<{ readonly path: string; readonly stats: BigIntStats } | undefined> {
+  let current = join(path);
+  while (true) {
+    try {
+      return { path: current, stats: await lstat(current, { bigint: true }) };
+    } catch (error) {
+      if (!isMissingPathError(error)) {
+        throw error;
+      }
+      const parent = dirname(current);
+      if (parent === current) {
+        return;
+      }
+      current = parent;
+    }
+  }
+}
+async function probeMountRootEntries(
+  directory: string,
+  device: bigint,
+): Promise<boolean | undefined> {
+  const dir = await opendir(directory);
+  try {
+    for (let entry = await dir.read(); entry !== null; entry = await dir.read()) {
+      const flipped = flipComponentCase(entry.name);
+      if (flipped === entry.name) {
+        continue;
+      }
+      const entryPath = join(directory, entry.name);
+      const stats = await lstat(entryPath, { bigint: true }).catch((error: unknown) => {
+        if (isMissingPathError(error)) {
+          return;
+        }
+        throw error;
+      });
+      if (stats === undefined || stats.isSymbolicLink() || stats.dev !== device) {
+        continue;
+      }
+      try {
+        const alias = await lstat(join(directory, flipped), { bigint: true });
+        return alias.dev === stats.dev && alias.ino === stats.ino;
+      } catch (error) {
+        if (isMissingPathError(error)) {
+          return false;
+        }
+        throw error;
+      }
+    }
+    return;
+  } finally {
+    await dir.close();
+  }
+}
+async function probeCaseInsensitivity(existing: {
+  readonly path: string;
+  readonly stats: BigIntStats;
+}): Promise<boolean | undefined> {
+  let current = existing.path;
+  let currentStats = existing.stats;
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) {
+      return;
+    }
+    const parentStats = await lstat(parent, { bigint: true }).catch((error: unknown) => {
+      if (isMissingPathError(error)) {
+        return;
+      }
+      throw error;
+    });
+    if (parentStats === undefined || parentStats.dev !== currentStats.dev) {
+      // A mount root is probed through its own streamed entries, never its parent filesystem.
+      return currentStats.isDirectory()
+        ? probeMountRootEntries(current, currentStats.dev)
+        : undefined;
+    }
+    const name = basename(current);
+    const flipped = flipComponentCase(name);
+    if (flipped !== name) {
+      try {
+        const alias = await lstat(join(parent, flipped), { bigint: true });
+        return alias.dev === currentStats.dev && alias.ino === currentStats.ino;
+      } catch (error) {
+        if (isMissingPathError(error)) {
+          return false;
+        }
+        throw error;
+      }
+    }
+    current = parent;
+    currentStats = parentStats;
+  }
+}
+async function mountIsCaseInsensitive(path: string): Promise<boolean> {
+  if (process.platform !== "darwin") {
+    return false;
+  }
+  try {
+    const existing = await existingPath(path);
+    if (existing === undefined) {
+      return true;
+    }
+    const key = String(existing.stats.dev);
+    const cached = caseInsensitiveMounts.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const probed = await probeCaseInsensitivity(existing);
+    if (probed === undefined) {
+      return true;
+    }
+    caseInsensitiveMounts.set(key, probed);
+    return probed;
+  } catch {
+    return true;
+  }
+}
+export async function normalizeLockKey(path: string): Promise<string> {
+  const fullPath = join(path);
+  if (process.platform === "win32") {
+    return hostMutationKey(fullPath);
+  }
+  // Normalize canonical Unicode on macOS even when case folding is unnecessary.
+  const normalized =
+    process.platform === "darwin" ? normalizeLockKeyComponents(fullPath) : fullPath;
+  // Fold the whole prospective target so spelling remains stable as ancestors appear.
+  return (await mountIsCaseInsensitive(fullPath)) ? foldLockKey(normalized) : normalized;
 }
 export async function entryMutationQueueKeys(filePath: string): Promise<QueueKeys> {
   try {
@@ -93,12 +238,16 @@ export async function entryMutationQueueKeys(filePath: string): Promise<QueueKey
     }
     throw error;
   });
-  return { targetKey: normalizeLockKey(entryPath), queueKeys: [key], needsCreateLock: false };
+  return {
+    targetKey: await normalizeLockKey(entryPath),
+    queueKeys: [key],
+    needsCreateLock: false,
+  };
 }
 export async function mutationQueueKeys(filePath: string): Promise<QueueKeys> {
   const resolvedPath = operationPath(filePath);
   try {
-    return contentQueueKeys(await realpath(resolvedPath), false);
+    return await contentQueueKeys(await realpath(resolvedPath), false);
   } catch (error) {
     if (!isMissingPathError(error)) {
       if ((await lstat(resolvedPath)).isSymbolicLink()) {
@@ -109,10 +258,19 @@ export async function mutationQueueKeys(filePath: string): Promise<QueueKeys> {
   }
   // Reject dangling aliases before single-key Pi hosts can collapse two locks onto one.
   await assertNotDanglingSymbolicLink(resolvedPath);
-  return contentQueueKeys(await prospectiveTarget(resolvedPath), true);
+  const canonical = await prospectiveTarget(resolvedPath);
+  return await prospectiveQueueKeys(canonical, resolvedPath);
 }
-function contentQueueKeys(key: string, needsCreateLock: boolean): QueueKeys {
-  return { targetKey: normalizeLockKey(key), queueKeys: [key], needsCreateLock };
+async function contentQueueKeys(key: string, needsCreateLock: boolean): Promise<QueueKeys> {
+  return { targetKey: await normalizeLockKey(key), queueKeys: [key], needsCreateLock };
+}
+async function prospectiveQueueKeys(canonical: string, resolvedPath: string): Promise<QueueKeys> {
+  const targetKey = await normalizeLockKey(canonical);
+  const lexicalPath = join(resolvedPath);
+  if (lexicalPath === canonical) {
+    return { targetKey, queueKeys: [canonical], needsCreateLock: true };
+  }
+  return { targetKey, queueKeys: [canonical, lexicalPath], needsCreateLock: true };
 }
 function isAncestor(left: QueueTarget, right: QueueTarget): boolean {
   const prefix = left.targetKey.endsWith(sep) ? left.targetKey : `${left.targetKey}${sep}`;
@@ -165,7 +323,7 @@ export async function changedLinkInPath(
       if (stats?.isSymbolicLink() !== true) {
         continue;
       }
-      const key = normalizeLockKey(entry);
+      const key = await normalizeLockKey(entry);
       const sourceIndex = removedIndex(key);
       if (sourceIndex !== undefined) {
         return sourceIndex;
@@ -186,7 +344,6 @@ export async function changedLinkInPath(
 function ignoreSettlement(): void {
   // Settlement advances ordering; the returned operation owns the actual failure.
 }
-let canonicalLockRegistration = Promise.resolve();
 export function registerMutation<T>(
   discover: () => Promise<{ readonly operation: Promise<T> }>,
 ): Promise<T> {
@@ -195,8 +352,6 @@ export function registerMutation<T>(
   canonicalLockRegistration = registration.then(ignoreSettlement, ignoreSettlement);
   return registration.then(({ operation }) => operation);
 }
-const createMutationKey = Symbol("create");
-const pendingMutations = new Map<string | symbol, Promise<void>>();
 function reserve<K, T>(
   pending: Map<K, Promise<void>>,
   keys: readonly K[],

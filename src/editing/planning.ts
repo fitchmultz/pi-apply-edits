@@ -22,6 +22,8 @@ import {
   assertPlannedPathBudget,
   assertReplacementPathBudget,
   assertCreatePathBudget,
+  assertEntryDeletePathBudget,
+  assertEntryMovePathBudget,
 } from "../path-budget.ts";
 import { displayPathFor, resolveInputPath } from "../native-path.ts";
 import { decodeText } from "./text.ts";
@@ -84,9 +86,7 @@ async function assertMissingMoveDestination(
       `Move destination already exists: ${destinationPlan.inputPath}. No changes were written.`,
     );
   }
-  if (!options.preview) {
-    assertCreatePathBudget(destinationPlan, moveDisplay);
-  }
+  assertCreatePathBudget(destinationPlan, moveDisplay);
 }
 async function planEntry(
   input: EntryMutationInput,
@@ -240,18 +240,19 @@ async function planContent(
         snapshot,
       };
 }
-async function assertPublicationSupported(
-  plan: PlannedMutation,
-  signal?: AbortSignal,
-): Promise<void> {
+function assertPlanPathBudget(plan: PlannedMutation): void {
   switch (plan.operation) {
     case "delete":
+      assertEntryDeletePathBudget(plan.entry.actualPath, plan.displayPath);
+      return;
     case "no_change":
       return;
     case "move":
-      if (plan.snapshot !== undefined) {
-        await assertSafeToReplace(plan.snapshot, signal);
-      }
+      assertEntryMovePathBudget(
+        plan.movePlan.entry.actualPath,
+        plan.movePlan.destination,
+        plan.displayPath,
+      );
       return;
     case "create":
       assertCreatePathBudget(plan.createPlan, plan.displayPath);
@@ -260,6 +261,25 @@ async function assertPublicationSupported(
     case "rewrite":
     case "patch":
       assertReplacementPathBudget(plan.snapshot.actualPath, plan.displayPath);
+  }
+}
+async function assertPublicationSupported(
+  plan: PlannedMutation,
+  signal?: AbortSignal,
+): Promise<void> {
+  switch (plan.operation) {
+    case "delete":
+    case "no_change":
+    case "create":
+      return;
+    case "move":
+      if (plan.snapshot !== undefined) {
+        await assertSafeToReplace(plan.snapshot, signal);
+      }
+      return;
+    case "edit":
+    case "rewrite":
+    case "patch":
       await assertSafeToReplace(plan.snapshot, signal);
   }
 }
@@ -280,7 +300,8 @@ export async function planFile(
   const plan = isEntryMutation(input)
     ? await planEntry(input, inputPath, options, recordSize)
     : await planContent(input, inputPath, options, recordSize);
-  // Previews avoid platform-support probes, which may create private files.
+  // Pure path arithmetic runs for previews too; platform probes may create private files.
+  assertPlanPathBudget(plan);
   if (!options.preview) {
     await assertPublicationSupported(plan, options.signal);
   }

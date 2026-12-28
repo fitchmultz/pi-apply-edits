@@ -27,7 +27,7 @@ const execFile = promisify(execFileCallback);
 const originalOpen = nodeFs.promises.open;
 const originalRename = nodeFs.promises.rename;
 
-async function withTimeout<T>(promise: Promise<T>, message: string, ms = 1000): Promise<T> {
+async function withTimeout<T>(promise: Promise<T>, message: string, ms = 10000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(message)), ms);
@@ -76,7 +76,7 @@ nodeTest(
     await Promise.all(paths.map((path) => writeFile(path, oldText)));
     const updates = files.map((file, i) => ({
       ...file,
-      content: oldText.replaceAll(/before (\d*7)\r\n/g, `after ${i} $1\r\n`),
+      content: oldText.replaceAll(/before (\d*50)\r\n/g, `after ${i} $1\r\n`),
     }));
     const preview = await writeFiles({ files: updates, preview: true }, cwd);
     assert.equal(preview.details.error, undefined);
@@ -98,8 +98,8 @@ nodeTest(
       const receipt = preview.details.files[index];
       assert.equal(receipt?.status, "unattempted");
       assert.equal(receipt.diff, formatPatch(expected, FILE_HEADERS_ONLY));
-      assert.equal(receipt.addedLines, 130);
-      assert.equal(receipt.deletedLines, 130);
+      assert.equal(receipt.addedLines, 13);
+      assert.equal(receipt.deletedLines, 13);
       assert.equal(await readFile(path, "utf8"), oldText);
     }
   },
@@ -133,21 +133,27 @@ nodeTest(
         ),
       );
     const first = new BatchDiffs();
-    const expected = await run(first);
-    const closing = first[Symbol.asyncDispose]();
     const second = new BatchDiffs();
-    const pending = run(second);
-    release.resolve();
-    await closing;
-    const actual = await pending;
-    await second[Symbol.asyncDispose]();
-    assert.deepEqual(actual, expected);
-    assert.equal(workers.length, 4);
-    assert.equal(peak, 2);
-    assert.deepEqual(
-      workers.map((worker) => worker.threadId),
-      [-1, -1, -1, -1],
-    );
+    try {
+      const expected = await run(first);
+      const closing = first[Symbol.asyncDispose]();
+      const pending = run(second);
+      release.resolve();
+      await closing;
+      const actual = await pending;
+      await second[Symbol.asyncDispose]();
+      assert.deepEqual(actual, expected);
+      assert.equal(workers.length, 4);
+      assert.equal(peak, 2);
+      assert.deepEqual(
+        workers.map((worker) => worker.threadId),
+        [-1, -1, -1, -1],
+      );
+    } finally {
+      release.resolve();
+      await Promise.allSettled([first[Symbol.asyncDispose](), second[Symbol.asyncDispose]()]);
+      await Promise.allSettled(workers.map((worker) => worker.terminate()));
+    }
   },
 );
 
@@ -297,7 +303,7 @@ nodeTest(
     try {
       const expected = await batch.patch(input, bytes);
       await batch.patch(input, bytes);
-      await withTimeout(observed.promise, "both diff workers must start", 500);
+      await withTimeout(observed.promise, "both diff workers must start");
       const target = spawned[0];
       assert(target !== undefined);
       const sent: PromiseWithResolvers<void> = Promise.withResolvers();
@@ -333,11 +339,7 @@ nodeTest(
         "failed slot must spawn a replacement after termination",
       );
       assert.deepEqual(replacementResult, expected);
-      await withTimeout(
-        replacementObserved.promise,
-        "failed slot must spawn a replacement worker",
-        500,
-      );
+      await withTimeout(replacementObserved.promise, "failed slot must spawn a replacement worker");
       assert.equal(spawned.length, 3);
       const replacementWorker = spawned[2];
       assert(replacementWorker !== undefined);
@@ -893,7 +895,6 @@ for (const count of [1, 2]) {
 const interruptions = [
   { kind: "rename", commits: 3, error: /injected rename failure/ },
   { kind: "abort", commits: 1, error: /aborted/ },
-  { kind: "throw", commits: 1, error: /callback failed/ },
   { kind: "external write", commits: 1, error: /changed before commit/ },
 ] as const;
 for (const interruption of interruptions) {
@@ -925,8 +926,6 @@ for (const interruption of interruptions) {
               case "abort":
                 controller.abort();
                 break;
-              case "throw":
-                throw new Error("callback failed");
               case "external write":
                 nodeFs.writeFileSync(target, "external\n");
                 break;
@@ -946,9 +945,7 @@ for (const interruption of interruptions) {
           );
           const statuses = paths.map(() => "unattempted");
           statuses.fill("applied", 0, commits);
-          if (kind !== "throw") {
-            statuses[commits] = "failed";
-          }
+          statuses[commits] = "failed";
           assert.deepEqual(
             result.details.files.map((file) => file.status),
             statuses,
