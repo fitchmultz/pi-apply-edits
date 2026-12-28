@@ -694,9 +694,15 @@ nodeTest(
               flags === (nodeFs.constants.O_RDWR | nodeFs.constants.O_NOFOLLOW)
             ) {
               await staging.enter();
-              if ((await readFile(path, "utf8")) === "before 2\n") {
-                throw new Error("injected preparation failure");
-              }
+              const handle = await originalOpen(...args);
+              const write = handle.writeFile.bind(handle);
+              handle.writeFile = async (data, options) => {
+                if (Buffer.isBuffer(data) && data.toString("utf8") === "after 2\n") {
+                  throw new Error("injected preparation failure");
+                }
+                return write(data, options);
+              };
+              return handle;
             }
             return originalOpen(...args);
           },
