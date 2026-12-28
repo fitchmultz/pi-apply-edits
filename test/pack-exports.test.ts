@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { pathToFileURL } from "node:url";
-import { isRecord } from "../src/editing/contracts.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 
@@ -169,32 +168,3 @@ nodeTest(
     assert.equal((await readFile(join(cwd, "big.txt"), "utf8")).startsWith("changed 0\n"), true);
   },
 );
-
-nodeTest("package exports point at emitted declarations and built entries", async () => {
-  const parsed: unknown = JSON.parse(await readFile(join(REPO_ROOT, "package.json"), "utf8"));
-  if (!isRecord(parsed) || !isRecord(parsed.exports)) {
-    throw new Error("package.json must define package exports");
-  }
-  assert.deepEqual(parsed.exports["."], {
-    types: "./dist/src/index.d.ts",
-    import: "./dist/index.js",
-  });
-  assert.deepEqual(parsed.exports["./durable"], {
-    types: "./dist/src/durable/index.d.ts",
-    import: "./dist/durable/index.js",
-  });
-  assert.deepEqual(parsed.exports["./roam/contract"], {
-    types: "./dist/roam/contract.d.ts",
-    import: "./dist/roam/contract.js",
-  });
-  for (const path of [
-    "dist/src/index.d.ts",
-    "dist/src/durable/index.d.ts",
-    "dist/roam/contract.d.ts",
-    "dist/index.js",
-    "dist/durable/index.js",
-    "dist/roam/contract.js",
-  ]) {
-    assert.equal((await stat(join(REPO_ROOT, path))).isFile(), true, path);
-  }
-});

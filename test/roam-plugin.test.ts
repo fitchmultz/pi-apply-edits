@@ -705,7 +705,7 @@ nodeTest(
     );
 
     await t.test(
-      "packed ./roam/contract works for a standard Node and TypeScript consumer",
+      "packed package exports resolve for standard Node and TypeScript consumers",
       async () => {
         await mkdir(join(scratch, "node_modules", "@fitchmultz"), { recursive: true });
         await mkdir(join(scratch, "node_modules", "@earendil-works"), { recursive: true });
@@ -714,15 +714,23 @@ nodeTest(
           join(scratch, "node_modules", "@fitchmultz", "pi-apply-edits"),
           "junction",
         );
-        await symlink(
-          await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", "pi-roam")),
-          join(scratch, "node_modules", "@earendil-works", "pi-roam"),
-          "junction",
-        );
-        const consumer = join(scratch, "contract-consumer.mts");
+        for (const peer of ["chord", "pi-durable", "pi-roam"]) {
+          await symlink(
+            await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", peer)),
+            join(scratch, "node_modules", "@earendil-works", peer),
+            "junction",
+          );
+        }
+        const consumer = join(scratch, "packed-consumer.mts");
         await writeFile(
           consumer,
-          `import {
+          `import { applyPatchToFiles, type ReplaceTextRequest } from "@fitchmultz/pi-apply-edits";
+import {
+  createApplyEditsExtension,
+  withEnvMutationQueue,
+  type EnvExecutionEnv,
+} from "@fitchmultz/pi-apply-edits/durable";
+import {
   APPLY_EDITS_TOOLS,
   ApplyEditsSwitches,
   ApplyEditsToolsKind,
@@ -736,8 +744,17 @@ const tools: readonly ApplyEditsTool[] = APPLY_EDITS_TOOLS;
 const wrongTool: ApplyEditsTool = "not_a_tool";
 const kind: ThingKind = ApplyEditsToolsKind;
 const switches: ThingValue<typeof ApplyEditsToolsKind, string[]> = ApplyEditsSwitches;
+const request: ReplaceTextRequest = {
+  files: [{ path: "a.txt", edits: [{ oldText: "a", newText: "b" }] }],
+};
+const env: EnvExecutionEnv | undefined = undefined;
 console.log(
   JSON.stringify({
+    root: typeof applyPatchToFiles,
+    durable: typeof createApplyEditsExtension,
+    queue: typeof withEnvMutationQueue,
+    request: request.files.length,
+    env: env === undefined,
     tools,
     kind: kind.name,
     kindContract: kind.contract.name,
@@ -759,7 +776,7 @@ console.log(
               skipLibCheck: true,
               types: [],
             },
-            files: ["contract-consumer.mts"],
+            files: ["packed-consumer.mts"],
           }),
         );
         const runtime = spawnSync(process.execPath, [consumer], {
@@ -770,6 +787,11 @@ console.log(
         assert.equal(runtime.error, undefined);
         assert.equal(runtime.status, 0, `stderr:\n${runtime.stderr}\nstdout:\n${runtime.stdout}`);
         assert.deepEqual(readJsonRecord(runtime.stdout, "packed contract import"), {
+          root: "function",
+          durable: "function",
+          queue: "function",
+          request: 1,
+          env: true,
           tools: ["apply_patch", "replace_text", "write_files"],
           kind: "fitchmultz.apply-edits.tools",
           kindContract: "fitchmultz.apply-edits.tools",
