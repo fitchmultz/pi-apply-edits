@@ -359,11 +359,10 @@ function withOptionalPreview(
   return copyWithoutUndefinedPreview(args);
 }
 
-function toArray(value: unknown): unknown[] | undefined {
-  return Array.isArray(value) ? value.map((item: unknown) => item) : undefined;
-}
-
-function repairArray(value: unknown, isItem: (value: unknown) => boolean): unknown[] | undefined {
+export function normalizeStructuredArray(
+  value: unknown,
+  isItem: (value: unknown) => boolean,
+): unknown[] | undefined {
   let resolved = value;
   if (typeof resolved === "string") {
     try {
@@ -373,9 +372,8 @@ function repairArray(value: unknown, isItem: (value: unknown) => boolean): unkno
       return;
     }
   }
-  const array = toArray(resolved);
-  if (array !== undefined) {
-    return array;
+  if (Array.isArray(resolved)) {
+    return resolved.map((item: unknown) => item);
   }
   return isItem(resolved) ? [resolved] : undefined;
 }
@@ -407,7 +405,7 @@ function prepareStructuredInput(raw: unknown): PreparedStructuredArguments {
   if (!isRecord(raw)) {
     throw new Error("files must be an array");
   }
-  const files = repairArray(raw.files, isRecord);
+  const files = normalizeStructuredArray(raw.files, isRecord);
   if (files === undefined) {
     throw new Error("files must be an array");
   }
@@ -443,7 +441,7 @@ function prepareEdit(edit: unknown): Record<string, unknown> & {
 
 function prepareReplaceFile(raw: unknown) {
   const file = prepareFilePath(raw);
-  const edits = repairArray(file.edits, isRecord);
+  const edits = normalizeStructuredArray(file.edits, isRecord);
   if (edits === undefined) {
     throw new Error("edits must be an array");
   }

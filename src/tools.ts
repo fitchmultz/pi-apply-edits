@@ -12,6 +12,7 @@ import {
 import { isRecord } from "./editing/contracts.ts";
 import {
   patchSchema,
+  normalizeStructuredArray,
   preparePatchArguments,
   prepareReplaceTextArguments,
   prepareWriteFilesArguments,
@@ -366,7 +367,7 @@ function structuredCallLabel(
   if (!isRecord(args)) {
     return { label: "", hasPaths: false };
   }
-  const files = Array.isArray(args.files) ? args.files : [];
+  const files = normalizeStructuredArray(args.files, isRecord) ?? [];
   const previewPrefix = args.preview === true ? "preview; " : "";
   if (files.length === 0) {
     return { label: previewPrefix, hasPaths: false };

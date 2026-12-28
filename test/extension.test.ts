@@ -1302,14 +1302,16 @@ nodeTest(
     initTheme("dark", false);
     const { theme } = session.extensionRunner.getUIContext();
     const cwd = session.extensionRunner.createContext().cwd;
-    assert.throws(() => replace.prepareArguments?.({ files: 42 }), {
-      message: refusedCall.result.content[0].text,
+    await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+    assert.deepEqual(replace.prepareArguments?.(refusedCall.arguments), {
+      files: [{ path: join(cwd, "a.txt"), edits: [{ oldText: "a", newText: "b" }] }],
     });
     const header = renderCall(refusedCall.arguments, theme, renderContext(cwd, true, false))
       .render(200)
       .map((line) => stripTerminalSequences(line).trim())
       .join("\n");
-    assert.equal(header, "replace_text");
+    assert.equal(header, "replace_text a.txt");
+
     for (const expanded of [false, true]) {
       assert.match(
         resultCard(replace, refusedCall.result, { expanded, theme, cwd }),
