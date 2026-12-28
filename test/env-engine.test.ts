@@ -18,6 +18,7 @@ import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { FileError } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -31,7 +32,15 @@ import {
   withEnvMutationQueue,
   writeFilesInEnv,
   type EnvExecutionEnv,
+  type HostFileMutationQueues,
 } from "../src/env/index.ts";
+import {
+  envBaseName,
+  envDisplayPath,
+  envParentDir,
+  resolveCanonicalEnvPath,
+} from "../src/env/paths.ts";
+import { displayRelativePath, resolvePatchPath } from "../src/patch/parser.ts";
 
 const before = "header\nold\nfooter\n";
 const after = "header\nnew\nfooter\n";
@@ -187,6 +196,408 @@ nodeTest("targeted edits and whole-file replacements retain executable mode", as
   assert.equal((await stat(path)).mode & 0o777, 0o755);
   assert.equal(await readFile(path, "utf8"), script("rewritten"));
 });
+
+// Official 1.12.0 lacks mode. Supply the same remote metadata on entry and reader snapshots.
+async function setupMode(t: nodeTest.TestContext, mode?: number) {
+  const fixture = await setup(t);
+  const { local, cwd } = fixture;
+  const src = join(cwd, "src");
+  await writeFile(src, before);
+  const metadata = { mode };
+  const info = local.fileInfo.bind(local);
+  function withMode(result: Awaited<ReturnType<typeof info>>) {
+    if (!result.ok || result.value.path !== src) {
+      return result;
+    }
+    const { path, name, kind, size, mtimeMs } = result.value;
+    const value = { path, name, kind, size, mtimeMs };
+    return {
+      ...result,
+      value: metadata.mode === undefined ? value : { ...value, mode: metadata.mode },
+    };
+  }
+  local.fileInfo = async (...args) => withMode(await info(...args));
+  const open = local.openBinaryReader.bind(local);
+  local.openBinaryReader = async (...args) => {
+    const opened = await open(...args);
+    if (opened.ok) {
+      const readerInfo = opened.value.info.bind(opened.value);
+      opened.value.info = async (context) => withMode(await readerInfo(context));
+    }
+    return opened;
+  };
+  return { ...fixture, src, metadata };
+}
+
+for (const mode of [0o4755, 0o2755, 0o6755]) {
+  nodeTest(`mode 0o${mode.toString(8)} blocks the entire replacement batch`, async (t) => {
+    const { env, cwd, src, publications } = await setupMode(t, mode);
+    const peer = join(cwd, "peer");
+    await writeFile(peer, before);
+    function refused(result: EditingExecution) {
+      receipt(result, ["unattempted", "failed"], [], /setuid or setgid/);
+      assert.equal(
+        result.details.error,
+        "files[1]: Refusing to replace setuid or setgid file src. No changes were written.",
+      );
+    }
+    for (const match of ["old", "missing"]) {
+      refused(await replaceTextInEnv(env, { files: [edit(peer), edit(src, match)] }));
+    }
+    refused(
+      await writeFilesInEnv(env, {
+        files: [peer, src].map((path) => ({ path, mode: "replace", content: after })),
+      }),
+    );
+    for (const change of [
+      "@@\n-old\n+new",
+      "@@\n-missing\n+new",
+      "*** Move to: dst\n@@\n-old\n+new",
+      "*** Move to: dst\n@@\n-old\n+old",
+      "*** Move to: dst\n@@\n-missing\n+new",
+    ]) {
+      refused(
+        await applyPatchInEnv(
+          env,
+          patch(`*** Update File: peer\n@@\n-old\n+new\n*** Update File: src\n${change}`),
+        ),
+      );
+    }
+    assert.deepEqual(publications(), []);
+    assert.equal(await readFile(peer, "utf8"), before);
+    assert.equal(await readFile(src, "utf8"), before);
+    await assert.rejects(lstat(join(cwd, "dst")), { code: "ENOENT" });
+  });
+}
+
+nodeTest(
+  "set-ID files allow previews, byte-identical updates, pure moves, and deletes",
+  async (t) => {
+    const { env, cwd, src, publications } = await setupMode(t, 0o6755);
+    const dst = join(cwd, "dst");
+    receipt(
+      await replaceTextInEnv(env, { preview: true, files: [edit(src)] }),
+      ["unattempted"],
+      [],
+    );
+    receipt(
+      await writeFilesInEnv(env, {
+        preview: true,
+        files: [{ path: src, mode: "replace", content: after }],
+      }),
+      ["unattempted"],
+      [],
+    );
+    receipt(await applyPatchInEnv(env, move, true), ["unattempted"], []);
+    receipt(
+      await applyPatchInEnv(env, patch("*** Update File: src\n@@\n-old\n+new"), true),
+      ["unattempted"],
+      [],
+    );
+    receipt(
+      await writeFilesInEnv(env, { files: [{ path: src, mode: "replace", content: before }] }),
+      ["unchanged"],
+      [],
+    );
+    receipt(
+      await applyPatchInEnv(env, patch("*** Update File: src\n@@\n-old\n+old")),
+      ["unchanged"],
+      [],
+    );
+    assert.deepEqual(publications(), []);
+    assert.equal(await readFile(src, "utf8"), before);
+    receipt(
+      await applyPatchInEnv(env, patch("*** Update File: src\n*** Move to: dst")),
+      ["applied"],
+      [src, dst],
+    );
+    assert.equal(await readFile(dst, "utf8"), before);
+    await assert.rejects(lstat(src), { code: "ENOENT" });
+    await writeFile(src, before);
+    receipt(await applyPatchInEnv(env, patch("*** Delete File: src")), ["applied"], [src]);
+    await assert.rejects(lstat(src), { code: "ENOENT" });
+  },
+);
+
+for (const mode of [0o1755, 0o444]) {
+  nodeTest(`mode 0o${mode.toString(8)} leaves write permission to the host`, async (t) => {
+    const { env, src } = await setupMode(t, mode);
+    receipt(await replaceTextInEnv(env, { files: [edit(src)] }), ["applied"], [src]);
+    assert.equal(await readFile(src, "utf8"), after);
+  });
+}
+
+nodeTest("a remote chmod during a binary read invalidates the snapshot", async (t) => {
+  const { env, local, src, metadata, publications } = await setupMode(t, 0o644);
+  const open = local.openBinaryReader.bind(local);
+  local.openBinaryReader = async (...args) => {
+    const opened = await open(...args);
+    if (opened.ok) {
+      const read = opened.value.read.bind(opened.value);
+      opened.value.read = (...params) => {
+        metadata.mode = 0o600;
+        return read(...params);
+      };
+    }
+    return opened;
+  };
+  receipt(
+    await replaceTextInEnv(env, { files: [edit(src)] }),
+    ["failed"],
+    [],
+    /changed while it was being read: src\. Re-read and retry/,
+  );
+  assert.deepEqual(publications(), []);
+  assert.equal(await readFile(src, "utf8"), before);
+});
+
+for (const [operation, body] of [
+  ["edit", "*** Update File: src\n@@\n-old\n+new"],
+  ["move", "*** Update File: src\n*** Move to: dst"],
+  ["delete", "*** Delete File: src"],
+] as const) {
+  nodeTest(`a remote chmod after planning stops ${operation} before publication`, async (t) => {
+    const { env, src, cwd, metadata, publications } = await setupMode(t, 0o644);
+    const result = await applyPatchInEnv(env, patch(body), false, {
+      onProgress(summary) {
+        if (summary.startsWith("Publishing")) {
+          metadata.mode = 0o600;
+        }
+      },
+    });
+    receipt(result, ["failed"], [], new RegExp(`changed on disk during ${operation}`));
+    assert.deepEqual(publications(), []);
+    assert.equal(await readFile(src, "utf8"), before);
+    await assert.rejects(lstat(join(cwd, "dst")), { code: "ENOENT" });
+  });
+}
+
+for (const phase of ["flush", "failed rename"]) {
+  for (const mode of [0o644, 0o4755]) {
+    nodeTest(`edited moves refuse mode 0o${mode.toString(8)} after ${phase}`, async (t) => {
+      const { env, local, src, cwd, metadata, publications } = await setupMode(t, 0o600);
+      const flush = local.flushFile.bind(local);
+      if (phase === "flush") {
+        local.flushFile = async (...args) => {
+          const result = await flush(...args);
+          metadata.mode = mode;
+          return result;
+        };
+      } else {
+        const info = local.fileInfo.bind(local);
+        local.renameFile = async () => {
+          // The open reader still sees the original inode. Only re-statting the
+          // path observes the replacement, whose bytes happen to be identical.
+          local.fileInfo = async (...args) => {
+            const result = await info(...args);
+            return result.ok && args[0] === src
+              ? { ok: true, value: { ...result.value, mode } }
+              : result;
+          };
+          return { ok: false, error: new FileError("permission_denied", "rename refused") };
+        };
+      }
+      const result = await applyPatchInEnv(env, move);
+      receipt(result, ["uncertain"], [], mode === 0o4755 ? /setuid or setgid/ : /mode changed/i);
+      assert.doesNotMatch(result.summary, /No changes were written/);
+      assert.deepEqual(publications(), [
+        ["writeFile", src],
+        ["flushFile", src],
+        ...(phase === "flush" ? [] : [["renameFile", src]]),
+      ]);
+      assert.equal(await readFile(src, "utf8"), after);
+      await assert.rejects(lstat(join(cwd, "dst")), { code: "ENOENT" });
+    });
+  }
+}
+
+nodeTest("official environments without mode or os can replace a file", async (t) => {
+  const { env, local, src } = await setupMode(t);
+  Reflect.deleteProperty(local, "os");
+  const official: EnvExecutionEnv = env;
+  const info = await official.fileInfo(src, createDefaultEnvContext());
+  assert(info.ok);
+  assert.equal(info.value.mode, undefined);
+  assert.equal(official.os, undefined);
+  receipt(await replaceTextInEnv(official, { files: [edit(src)] }), ["applied"], [src]);
+  assert.equal(await readFile(src, "utf8"), after);
+});
+
+nodeTest("the environment OS controls lock keys and relative display paths", async (t) => {
+  const { env, local } = await setup(t);
+  local.fileInfo = async (path) => ({
+    ok: true,
+    value: { path, name: "File", kind: "file", size: 0, mtimeMs: 0 },
+  });
+  local.canonicalPath = async (path) => ({ ok: true, value: path });
+  const context = createDefaultEnvContext();
+  const drivePath = "C:\\Dir\\File";
+  Reflect.deleteProperty(local, "os");
+  const inferred = await resolveCanonicalEnvPath(env, drivePath, context, new Map());
+  assert.equal(inferred.windows, true);
+  assert.equal(inferred.targetKey, "c:\\dir\\file");
+  const unc = "//server/share";
+  assert.equal(resolvePatchPath("note", unc), "//server/share/note");
+  assert.equal((await resolveCanonicalEnvPath(env, unc, context, new Map())).windows, false);
+  Object.assign(local, { os: "linux" });
+  const posix = await resolveCanonicalEnvPath(env, drivePath, context, new Map());
+  assert.equal(posix.windows, false);
+  assert.equal(posix.targetKey, drivePath);
+  Object.assign(local, { os: "win32" });
+  const share = await resolveCanonicalEnvPath(env, unc, context, new Map());
+  assert.equal(share.windows, true);
+  assert.equal(envBaseName(unc, share.windows), "");
+  assert.equal(envParentDir(unc, share.windows), "//server/share/");
+  const { windows, targetKey } = await resolveCanonicalEnvPath(
+    env,
+    "/Dir/File",
+    context,
+    new Map(),
+  );
+  assert.equal(windows, true);
+  assert.equal(targetKey, "\\dir\\file");
+  assert.equal(envDisplayPath("/Dir\\", "/Dir", windows), ".");
+  assert.equal(envDisplayPath("/Dir\\File", "/Dir", windows), "File");
+  assert.equal(envDisplayPath("/Dir/File", "/Dir", windows), "File");
+  assert.equal(envDisplayPath("C:/Dir/File", "C:/Dir/", windows), "File");
+  assert.equal(envDisplayPath("C:/Dir/Sub\\File", "C:\\Dir", windows), "Sub\\File");
+  assert.equal(envDisplayPath("C:/Dir\\", "C:/Dir", posix.windows), "C:/Dir\\");
+  assert.equal(envDisplayPath("C:/Dir\\File", "C:/Dir", posix.windows), "C:/Dir\\File");
+  assert.equal(envDisplayPath("C:/Dir/File", "C:/Dir", posix.windows), "File");
+});
+
+nodeTest("Windows display paths preserve literal home names, case, and UNC roots", () => {
+  for (const display of [displayRelativePath, envDisplayPath]) {
+    assert.equal(display("C:\\Work\\File", "c:\\work"), "File");
+    assert.equal(display("C:\\Work\\~\\note", "c:\\work"), ".\\~\\note");
+    assert.equal(display("C:/Work/~/note", "c:\\work"), "./~/note");
+    assert.equal(display("//SERVER/Share/File", "//server/share", true), "File");
+  }
+  assert.equal(envDisplayPath("C:\\Work", "c:/work/"), ".");
+  assert.equal(envParentDir("//server/share/file", true), "//server/share/");
+  assert.equal(envParentDir("//server/share/", true), "//server/share/");
+  assert.equal(envBaseName("//server/share/file", true), "file");
+});
+
+nodeTest(
+  "Windows move receipts match planning and error paths under a POSIX-style cwd",
+  async (t) => {
+    const { env, local, publications } = await setup(t);
+    Object.assign(local, { os: "win32", cwd: "/Dir" });
+    const input = patch("*** Update File: /Dir\\File\n*** Move to: /Dir\\Renamed");
+    let occupied = false;
+    local.absolutePath = async (path) => ({ ok: true, value: path });
+    local.joinPath = async (parts) => ({ ok: true, value: parts.join("\\") });
+    local.canonicalPath = async (path) => ({ ok: true, value: path });
+    local.fileInfo = async (path) => {
+      if (path === "/Dir\\Renamed" && !occupied) {
+        return { ok: false, error: new FileError("not_found", "missing") };
+      }
+      return {
+        ok: true,
+        value: {
+          path,
+          name: path,
+          kind: path === "/Dir" ? "directory" : "file",
+          size: 0,
+          mtimeMs: 0,
+        },
+      };
+    };
+    const progress: string[] = [];
+    const preview = await applyPatchInEnv(env, input, true, {
+      onProgress: (summary) => progress.push(summary),
+    });
+    receipt(preview, ["unattempted"], []);
+    assert.match(progress.join("\n"), /1\/1: File\./);
+    assert.match(preview.summary, /File → Renamed/);
+    occupied = true;
+    const failed = await applyPatchInEnv(env, input);
+    receipt(failed, ["failed"], [], /destination already exists: Renamed\./);
+    assert.deepEqual(publications(), []);
+    occupied = false;
+    local.renameFile = async () => {
+      occupied = true;
+      return { ok: true, value: undefined };
+    };
+    local.flushDir = async () => ({ ok: true, value: undefined });
+    const applied = await applyPatchInEnv(env, input);
+    receipt(applied, ["applied"], ["/Dir\\File", "/Dir\\Renamed"]);
+    for (const result of [preview, failed, applied]) {
+      assert.equal(result.details.files[0]?.path, "/Dir\\File");
+      assert.equal(result.details.files[0].moveTo, "/Dir\\Renamed");
+    }
+    assert.equal(occupied, true);
+    assert.match(applied.summary, /File → Renamed/);
+  },
+);
+
+nodeTest("a drive target identifies Windows throughout an OS-less batch", async (t) => {
+  const { env, local, publications } = await setup(t);
+  Reflect.deleteProperty(local, "os");
+  local.cwd = "/Dir";
+  local.absolutePath = async (path) => ({ ok: true, value: path });
+  local.canonicalPath = async (path) => ({ ok: true, value: path });
+  local.fileInfo = async (path) => {
+    if (path === "/dir\\Missing") {
+      return { ok: false, error: new FileError("not_found", "missing") };
+    }
+    return {
+      ok: true,
+      value: {
+        path,
+        name: path,
+        kind: ["/dir", "/", "C:\\"].includes(path) ? "directory" : "file",
+        size: 0,
+        mtimeMs: 0,
+      },
+    };
+  };
+  const progress: string[] = [];
+  const deletes = "*** Delete File: /dir\\~\\note\n*** Delete File: C:\\Other";
+  const preview = await applyPatchInEnv(env, patch(deletes), true, {
+    onProgress: (summary) => progress.push(summary),
+  });
+  receipt(preview, ["unattempted", "unattempted"], []);
+  assert.match(preview.summary, /: \.\\~\\note, C:\\Other/);
+  assert.match(progress.join("\n"), /1\/2: \.\\~\\note\./);
+  assert.equal(preview.details.files[0]?.path, "/dir\\~\\note");
+  local.remove = async () => ({ ok: false, error: new FileError("permission_denied", "denied") });
+  const failed = await applyPatchInEnv(env, patch(`*** Delete File: /dir\\Missing\n${deletes}`));
+  receipt(failed, ["failed", "failed", "unattempted"], [], /denied/);
+  assert.match(failed.summary, /Failed or uncertain: Missing, \.\\~\\note\n/);
+  assert.deepEqual(publications(), [["remove", "/dir\\~\\note"]]);
+});
+
+nodeTest(
+  "OS-less Windows partial failures display applied corrections relative to cwd",
+  async (t) => {
+    const { env, local, cwd } = await setup(t);
+    const path = join(cwd, "src");
+    await writeFile(path, before);
+    Reflect.deleteProperty(local, "os");
+    local.cwd = cwd.toUpperCase();
+    local.absolutePath = async (target) => ({ ok: true, value: target });
+    const info = local.fileInfo.bind(local);
+    const canonical = local.canonicalPath.bind(local);
+    local.fileInfo = async (target, context) =>
+      target === "C:\\missing"
+        ? { ok: false, error: new FileError("not_found", "missing") }
+        : info(target === "C:\\" ? cwd : target, context);
+    local.canonicalPath = async (target, context) =>
+      target === "C:\\" ? { ok: true, value: target } : canonical(target, context);
+    const result = await replaceTextInEnv(env, {
+      files: [edit(path, "old   "), edit("C:\\missing")],
+    });
+    receipt(
+      result,
+      ["applied", "failed"],
+      [path],
+      /Applied corrections: src: edits\[0\] used normalized/,
+    );
+    assert.equal(await readFile(path, "utf8"), after);
+  },
+);
 
 async function refuseNonFile(env: EnvExecutionEnv, reason: RegExp) {
   receipt(await replaceTextInEnv(env, { files: [edit("src")] }), ["failed"], [], reason);
@@ -735,6 +1146,273 @@ async function enqueue<T>(run: (signal: AbortSignal) => Promise<T>) {
   );
   return { result, controller };
 }
+
+// An independent queue namespace and a fresh context model a non-reentrant host.
+function simulatedHost(env: EnvExecutionEnv) {
+  const host = new Proxy(env, {
+    get(target, key): unknown {
+      return key === "id" ? `host:${target.id}` : Reflect.get(target, key);
+    },
+  });
+  const reservations: string[][] = [];
+  const requested: PromiseWithResolvers<void> = Promise.withResolvers();
+  const hostFileMutationQueues: HostFileMutationQueues = (target, paths, fn, context) => {
+    assert.equal(target, env);
+    reservations.push([...paths]);
+    requested.resolve();
+    return withEnvMutationQueue(host, paths, fn, createDefaultEnvContext(context.abortSignal));
+  };
+  async function waitForHost<T>(result: Promise<T>) {
+    await Promise.race([requested.promise, result]);
+    assert(reservations.length > 0, "operation finished without reserving the host queue");
+    // Give the independent queue time to resolve its own aliases behind the held writer.
+    await delay(25);
+    return { result };
+  }
+  return { host, hostFileMutationQueues, reservations, waitForHost };
+}
+
+nodeTest(
+  "the host reserves raw move paths and previews before reading through directory aliases",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd, calls } = await setup(t);
+    const { host, hostFileMutationQueues, reservations, waitForHost } = simulatedHost(env);
+    await mkdir(join(cwd, "real"));
+    await symlink("real", join(cwd, "Alias"), "dir");
+    const src = join(cwd, "real", "Source");
+    const dst = join(cwd, "real", "Dest");
+    const source = join(cwd, "Alias", "Source");
+    const destination = join(cwd, "Alias", "Dest");
+    await writeFile(src, "initial\n");
+    const pending = await withEnvMutationQueue(host, [src], async () => {
+      const waiter = await waitForHost(
+        runEnvToolExecution(
+          "replace_text",
+          { files: [edit("Alias/Source")], preview: true },
+          { env, hostFileMutationQueues },
+        ),
+      );
+      assert(!calls.some(({ method }) => method === "openBinaryReader"));
+      await writeFile(src, before);
+      return waiter;
+    });
+    const preview = await pending.result;
+    assert.equal(preview.details.error, undefined);
+    assert.equal(preview.details.preview, true);
+    assert.equal(await readFile(src, "utf8"), before);
+    const moved = await applyPatchInEnv(
+      env,
+      patch("*** Update File: Alias/Source\n*** Move to: Alias/Dest\n@@\n-old\n+new"),
+      false,
+      { hostFileMutationQueues },
+    );
+    receipt(moved, ["applied"], [src, dst]);
+    assert.deepEqual(reservations, [[source], [source, destination]]);
+    await assert.rejects(lstat(src), { code: "ENOENT" });
+    assert.equal(await readFile(dst, "utf8"), after);
+  },
+);
+
+nodeTest(
+  "retargeting a directory while the host queue waits reacquires both locks",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    const alias = join(cwd, "alias");
+    const a = join(cwd, "a", "src");
+    const b = join(cwd, "b", "src");
+    for (const path of [a, b]) {
+      await mkdir(dirname(path));
+      await writeFile(path, before);
+    }
+    await symlink("a", alias, "dir");
+    const { host, hostFileMutationQueues, reservations, waitForHost } = simulatedHost(env);
+    const path = join(alias, "src");
+    const pending = await withEnvMutationQueue(host, [a], async () => {
+      const waiter = await waitForHost(
+        replaceTextInEnv(env, { files: [edit(path)] }, { hostFileMutationQueues }),
+      );
+      await rm(alias);
+      await symlink("b", alias, "dir");
+      assert.deepEqual(publications(), []);
+      return waiter;
+    });
+    receipt(await pending.result, ["applied"], [b]);
+    assert.deepEqual(reservations, [[path], [path]]);
+    assert.equal(await readFile(a, "utf8"), before);
+    assert.equal(await readFile(b, "utf8"), after);
+  },
+);
+
+nodeTest(
+  "symlink deletes reserve every host path while holding the local loop entry lock",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    const loop = join(cwd, "loop");
+    const dangling = join(cwd, "dangling");
+    const normal = join(cwd, "normal");
+    const target = join(cwd, "target");
+    await writeFile(target, before);
+    await symlink("loop", loop);
+    await symlink("absent", dangling);
+    await symlink("target", normal);
+    const reservations: string[][] = [];
+    let competingPreview: Promise<EditingExecution> | undefined;
+    const hostFileMutationQueues: HostFileMutationQueues = async (host, paths, fn, context) => {
+      reservations.push([...paths]);
+      const keys: string[] = [];
+      for (const path of paths) {
+        const resolved = await host.canonicalPath(path, context);
+        if (resolved.ok) {
+          keys.push(resolved.value);
+        } else {
+          // The host keys dangling and looping links by canonical parent plus entry name.
+          assert(resolved.error.code === "not_found" || /ELOOP/u.test(resolved.error.message));
+          const parent = await host.canonicalPath(dirname(path), context);
+          assert(parent.ok);
+          keys.push(join(parent.value, envBaseName(path)));
+        }
+      }
+      assert.deepEqual(keys, [loop, dangling, target]);
+      return fn();
+    };
+    const input = patch(
+      "*** Delete File: loop\n*** Delete File: dangling\n*** Delete File: normal",
+    );
+    const preview = await applyPatchInEnv(env, input, true, { hostFileMutationQueues });
+    receipt(preview, ["unattempted", "unattempted", "unattempted"], []);
+    assert.deepEqual(publications(), []);
+    assert.equal(await readlink(loop), "loop");
+    const applied = await applyPatchInEnv(env, input, false, {
+      hostFileMutationQueues: async (...args) => {
+        // A local-only preview of just the loop must wait for the delete to finish.
+        const waiter = await enqueue((signal) =>
+          applyPatchInEnv(env, patch("*** Delete File: loop"), true, {
+            context: createDefaultEnvContext(signal),
+          }),
+        );
+        competingPreview = waiter.result;
+        return hostFileMutationQueues(...args);
+      },
+    });
+    receipt(applied, ["applied", "applied", "applied"], [loop, dangling, normal]);
+    assert(competingPreview);
+    receipt(await competingPreview, ["failed"], [], /does not exist/);
+    assert.deepEqual(reservations, [
+      [loop, dangling, normal],
+      [loop, dangling, normal],
+    ]);
+    assert.deepEqual(await readdir(cwd), ["target"]);
+    assert.equal(await readFile(target, "utf8"), before);
+  },
+);
+
+nodeTest(
+  "opposite-order batches wait locally before reserving the host queue and plan on fresh bytes",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    const { host, hostFileMutationQueues, reservations, waitForHost } = simulatedHost(env);
+    const a = join(cwd, "A");
+    const b = join(cwd, "B");
+    const pending = await withEnvMutationQueue(host, [a, b], async () => {
+      const write = await waitForHost(
+        writeFilesInEnv(
+          env,
+          { files: [b, a].map((path) => ({ path, content: before, mode: "replace" })) },
+          { hostFileMutationQueues },
+        ),
+      );
+      const replace = replaceTextInEnv(
+        env,
+        { files: [edit(a), edit(b)] },
+        { hostFileMutationQueues },
+      );
+      assert.deepEqual(reservations, [[b, a]]);
+      assert.deepEqual(publications(), []);
+      await writeFile(a, "initial\n");
+      await writeFile(b, "initial\n");
+      return { write, replace };
+    });
+    receipt(await pending.write.result, ["applied", "applied"], [b, a]);
+    receipt(await pending.replace, ["applied", "applied"], [a, b]);
+    assert.deepEqual(reservations, [
+      // The host created both files while the first batch held the local create lock.
+      [b, a],
+      [b, a],
+      [a, b],
+    ]);
+    assert.equal(await readFile(a, "utf8"), after);
+    assert.equal(await readFile(b, "utf8"), after);
+  },
+);
+
+nodeTest(
+  "the host can coalesce a symlink delete and target edit into one reservation",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const { host, hostFileMutationQueues, reservations, waitForHost } = simulatedHost(env);
+    const link = join(cwd, "Link");
+    const target = join(cwd, "Target");
+    await writeFile(target, "initial\n");
+    await symlink("Target", link);
+    const pending = await withEnvMutationQueue(host, [target], async () => {
+      const waiter = await waitForHost(
+        applyPatchInEnv(
+          env,
+          patch("*** Delete File: Link\n*** Update File: Target\n@@\n-old\n+new"),
+          false,
+          { hostFileMutationQueues },
+        ),
+      );
+      assert.equal(await readlink(link), "Target");
+      await writeFile(target, before);
+      return waiter;
+    });
+    receipt(await pending.result, ["applied", "applied"], [link, target]);
+    assert.deepEqual(reservations, [[link, target]]);
+    await assert.rejects(lstat(link), { code: "ENOENT" });
+    assert.equal(await readFile(target, "utf8"), after);
+  },
+);
+
+nodeTest(
+  "aborting a host wait frees the local queue for a reentrant built-in write wrapper",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    const { host, hostFileMutationQueues, reservations, waitForHost } = simulatedHost(env);
+    const path = join(cwd, "File");
+    await writeFile(path, before);
+    await withEnvMutationQueue(host, [path], async () => {
+      const controller = new AbortController();
+      const waiter = await waitForHost(
+        replaceTextInEnv(
+          env,
+          { files: [edit(path)] },
+          { context: createDefaultEnvContext(controller.signal), hostFileMutationQueues },
+        ),
+      );
+      controller.abort(new Error("cancel host wait"));
+      receipt(await waiter.result, ["unattempted"], [], /cancel host wait/);
+      assert.deepEqual(publications(), []);
+      assert.equal(await withEnvMutationQueue(env, [path], () => readFile(path, "utf8")), before);
+    });
+    const context = createDefaultEnvContext(t.signal);
+    const write = () => hostFileMutationQueues(env, [path], () => writeFile(path, after), context);
+    await withEnvMutationQueue(
+      env,
+      [path],
+      () => withEnvMutationQueue(env, [path], write, context),
+      context,
+    );
+    assert.deepEqual(reservations, [[path], [path]]);
+    assert.equal(await readFile(path, "utf8"), after);
+  },
+);
 
 for (const mode of ["create", "replace"] as const) {
   nodeTest(

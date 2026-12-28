@@ -5,6 +5,7 @@ import {
   throwIfEnvAborted,
   type EnvContext,
   type EnvExecutionEnv,
+  type HostFileMutationQueues,
 } from "./types.ts";
 
 const CREATE_LOCK_KEY = Symbol("env-create");
@@ -193,6 +194,7 @@ async function withEnvMutationLocks<T>(
 interface EnvLockPlan<TState> {
   readonly state: TState;
   readonly pathKeys: readonly string[];
+  readonly hostPaths?: readonly string[];
   readonly needsCreateLock: boolean;
 }
 
@@ -200,9 +202,8 @@ type QueueAttemptResult<TState, TResult> =
   | { readonly refreshed: true; readonly nextPlan: EnvLockPlan<TState> }
   | { readonly refreshed: false; readonly value: TResult };
 
-function lockSignature(pathKeys: readonly string[], needsCreateLock: boolean): string {
-  const ordered = [...new Set(pathKeys)].sort(compareStrings);
-  return `${needsCreateLock ? "1" : "0"}\0${ordered.join("\0")}`;
+function lockSignature({ pathKeys, hostPaths, needsCreateLock }: EnvLockPlan<unknown>): string {
+  return JSON.stringify([needsCreateLock, [...new Set(pathKeys)].sort(compareStrings), hostPaths]);
 }
 
 async function resolvePathKeys(
@@ -224,40 +225,42 @@ async function resolvePathKeys(
 }
 
 /**
- * Acquire locks for the keys produced by `resolve`. When lock acquisition was
- * contended, re-runs `resolve` under the lock and re-acquires up to
- * `MAX_LOCK_REFRESHES` times if the canonical key set changed.
+ * Acquire local locks before the host queue. Recheck after each wait and release
+ * both reservations before retrying if the required locks changed.
  */
-export async function withEnvRefreshedLocks<TState, TResult>(
-  env: EnvExecutionEnv,
+export async function withEnvRefreshedLocks<TEnv extends EnvExecutionEnv, TState, TResult>(
+  env: TEnv,
   resolve: () => Promise<EnvLockPlan<TState>>,
   fn: (state: TState) => Promise<TResult>,
   context?: EnvContext,
+  hostFileMutationQueues?: HostFileMutationQueues<TEnv>,
 ): Promise<TResult> {
   const ctx = context ?? createDefaultEnvContext();
   throwIfEnvAborted(ctx.abortSignal);
   let plan = await resolve();
   for (let attempt = 0; attempt <= MAX_LOCK_REFRESHES; attempt++) {
-    const signature = lockSignature(plan.pathKeys, plan.needsCreateLock);
+    const execute = async (
+      refresh: boolean,
+      host?: HostFileMutationQueues<TEnv>,
+    ): Promise<QueueAttemptResult<TState, TResult>> => {
+      throwIfEnvAborted(ctx.abortSignal);
+      const current = refresh ? await resolve() : plan;
+      throwIfEnvAborted(ctx.abortSignal);
+      if (refresh && lockSignature(current) !== lockSignature(plan)) {
+        return { refreshed: true, nextPlan: current };
+      }
+      const { hostPaths } = current;
+      if (host !== undefined && hostPaths !== undefined && hostPaths.length > 0) {
+        // Host queues do not report contention, so always refresh after admission.
+        return host(env, hostPaths, () => execute(true), ctx);
+      }
+      return { refreshed: false, value: await fn(current.state) };
+    };
     const outcome = await withEnvMutationLocks<QueueAttemptResult<TState, TResult>>(
       env,
       plan.pathKeys,
       plan.needsCreateLock,
-      async (contended) => {
-        if (contended) {
-          const refreshed = await resolve();
-          if (lockSignature(refreshed.pathKeys, refreshed.needsCreateLock) !== signature) {
-            if (attempt < MAX_LOCK_REFRESHES) {
-              return { refreshed: true, nextPlan: refreshed };
-            }
-            throw new Error(
-              "File aliases changed repeatedly during lock acquisition. No changes were written.",
-            );
-          }
-          plan = refreshed;
-        }
-        return { refreshed: false, value: await fn(plan.state) };
-      },
+      (contended) => execute(contended, hostFileMutationQueues),
       ctx,
     );
     if (!outcome.refreshed) {

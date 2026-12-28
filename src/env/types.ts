@@ -7,6 +7,13 @@ import type { Context as EnvContext } from "@earendil-works/chord/context";
 
 export type { EnvContext };
 
+export type HostFileMutationQueues<TEnv extends EnvExecutionEnv = EnvExecutionEnv> = <T>(
+  env: TEnv,
+  paths: readonly string[],
+  fn: () => Promise<T>,
+  context: EnvContext,
+) => Promise<T>;
+
 type EnvResult<TValue, TError> =
   | { readonly ok: true; readonly value: TValue }
   | { readonly ok: false; readonly error: TError };
@@ -32,6 +39,7 @@ export interface EnvFileInfo {
   readonly kind: "file" | "directory" | "symlink";
   readonly size: number;
   readonly mtimeMs: number;
+  readonly mode?: number;
 }
 
 interface EnvBinaryReader {
@@ -47,6 +55,7 @@ interface EnvBinaryReader {
 /** Structural subset of `@earendil-works/pi-durable/env` `ExecutionEnv` / `FileSystem`. */
 export interface EnvExecutionEnv {
   readonly id: string;
+  readonly os?: string;
   cwd: string;
   absolutePath: (path: string, context: EnvContext) => Promise<EnvResult<string, EnvFileError>>;
   joinPath: (parts: string[], context: EnvContext) => Promise<EnvResult<string, EnvFileError>>;

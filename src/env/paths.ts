@@ -1,23 +1,14 @@
 import { inspectEntryInfo } from "./fs-io.ts";
-import { displayRelativePath } from "../patch/parser.ts";
+import { displayRelativePath, isWindowsPathStyle, windowsRootLength } from "../patch/parser.ts";
 import type { EnvContext, EnvExecutionEnv, EnvFileInfo } from "./types.ts";
 
-function isWindowsPathStyle(path: string): boolean {
-  return /^[A-Za-z]:[\\/]/u.test(path) || /^\\\\[^\\/]+[\\/][^\\/]+/u.test(path);
-}
-
-function windowsRootLength(path: string): number {
-  if (/^[A-Za-z]:[\\/]/u.test(path)) {
-    return 3;
-  }
-  const uncMatch = /^\\\\[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/u.exec(path);
-  if (uncMatch !== null) {
-    return uncMatch[0].length;
-  }
-  if (path.startsWith("\\") || path.startsWith("/")) {
-    return 1;
-  }
-  return 0;
+export function isWindowsEnv(
+  env: Pick<EnvExecutionEnv, "cwd" | "os">,
+  paths: readonly string[],
+): boolean {
+  return env.os !== undefined
+    ? env.os === "win32"
+    : isWindowsPathStyle(env.cwd) || paths.some(isWindowsPathStyle);
 }
 
 function pathRootLength(path: string, windows: boolean): number {
@@ -45,7 +36,7 @@ function normalizeRoot(root: string, windows: boolean): string {
     return ".";
   }
   if (windows && !/[\\/]$/.test(root)) {
-    return `${root}\\`;
+    return root.startsWith("//") ? `${root}/` : `${root}\\`;
   }
   return root;
 }
@@ -80,14 +71,21 @@ export function envBaseName(path: string, windows = isWindowsPathStyle(path)): s
   return trimmed.slice(rootLength);
 }
 
-export function envDisplayPath(path: string, cwd: string): string {
-  const windows = isWindowsPathStyle(cwd);
+export function envDisplayPath(
+  path: string,
+  cwd: string,
+  windows = isWindowsPathStyle(cwd),
+): string {
   const normalizedPath = stripTrailingSeparators(path, windows);
   const normalizedCwd = stripTrailingSeparators(cwd, windows);
-  if (normalizedPath === normalizedCwd && normalizedCwd.length > 0) {
+  const samePath = windows
+    ? normalizedPath.replaceAll("\\", "/").toLowerCase() ===
+      normalizedCwd.replaceAll("\\", "/").toLowerCase()
+    : normalizedPath === normalizedCwd;
+  if (samePath && normalizedCwd.length > 0) {
     return ".";
   }
-  return displayRelativePath(path, cwd);
+  return displayRelativePath(path, cwd, windows);
 }
 
 function normalizeEnvComparisonKey(path: string, windows = isWindowsPathStyle(path)): string {
@@ -156,11 +154,11 @@ async function foldsCase(
       ? children.value.find((item) => item.kind !== "symlink" && /[A-Za-z]/u.test(item.name))
       : undefined;
   const candidate = knownChild ?? child?.name;
-  const name = candidate ?? envBaseName(directory);
+  const name = candidate ?? envBaseName(directory, false);
   const flipped = name.replace(/[A-Za-z]/u, (letter) =>
     letter === letter.toUpperCase() ? letter.toLowerCase() : letter.toUpperCase(),
   );
-  const parent = candidate === undefined ? envParentDir(directory) : directory;
+  const parent = candidate === undefined ? envParentDir(directory, false) : directory;
   let insensitive = false;
   if (flipped !== name) {
     const probe = await joinEnvPath(env, [parent, flipped], context);
@@ -214,39 +212,42 @@ export async function resolveCanonicalEnvPath(
   inputPath: string,
   context: EnvContext,
   cache: Map<string, boolean>,
-  entry = false,
+  {
+    entry,
+    windows = isWindowsEnv(env, [inputPath]),
+  }: {
+    readonly entry?: boolean;
+    readonly windows?: boolean;
+  } = {},
 ): Promise<EnvTarget> {
-  const windows = isWindowsPathStyle(env.cwd) || isWindowsPathStyle(inputPath);
   const names: string[] = [];
   let current = inputPath;
-  let needsCreateLock = false;
-  for (;;) {
-    const info = await inspectEntryInfo(env, current, current, context);
-    if (names.length === 0) {
-      needsCreateLock = info === undefined;
-    }
-    if (info !== undefined && !(entry && names.length === 0 && info.kind === "symlink")) {
-      const canonical = await canonicalExistingPath(env, current, info, names.length > 0, context);
-      const canonicalTarget =
-        names.length === 0 ? canonical : await joinEnvPath(env, [canonical, ...names], context);
-      const directory = names.length === 0 ? envParentDir(canonical, windows) : canonical;
-      const existingName = names.length === 0 ? envBaseName(canonical, windows) : undefined;
-      const insensitive =
-        windows || (await foldsCase(env, directory, context, cache, existingName));
-      const key = normalizeEnvComparisonKey(canonicalTarget, windows);
-      return {
-        inputPath,
-        canonicalTarget,
-        targetKey: insensitive ? key.normalize("NFC").toLowerCase() : key,
-        windows,
-        needsCreateLock,
-      };
-    }
+  let info = await inspectEntryInfo(env, current, current, context);
+  const needsCreateLock = info === undefined;
+  if (entry === true && info?.kind === "symlink") {
+    info = undefined;
+  }
+  while (info === undefined) {
     const parent = envParentDir(current, windows);
     if (parent === current) {
       throw new Error(`No existing parent directory: ${inputPath}`);
     }
     names.unshift(envBaseName(current, windows));
     current = parent;
+    info = await inspectEntryInfo(env, current, current, context);
   }
+  const canonical = await canonicalExistingPath(env, current, info, names.length > 0, context);
+  const canonicalTarget =
+    names.length === 0 ? canonical : await joinEnvPath(env, [canonical, ...names], context);
+  const directory = names.length === 0 ? envParentDir(canonical, windows) : canonical;
+  const existingName = names.length === 0 ? envBaseName(canonical, windows) : undefined;
+  const insensitive = windows || (await foldsCase(env, directory, context, cache, existingName));
+  const key = normalizeEnvComparisonKey(canonicalTarget, windows);
+  return {
+    inputPath,
+    canonicalTarget,
+    targetKey: insensitive ? key.normalize("NFC").toLowerCase() : key,
+    windows,
+    needsCreateLock,
+  };
 }

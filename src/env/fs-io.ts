@@ -42,7 +42,24 @@ export function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 }
 
 export function sameFileInfo(left: EnvFileInfo, right: EnvFileInfo): boolean {
-  return left.kind === right.kind && left.size === right.size && left.mtimeMs === right.mtimeMs;
+  return (
+    left.kind === right.kind &&
+    left.size === right.size &&
+    left.mtimeMs === right.mtimeMs &&
+    left.mode === right.mode
+  );
+}
+
+export function hasSetIdBits(info: EnvFileInfo): boolean {
+  return info.mode !== undefined && (info.mode & 0o6000) !== 0;
+}
+
+export function assertSafeModeToReplace(info: EnvFileInfo, displayPath: string): void {
+  if (hasSetIdBits(info)) {
+    throw new Error(
+      `Refusing to replace setuid or setgid file ${displayPath}. No changes were written.`,
+    );
+  }
 }
 
 export function assertRegularKind(info: EnvFileInfo, displayPath: string, action: string): void {

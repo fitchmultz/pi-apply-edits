@@ -8,6 +8,7 @@ import {
   withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { MANAGE } from "@earendil-works/pi-roam/v1/harness";
+import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import {
   againWhen,
   defineTool,
@@ -32,6 +33,7 @@ import {
   APPLY_PATCH_CONSTRAINED_SAMPLING,
   EDITING_TOOL_DESCRIPTIONS,
   JSON_SCHEMA_CONSTRAINED_SAMPLING,
+  getHostFileMutationQueues,
   renderEditingPromptSection,
   runEnvToolExecution,
 } from "../src/env/tool-runner.ts";
@@ -49,6 +51,8 @@ interface OwnedEditingTool {
 }
 
 const ALL_SWITCHES = [...APPLY_EDITS_TOOLS, MANAGE] as const;
+
+const hostFileMutationQueues = getHostFileMutationQueues(roamWorker);
 
 const TOOL_SPECS: Readonly<
   Record<
@@ -122,7 +126,7 @@ function createDirectEditingTool(
       const result = await runEnvToolExecution(
         name,
         args,
-        { env: api.env, output: (text) => api.output(text) },
+        { env: api.env, output: (text) => api.output(text), hostFileMutationQueues },
         context,
       );
       return {
