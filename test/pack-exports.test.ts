@@ -122,16 +122,11 @@ nodeTest(
         },
       });
       const edit = await tools
-        .get("replace_text")
+        .get("write_files")
         .execute(
-          "edit-1",
+          "create-1",
           {
-            files: [
-              {
-                path: "big.txt",
-                edits: [{ oldText: "before 0\\n", newText: "changed 0\\n" }],
-              },
-            ],
+            files: [{ path: "created.txt", content: "created\\n", mode: "create" }],
           },
           undefined,
           undefined,
@@ -165,6 +160,6 @@ nodeTest(
       queueCalls: 1,
       editIsError: false,
     });
-    assert.equal((await readFile(join(cwd, "big.txt"), "utf8")).startsWith("changed 0\n"), true);
+    assert.equal(await readFile(join(cwd, "created.txt"), "utf8"), "created\n");
   },
 );
