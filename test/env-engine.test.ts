@@ -658,20 +658,22 @@ nodeTest("a move can traverse a symbolic link to a destination directory", async
   assert.equal(await readFile(join(cwd, "real", "dst"), "utf8"), before);
 });
 
-nodeTest("deleting a directory symlink and its child fails before either delete", async (t) => {
+nodeTest("deleting a child of a removed directory symlink fails before publication", async (t) => {
   const { env, cwd, publications } = await setup(t);
   await mkdir(join(cwd, "real"));
   const file = join(cwd, "real", "file");
   await writeFile(file, before);
   await symlink("real", join(cwd, "link"), "dir");
-  const input = patch("*** Delete File: link\n*** Delete File: link/file");
-  for (const preview of [true, false]) {
-    receipt(
-      await applyPatchInEnv(env, input, preview),
-      ["unattempted", "unattempted"],
-      [],
-      /ancestor removed by files\[0\]/,
-    );
+  for (const removal of ["*** Delete File: link", "*** Update File: link\n*** Move to: link/dst"]) {
+    const input = patch(`${removal}\n*** Delete File: link/file`);
+    for (const preview of [true, false]) {
+      receipt(
+        await applyPatchInEnv(env, input, preview),
+        ["unattempted", "unattempted"],
+        [],
+        /files\[1\] depends on an ancestor removed by files\[0\]/,
+      );
+    }
   }
   assert.deepEqual(publications(), []);
   assert.equal(await readlink(join(cwd, "link")), "real");

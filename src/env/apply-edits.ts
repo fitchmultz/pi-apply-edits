@@ -142,26 +142,34 @@ async function assertNoRemovedAncestors<TEnv extends EnvExecutionEnv>(
   if (removed.length === 0 || batch.resolved.length === 1) {
     return;
   }
-  const checked = new Set<string>();
+  const ancestorKeys = new Map<string, string>();
   for (const target of batch.targets) {
     let parent = envParentDir(target.inputPath, target.windows);
-    while (!checked.has(parent)) {
-      checked.add(parent);
-      const ancestor = await resolveCanonicalEnvPath(params.env, parent, params.context, cache, {
-        entry: true,
-        windows: target.windows,
-      });
+    for (;;) {
+      let ancestorKey = ancestorKeys.get(parent);
+      if (ancestorKey === undefined) {
+        const ancestor = await resolveCanonicalEnvPath(params.env, parent, params.context, cache, {
+          entry: true,
+          windows: target.windows,
+        });
+        ancestorKey = ancestor.targetKey;
+        ancestorKeys.set(parent, ancestorKey);
+      }
       const conflict = removed.find(
         (item) =>
           item.index !== target.index &&
-          (item.inputPath === parent || item.targetKey === ancestor.targetKey),
+          (item.inputPath === parent || item.targetKey === ancestorKey),
       );
       if (conflict !== undefined) {
         throw new Error(
           `files[${target.index}] depends on an ancestor removed by files[${conflict.index}] (${parent}). No changes were written.`,
         );
       }
-      parent = envParentDir(parent, target.windows);
+      const next = envParentDir(parent, target.windows);
+      if (next === parent) {
+        break;
+      }
+      parent = next;
     }
   }
 }
