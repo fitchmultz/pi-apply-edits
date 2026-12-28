@@ -280,6 +280,10 @@ nodeTest("binds original UTF-16 header spans only, expanding leading ~/", () => 
   };
   assert.equal(withoutPaths(bound), withoutPaths(input));
   assert.equal(bindPatchPaths(bound, resolve("/elsewhere")), bound);
+  assert.equal(
+    bindPatchPaths(wrap("*** Add File: note\n+content"), "\\\\server/share\\work"),
+    wrap("*** Add File: \\\\server/share\\work\\note\n+content"),
+  );
   assert.throws(() => bindPatchPaths(input, "relative"), /cwd must be absolute/);
   assert.throws(() => bindPatchPaths(input, "/bad\0"), /NUL/);
 });

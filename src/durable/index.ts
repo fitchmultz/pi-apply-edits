@@ -9,7 +9,7 @@ import {
   type ToolExecutionResult,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { createEditTool, createWriteTool } from "@earendil-works/pi-durable/tools";
+import * as durableTools from "@earendil-works/pi-durable/tools";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { resolveEnvAbsolutePath } from "../env/paths.ts";
 import {
@@ -38,6 +38,7 @@ import {
   EDITING_TOOL_DESCRIPTIONS,
   JSON_SCHEMA_CONSTRAINED_SAMPLING,
   applyPatchInEnv,
+  getHostFileMutationQueues,
   renderEditingPromptSection,
   replaceTextInEnv,
   runEnvToolExecution,
@@ -47,6 +48,7 @@ import {
   type EnvContext,
   type EnvExecutionEnv,
   type EnvExecutionOptions,
+  type HostFileMutationQueues,
 } from "../env/index.ts";
 
 export {
@@ -69,6 +71,7 @@ export type {
   EnvContext,
   EnvExecutionEnv,
   EnvExecutionOptions,
+  HostFileMutationQueues,
   ReadonlyReplaceTextRequest,
   ReadonlyWriteFilesRequest,
   StructuredReceipt,
@@ -80,6 +83,8 @@ export interface ApplyEditsExtensionOptions {
 
 type EditingTool = ToolRegistration<object, JsonObject>;
 
+const hostFileMutationQueues = getHostFileMutationQueues(durableTools);
+
 async function executeDurableEditingTool(
   toolName: EditingToolName,
   args: unknown,
@@ -89,7 +94,7 @@ async function executeDurableEditingTool(
   const result = await runEnvToolExecution(
     toolName,
     args,
-    { env: api.env, output: api.output },
+    { env: api.env, output: api.output, hostFileMutationQueues },
     context,
   );
   return {
@@ -271,8 +276,8 @@ export function createApplyEditsExtension(options?: ApplyEditsExtensionOptions):
     name: options?.name ?? "apply-edits",
     tools,
     wraps: [
-      wrapTool<ToolRegistration>(createEditTool(), queueBuiltin),
-      wrapTool<ToolRegistration>(createWriteTool(), queueBuiltin),
+      wrapTool<ToolRegistration>(durableTools.createEditTool(), queueBuiltin),
+      wrapTool<ToolRegistration>(durableTools.createWriteTool(), queueBuiltin),
     ],
     sections: [
       section("apply-edits", ({ agent }) =>

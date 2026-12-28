@@ -1,4 +1,4 @@
-export type { EnvContext, EnvExecutionEnv } from "./types.ts";
+export type { EnvContext, EnvExecutionEnv, HostFileMutationQueues } from "./types.ts";
 export { createDefaultEnvContext } from "./types.ts";
 export { withEnvMutationQueue } from "./queue.ts";
 export {
@@ -11,6 +11,7 @@ export {
   APPLY_PATCH_CONSTRAINED_SAMPLING,
   EDITING_TOOL_DESCRIPTIONS,
   JSON_SCHEMA_CONSTRAINED_SAMPLING,
+  getHostFileMutationQueues,
   renderEditingPromptSection,
   runEnvToolExecution,
   type EditingToolName,

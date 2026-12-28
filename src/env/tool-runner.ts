@@ -14,7 +14,7 @@ import {
   executeRawReplaceTextInEnv,
   executeRawWriteFilesInEnv,
 } from "./apply-edits.ts";
-import type { EnvContext, EnvExecutionEnv } from "./types.ts";
+import type { EnvContext, EnvExecutionEnv, HostFileMutationQueues } from "./types.ts";
 
 export type EditingToolName = (typeof EDITING_TOOL_NAMES)[number];
 
@@ -37,8 +37,20 @@ export const JSON_SCHEMA_CONSTRAINED_SAMPLING = {
   strict: "prefer",
 } as const;
 
-export interface EnvToolExecutionApi {
-  readonly env?: EnvExecutionEnv | undefined;
+function isHostFileMutationQueues(value: unknown): value is HostFileMutationQueues {
+  return typeof value === "function";
+}
+
+export function getHostFileMutationQueues(
+  moduleExports: Readonly<Record<string, unknown>>,
+): HostFileMutationQueues | undefined {
+  const queue = moduleExports["withFileMutationQueues"];
+  return isHostFileMutationQueues(queue) ? queue : undefined;
+}
+
+export interface EnvToolExecutionApi<TEnv extends EnvExecutionEnv = EnvExecutionEnv> {
+  readonly env?: TEnv | undefined;
+  readonly hostFileMutationQueues?: HostFileMutationQueues<TEnv> | undefined;
   readonly output?: ((text: string) => void) | undefined;
 }
 
@@ -67,10 +79,10 @@ function formatExecution(execution: EditingExecution): EnvToolExecutionOutput {
   };
 }
 
-export async function runEnvToolExecution(
+export async function runEnvToolExecution<TEnv extends EnvExecutionEnv>(
   toolName: EditingToolName,
   args: unknown,
-  api: EnvToolExecutionApi,
+  api: EnvToolExecutionApi<TEnv>,
   context?: EnvContext,
 ): Promise<EnvToolExecutionOutput> {
   if (api.env === undefined) {
@@ -79,6 +91,7 @@ export async function runEnvToolExecution(
   const env = api.env;
   const options = {
     context,
+    hostFileMutationQueues: api.hostFileMutationQueues,
     onProgress: api.output === undefined ? undefined : (summary: string) => api.output?.(summary),
   };
   let execution: EditingExecution;

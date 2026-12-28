@@ -9,6 +9,7 @@ import {
   discoverPlugins,
   evaluateFacet,
   HostExports,
+  testPlugin,
   type AppApi,
   type BuiltScript,
 } from "@earendil-works/chord/plugins";
@@ -78,6 +79,7 @@ import serverFacet from "../roam/server.ts";
 import { roamCliSkip } from "../scripts/roam-cli.ts";
 import { isRecord } from "../src/editing/contracts.ts";
 import { receiptSchema } from "../src/editing/schemas.ts";
+import type { HostFileMutationQueues } from "../src/env/index.ts";
 import {
   APPLY_PATCH_CONSTRAINED_SAMPLING,
   JSON_SCHEMA_CONSTRAINED_SAMPLING,
@@ -185,6 +187,26 @@ async function stagePackedTarball(scratchDir: string, pkgDir: string): Promise<s
   return tarballName;
 }
 
+function roamApi(roamRoot: string): AppApi {
+  return {
+    name: "@earendil-works/pi-roam",
+    versions: ["v1"],
+    files: {
+      dir: roamRoot,
+      modules: [
+        "server",
+        "worker",
+        "web",
+        "web/kit",
+        "testing",
+        "testing/component",
+        "testing/register",
+      ],
+      conditions: ["source"],
+    },
+  };
+}
+
 async function compileAndEvaluateAllFacets(pluginsRoot: string): Promise<{
   readonly pluginName: string;
   readonly facetKinds: readonly string[];
@@ -207,23 +229,7 @@ async function compileAndEvaluateAllFacets(pluginsRoot: string): Promise<{
     );
   }
 
-  const api: AppApi = {
-    name: "@earendil-works/pi-roam",
-    versions: ["v1"],
-    files: {
-      dir: roamRoot,
-      modules: [
-        "server",
-        "worker",
-        "web",
-        "web/kit",
-        "testing",
-        "testing/component",
-        "testing/register",
-      ],
-      conditions: ["source"],
-    },
-  };
+  const api = roamApi(roamRoot);
   const hostExports = new HostExports(
     { dir: roamRoot, conditions: [] },
     {
@@ -1234,6 +1240,67 @@ nodeTest(
     assert.equal(revokedOutcome.error.code, "forbidden");
     assert.match(revokedOutcome.error.message, /no longer given here/u);
     await assert.rejects(lstat(join(workdir, "revoked-write.txt")), { code: "ENOENT" });
+  },
+);
+
+nodeTest(
+  "the staged Roam worker reserves replace_text on the host queue before reading",
+  { timeout: 5000 },
+  async (t) => {
+    const { server, stagedRoot } = await createApplyEditsWorld(t);
+    const session = ids.session("s-queued");
+    const workspace = await server.workspace(session);
+    const thing = await server.thingIn(workspace, "Apply Edits", { disabled: [] });
+    const { env, calls } = createTrackingProxyEnv(stagedRoot);
+    const target = join(stagedRoot, "File");
+    await writeFile(target, "initial\n");
+    const queued: PromiseWithResolvers<void> = Promise.withResolvers();
+    const published: PromiseWithResolvers<void> = Promise.withResolvers();
+    const reservations: string[][] = [];
+    const withFileMutationQueues: HostFileMutationQueues = async (hostEnv, paths, run) => {
+      assert.equal(hostEnv, env);
+      reservations.push([...paths]);
+      queued.resolve();
+      await published.promise;
+      return run();
+    };
+    const modules = {
+      "@earendil-works/pi-roam/v1": roamV1,
+      "@earendil-works/pi-roam/v1/worker": { ...roamWorker, withFileMutationQueues },
+    };
+    const dir = await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", "pi-roam"));
+    const staged = await testPlugin(
+      join(stagedRoot, "roam"),
+      {
+        kind: "worker",
+        modules,
+        api: roamApi(dir),
+        hostExports: new HostExports({ dir, conditions: [] }, modules),
+      },
+      context,
+    );
+    t.after(() => staged.close(context));
+    // Let the real kind server bind the staged worker's tools to its live grant.
+    t.mock.method(await server.worker(session), "contributions", staged.contributions.bind(staged));
+    const outcome = await server.giving({ session, workspace }, [thing], async (part) => {
+      const result = invokeRoamTool(
+        findTool(part, "replace_text"),
+        { files: [{ path: "File", edits: [{ oldText: "old", newText: "new" }] }] },
+        env,
+      );
+      try {
+        await Promise.race([queued.promise, result]);
+        assert.deepEqual(reservations, [[target]]);
+        assert(!calls.some(({ method }) => method === "openBinaryReader"));
+        await writeFile(target, "header\nold\nfooter\n");
+      } finally {
+        published.resolve();
+      }
+      return result;
+    });
+    assert(outcome.ok);
+    assert.equal(outcome.result.isError, false);
+    assert.equal(await readFile(target, "utf8"), "header\nnew\nfooter\n");
   },
 );
 

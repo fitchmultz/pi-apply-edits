@@ -203,6 +203,15 @@ function emptyReceipt(
       : { moveTo: resolveReceiptPath(input.moveTo, cwd, resolvePath) }),
   };
 }
+function displayFiles(details: ApplyEditsBatchDetails, cwd: string, windows?: boolean) {
+  return details.files.map((file) => ({
+    ...file,
+    path: displayRelativePath(file.path, cwd, windows),
+    ...(file.moveTo === undefined
+      ? {}
+      : { moveTo: displayRelativePath(file.moveTo, cwd, windows) }),
+  }));
+}
 function mutableDetails(details: ApplyEditsBatchDetails): MutableBatchDetails {
   return {
     ...details,
@@ -220,6 +229,7 @@ export function failedExecution(
   files: readonly UnreachedFile[] = [],
   cwd?: string,
   resolvePath?: (path: string, cwd: string) => string,
+  windows?: boolean,
 ): EditingExecution {
   const message = errorMessage(error);
   const details: ApplyEditsBatchDetails =
@@ -244,18 +254,23 @@ export function failedExecution(
   const corrections = correctionSummary(
     details.files.filter((file) => file.status === "applied"),
     cwd,
+    windows,
   );
   const summary =
     corrections === "" ? message : `${message}\n\nApplied corrections: ${corrections}.`;
   return { summary, details: mutableDetails({ ...details, error: summary }) };
 }
-function correctionSummary(files: readonly ApplyEditsDetails[], pathBase?: string): string {
+function correctionSummary(
+  files: readonly ApplyEditsDetails[],
+  pathBase?: string,
+  windows?: boolean,
+): string {
   const notes = files.flatMap((file) =>
     file.matches
       .filter((match) => match.strategy !== "exact" && match.replacements > 0)
       .map((match) => {
         const prefix =
-          pathBase === undefined ? "" : `${displayRelativePath(file.path, pathBase)}: `;
+          pathBase === undefined ? "" : `${displayRelativePath(file.path, pathBase, windows)}: `;
         const noun = file.operation === "patch" || file.operation === "move" ? "matches" : "edits";
         const more = match.lines.length > 8 || match.linesTruncated === true ? ", …" : "";
         return `${prefix}${noun}[${match.index}] used ${match.strategy} matching (start line${match.lines.length === 1 ? "" : "s"} ${match.lines.slice(0, 8).join(", ")}${more})`;
@@ -308,24 +323,29 @@ function warningSummary(files: readonly FileReceipt[]): string {
     omitted > 0 ? ` ${omitted} diff${omitted === 1 ? "" : "s"} omitted (diff budget).` : "";
   return diffNote + warningText;
 }
-export function describeBatch(details: ApplyEditsBatchDetails, cwd: string): EditingExecution {
-  const displayFiles = details.files.map((file) => ({
-    ...file,
-    path: displayRelativePath(file.path, cwd),
-    ...(file.moveTo === undefined ? {} : { moveTo: displayRelativePath(file.moveTo, cwd) }),
-  }));
-  const changed = displayFiles.filter((item) => item.operation !== "no_change");
+export function describeBatch(
+  details: ApplyEditsBatchDetails,
+  cwd: string,
+  windows?: boolean,
+): EditingExecution {
+  const displayed = displayFiles(details, cwd, windows);
+  const reported = mutableDetails(details);
+  const changed = displayed.filter((item) => item.operation !== "no_change");
   const preview = details.preview === true;
   if (changed.length === 0) {
     return {
       summary: `No change: ${details.files.length} file${details.files.length === 1 ? "" : "s"} already match.${preview ? " No files written (preview)." : ""}`,
-      details: mutableDetails(details),
+      details: reported,
     };
   }
-  const corrections = correctionSummary(details.files, details.files.length > 1 ? cwd : undefined);
+  const corrections = correctionSummary(
+    details.files,
+    details.files.length > 1 ? cwd : undefined,
+    windows,
+  );
   return {
     summary: `${changedDescription(changed, preview)}${corrections === "" ? "" : `; ${corrections}`}.${preview ? " No files written." : ""}${warningSummary(details.files)}`,
-    details: mutableDetails(details),
+    details: reported,
   };
 }
 
@@ -336,11 +356,13 @@ export class BatchReceipts {
   private readonly paths = new Map<string, "verified" | "uncertain">();
   private readonly cwd: string;
   private readonly preview: boolean;
+  private readonly windows: boolean | undefined;
   constructor(
     inputs: readonly MutationInput[],
     cwd: string,
     preview: boolean,
     resolvePath?: (path: string, cwd: string) => string,
+    windows?: boolean,
   ) {
     this.files = inputs.map((input) => ({
       stage: "unreached",
@@ -348,6 +370,7 @@ export class BatchReceipts {
     }));
     this.cwd = cwd;
     this.preview = preview;
+    this.windows = windows;
   }
   snapshot(): ApplyEditsBatchDetails {
     return {
@@ -492,7 +515,11 @@ export class BatchReceipts {
             .map(
               (item) =>
                 plans.get(item)?.displayPath ??
-                displayRelativePath(required(this.files[item]).evidence.path, this.cwd),
+                displayRelativePath(
+                  required(this.files[item]).evidence.path,
+                  this.cwd,
+                  this.windows,
+                ),
             )
             .join(", ")
         : "none";

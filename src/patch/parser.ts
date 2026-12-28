@@ -13,44 +13,70 @@ import {
   type SourceLine,
 } from "./source.ts";
 
-function isWindowsRoot(path: string): boolean {
-  return /^[A-Za-z]:[\\/]/u.test(path) || /^\\\\[^\\/]+[\\/][^\\/]+/u.test(path);
+const DRIVE_ROOT = /^[A-Za-z]:[\\/]/u;
+const UNC_ROOT = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/u;
+
+export function windowsRootLength(path: string): number {
+  if (DRIVE_ROOT.test(path)) {
+    return 3;
+  }
+  const unc = UNC_ROOT.exec(path);
+  return unc?.[0].length ?? (path.startsWith("\\") || path.startsWith("/") ? 1 : 0);
+}
+
+export function isWindowsPathStyle(path: string): boolean {
+  // A leading // is also valid POSIX syntax. Only infer unambiguous roots.
+  return DRIVE_ROOT.test(path) || (path.startsWith("\\\\") && UNC_ROOT.test(path));
 }
 
 /** Pure POSIX + Windows absolute-path check; Windows syntax only applies when `windows` is true. */
 export function isAbsolutePath(path: string, windows = false): boolean {
   if (windows) {
-    return isWindowsRoot(path) || path.startsWith("\\") || path.startsWith("/");
+    return windowsRootLength(path) > 0;
   }
   return path.startsWith("/");
 }
 
+function isHomePath(path: string, windows: boolean): boolean {
+  return path === "~" || path.startsWith("~/") || (windows && path.startsWith("~\\"));
+}
+
 /** Pure lexical path join matching `operationPath`; leaves `~`/`~/` unexpanded without a resolver. */
 export function resolvePatchPath(input: string, cwd: string): string {
-  const windows = isWindowsRoot(cwd);
-  if (input === "~" || input.startsWith("~/") || (windows && input.startsWith("~\\"))) {
+  const windows = isWindowsPathStyle(cwd);
+  if (isHomePath(input, windows)) {
     return input;
   }
   if (isAbsolutePath(input, windows)) {
     return input;
   }
   const sep = windows ? "\\" : "/";
-  const prefix = cwd.endsWith(sep) ? cwd : `${cwd}${sep}`;
+  const prefix = cwd.endsWith("/") || (windows && cwd.endsWith("\\")) ? cwd : `${cwd}${sep}`;
   return `${prefix}${input}`;
 }
 
 /** Pure portable display relativizer matching `displayPathFor` on POSIX and Windows. */
-export function displayRelativePath(path: string, cwd: string): string {
-  const sep = isWindowsRoot(cwd) ? "\\" : "/";
-  const prefix = cwd.endsWith(sep) ? cwd : `${cwd}${sep}`;
-  if (!path.startsWith(prefix)) {
+export function displayRelativePath(
+  path: string,
+  cwd: string,
+  windows = isWindowsPathStyle(cwd),
+): string {
+  const base = windows ? cwd.replaceAll("\\", "/") : cwd;
+  const prefix = base.endsWith("/") ? base : `${base}/`;
+  const matches = windows
+    ? path.slice(0, prefix.length).replaceAll("\\", "/").toLowerCase() === prefix.toLowerCase()
+    : path.startsWith(prefix);
+  if (!matches) {
     return path;
   }
   const display = path.slice(prefix.length);
   if (display.length === 0) {
     return ".";
   }
-  return display === "~" || display.startsWith("~/") ? `./${display}` : display;
+  if (isHomePath(display, windows)) {
+    return display.startsWith("~\\") ? `.\\${display}` : `./${display}`;
+  }
+  return display;
 }
 
 export const PATCH_GRAMMAR = String.raw`start: "*** Begin Patch" NL operation+ "*** End Patch" NL?
@@ -305,7 +331,7 @@ export function bindPatchPaths(
 ): string {
   const parsed = readPatch(input);
   validateText(cwd, "cwd");
-  const windows = isWindowsRoot(cwd);
+  const windows = isWindowsPathStyle(cwd);
   if (!isAbsolutePath(cwd, windows)) {
     throw new Error("cwd must be absolute");
   }

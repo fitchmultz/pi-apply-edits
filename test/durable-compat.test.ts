@@ -4,8 +4,9 @@ import { lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { copyJson } from "@earendil-works/chord/json";
 import {
   createModels,
@@ -33,21 +34,27 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
-import { FileError } from "@earendil-works/pi-durable/env";
+import { FileError, type ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import { CodingTools, createWriteTool } from "@earendil-works/pi-durable/tools";
+import * as durableTools from "@earendil-works/pi-durable/tools";
 import {
+  applyPatchInEnv,
   buildEditingSubject,
   createApplyEditsExtension,
   createApplyEditsTools,
   patchSchema,
+  replaceTextInEnv,
   withEnvMutationQueue,
+  writeFilesInEnv,
+  type EnvExecutionOptions,
 } from "../src/durable/index.ts";
 import { isRecord } from "../src/editing/contracts.ts";
 import { MAX_DIFF_LINES } from "../src/editing/diff.ts";
+import { getHostFileMutationQueues, runEnvToolExecution } from "../src/env/tool-runner.ts";
 import { PATCH_GRAMMAR } from "../src/patch/parser.ts";
 
 const modelIds = ["faux-1", "gemini-4-pro", "gemini-helium"];
+const { CodingTools, createWriteTool } = durableTools;
 const done = fauxAssistantMessage("done");
 const call = (name: string, args: JsonObject) =>
   fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
@@ -292,6 +299,124 @@ nodeTest("QuickJS edits through Durable and replace_text keep both updates", asy
     assert.equal(await readFile(path, "utf8"), "ALPHA BETA");
   }
 });
+
+nodeTest("direct edits accept a host queue requiring the full Durable ExecutionEnv", async (t) => {
+  const { cwd, env: local } = await chat(t, []);
+  const env: ExecutionEnv = local;
+  const path = join(cwd, "file");
+  const reservations: string[][] = [];
+  function hostFileMutationQueues<T>(
+    target: ExecutionEnv,
+    paths: readonly string[],
+    fn: () => Promise<T>,
+    ctx: Context,
+  ): Promise<T> {
+    assert.equal(target, env);
+    assert.equal(ctx.abortSignal, undefined);
+    reservations.push([...paths]);
+    return fn();
+  }
+  const options: EnvExecutionOptions<ExecutionEnv> = { hostFileMutationQueues };
+  assert.equal(
+    getHostFileMutationQueues({ withFileMutationQueues: hostFileMutationQueues }),
+    hostFileMutationQueues,
+  );
+  assert.equal(getHostFileMutationQueues({ withFileMutationQueues: false }), undefined);
+  assert.equal(getHostFileMutationQueues({}), undefined);
+  const created = await writeFilesInEnv(
+    env,
+    {
+      files: [{ path, mode: "create", content: original }],
+    },
+    options,
+  );
+  assert.equal(created.details.error, undefined);
+  assert.deepEqual(created.details.modifiedFiles, [path]);
+  assert.equal(await readFile(path, "utf8"), original);
+  const edited = await replaceTextInEnv(
+    env,
+    {
+      files: [{ path, edits: [{ oldText: "old", newText: "new" }] }],
+    },
+    { hostFileMutationQueues },
+  );
+  assert.equal(edited.details.error, undefined);
+  assert.deepEqual(edited.details.modifiedFiles, [path]);
+  assert.equal(await readFile(path, "utf8"), changed);
+  const input = patch("*** Delete File: file");
+  const preview = await runEnvToolExecution(
+    "apply_patch",
+    { input, preview: true },
+    { env, hostFileMutationQueues },
+  );
+  assert.equal(preview.details.error, undefined);
+  assert.equal(await readFile(path, "utf8"), changed);
+  const deleted = await applyPatchInEnv(env, input, false, { hostFileMutationQueues });
+  assert.equal(deleted.details.error, undefined);
+  assert.deepEqual(deleted.details.modifiedFiles, [path]);
+  await assert.rejects(lstat(path), { code: "ENOENT" });
+  assert.deepEqual(reservations, [[path], [path], [path], [path]]);
+});
+
+nodeTest(
+  "replace_text waits for a concurrent Durable write before reading the new bytes",
+  { timeout: 5000 },
+  async (t) => {
+    const exports: Readonly<Record<string, unknown>> = durableTools;
+    const sharedQueue = typeof exports["withFileMutationQueues"] === "function";
+    const editing = sharedQueue
+      ? defineExtension({ name: "unwrapped", tools: createApplyEditsTools() })
+      : createApplyEditsExtension();
+    const { root, cwd, env, turn } = await chat(t, [CodingTools, editing], { codemode: true });
+    const path = join(cwd, "file");
+    await writeFile(path, "initial\n");
+    const writing: PromiseWithResolvers<void> = Promise.withResolvers();
+    const lookup: PromiseWithResolvers<void> = Promise.withResolvers();
+    const waiting: PromiseWithResolvers<void> = Promise.withResolvers();
+    const reader = t.mock.method(env, "openBinaryReader");
+    const write = env.writeFile.bind(env);
+    env.writeFile = async (target, content, ctx) => {
+      if (content === original) {
+        writing.resolve();
+        await waiting.promise;
+      }
+      return write(target, content, ctx);
+    };
+    const absolute = env.absolutePath.bind(env);
+    env.absolutePath = async (target, ctx) => {
+      if (target === "./file") {
+        await writing.promise;
+        lookup.resolve();
+      }
+      return absolute(target, ctx);
+    };
+    const running = turn("codemode", {
+      code: `
+        await Promise.all([
+          tools.write({ path: "file", content: ${JSON.stringify(original)} }),
+          tools.replace_text({ files: [{ path: "./file", edits: [{ oldText: "old", newText: "new" }] }] }),
+        ]);
+        return true;
+      `,
+    });
+    try {
+      await lookup.promise;
+      await delay(25);
+      assert.equal(reader.mock.callCount(), 0, "replace_text read before write published");
+      assert.equal(await readFile(path, "utf8"), "initial\n");
+    } finally {
+      waiting.resolve();
+      await running;
+    }
+    assert(reader.mock.callCount() > 0);
+    const { calls } = scriptOutput(await lastResult(root));
+    assert.deepEqual(
+      calls.map((row) => row.status),
+      ["ok", "ok"],
+    );
+    assert.equal(await readFile(path, "utf8"), changed);
+  },
+);
 
 nodeTest("a Durable write wrapper can already own the queue", { timeout: 5000 }, async (t) => {
   const owner = defineExtension({
