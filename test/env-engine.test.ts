@@ -968,6 +968,66 @@ nodeTest(
 );
 
 nodeTest(
+  "ExecutionEnv rejects files over the 16 MiB read budget before allocating or streaming bytes",
+  async (t) => {
+    const { cwd, local } = await setup(t);
+    await writeFile(join(cwd, "huge.txt"), before, "utf8");
+    let readCalls = 0;
+    const wrapped = new Proxy(local, {
+      get(target, prop): unknown {
+        if (prop === "openBinaryReader") {
+          return async (
+            path: string,
+            options: { noFollow?: boolean } | undefined,
+            context: Parameters<EnvExecutionEnv["openBinaryReader"]>[2],
+          ) => {
+            const opened = await target.openBinaryReader(path, options, context);
+            if (!opened.ok) {
+              return opened;
+            }
+            return {
+              ok: true as const,
+              value: {
+                info: () =>
+                  Promise.resolve({
+                    ok: true as const,
+                    value: {
+                      name: "huge.txt",
+                      path,
+                      kind: "file" as const,
+                      size: 16 * 1024 * 1024 + 1,
+                      mtimeMs: 1,
+                    },
+                  }),
+                read: (
+                  offset: number,
+                  length: number,
+                  ctx: Parameters<EnvExecutionEnv["openBinaryReader"]>[2],
+                ) => {
+                  readCalls += 1;
+                  return opened.value.read(offset, length, ctx);
+                },
+                close: (ctx: Parameters<EnvExecutionEnv["openBinaryReader"]>[2]) =>
+                  opened.value.close(ctx),
+              },
+            };
+          };
+        }
+        const value: unknown = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const result = await replaceTextInEnv(
+      wrapped,
+      { files: [edit("huge.txt")], preview: true },
+      { context: createDefaultEnvContext() },
+    );
+    assert.equal(readCalls, 0);
+    receipt(result, ["failed"], [], /16777216-byte limit/u);
+  },
+);
+
+nodeTest(
   "Roam and the portable source graph contain no Node globals, host dependencies, or dynamic loading",
   async () => {
     const roots = ["roam/plugin.ts", "roam/server.ts", "roam/worker.ts", "roam/web.tsx"];

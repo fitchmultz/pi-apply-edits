@@ -1,4 +1,4 @@
-import { PublicationError, errorMessage, required } from "../editing/contracts.ts";
+import { PublicationError, errorMessage } from "../editing/contracts.ts";
 import {
   throwIfEnvAborted,
   type EnvContext,
@@ -7,6 +7,12 @@ import {
   type EnvFileInfo,
 } from "./types.ts";
 
+/**
+ * Maximum file size read into memory for an `ExecutionEnv` edit (16 MiB).
+ * Grounded in bounded Durable/Roam worker memory (128 MiB isolate budget with
+ * full-file decode/edit/diff expansion) and `pi-env`'s 16 MiB frame ceiling.
+ */
+const MAX_ENV_FILE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 1024 * 1024;
 
 export interface EnvFileSnapshot {
@@ -50,19 +56,6 @@ export function assertRegularKind(info: EnvFileInfo, displayPath: string, action
       `Target is a directory, not a regular file: ${displayPath}. No changes were written.`,
     );
   }
-}
-
-function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
-  if (chunks.length === 1) {
-    return required(chunks[0]);
-  }
-  const merged = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
 }
 
 function readErrorForOpen(code: EnvFileErrorCode, displayPath: string, cause: unknown): Error {
@@ -109,7 +102,12 @@ export async function readRegularFileBytes(
     if (initial.value.kind !== "file") {
       throw new Error(`Target is not a regular file: ${displayPath}. No changes were written.`);
     }
-    const chunks: Uint8Array[] = [];
+    if (initial.value.size > MAX_ENV_FILE_BYTES) {
+      throw new Error(
+        `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${initial.value.size} bytes): ${displayPath}. No changes were written.`,
+      );
+    }
+    const bytes = new Uint8Array(initial.value.size);
     let totalBytes = 0;
     while (totalBytes < initial.value.size) {
       throwIfEnvAborted(context.abortSignal);
@@ -121,8 +119,19 @@ export async function readRegularFileBytes(
       if (read.value.byteLength === 0) {
         break;
       }
-      totalBytes += read.value.byteLength;
-      chunks.push(read.value);
+      const nextTotal = totalBytes + read.value.byteLength;
+      if (nextTotal > MAX_ENV_FILE_BYTES) {
+        throw new Error(
+          `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit: ${displayPath}. No changes were written.`,
+        );
+      }
+      if (nextTotal > bytes.byteLength) {
+        throw new Error(
+          `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
+        );
+      }
+      bytes.set(read.value, totalBytes);
+      totalBytes = nextTotal;
     }
     const after = await reader.info(context);
     if (!after.ok) {
@@ -133,7 +142,7 @@ export async function readRegularFileBytes(
         `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
       );
     }
-    return { info: after.value, bytes: concatChunks(chunks, totalBytes) };
+    return { info: after.value, bytes };
   } finally {
     await reader.close(context);
   }
