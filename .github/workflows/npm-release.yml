@@ -50,9 +50,7 @@ jobs:
       fork-ref: ${{ needs.plan.outputs.fork-ref }}
       workflow-path: '.github/workflows/pi-compatibility.yml'
       required-lanes: >-
-        [{"os":"macos-latest","host":"official","node":"24"},
-         {"os":"macos-latest","host":"official","node":"26"},
-         {"os":"ubuntu-latest","host":"fork","node":"24"},
+        [{"os":"macos-latest","host":"official","node":"26"},
          {"os":"ubuntu-latest","host":"fork","node":"26"}]
 
   checks:
@@ -82,7 +80,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           check-latest: true
           package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
