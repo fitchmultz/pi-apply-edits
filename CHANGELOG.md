@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 1.1.37 - 2026-12-28
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: migrate to FitchHub standards v1.5 / v6.2 (#208) ([7cf724f](https://github.com/fitchmultz/pi-apply-edits/commit/7cf724f5865da152a9c3a1e672ecd1d8c5171673))
+
+### What's Changed
+
+- chore: migrate to FitchHub standards v1.5 / v6.2 by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/208
+- feat: add Pi Durable and Pi Roam compatibility across Vanilla and Fitch runtimes by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/209
+- feat(env,durable,roam): adopt FileInfo.mode, ExecutionEnv.os, and host withFileMutationQueues by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/210
+- fix: end-to-end audit remediation across local fs, ExecutionEnv, TUI, and Pi Roam by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/211
+- chore(ci): qualify Node 26 only and drop Node 24 lanes by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/212
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.36...v1.1.37
+
 ## 1.1.36 - 2026-12-27
 
 <!-- npm-release:unreleased:start -->
