@@ -10,13 +10,26 @@ import {
 } from "../editing/ambiguity.ts";
 import { MAX_REPORTED_FAILURES } from "../editing/contracts.ts";
 import { failedMatchPercentage } from "../editing/similarity.ts";
-import { utf8ByteLength } from "../editing/text.ts";
+import { normalizeTypography, utf8ByteLength } from "../editing/text.ts";
 import { closestPatchWindow } from "./similarity.ts";
 
 const NUMERIC_HEADER_HINT =
   "\nUnified-diff line numbers are not anchors. Use bare @@ with unique context or @@ followed by a literal source line.";
 export const UNIFIED_DIFF_ANCHOR = /^-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@(?:\s+(\S.*)?)?$/;
 const DISTINCTIVE_ANCHOR = /[\p{L}\p{N}]/u;
+const trimEnd = (text: string): string => text.replace(/\p{White_Space}+$/u, "");
+const trim = (text: string): string => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+const eofNormalizers = [trimEnd, trim, (text: string) => trim(normalizeTypography(text))];
+
+function eofLinesAgree(actual: string, requested: string, correctionsEnabled: boolean): boolean {
+  if (actual === requested) {
+    return true;
+  }
+  return (
+    correctionsEnabled &&
+    eofNormalizers.some((normalize) => normalize(actual) === normalize(requested))
+  );
+}
 
 export interface DiagnosticScope {
   /** Zero-based search start and one-based number of the last consumed line. */
@@ -156,9 +169,13 @@ function eofTailContext(
   source: readonly string[],
   pattern: readonly string[],
   start: number,
+  correctionsEnabled: boolean,
 ): string {
   const actual = source.slice(start);
-  const firstDiff = actual.findIndex((line, index) => line !== pattern[index]);
+  const firstDiff = actual.findIndex((line, index) => {
+    const expected = pattern[index];
+    return expected === undefined || !eofLinesAgree(line, expected, correctionsEnabled);
+  });
   const ended = firstDiff === -1;
   const diff = ended ? actual.length : firstDiff;
   const excerpt = focusedExcerpt(actual, pattern, diff, EXCERPT_BYTES);
@@ -177,6 +194,7 @@ function currentScope(
   pattern: readonly string[],
   scope: DiagnosticScope,
   closest: ClosestHint | undefined,
+  correctionsEnabled: boolean,
 ): string {
   const start = effectiveScopeStart(source.length, pattern.length, scope);
   if (start >= source.length) {
@@ -187,7 +205,7 @@ function currentScope(
     return header + closest.text;
   }
   if (scope.eof) {
-    return header + eofTailContext(source, pattern, start);
+    return header + eofTailContext(source, pattern, start, correctionsEnabled);
   }
   return (
     header +
@@ -387,6 +405,7 @@ export function missingPatchMessage(
   scope: DiagnosticScope,
   { patternLimited, scopeLimited, earlierMatch }: MissingEvidence,
 ): string {
+  const correctionsEnabled = !patternLimited && !scopeLimited;
   const location = missingLocation(scope);
   const numeric = scope.numericHeader === true ? NUMERIC_HEADER_HINT : "";
   const nearest =
@@ -407,7 +426,7 @@ export function missingPatchMessage(
     orderingHint(scope, earlierMatch, pattern.length) +
     sizeHint(patternLimited, scopeLimited, scanSkipped) +
     `\nRequested text:\n${request.text}` +
-    currentScope(source, pattern, scope, closest) +
+    currentScope(source, pattern, scope, closest, correctionsEnabled) +
     `\n${retry}`
   );
 }

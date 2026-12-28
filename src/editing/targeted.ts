@@ -95,6 +95,7 @@ interface EditLocation {
   readonly path: string;
   readonly index: number;
   readonly report: boolean;
+  readonly appliedEarlier: boolean;
 }
 /** The ordered loop still counts this failure, but will never display its evidence. */
 function requireDiagnostic(location: EditLocation): void {
@@ -134,12 +135,12 @@ function assertUniqueRange(
   const allNote = field === "oldText" ? "endText ranges do not support all: true. " : "";
   throw new Error(
     `${ambiguityHeader(match, location, field)} Add enough surrounding text to make the range ${direction} unique. ${allNote}No changes were written.` +
-      orderedEditState(location.index) +
+      orderedEditState(location.appliedEarlier) +
       targetedAmbiguity(
         content,
         match,
         rangeStart?.matchEnd ?? 0,
-        field === "endText" ? "endText" : "replace",
+        field === "endText" ? "endText" : "range-start",
       ),
   );
 }
@@ -173,13 +174,13 @@ function endMatchAfter(
       );
       if (suffix !== undefined) {
         throw new Error(
-          `edits[${location.index}].endText already matches the end of oldText in ${location.path} (oldText line ${start.line}, endText line ${suffix.line}), with no match after oldText. Omit endText to replace oldText alone, or use a distinct endText after it.${orderedEditState(location.index)} No changes were written.`,
+          `edits[${location.index}].endText already matches the end of oldText in ${location.path} (oldText line ${start.line}, endText line ${suffix.line}), with no match after oldText. Omit endText to replace oldText alone, or use a distinct endText after it.${orderedEditState(location.appliedEarlier)} No changes were written.`,
         );
       }
       const first = required(earlier.replacements[0]);
       if (first.matchEnd <= offset) {
         throw new Error(
-          `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${first.line}).${orderedEditState(location.index)} No changes were written.`,
+          `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${first.line}).${orderedEditState(location.appliedEarlier)} No changes were written.`,
         );
       }
     }
@@ -261,7 +262,7 @@ function assertUnique(
   requireDiagnostic(location);
   throw new Error(
     `${ambiguityHeader(match, location, "oldText")} Add enough surrounding text to make it unique, or set all: true only when every match should change. No changes were written.` +
-      orderedEditState(location.index) +
+      orderedEditState(location.appliedEarlier) +
       targetedAmbiguity(content, match, 0, ambiguityMode(mode)),
   );
 }
@@ -331,7 +332,7 @@ function identicalPairDetail(
 ): AppliedEditDetail {
   const match = document.findPresence(edit.oldText);
   if (match.strategy === "missing") {
-    const state = location.index > 0 ? " after the preceding edits" : "";
+    const state = location.appliedEarlier ? " after the preceding edits" : "";
     throw new Error(
       `edits[${location.index}] ${IDENTICAL_PAIR}, and its oldText was not found in ${location.path}${state}. No changes were written.`,
     );
@@ -590,14 +591,20 @@ function sequentialReplacements(
   const matches: AppliedEditDetail[] = [];
   const failures: EditFailure[] = [];
   let totalFailures = 0;
+  let appliedEarlier = false;
   for (const [index, edit] of edits.entries()) {
     try {
       const location = {
         path: displayPath,
         index,
         report: failures.length < MAX_REPORTED_FAILURES,
+        appliedEarlier,
       };
-      matches.push(runEditStep(document, edit, location, maxResultLength));
+      const detail = runEditStep(document, edit, location, maxResultLength);
+      matches.push(detail);
+      if (detail.replacements > 0) {
+        appliedEarlier = true;
+      }
     } catch (error) {
       if (error instanceof EditExpansionError) {
         throw error;
@@ -613,7 +620,7 @@ function sequentialReplacements(
   }
   if (document.text === original && matches.some((match) => match.replacements > 0)) {
     throw new Error(
-      `The ordered edits cancel each other out in ${displayPath}; No changes were written.`,
+      `The ordered edits cancel each other out in ${displayPath}. No changes were written.`,
     );
   }
   return { text: document.text, matches };

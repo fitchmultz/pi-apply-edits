@@ -208,7 +208,12 @@ export function distinguishingLines(matches: AmbiguousMatches): string {
   return [...above, ...below].join("\n");
 }
 
-export type AmbiguityMode = "replace" | "endText" | "insert-before" | "insert-after";
+export type AmbiguityMode =
+  | "replace"
+  | "range-start"
+  | "endText"
+  | "insert-before"
+  | "insert-after";
 
 interface TargetedScope {
   readonly content: string;
@@ -405,7 +410,8 @@ function prefixRetryIsFaithful(
     return true;
   }
   const rawPrefix = scope.content.slice(anchor.start, item.matchStart);
-  const newText = scope.mode === "replace" ? rawPrefix + item.text : item.text;
+  const newText =
+    scope.mode === "replace" || scope.mode === "range-start" ? rawPrefix + item.text : item.text;
   return retryReplacementIsFaithful(scope.content, anchor.start, newText);
 }
 
@@ -499,12 +505,9 @@ function boundedNewTextRecipe(
   match: MatchResult,
   line: number,
   newText: string,
-  side: "prefix" | "suffix" | "insert",
+  side: "prefix" | "suffix",
 ): string {
-  const guidance =
-    side === "insert"
-      ? "Match the candidate's indentation in newText."
-      : `Preserve the ${side}${match.strategy === "indent-normalized" ? " and match the candidate's indentation" : ""} in newText.`;
+  const guidance = `Preserve the ${side}${match.strategy === "indent-normalized" ? " and match the candidate's indentation" : ""} in newText.`;
   if (newText.length > EXCERPT_BYTES || utf8ByteLength(newText) > EXCERPT_BYTES) {
     return guidance;
   }
@@ -533,7 +536,7 @@ function formatPrefix(
   }
   const retry = `Retry for line ${line}: ${anchor}`;
   const recipe =
-    scope.mode === "replace"
+    scope.mode === "replace" || scope.mode === "range-start"
       ? `${retry}\n${boundedNewTextRecipe(match, line, rawPrefix + item.text, "prefix")}`
       : retry;
   return depth === 0 || utf8ByteLength(prefix) + utf8ByteLength(anchor) > EXCERPT_BYTES
@@ -562,7 +565,7 @@ function missingPrefix(
     const newText = item.text + scope.content.slice(item.matchEnd, suffix.end);
     return `${missing}\nSuffix retry for line ${item.line}: ${suffix.encoded}\n${boundedNewTextRecipe(match, item.line, newText, "suffix")}`;
   }
-  // A suffix would shift a range end or an insert-after position.
+  // A suffix would shift a range start, range end, or insert-after position.
   return `${missing}\nContext for line ${item.line} (not a retry string): ${suffix.encoded}`;
 }
 
@@ -574,24 +577,17 @@ function ambiguityGuidance(mode: AmbiguityMode): string {
       return 'Use a retry string as oldText with insert: "after" without changing newText:';
     case "insert-before":
       return 'Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:';
+    case "range-start":
     case "replace":
       return "Use a retry string as oldText and keep the added prefix in newText:";
   }
 }
 
-function insertBeforeRetry(match: MatchResult, item: Replacement, anchor: VerifiedAnchor): string {
-  const retry = `Retry for line ${item.line}: ${anchor.encoded}`;
-  return match.strategy === "indent-normalized"
-    ? `${retry}\n${boundedNewTextRecipe(match, item.line, item.text, "insert")}`
-    : retry;
+function insertBeforeRetry(item: Replacement, anchor: VerifiedAnchor): string {
+  return `Retry for line ${item.line}: ${anchor.encoded}`;
 }
 
-function insertBeforeGuidance(match: MatchResult, suffixOnly: boolean): string {
-  if (match.strategy === "indent-normalized") {
-    return suffixOnly
-      ? 'Use a suffix retry string as oldText with insert: "before" and follow the newText guidance for line N:'
-      : 'Use each suffix Retry for line N directly as oldText with insert: "before" and follow the newText guidance for line N:';
-  }
+function insertBeforeGuidance(suffixOnly: boolean): string {
   return suffixOnly
     ? 'Use a suffix retry string as oldText with insert: "before" without changing newText:'
     : 'Use each suffix Retry for line N directly as oldText with insert: "before" without changing newText:';
@@ -620,7 +616,7 @@ export function targetedAmbiguity(
   const hints = listed.map((item, index) => {
     const suffix = suffixes[index];
     if (suffixOnly && suffix !== undefined) {
-      return insertBeforeRetry(match, item, suffix);
+      return insertBeforeRetry(item, suffix);
     }
     const lines = context[index];
     const minimumDepth =
@@ -632,11 +628,11 @@ export function targetedAmbiguity(
             (other, depth) => depth < lines.length && lines[depth] === context[other]?.[depth],
           ) + 1;
     const hint = prefixHint(scope, match, item, minimumDepth);
-    return suffix === undefined ? hint : `${hint}\n${insertBeforeRetry(match, item, suffix)}`;
+    return suffix === undefined ? hint : `${hint}\n${insertBeforeRetry(item, suffix)}`;
   });
-  let guidance = suffixOnly ? insertBeforeGuidance(match, true) : ambiguityGuidance(mode);
+  let guidance = suffixOnly ? insertBeforeGuidance(true) : ambiguityGuidance(mode);
   if (!suffixOnly && hasSuffix && mode === "insert-before") {
-    guidance = `${ambiguityGuidance(mode)}\n${insertBeforeGuidance(match, false)}`;
+    guidance = `${ambiguityGuidance(mode)}\n${insertBeforeGuidance(false)}`;
   }
   return (
     `\n${guidance}\n${hints.join("\n")}` + (more > 0 ? `\n${more} more matches not shown.` : "")

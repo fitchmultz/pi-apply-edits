@@ -26,19 +26,21 @@ interface MissingEdit {
   readonly field?: "oldText" | "endText";
   readonly mode?: "replace" | "insert" | "range" | undefined;
   readonly correctionSkipped?: boolean;
+  readonly appliedEarlier?: boolean;
   /** Zero-based offset into content where the search scope begins (used for endText after oldText). */
   readonly searchFromOffset?: number;
 }
-export function orderedEditState(index: number): string {
-  return index > 0
+export function orderedEditState(appliedEarlier: boolean): string {
+  return appliedEarlier
     ? "\nExcerpts and line numbers below describe the in-memory state after preceding edits; this state has not been written to disk. Keep preceding edits when retrying the complete ordered request."
     : "";
 }
 export function missingEditMessage(content: string, edit: MissingEdit): string {
   const field = edit.field ?? "oldText";
   const mode = edit.mode ?? "replace";
+  const appliedEarlier = edit.appliedEarlier === true;
   const alreadyPresent = alreadyPresentHint(content, edit, field, mode);
-  const state = orderedEditState(edit.index);
+  const state = orderedEditState(appliedEarlier);
   const budget =
     edit.correctionSkipped === true
       ? `\nCorrected matching was skipped because its size or work budget was exceeded. Use exact ${field} or a smaller search block.`
@@ -48,7 +50,7 @@ export function missingEditMessage(content: string, edit: MissingEdit): string {
     edit.oldText,
     edit.searchFromOffset ?? 0,
     field,
-    edit.index > 0,
+    appliedEarlier,
   );
   return `Could not find edits[${edit.index}].${field} in ${edit.path}.${state}${budget}${alreadyPresent}${hint}\nNo changes were written.`;
 }
@@ -58,7 +60,7 @@ function alreadyPresentHint(
   field: "oldText" | "endText",
   mode: "replace" | "insert" | "range",
 ): string {
-  if (field === "endText" || mode === "insert" || edit.newText.length === 0) {
+  if (field === "endText" || mode === "insert" || mode === "range" || edit.newText.length === 0) {
     return "";
   }
   const offsets = findOccurrences(content, edit.newText, 7);
@@ -135,7 +137,7 @@ function fileHeadHint(
   content: string,
   scoped: boolean,
   field: "oldText" | "endText",
-  ordered: boolean,
+  appliedEarlier: boolean,
 ): string {
   if (content.length === 0) {
     if (scoped) {
@@ -143,18 +145,18 @@ function fileHeadHint(
         field === "endText"
           ? "\nNo text remains after oldText. Check the range start and end."
           : "\nSearch scope is empty. Check the search start.";
-      return ordered
+      return appliedEarlier
         ? `${message} Keep preceding edits when retrying the complete ordered request; do not re-read disk.`
         : message;
     }
-    return ordered
+    return appliedEarlier
       ? "\nFile is empty after the preceding edits in memory. Keep preceding edits and retry against the in-memory state; do not re-read disk."
       : "\nFile is empty. Re-read the target area and retry with the current text.";
   }
   const scopeLabel =
     field === "endText" ? "Text after oldText starts with" : "Search scope starts with";
   const label = scoped ? scopeLabel : "File starts with";
-  const guidance = ordered
+  const guidance = appliedEarlier
     ? "Use the in-memory excerpt above and keep preceding edits when retrying the complete ordered request; do not re-read disk."
     : "Re-read the target area and retry with the current text.";
   return `\n${label}:\n${headExcerpt(content)}\n${guidance}`;
@@ -335,13 +337,13 @@ function missingHint(
   search: string,
   searchFromOffset: number,
   field: "oldText" | "endText",
-  ordered: boolean,
+  appliedEarlier: boolean,
 ): string {
   const { scoped, lineOffset } = scopeDiagnosticContent(content, searchFromOffset);
   const lines =
     scoped.length <= FUZZY_CONTENT_CHARS ? diagnosticLines(scoped, FUZZY_CONTENT_LINES) : undefined;
   if (lines === undefined) {
-    return ordered
+    return appliedEarlier
       ? "\nSimilarity search was skipped because the file exceeds the size limit. Keep preceding edits and retry with exact text against the in-memory state; do not re-read disk."
       : "\nSimilarity search was skipped because the file exceeds the size limit. Re-read the target area and retry with exact text.";
   }
@@ -354,7 +356,7 @@ function missingHint(
       ? findClosestBlock({ content: lines, search: pattern }, lineOffset)
       : undefined;
   return closest === undefined
-    ? fileHeadHint(scoped, searchFromOffset > 0, field, ordered)
+    ? fileHeadHint(scoped, searchFromOffset > 0, field, appliedEarlier)
     : closestBlockHint(closest, field);
 }
 function findClosestBlock(

@@ -1339,6 +1339,48 @@ nodeTest("truncated EOF tails report the actual final source line", () => {
   );
 });
 
+nodeTest("EOF tail diagnostics compare with the corrections allowed for the scope", () => {
+  const original =
+    Array.from({ length: 20 }, (_, i) =>
+      i === 14 ? "const step15 = loadActual(15);" : `const step${i + 1} = load(${i + 1});`,
+    ).join("\n") + "\n";
+  const pattern = Array.from({ length: 20 }, (_, i) => {
+    const line =
+      i === 14 ? "const step15 = loadExpected(15);" : `const step${i + 1} = load(${i + 1});`;
+    return i === 0 ? `${line}  ` : line;
+  });
+  const body =
+    "@@\n" + pattern.map((line) => `-${line}`).join("\n") + "\n+updated\n*** End of File";
+  assert.throws(
+    () => apply(original, body),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /First difference at line 15\./);
+      assert.doesNotMatch(error.message, /First difference at line 1\./);
+      return true;
+    },
+  );
+
+  const longOriginal = Array.from({ length: 201 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+  const longBody =
+    "@@\n" +
+    Array.from({ length: 201 }, (_, i) => {
+      if (i === 0) {
+        return "-line 1  ";
+      }
+      return i === 1 ? "-line 2 changed" : `-line ${i + 1}`;
+    }).join("\n") +
+    "\n+updated\n*** End of File";
+  assert.throws(
+    () => apply(longOriginal, longBody),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /First difference at line 1\./);
+      return true;
+    },
+  );
+});
+
 nodeTest("actual edits and context-only chunks consume original lines in source order", () => {
   for (const patch of [
     "@@\n-b\n+B\n@@\n-a\n+A", // reversed
