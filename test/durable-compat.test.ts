@@ -18,7 +18,6 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
-  type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { InlineCodemodeSandbox, loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import {
@@ -252,7 +251,7 @@ nodeTest("missing api.env is a clean tool failure, even for an absolute local pa
   await assert.rejects(lstat(path), { code: "ENOENT" });
 });
 
-function scriptOutput(result: ToolResultMessage) {
+function scriptOutput(result: Awaited<ReturnType<typeof lastResult>>) {
   assert.equal(result.toolName, "codemode");
   assert.equal(result.isError, false, JSON.stringify(result.content));
   const output = result.content.at(-1);
