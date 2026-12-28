@@ -79,6 +79,7 @@ import {
   fileSectionLabelKey,
   fileStatusKey,
   linesOf,
+  moveHeader,
   parseBatchDetails,
   parseUnifiedDiff,
   reconstructBatchDetails,
@@ -2366,8 +2367,14 @@ nodeTest(
       undefined,
     );
     assert.equal(messages.render(messages.message("canceled")), "Canceled");
-    assert.equal(messages.message("movedTo").key, "movedTo");
-    assert.equal(messages.render(messages.message("movedTo")), "moved to");
+    const movedToLabel = messages.render(messages.message("movedTo"));
+    assert.deepEqual(moveHeader({ moveTo: "src/new.ts" }, movedToLabel), {
+      arrow: "→",
+      arrowAriaHidden: true,
+      hiddenLabel: "moved to ",
+      target: "src/new.ts",
+    });
+    assert.equal(moveHeader({ moveTo: undefined }, movedToLabel), undefined);
   },
 );
 
@@ -2435,6 +2442,26 @@ nodeTest(
     assert.equal(diffLineAt(signedDiff.lines, 2).kind, "remove");
     assert.equal(diffLineAt(signedDiff.lines, 3).kind, "add");
     assert.equal(diffLineAt(signedDiff.lines, 3).line, undefined);
+    const addedTrailingDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [{ path: "src/a.ts", edits: [{ oldText: "alpha", newText: "alpha\n" }] }],
+      }),
+    );
+    assert.equal(
+      fileAt(addedTrailingDetails, 0).diff,
+      "@@\n-alpha\n\\ No newline at end of file\n+alpha",
+    );
+    const removedTrailingDetails = reconstructed(
+      "replace_text",
+      makeToolCall("replace_text", {
+        files: [{ path: "src/a.ts", edits: [{ oldText: "alpha\n", newText: "alpha" }] }],
+      }),
+    );
+    assert.equal(
+      fileAt(removedTrailingDetails, 0).diff,
+      "@@\n-alpha\n+alpha\n\\ No newline at end of file",
+    );
 
     const writeDetails = reconstructed(
       "write_files",

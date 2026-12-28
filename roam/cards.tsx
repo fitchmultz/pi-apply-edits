@@ -25,6 +25,7 @@ import {
   fileSectionLabelKey,
   fileStatusKey,
   linesOf,
+  moveHeader,
   parseBatchDetails,
   type ParsedDiffLine,
   type ParsedFileReceipt,
@@ -380,6 +381,7 @@ function FileDiffBlock({
 function FilePathHeader({ file }: { readonly file: ParsedFileReceipt }): ReactNode {
   const { t } = useMessages(messages);
   const rules = filePathRules(file);
+  const move = moveHeader(file, t("movedTo"));
   return (
     <div className={styles.pathGroup}>
       {rules.linkSource ? (
@@ -387,16 +389,16 @@ function FilePathHeader({ file }: { readonly file: ParsedFileReceipt }): ReactNo
       ) : (
         <span className={styles.pathText}>{file.path}</span>
       )}
-      {file.moveTo === undefined ? null : (
+      {move === undefined ? null : (
         <>
-          <span aria-hidden="true" className={styles.moveArrow}>
-            {"→"}
+          <span aria-hidden={move.arrowAriaHidden} className={styles.moveArrow}>
+            {move.arrow}
           </span>
-          <span className={styles.srOnly}>{`${t("movedTo")} `}</span>
+          <span className={styles.srOnly}>{move.hiddenLabel}</span>
           {rules.linkTarget ? (
-            <LinkedPath path={file.moveTo} />
+            <LinkedPath path={move.target} />
           ) : (
-            <span className={styles.pathText}>{file.moveTo}</span>
+            <span className={styles.pathText}>{move.target}</span>
           )}
         </>
       )}

@@ -249,10 +249,18 @@ export function parseBatchDetails(details: unknown): ParsedBatchDetails | undefi
 
 type RequestedOperation = "edit" | "rewrite" | "create" | "patch" | "delete" | "move";
 
-interface RequestedFile {
+interface RequestedFileMeta {
   readonly path: string;
   readonly operation: RequestedOperation;
   readonly moveTo: string | undefined;
+}
+
+interface RequestedBatchMeta {
+  readonly preview: boolean;
+  readonly files: readonly RequestedFileMeta[];
+}
+
+interface RequestedFile extends RequestedFileMeta {
   readonly diff: string;
   readonly content: string | undefined;
 }
@@ -271,9 +279,27 @@ function textLines(text: string): readonly string[] {
   return trimmed.split("\n");
 }
 
+function hasTrailingNewline(text: string): boolean {
+  return text.replaceAll("\r\n", "\n").replaceAll("\r", "\n").endsWith("\n");
+}
+
 function signedReplacementDiff(oldText: string, newText: string): string {
-  const removed = textLines(oldText).map((line) => `-${line}`);
-  const added = textLines(newText).map((line) => `+${line}`);
+  const oldLines = textLines(oldText);
+  const newLines = textLines(newText);
+  const removed = oldLines.map((line) => `-${line}`);
+  const added = newLines.map((line) => `+${line}`);
+  const sameLines =
+    oldLines.length === newLines.length &&
+    oldLines.every((line, index) => line === newLines[index]);
+  if (oldText !== newText && sameLines) {
+    const oldTrailing = hasTrailingNewline(oldText);
+    const newTrailing = hasTrailingNewline(newText);
+    if (!oldTrailing && newTrailing && removed.length > 0) {
+      removed.push("\\ No newline at end of file");
+    } else if (oldTrailing && !newTrailing && added.length > 0) {
+      added.push("\\ No newline at end of file");
+    }
+  }
   return ["@@", ...removed, ...added].join("\n");
 }
 
@@ -426,6 +452,92 @@ function parseRequestedBatch(
   }
 }
 
+function fileMetadata(
+  args: Readonly<Record<string, unknown>>,
+  read: (entry: Readonly<Record<string, unknown>>) => RequestedFileMeta | undefined,
+): RequestedBatchMeta | undefined {
+  if (!Array.isArray(args.files)) {
+    return undefined;
+  }
+  const files: RequestedFileMeta[] = [];
+  for (const entry of args.files) {
+    if (!isRecord(entry)) {
+      continue;
+    }
+    const meta = read(entry);
+    if (meta !== undefined) {
+      files.push(meta);
+    }
+  }
+  return { preview: args.preview === true, files };
+}
+
+function parsePatchMetadata(
+  args: Readonly<Record<string, unknown>>,
+): RequestedBatchMeta | undefined {
+  try {
+    const normalized = normalizePatchArguments(args);
+    if (!isRecord(normalized) || typeof normalized.input !== "string") {
+      return undefined;
+    }
+    const files = readPatch(normalized.input).operations.map((operation): RequestedFileMeta => {
+      if (operation.kind === "add") {
+        return { path: operation.path, operation: "create", moveTo: undefined };
+      }
+      if (operation.kind === "delete") {
+        return { path: operation.path, operation: "delete", moveTo: undefined };
+      }
+      return {
+        path: operation.path,
+        operation: operation.moveTo === undefined ? "patch" : "move",
+        moveTo: operation.moveTo,
+      };
+    });
+    return { preview: normalized.preview === true, files };
+  } catch {
+    return undefined;
+  }
+}
+
+function parseReplaceTextMetadata(
+  args: Readonly<Record<string, unknown>>,
+): RequestedBatchMeta | undefined {
+  return fileMetadata(args, (entry) => {
+    const path = nonEmptyString(entry.path);
+    return path === undefined || !Array.isArray(entry.edits)
+      ? undefined
+      : { path, operation: "edit", moveTo: undefined };
+  });
+}
+
+function parseWriteFilesMetadata(
+  args: Readonly<Record<string, unknown>>,
+): RequestedBatchMeta | undefined {
+  return fileMetadata(args, (entry) => {
+    const path = nonEmptyString(entry.path);
+    return path === undefined || typeof entry.content !== "string"
+      ? undefined
+      : { path, operation: entry.mode === "replace" ? "rewrite" : "create", moveTo: undefined };
+  });
+}
+
+function parseRequestedMetadata(
+  tool: ApplyEditsTool,
+  args: Readonly<Record<string, unknown>>,
+): RequestedBatchMeta | undefined {
+  switch (tool) {
+    case "apply_patch": {
+      return parsePatchMetadata(args);
+    }
+    case "replace_text": {
+      return parseReplaceTextMetadata(args);
+    }
+    case "write_files": {
+      return parseWriteFilesMetadata(args);
+    }
+  }
+}
+
 export function reconstructBatchDetails(
   tool: ApplyEditsTool,
   call: ToolCall,
@@ -483,50 +595,35 @@ export type FileOutcomeKey =
   | "rewriteRequested"
   | "updateRequested";
 
-const PREVIEW_OUTCOMES: Readonly<Record<string, FileOutcomeKey>> = {
-  delete: "wouldDelete",
-  create: "wouldCreate",
-  move: "wouldMove",
-  rewrite: "wouldRewrite",
-  edit: "wouldUpdate",
-  patch: "wouldUpdate",
-};
-
-const APPLIED_OUTCOMES: Readonly<Record<string, FileOutcomeKey>> = {
-  delete: "deleted",
-  create: "created",
-  move: "moved",
-  rewrite: "rewritten",
-  edit: "updated",
-  patch: "updated",
-};
-
-const REQUESTED_OUTCOMES: Readonly<Record<string, FileOutcomeKey>> = {
-  delete: "deleteRequested",
-  create: "createRequested",
-  move: "moveRequested",
-  rewrite: "rewriteRequested",
-  edit: "updateRequested",
-  patch: "updateRequested",
-};
-
-function previewOutcomeKey(operation: string | undefined): FileOutcomeKey {
-  return operation === undefined ? "preview" : (PREVIEW_OUTCOMES[operation] ?? "preview");
+interface OutcomeKeys {
+  readonly preview: FileOutcomeKey;
+  readonly requested: FileOutcomeKey;
+  readonly applied: FileOutcomeKey;
 }
 
-function appliedOutcomeKey(operation: string | undefined): FileOutcomeKey {
-  return operation === undefined ? "applied" : (APPLIED_OUTCOMES[operation] ?? "applied");
-}
+const OUTCOMES: Readonly<Record<string, OutcomeKeys>> = {
+  delete: { preview: "wouldDelete", requested: "deleteRequested", applied: "deleted" },
+  create: { preview: "wouldCreate", requested: "createRequested", applied: "created" },
+  move: { preview: "wouldMove", requested: "moveRequested", applied: "moved" },
+  rewrite: { preview: "wouldRewrite", requested: "rewriteRequested", applied: "rewritten" },
+  edit: { preview: "wouldUpdate", requested: "updateRequested", applied: "updated" },
+  patch: { preview: "wouldUpdate", requested: "updateRequested", applied: "updated" },
+};
 
-function requestedOutcomeKey(operation: string | undefined): FileOutcomeKey {
-  return operation === undefined ? "requested" : (REQUESTED_OUTCOMES[operation] ?? "requested");
+function outcomeKey(
+  operation: string | undefined,
+  kind: keyof OutcomeKeys,
+  fallback: FileOutcomeKey,
+): FileOutcomeKey {
+  return (operation === undefined ? undefined : OUTCOMES[operation]?.[kind]) ?? fallback;
 }
 
 export function fileStatusKey(
   file: Pick<ParsedFileReceipt, "operation" | "preview" | "status">,
 ): FileOutcomeKey {
   if (file.status === undefined) {
-    return file.preview ? previewOutcomeKey(file.operation) : requestedOutcomeKey(file.operation);
+    const kind = file.preview ? "preview" : "requested";
+    return outcomeKey(file.operation, kind, file.preview ? "preview" : "requested");
   }
   if (file.status === "failed") {
     return "failed";
@@ -538,10 +635,10 @@ export function fileStatusKey(
     return "unchanged";
   }
   if (file.preview) {
-    return previewOutcomeKey(file.operation);
+    return outcomeKey(file.operation, "preview", "preview");
   }
   if (file.status === "applied") {
-    return appliedOutcomeKey(file.operation);
+    return outcomeKey(file.operation, "applied", "applied");
   }
   return "unattempted";
 }
@@ -606,31 +703,20 @@ export function filePathRules(
   return { primaryPath: file.path, linkSource: true, linkTarget: false };
 }
 
-function extractPathsFromPatchArg(args: Readonly<Record<string, unknown>>): string[] {
-  try {
-    const normalized = normalizePatchArguments(args);
-    if (!isRecord(normalized) || typeof normalized.input !== "string") {
-      return [];
-    }
-    return readPatch(normalized.input)
-      .operations.map((operation) => operation.path)
-      .filter((path) => path.length > 0);
-  } catch {
-    return [];
-  }
+export interface MoveHeader {
+  readonly arrow: "→";
+  readonly arrowAriaHidden: true;
+  readonly hiddenLabel: string;
+  readonly target: string;
 }
 
-function extractPathsFromFilesArg(args: Readonly<Record<string, unknown>>): string[] {
-  if (!Array.isArray(args.files)) {
-    return [];
-  }
-  const paths: string[] = [];
-  for (const entry of args.files) {
-    if (isRecord(entry) && typeof entry.path === "string" && entry.path.length > 0) {
-      paths.push(entry.path);
-    }
-  }
-  return paths;
+export function moveHeader(
+  file: Pick<ParsedFileReceipt, "moveTo">,
+  movedToLabel: string,
+): MoveHeader | undefined {
+  return file.moveTo === undefined
+    ? undefined
+    : { arrow: "→", arrowAriaHidden: true, hiddenLabel: `${movedToLabel} `, target: file.moveTo };
 }
 
 function extractTargetFromSubject(subject: Readonly<Record<string, unknown>>): TargetInfo {
@@ -655,10 +741,8 @@ function extractTargetInfo(tool: ApplyEditsTool, call: CardCall): TargetInfo {
   if (call.args.kind !== "object") {
     return { paths: [], count: 0, preview: false, pathTail: undefined };
   }
-  const paths =
-    tool === "apply_patch"
-      ? extractPathsFromPatchArg(call.args.value)
-      : extractPathsFromFilesArg(call.args.value);
+  const meta = parseRequestedMetadata(tool, call.args.value);
+  const paths = meta === undefined ? [] : meta.files.map((file) => file.path);
   return {
     paths,
     count: paths.length,
@@ -740,7 +824,7 @@ function parsedSingleTargetPath(parsed: ParsedBatchDetails): string | undefined 
   return filePathRules(only).primaryPath;
 }
 
-function requestedSingleTargetPath(requested: RequestedBatch): string | undefined {
+function requestedSingleTargetPath(requested: RequestedBatchMeta): string | undefined {
   if (requested.files.length !== 1) {
     return undefined;
   }
@@ -799,7 +883,7 @@ function buildSingleTargetPath(tool: ApplyEditsTool, call: ToolCall): string | u
     return parsedSingleTargetPath(parsed);
   }
   if (call.args.kind === "object") {
-    const requested = parseRequestedBatch(tool, call.args.value);
+    const requested = parseRequestedMetadata(tool, call.args.value);
     if (requested !== undefined) {
       return requestedSingleTargetPath(requested);
     }
@@ -847,7 +931,7 @@ function batchDescription(parsed: ParsedBatchDetails, output: string): string | 
   return parsed.files.length > 1 ? parsed.files.map(fileTargetLabel).join(", ") : undefined;
 }
 
-function requestedDescription(requested: RequestedBatch): string | undefined {
+function requestedDescription(requested: RequestedBatchMeta): string | undefined {
   if (requested.files.length === 1) {
     const only = requested.files[0];
     if (only !== undefined) {
@@ -885,7 +969,7 @@ function buildDescription(tool: ApplyEditsTool, call: ToolCall): string | undefi
       return described;
     }
   } else if (call.args.kind === "object") {
-    const requested = parseRequestedBatch(tool, call.args.value);
+    const requested = parseRequestedMetadata(tool, call.args.value);
     if (requested !== undefined) {
       const described = requestedDescription(requested);
       if (described !== undefined) {
