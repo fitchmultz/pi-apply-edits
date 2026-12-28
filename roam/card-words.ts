@@ -481,19 +481,15 @@ function parseRequestedBatch(
 
 export type FileDisplayPaths = { readonly path: string; readonly moveTo: string | undefined };
 
-function pathSegments(path: string): readonly string[] {
-  return path.split(/[\\/]/u).filter((segment) => segment.length > 0 && segment !== ".");
-}
-
 function trailingPathMatch(fullPath: string, relativePath: string): string | undefined {
   if (relativePath.length === 0 || /^(?:[/\\~]|[A-Za-z]:)/u.test(relativePath)) {
     return undefined;
   }
-  const relative = pathSegments(relativePath);
+  const relative = relativePath.split(/[\\/]/u).filter((part) => part.length > 0 && part !== ".");
   if (relative.length === 0 || relative.includes("..")) {
     return undefined;
   }
-  const full = pathSegments(fullPath);
+  const full = fullPath.split(/[\\/]/u).filter((part) => part.length > 0 && part !== ".");
   const offset = full.length - relative.length;
   return relative.every((segment, index) => full[offset + index] === segment)
     ? relativePath
@@ -966,7 +962,11 @@ function replaceDisplayPaths(
   }
   let result = text;
   for (const [from, to] of pairs.sort((a, b) => b[0].length - a[0].length)) {
-    result = result.split(from).join(to);
+    const pattern = new RegExp(
+      `(?<![\\w./\\\\-])${from.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?![\\w/\\\\-]|\\.[\\w-])`,
+      "gu",
+    );
+    result = result.replace(pattern, to);
   }
   return result;
 }

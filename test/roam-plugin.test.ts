@@ -2471,6 +2471,19 @@ nodeTest(
     assert.equal(writeCardFile(relativeWrite), "src/app.ts");
     assert.equal(writeDescription(relativeWrite), "Updated 1 file: src/app.ts.");
 
+    const suffixWrite = makeToolCall(
+      "write_files",
+      { files: [{ path: "src/app.ts", content: "next\n", mode: "replace" }] },
+      {
+        output: `Updated 1 file: ${absoluteFile} (backup ${absoluteFile}.bak).`,
+        details: singleWriteDetails,
+      },
+    );
+    assert.equal(
+      writeDescription(suffixWrite),
+      `Updated 1 file: src/app.ts (backup ${absoluteFile}.bak).`,
+    );
+
     const mismatchedWrite = makeToolCall(
       "write_files",
       { files: [{ path: "other/app.ts", content: "next\n", mode: "replace" }] },
