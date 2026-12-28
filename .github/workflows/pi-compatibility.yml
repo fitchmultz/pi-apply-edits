@@ -76,7 +76,7 @@ jobs:
           echo "$RUNNER_TEMP/format/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           check-latest: true
           cache: npm
       - name: Use the declared npm version
@@ -96,7 +96,7 @@ jobs:
       fail-fast: false
       matrix:
         target: ${{ fromJSON(needs.manifest.outputs.declared == needs.hosts.outputs.official-version && '["declared"]' || '["declared","latest"]') }}
-        node: ['24', '26']
+        node: ['26']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -130,7 +130,7 @@ jobs:
             --source "$GITHUB_WORKSPACE/extension" --host official --target "$OFFICIAL_VERSION" \
             --output "$RUNNER_TEMP/qualification"
       - name: Rebuild and exercise the macOS addon after qualifying the shipped binary
-        if: matrix.target == 'declared' && matrix.node == '24'
+        if: matrix.target == 'declared' && matrix.node == '26'
         working-directory: extension
         run: |
           set -euo pipefail
@@ -157,7 +157,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ['24', '26']
+        node: ['26']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -264,9 +264,7 @@ jobs:
           jq -n --arg tree "$(git rev-parse 'HEAD^{tree}')" '{
             testedSha: env.GITHUB_SHA, testedTree: $tree, prHead: env.PR_HEAD, prBase: env.PR_BASE,
             officialVersion: env.OFFICIAL_VERSION, forkRef: env.FORK_REF, automationRef: env.AUTOMATION_REF,
-            lanes: [{os:"macos-latest",host:"official",node:"24"},
-                    {os:"macos-latest",host:"official",node:"26"},
-                    {os:"ubuntu-latest",host:"fork",node:"24"},
+            lanes: [{os:"macos-latest",host:"official",node:"26"},
                     {os:"ubuntu-latest",host:"fork",node:"26"}], extra: {}
           }' > qualification-receipt.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

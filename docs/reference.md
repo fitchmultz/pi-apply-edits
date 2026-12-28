@@ -5,7 +5,7 @@ Detailed package exports, tool formats, receipt contracts, and backend guarantee
 ## Requirements
 
 - **Node.js:** `>=24.22.3 <25 || >=26.13.1` (Node 24.22.3+ within 24.x, or 26.13.1 and later).
-- **Pi coding-agent:** official Pi or Fitch Pi 1.9.0 or later. CI qualifies the declared official Pi release (currently 1.12.0) and latest official release on macOS arm64, plus Fitch Pi main on Linux x64, on Node 24 and 26; older supported versions are not separately qualified.
+- **Pi coding-agent:** official Pi or Fitch Pi 1.9.0 or later. CI qualifies the declared official Pi release (currently 1.12.0) and latest official release on macOS arm64, plus Fitch Pi main on Linux x64, on Node 26; Node 24 remains within the declared range but is not CI-qualified.
 - **Pi Durable:** official or fork `@earendil-works/pi-durable` `>=1.12.0`.
 - **Pi Roam:** official or fork `@earendil-works/pi-roam` `>=1.12.0`, with Node.js `>=26.15.1`.
 

@@ -1,6 +1,6 @@
 # Development
 
-Use Node `>=24.22.3 <25 || >=26.13.1`, Git, and the npm version in `package.json`.
+Use Node `>=24.22.3 <25 || >=26.13.1`, Git, and the npm version in `package.json`. CI qualifies Node 26.
 
 ## Install and verify
 
