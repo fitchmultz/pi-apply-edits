@@ -186,20 +186,10 @@ interface BranchReader {
   ) => readonly SessionEntry[];
 }
 
-function readBranchEntries(manager: BranchReader): readonly SessionEntry[] {
-  if (manager.getBranch === undefined) {
-    return [];
-  }
-  try {
-    // Defer disk-backed image materialization on Fitch Pi while staying compatible with 1-arg hosts.
-    return manager.getBranch(undefined, { images: "defer" });
-  } catch {
-    return manager.getBranch();
-  }
-}
-
 function readSuppressedWritersEntry(ctx: ExtensionContext): readonly string[] {
-  const entries = readBranchEntries(ctx.sessionManager);
+  const manager: BranchReader = ctx.sessionManager;
+  // Defer disk-backed image materialization on Fitch Pi; 1-arg hosts ignore the options argument.
+  const entries = manager.getBranch?.(undefined, { images: "defer" }) ?? [];
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
     if (entry?.type !== "custom" || entry.customType !== SUPPRESSED_WRITERS_ENTRY) {
