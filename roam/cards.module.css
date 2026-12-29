@@ -383,9 +383,9 @@
   }
 
   .lineLink {
-    display: block;
-    align-content: start;
-    text-align: start;
+    display: flex;
+    align-items: flex-start;
+    justify-content: flex-start;
   }
 }
 
