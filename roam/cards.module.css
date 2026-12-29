@@ -1,7 +1,7 @@
 /*
  * Apply Edits transcript tool cards (`cards.tsx`), matching Pi Roam's first-party coding steps
  * (`code-block.module.css`, `step-code.module.css`) and file diff headers (`vcs.module.css`).
- * Elanor semantic tokens only.
+ * Elanor semantic tokens, with a 44px minimum for touch targets.
  */
 
 .detail {
@@ -365,13 +365,31 @@
   inset-block: 0 calc(-1 * var(--semantic-dimension-space-gap-small));
 }
 
-@media (width < 48rem) {
+@media (width < 48rem), (pointer: coarse), (hover: none) {
+  .pathLink,
+  .lineLink,
+  .copyButton {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+
   .pathLink {
-    min-block-size: var(--semantic-dimension-size-medium);
     display: inline-flex;
     align-items: center;
   }
 
+  .gutter {
+    min-inline-size: 44px;
+  }
+
+  .lineLink {
+    display: block;
+    align-content: start;
+    text-align: start;
+  }
+}
+
+@media (width < 48rem) {
   .toggle {
     min-block-size: var(--semantic-dimension-size-x-large);
     margin-block-end: 0;
