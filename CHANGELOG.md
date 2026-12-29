@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Apply Edits declares its Harness and Files dependencies in Pi Roam. File links, diff line links, and copy buttons are easier to tap on small screens and touch devices.
+
 ## 1.1.37 - 2026-12-28
 
 <!-- npm-release:unreleased:start -->

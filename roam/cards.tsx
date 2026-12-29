@@ -246,7 +246,12 @@ function CollapsibleCodeBlock({
     <section className={styles.section} data-apply-edits-error={error === true ? "" : undefined}>
       <div className={styles.head}>
         <span className={styles.label}>{label}</span>
-        <CopyButton aria-label={t("copy")} density="compact" value={text} />
+        <CopyButton
+          aria-label={t("copy")}
+          className={styles.copyButton}
+          density="compact"
+          value={text}
+        />
       </div>
       <CodeSnippet className={styles.snippet} data-apply-edits-state={snippetState}>
         <span className={styles.lines}>{visibleText}</span>
@@ -351,7 +356,12 @@ function FileDiffBlock({
     <section className={styles.section}>
       <div className={styles.head}>
         <span className={styles.label}>{t(labelKey)}</span>
-        <CopyButton aria-label={t("copy")} density="compact" value={diffText} />
+        <CopyButton
+          aria-label={t("copy")}
+          className={styles.copyButton}
+          density="compact"
+          value={diffText}
+        />
       </div>
       <CodeSnippet
         className={styles.snippet}
