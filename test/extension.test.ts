@@ -1761,6 +1761,41 @@ nodeTest("reload restores built-ins and re-suppresses the next session", async (
 });
 
 nodeTest(
+  "suppressed writers branch scan defers images and propagates traversal errors without retry",
+  async (t) => {
+    const deferred = await harness(t, ["read", ...EDITING_TOOL_NAMES]);
+    deferred.session.sessionManager.appendCustomEntry("apply-edits-suppressed-writers", {
+      names: ["edit", "write"],
+    });
+    const getBranch = t.mock.method(deferred.session.sessionManager, "getBranch");
+    await deferred.session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+    assert.deepEqual(
+      getBranch.mock.calls.map((call) => call.arguments),
+      [[undefined, { images: "defer" }]],
+    );
+    assert.equal(getBranch.mock.calls[0]?.this, deferred.session.sessionManager);
+    await deferred.session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+    assert.deepEqual(deferred.state.active, ["read", ...EDITING_TOOL_NAMES, "edit", "write"]);
+
+    const failing = await harness(t, ["read", ...EDITING_TOOL_NAMES]);
+    const errors: string[] = [];
+    failing.session.extensionRunner.onError((error) => {
+      errors.push(`${error.event}: ${error.error}`);
+    });
+    const failingGetBranch = t.mock.method(failing.session.sessionManager, "getBranch", () => {
+      throw new Error("branch traversal cycle");
+    });
+    await failing.session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+    assert.deepEqual(
+      failingGetBranch.mock.calls.map((call) => call.arguments),
+      [[undefined, { images: "defer" }]],
+    );
+    assert.equal(failingGetBranch.mock.calls[0]?.this, failing.session.sessionManager);
+    assert.deepEqual(errors, ["session_start: branch traversal cycle"]);
+  },
+);
+
+nodeTest(
   "suppressed intent is re-adopted and late custom writer handoff respects exposure",
   async () => {
     const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
