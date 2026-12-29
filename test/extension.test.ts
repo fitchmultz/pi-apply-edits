@@ -1761,6 +1761,54 @@ nodeTest("reload restores built-ins and re-suppresses the next session", async (
 });
 
 nodeTest(
+  "suppressed writers branch scan defers images and falls back on strict hosts",
+  async (t) => {
+    const deferred = await harness(t, ["read", ...EDITING_TOOL_NAMES]);
+    deferred.session.sessionManager.appendCustomEntry("apply-edits-suppressed-writers", {
+      names: ["edit", "write"],
+    });
+    const getBranch = t.mock.method(deferred.session.sessionManager, "getBranch");
+    await deferred.session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+    assert.deepEqual(
+      getBranch.mock.calls.map((call) => call.arguments),
+      [[undefined, { images: "defer" }]],
+    );
+    assert.equal(getBranch.mock.calls[0]?.this, deferred.session.sessionManager);
+    await deferred.session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+    assert.deepEqual(deferred.state.active, ["read", ...EDITING_TOOL_NAMES, "edit", "write"]);
+
+    const strict = await harness(t, ["read", ...EDITING_TOOL_NAMES]);
+    strict.session.sessionManager.appendCustomEntry("apply-edits-suppressed-writers", {
+      names: ["edit", "write"],
+    });
+    const originalGetBranch = strict.session.sessionManager.getBranch.bind(
+      strict.session.sessionManager,
+    );
+    const strictGetBranch = t.mock.method(
+      strict.session.sessionManager,
+      "getBranch",
+      (...args: readonly unknown[]) => {
+        if (args.length > 0) {
+          throw new TypeError("getBranch does not accept options");
+        }
+        return originalGetBranch();
+      },
+    );
+    await strict.session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+    assert.deepEqual(
+      strictGetBranch.mock.calls.map((call) => call.arguments),
+      [[undefined, { images: "defer" }], []],
+    );
+    assert.deepEqual(
+      strictGetBranch.mock.calls.map((call) => call.this),
+      [strict.session.sessionManager, strict.session.sessionManager],
+    );
+    await strict.session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+    assert.deepEqual(strict.state.active, ["read", ...EDITING_TOOL_NAMES, "edit", "write"]);
+  },
+);
+
+nodeTest(
   "suppressed intent is re-adopted and late custom writer handoff respects exposure",
   async () => {
     const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;

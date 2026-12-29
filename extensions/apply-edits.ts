@@ -179,9 +179,27 @@ function sameNames(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((name, index) => name === right[index]);
 }
 
+interface BranchReader {
+  readonly getBranch?: (
+    fromId?: string,
+    options?: { readonly images: "defer" },
+  ) => readonly SessionEntry[];
+}
+
+function readBranchEntries(manager: BranchReader): readonly SessionEntry[] {
+  if (manager.getBranch === undefined) {
+    return [];
+  }
+  try {
+    // Defer disk-backed image materialization on Fitch Pi while staying compatible with 1-arg hosts.
+    return manager.getBranch(undefined, { images: "defer" });
+  } catch {
+    return manager.getBranch();
+  }
+}
+
 function readSuppressedWritersEntry(ctx: ExtensionContext): readonly string[] {
-  const manager: { readonly getBranch?: () => readonly SessionEntry[] } = ctx.sessionManager;
-  const entries = manager.getBranch?.() ?? [];
+  const entries = readBranchEntries(ctx.sessionManager);
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
     if (entry?.type !== "custom" || entry.customType !== SUPPRESSED_WRITERS_ENTRY) {
