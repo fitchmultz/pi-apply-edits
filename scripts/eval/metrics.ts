@@ -124,11 +124,12 @@ function editTargets(args: Event | undefined, cwd: string): readonly string[] {
 
 const shellRedirectPairs = new Set([">&", ">|", "<&", "&>"]);
 
-function* shellSegments(command: string): Generator<string> {
+function shellLine(command: string, offset: number): { headers: string[]; next: number } {
+  const headers: string[] = [];
   let quote: string | undefined;
-  let start = 0;
+  let start = offset;
   let wordStart = true;
-  for (let index = 0; index < command.length; index++) {
+  for (let index = offset; index < command.length; index++) {
     const char = command.charAt(index);
     if (char === "\\" && quote !== "'") {
       index++;
@@ -140,27 +141,84 @@ function* shellSegments(command: string): Generator<string> {
         quote = undefined;
       }
     } else if (char === "#" && wordStart) {
-      yield command.slice(start, index);
-      index = command.indexOf("\n", index);
-      if (index === -1) {
-        return;
-      }
-      start = index + 1;
+      headers.push(command.slice(start, index));
+      const newline = command.indexOf("\n", index);
+      return { headers, next: newline === -1 ? command.length : newline + 1 };
     } else if (char === '"' || char === "'") {
       quote = char;
       wordStart = false;
     } else if (shellRedirectPairs.has(command.slice(index, index + 2))) {
       index++; // Part of a redirection, not a command boundary.
       wordStart = true;
-    } else if (/[;&|\n()]/u.test(char)) {
-      yield command.slice(start, index);
+    } else if (char === "\n") {
+      headers.push(command.slice(start, index));
+      return { headers, next: index + 1 };
+    } else if (/[;&|()]/u.test(char)) {
+      headers.push(command.slice(start, index));
       start = index + 1;
       wordStart = true;
     } else {
       wordStart = /[ \t<>]/u.test(char);
     }
   }
-  yield command.slice(start);
+  headers.push(command.slice(start));
+  return { headers, next: command.length };
+}
+
+function heredocDelimiter(word: string): string {
+  return word.replace(
+    /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/gu,
+    (_match, single: string | undefined, double: string | undefined, escaped: string | undefined) =>
+      single ??
+      double?.replace(/\\([$`"\\])|\\\n/gu, "$1") ??
+      (escaped === "\n" ? "" : (escaped ?? "")),
+  );
+}
+
+function readHeredoc(
+  command: string,
+  start: number,
+  delimiter: string,
+  stripTabs: boolean,
+): { body: string; next: number } {
+  for (let offset = start; offset < command.length;) {
+    const newline = command.indexOf("\n", offset);
+    const end = newline === -1 ? command.length : newline;
+    const line = command.slice(offset, end);
+    const next = newline === -1 ? end : newline + 1;
+    if ((stripTabs ? line.replace(/^\t+/u, "") : line) === delimiter) {
+      return { body: command.slice(start, offset), next };
+    }
+    offset = next;
+  }
+  return { body: command.slice(start), next: command.length };
+}
+
+function* shellSegments(command: string): Generator<{ header: string; body: string }> {
+  for (let offset = 0; offset < command.length;) {
+    const line = shellLine(command, offset);
+    offset = line.next;
+    // Bash reads pending heredocs in operator order after the whole command line.
+    for (const header of line.headers) {
+      let body = "";
+      const tokens = header.includes("<<") ? tokenizeCommandTail(header) : [];
+      for (let index = 0; index + 1 < tokens.length; index++) {
+        const operator = /^\d*<<(-?)$/u.exec(tokens[index] ?? "");
+        const word = tokens[index + 1];
+        if (
+          operator !== null &&
+          word !== undefined &&
+          redirectOutcome(tokens, index + 1) === undefined
+        ) {
+          const doc = readHeredoc(command, offset, heredocDelimiter(word), operator[1] === "-");
+          offset = doc.next;
+          body += doc.body;
+          index++;
+        }
+      }
+      yield { header, body };
+    }
+  }
 }
 
 function isDevNull(token: string): boolean {
@@ -241,8 +299,8 @@ function teeWritesFile(tokens: readonly string[]): boolean {
 function isBashEdit(command: string): boolean {
   const writes =
     /\b(?:write_text|write_bytes|writeFile(?:Sync)?|appendFile(?:Sync)?|rename(?:Sync)?|unlink(?:Sync)?|createWriteStream)\s*\(|\bopen\s*\([^\n]*,\s*["'][wax][+bt]*["']/u;
-  for (const segment of shellSegments(command)) {
-    const [, name, tail] = /^\s*([^\s<>&]+)([\s\S]*)$/u.exec(segment) ?? [];
+  for (const { header, body } of shellSegments(command)) {
+    const [, name, tail] = /^\s*([^\s<>&]+)([\s\S]*)$/u.exec(header) ?? [];
     if (name === undefined || tail === undefined || tail === "") {
       continue;
     }
@@ -278,7 +336,10 @@ function isBashEdit(command: string): boolean {
         }
         break;
       default:
-        if (/^(?:python(?:[23](?:\.\d+)?)?|node)$/u.test(name) && writes.test(tail)) {
+        if (
+          /^(?:python(?:[23](?:\.\d+)?)?|node)$/u.test(name) &&
+          [tail, body].some((source) => writes.test(source))
+        ) {
           return true;
         }
     }

@@ -2634,6 +2634,38 @@ nodeTest("cat here-strings count only when redirected to a file", () => {
   }
 });
 
+nodeTest("heredoc contents are not interpreted as separate shell edits", () => {
+  for (const [command, expected] of [
+    ["cat <<'EOF'\nrm file\nEOF", 0],
+    ['cat <<"EOF" # discard the quotes below\nrm file\nEOF\nprintf hi', 0],
+    ["cat <<-EOF\n\trm file\n\tEOF", 0],
+    ["cat <<E\\OF\nrm file\nEOF\nprintf hi", 0],
+    ["cat <<A; cat <<'B'\nrm file\nA\nrm another\nB", 0],
+    ["cat <<EOF\ntext > src/a.ts\nEOF", 0],
+    ["cat <<EOF\ntext\nEOF\nrm file", 1],
+    ["cat <<'END DOC'\ntext\nEND DOC\nrm file", 1],
+    ['cat <<"EOF"\ntext\nEOF\nrm file', 1],
+    ["cat <<E\\OF\ntext\nEOF\nrm file", 1],
+    ["cat <<-EOF\ntext\n\tEOF\nrm file", 1],
+    ['echo "literal <<EOF"\nrm file', 1],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
+nodeTest("runtime write detection scans only the heredocs owned by that segment", () => {
+  for (const [command, expected] of [
+    ["python3 <<'PY'\nopen('out', 'w').write('x')\nPY", 1],
+    ["python3 <<-PY\n\topen('out', 'w').write('x')\n\tPY", 1],
+    ["python3 <<'PY' && printf ok\nopen('out', 'w').write('x')\nPY", 1],
+    ["cat <<A | python3 <<'PY'\nrm file\nA\nopen('out', 'w').write('x')\nPY", 1],
+    ["cat <<'EOF' | python3 -c 'print(1)'\nopen('out', 'w').write('x')\nEOF", 0],
+    ["python3 <<PY; cat <<EOF\nprint('hi')\nPY\nopen('out', 'w').write('x')\nEOF", 0],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
 nodeTest("shell fallbacks detect edits only in the command segment that performs them", () => {
   for (const [command, expected] of [
     ["perl -Ilib -e 'print 1'", 0],
