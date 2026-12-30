@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
-import { promises as fs } from "node:fs";
+import nodeFs, { promises as fs } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import os, { homedir, tmpdir } from "node:os";
 import { join, parse, sep } from "node:path";
 import { test as nodeTest } from "node:test";
-import { promisify } from "node:util";
+import nodeUtil, { promisify } from "node:util";
 import {
+  createAgentSession,
+  DefaultResourceLoader,
   initTheme,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
   truncateHead,
   type AgentToolResult,
   type BuildSystemPromptOptions,
@@ -16,10 +21,16 @@ import {
   type Theme,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { TSchema } from "typebox";
+import editingExtension from "../extensions/apply-edits.ts";
 import { createEditingCallTracker, createEditingTools, EDITING_TOOL_NAMES } from "../src/tools.ts";
-import { displayToolPath } from "../src/tool-rendering.ts";
+import {
+  abbreviateHomePath,
+  displayToolPath,
+  sanitizeTerminalText,
+} from "../src/tool-rendering.ts";
 import { toolResult } from "../src/tool-results.ts";
 import {
   maySupportExistingFileReplacement,
@@ -2365,5 +2376,1231 @@ nodeTest(
       secondAfterFail: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
     });
     assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "before\n");
+  },
+);
+
+nodeTest(
+  "failed restore persist-clear retries on later suppress and read-only restore defers built-ins",
+  { skip: !new Set(["darwin", "linux"]).has(process.platform) },
+  async (t) => {
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-restore-retry-")));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await writeFile(join(cwd, "sample.txt"), "before\n");
+    const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
+    const script = `
+      import nodeFs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      if (process.platform === "darwin") {
+        process.dlopen = function failingDlopen() {
+          throw new Error("simulated native addon load failure");
+        };
+      } else {
+        const originalAccess = nodeFs.promises.access;
+        nodeFs.promises.access = async function failingAccess(path, ...rest) {
+          if (path === "/bin/cp") {
+            throw Object.assign(new Error("missing"), { code: "ENOENT" });
+          }
+          return originalAccess.call(this, path, ...rest);
+        };
+        syncBuiltinESMExports();
+      }
+
+      const { default: editingExtension } = await import(${JSON.stringify(extensionUrl)});
+      const builtinSource = { path: "builtin", source: "builtin", scope: "builtin", origin: "top-level" };
+      const extSource = { path: "ext", source: "ext", scope: "user", origin: "top-level" };
+      function attachSession(initialActive = ["read", "edit", "write"], sharedBranch = []) {
+        const tools = new Map();
+        const handlers = new Map();
+        const attempts = [];
+        const persisted = [];
+        let failAppend = false;
+        let active = [...initialActive];
+        const allTools = () => {
+          const shadowed = new Set([...tools.values()].map((tool) => tool.name));
+          return [
+            ...[
+              { name: "read", parameters: {} },
+              { name: "edit", parameters: {} },
+              { name: "write", parameters: {} },
+            ]
+              .filter((tool) => !shadowed.has(tool.name))
+              .map((tool) => ({ ...tool, sourceInfo: builtinSource })),
+            ...[...tools.values()].map((tool) => ({
+              name: tool.name,
+              sourceInfo: tool.sourceInfo ?? extSource,
+              parameters: tool.parameters,
+              exposure: tool.exposure,
+            })),
+          ];
+        };
+        editingExtension({
+          registerFlag() {},
+          getFlag() { return false; },
+          registerTool(tool) {
+            tools.set(tool.name, tool);
+            if (!active.includes(tool.name) && initialActive.includes("edit")) {
+              active.push(tool.name);
+            }
+          },
+          getAllTools: allTools,
+          getActiveTools: () => [...active],
+          setActiveTools(next) { active = [...next]; },
+          getCommands: () => [],
+          events: { emit() {} },
+          appendEntry(customType, data) {
+            attempts.push({ customType, data });
+            if (failAppend) {
+              throw new Error("transient append failure");
+            }
+            const entry = { type: "custom", customType, data };
+            persisted.push({ customType, data });
+            sharedBranch.push(entry);
+          },
+          on(event, handler) {
+            const list = handlers.get(event) ?? [];
+            list.push(handler);
+            handlers.set(event, list);
+          },
+        });
+        return {
+          tools,
+          handlers,
+          attempts,
+          persisted,
+          setFailAppend(next) { failAppend = next; },
+          getActive: () => [...active],
+          setActive(next) { active = [...next]; },
+        };
+      }
+      async function emit(session, event, ctx) {
+        const results = [];
+        for (const handler of session.handlers.get(event.type) ?? []) {
+          results.push(await handler(event, ctx));
+        }
+        return results;
+      }
+
+      const ctx = { cwd: ${JSON.stringify(cwd)}, sessionManager: {}, model: undefined };
+      const before = {
+        type: "before_agent_start",
+        systemPromptOptions: { hiddenTools: [], toolGuidelines: {} },
+      };
+
+      // Case 1 (L11-HE-01): failed persist([]) during restore(true) retries on next suppress().
+      const retrySession = attachSession();
+      await emit(retrySession, { type: "session_start", reason: "new" }, ctx);
+      retrySession.setFailAppend(true);
+      await retrySession.tools.get("replace_text").execute(
+        "retry-fail",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const retryActiveAfterFail = retrySession.getActive();
+      const retryPersistedBeforeRecover = [...retrySession.persisted];
+      retrySession.setFailAppend(false);
+      await emit(retrySession, before, ctx);
+      await emit(retrySession, before, ctx);
+
+      // Case 2 (L11-HE-03): restore(true) in read-only session defers writers without injecting them,
+      // retains persisted suppression until restored, and clears it once an owned editing tool returns.
+      const roSession = attachSession();
+      await emit(roSession, { type: "session_start", reason: "new" }, ctx);
+      roSession.setActive(["read"]);
+      await roSession.tools.get("replace_text").execute(
+        "ro-fail",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const roActiveAfterFail = roSession.getActive();
+      const roPersistedAfterFail = [...roSession.persisted];
+      const roToolCallCheck = await emit(
+        roSession,
+        { type: "tool_call", toolCallId: "w", toolName: "write", input: {} },
+        ctx,
+      );
+      await emit(roSession, before, ctx);
+      const roActiveStillReadOnly = roSession.getActive();
+      roSession.setActive(["read", "replace_text"]);
+      await emit(roSession, before, ctx);
+      const roActiveAfterReturn = roSession.getActive();
+      const roPersistedAfterReturn = [...roSession.persisted];
+      roSession.setActive(["read", "replace_text", "write"]);
+      await emit(roSession, before, ctx);
+      const roActiveAfterManualTrim = roSession.getActive();
+
+      // Case 3 (reload in read-only mode): reload preserves persisted suppression until replace_text returns.
+      const reloadBranch = [];
+      const reloadCtx = {
+        cwd: ${JSON.stringify(cwd)},
+        sessionManager: { getBranch: () => reloadBranch },
+        model: undefined,
+      };
+      const beforeReload = attachSession(["read", "edit", "write"], reloadBranch);
+      await emit(beforeReload, { type: "session_start", reason: "new" }, reloadCtx);
+      beforeReload.setActive(["read"]);
+      await beforeReload.tools.get("replace_text").execute(
+        "reload-ro-fail",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        reloadCtx,
+      );
+      await emit(beforeReload, { type: "session_shutdown", reason: "reload" }, reloadCtx);
+      const reloadActiveAfterShutdown = beforeReload.getActive();
+      const afterReload = attachSession(["read"], reloadBranch);
+      await emit(afterReload, { type: "session_start", reason: "resume" }, reloadCtx);
+      const reloadActiveAfterStart = afterReload.getActive();
+      afterReload.setActive(["read", "replace_text"]);
+      await emit(afterReload, before, reloadCtx);
+      const reloadActiveAfterReturn = afterReload.getActive();
+      const reloadBranchData = reloadBranch.map((entry) => entry.data);
+
+      // Case 4 (deferred publication fallback scope): publication fallback restores only suppressed
+      // built-in/directory-owner writers, never activating custom replacements (which may have
+      // defaultActive: false), matching test/unsupported-filesystem.test.ts.
+      const customDeferred = attachSession();
+      await emit(customDeferred, { type: "session_start", reason: "new" }, ctx);
+      customDeferred.setActive(["read"]);
+      await customDeferred.tools.get("replace_text").execute(
+        "custom-ro-fail",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      customDeferred.tools.set("edit", { name: "edit", parameters: {}, exposure: "direct" });
+      customDeferred.setActive(["read", "replace_text"]);
+      await emit(customDeferred, before, ctx);
+      const customDeferredActive = customDeferred.getActive();
+
+      const customReloadBranch = [];
+      const customReloadCtx = {
+        cwd: ${JSON.stringify(cwd)},
+        sessionManager: { getBranch: () => customReloadBranch },
+        model: undefined,
+      };
+      const beforeCustomReload = attachSession(["read", "edit", "write"], customReloadBranch);
+      await emit(beforeCustomReload, { type: "session_start", reason: "new" }, customReloadCtx);
+      beforeCustomReload.setActive(["read"]);
+      await beforeCustomReload.tools.get("replace_text").execute(
+        "custom-reload-fail",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        customReloadCtx,
+      );
+      await emit(beforeCustomReload, { type: "session_shutdown", reason: "reload" }, customReloadCtx);
+      const afterCustomReload = attachSession(["read"], customReloadBranch);
+      afterCustomReload.tools.set("edit", { name: "edit", parameters: {}, exposure: "direct" });
+      await emit(afterCustomReload, { type: "session_start", reason: "resume" }, customReloadCtx);
+      afterCustomReload.setActive(["read", "replace_text"]);
+      await emit(afterCustomReload, before, customReloadCtx);
+      const customReloadActiveAfterReturn = afterCustomReload.getActive();
+
+      process.stdout.write(JSON.stringify({
+        retryActiveAfterFail,
+        retryPersistedBeforeRecover,
+        retryAttempts: retrySession.attempts,
+        retryPersisted: retrySession.persisted,
+        roActiveAfterFail,
+        roPersistedAfterFail,
+        roWriterAllowed: roToolCallCheck.every((entry) => entry === undefined),
+        roActiveStillReadOnly,
+        roActiveAfterReturn,
+        roPersistedAfterReturn,
+        roActiveAfterManualTrim,
+        reloadActiveAfterShutdown,
+        reloadActiveAfterStart,
+        reloadActiveAfterReturn,
+        reloadBranchData,
+        customDeferredActive,
+        customReloadActiveAfterReturn,
+      }));
+    `;
+    const { stdout } = await execFile(process.execPath, ["--input-type=module", "-e", script]);
+    const observed: unknown = JSON.parse(stdout);
+    const suppressedEntry = {
+      customType: "apply-edits-suppressed-writers",
+      data: { names: ["edit", "write"] },
+    };
+    const pendingRestoreEntry = {
+      customType: "apply-edits-suppressed-writers",
+      data: { names: ["edit", "write"], restorePending: true },
+    };
+    const clearedEntry = {
+      customType: "apply-edits-suppressed-writers",
+      data: { names: [] },
+    };
+    assert.partialDeepStrictEqual(observed, {
+      retryActiveAfterFail: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
+      retryPersistedBeforeRecover: [suppressedEntry],
+      retryAttempts: [suppressedEntry, clearedEntry, clearedEntry],
+      retryPersisted: [suppressedEntry, clearedEntry],
+      roActiveAfterFail: ["read"],
+      roPersistedAfterFail: [suppressedEntry, pendingRestoreEntry],
+      roWriterAllowed: true,
+      roActiveStillReadOnly: ["read"],
+      roActiveAfterReturn: ["read", "replace_text", "edit", "write"],
+      roPersistedAfterReturn: [suppressedEntry, pendingRestoreEntry, clearedEntry],
+      roActiveAfterManualTrim: ["read", "replace_text", "write"],
+      reloadActiveAfterShutdown: ["read"],
+      reloadActiveAfterStart: ["read"],
+      reloadActiveAfterReturn: ["read", "replace_text", "edit", "write"],
+      reloadBranchData: [
+        { names: ["edit", "write"] },
+        { names: ["edit", "write"], restorePending: true },
+        { names: [] },
+      ],
+      customDeferredActive: ["read", "replace_text", "write"],
+      customReloadActiveAfterReturn: ["read", "replace_text", "write"],
+    });
+  },
+);
+
+nodeTest(
+  "session_shutdown clears nativeContext so prepareArguments refuses stale cwd",
+  async (t) => {
+    const fixture = await harness(t);
+    const runner = fixture.session.extensionRunner;
+    const replace = fixture.tools.get("replace_text");
+    assert(replace?.prepareArguments);
+    await runner.emit({ type: "session_start", reason: "new" });
+    const beforeShutdown = replace.prepareArguments({
+      files: [{ path: "target.txt", edits: [{ oldText: "a", newText: "b" }] }],
+    });
+    assert.partialDeepStrictEqual(beforeShutdown, {
+      files: [{ path: join(runner.createContext().cwd, "target.txt") }],
+    });
+    await runner.emit({ type: "session_shutdown", reason: "quit" });
+    assert.throws(
+      () =>
+        replace.prepareArguments?.({
+          files: [{ path: "target.txt", edits: [{ oldText: "a", newText: "b" }] }],
+        }),
+      /Editing session context is stale/,
+    );
+    await runner.emit({ type: "session_start", reason: "new" });
+    assert.partialDeepStrictEqual(
+      replace.prepareArguments({
+        files: [{ path: "target.txt", edits: [{ oldText: "a", newText: "b" }] }],
+      }),
+      { files: [{ path: join(runner.createContext().cwd, "target.txt") }] },
+    );
+  },
+);
+
+nodeTest(
+  "editing guidance treats codemode-exposed grep as visible only when codemode is active, grep is not hidden, and callers allow tools",
+  async (t) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-codemode-grep-")));
+    const state = { active: ["read", "codemode", ...EDITING_TOOL_NAMES] };
+    let grepExposure: "codemode" | "direct" | "hidden" | "model-only" = "codemode";
+    let grepCallers: readonly string[] | undefined;
+    const settings = SettingsManager.inMemory({
+      compaction: { enabled: false },
+      retry: { enabled: false },
+    });
+    const runtime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsStore: new InMemoryModelsStore(),
+      modelsPath: null,
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    });
+    runtime.registerProvider("offline-test", {
+      api: "openai-completions",
+      apiKey: "unused-offline-key",
+      baseUrl: "http://127.0.0.1:1",
+      models: [
+        {
+          id: "gemini-4-neon",
+          name: "gemini-4-neon",
+          reasoning: false,
+          input: ["text"],
+          contextWindow: 200_000,
+          maxTokens: 4096,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        },
+      ],
+    });
+    const gemini = runtime.getModel("offline-test", "gemini-4-neon");
+    assert(gemini);
+    const builtinSource = {
+      path: "builtin",
+      source: "builtin",
+      scope: "builtin" as const,
+      origin: "top-level" as const,
+    };
+    const loader = new DefaultResourceLoader({
+      cwd: root,
+      agentDir: join(root, "agent"),
+      settingsManager: settings,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      extensionFactories: [
+        (pi) => {
+          const getAllTools = pi.getAllTools.bind(pi);
+          t.mock.method(pi, "getAllTools", () => [
+            ...getAllTools().filter((item) => item.name !== "grep" && item.name !== "codemode"),
+            {
+              name: "grep",
+              description: "Search files",
+              parameters: {},
+              exposure: grepExposure,
+              ...(grepCallers === undefined ? {} : { callers: grepCallers }),
+              sourceInfo: builtinSource,
+            },
+            {
+              name: "codemode",
+              description: "Run JS",
+              parameters: {},
+              exposure: "direct" as const,
+              sourceInfo: builtinSource,
+            },
+          ]);
+          t.mock.method(pi, "getActiveTools", () => state.active);
+          t.mock.method(pi, "setActiveTools", (next: readonly string[]) => {
+            state.active = [...next];
+          });
+          editingExtension(pi);
+        },
+      ],
+    });
+    await loader.reload({ resolveProjectTrust: async () => false });
+    const { session } = await createAgentSession({
+      cwd: root,
+      agentDir: join(root, "agent"),
+      model: gemini,
+      resourceLoader: loader,
+      modelRuntime: runtime,
+      settingsManager: settings,
+      sessionManager: SessionManager.inMemory(root),
+    });
+    t.after(async () => {
+      session.dispose();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const runner = session.extensionRunner;
+    const { cwd } = runner.createContext();
+    const run = async (active: readonly string[], hiddenTools: readonly string[] = []) => {
+      state.active = [...active];
+      const { systemPromptOptions } = await runner.emitBeforeAgentStart(
+        { messageType: "user", prompt: "edit" },
+        { cwd, selectedTools: [...active], hiddenTools: [...hiddenTools] },
+      );
+      return systemPromptOptions.toolGuidelines.apply_patch?.[0] ?? "";
+    };
+
+    assert.match(await run(["read", "codemode", ...EDITING_TOOL_NAMES]), /grep context/);
+    assert.doesNotMatch(
+      await run(["read", "codemode", ...EDITING_TOOL_NAMES], ["grep"]),
+      /grep context/,
+    );
+    assert.doesNotMatch(
+      await run(["read", "codemode", ...EDITING_TOOL_NAMES], ["codemode"]),
+      /grep context/,
+    );
+    assert.doesNotMatch(await run(["read", ...EDITING_TOOL_NAMES]), /grep context/);
+    grepCallers = ["model"];
+    assert.doesNotMatch(await run(["read", "codemode", ...EDITING_TOOL_NAMES]), /grep context/);
+    grepCallers = [];
+    assert.doesNotMatch(await run(["read", "codemode", ...EDITING_TOOL_NAMES]), /grep context/);
+    grepCallers = ["model", "tools"];
+    assert.match(await run(["read", "codemode", ...EDITING_TOOL_NAMES]), /grep context/);
+    grepExposure = "direct";
+    assert.match(await run(["read", "codemode", ...EDITING_TOOL_NAMES]), /grep context/);
+    grepCallers = undefined;
+    assert.doesNotMatch(await run(["read", "codemode", ...EDITING_TOOL_NAMES]), /grep context/);
+    grepCallers = ["tools"];
+    grepExposure = "hidden";
+    assert.doesNotMatch(await run(["read", "codemode", ...EDITING_TOOL_NAMES]), /grep context/);
+    grepExposure = "model-only";
+    assert.doesNotMatch(await run(["read", "codemode", ...EDITING_TOOL_NAMES]), /grep context/);
+  },
+);
+
+nodeTest(
+  "isDirectoryOwner deduplicates candidate directories and memoizes manifest reads per instance",
+  async (t) => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-dir-owner-")));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const manifestPath = join(dir, "package.json");
+    await writeFile(manifestPath, JSON.stringify({ name: "@fitchmultz/pi-change-working-dir" }));
+    let manifestReads = 0;
+    const originalReadFileSync = nodeFs.readFileSync.bind(nodeFs);
+    t.mock.method(
+      nodeFs,
+      "readFileSync",
+      (...args: Readonly<Parameters<typeof nodeFs.readFileSync>>) => {
+        if (String(args[0]) === manifestPath) {
+          manifestReads++;
+        }
+        return originalReadFileSync(...args);
+      },
+    );
+    syncBuiltinESMExports();
+    const wrappedSource = {
+      path: join(dir, "index.js"),
+      baseDir: dir,
+      source: "local",
+      scope: "user" as const,
+      origin: "top-level" as const,
+    };
+    try {
+      const first = await harness(t, ["read", "edit", "write", ...EDITING_TOOL_NAMES], false, dir);
+      first.sources.set("edit", wrappedSource);
+      first.sources.set("write", wrappedSource);
+      const firstRunner = first.session.extensionRunner;
+      await firstRunner.emit({ type: "session_start", reason: "new" });
+      await emitBeforeAgentStart(firstRunner.emitBeforeAgentStart.bind(firstRunner), dir);
+      await firstRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "1",
+        toolName: "edit",
+        input: {},
+      });
+      assert.equal(manifestReads, 1);
+
+      const second = await harness(t, ["read", "edit", "write", ...EDITING_TOOL_NAMES], false, dir);
+      second.sources.set("edit", wrappedSource);
+      second.sources.set("write", wrappedSource);
+      await second.session.extensionRunner.emit({ type: "session_start", reason: "new" });
+      assert.equal(manifestReads, 2);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeTest(
+  "tracker.start evicts duplicate toolCallId entries and fallback queue recovers cwd across structuredClone",
+  async (t) => {
+    const { session } = await harness(t);
+    const ctx = session.extensionRunner.createToolContext("tracker", undefined);
+    const other = join(ctx.cwd, "other");
+    await mkdir(other);
+    for (const dir of [ctx.cwd, other]) {
+      await writeFile(join(dir, "a.txt"), "before\n");
+      await writeFile(join(dir, "target.txt"), "before\n");
+    }
+    let cwd = ctx.cwd;
+    const getCwd = t.mock.fn(() => cwd);
+    const tracker = createEditingCallTracker();
+    const [apply, , write] = createEditingTools(getCwd, tracker);
+    assert(apply.prepareArguments && write.prepareArguments);
+
+    // L11-HE-06: duplicate toolCallId registration evicts the stale queue entry.
+    const rawA = patch("a.txt");
+    const rawB = patch("b.txt");
+    tracker.start("dup", rawA);
+    tracker.start("dup", rawB);
+    tracker.start("real-a", rawA);
+    apply.prepareArguments(rawA);
+    cwd = other;
+    const dupResult = await apply.execute("real-a", { input: rawA }, undefined, undefined, ctx);
+    tracker.end("real-a");
+    tracker.end("dup");
+    assert.equal(dupResult.details?.error, undefined);
+    assert.deepEqual(dupResult.details?.modifiedFiles, [join(ctx.cwd, "a.txt")]);
+    assert.equal(await readFile(join(ctx.cwd, "a.txt"), "utf8"), "after\n");
+    assert.equal(await readFile(join(other, "a.txt"), "utf8"), "before\n");
+
+    // L11-HE-07: fallback queue recovers pinned cwd across structuredClone when an earlier identical
+    // call aborts before preparation, including when Pi drops optional nulls during validation.
+    cwd = ctx.cwd;
+    const callsBeforeFallback = getCwd.mock.callCount();
+    const sameInput = patch("target.txt");
+    tracker.start("aborted-early", sameInput);
+    tracker.start("survivor", sameInput);
+    const prepared = apply.prepareArguments(sameInput);
+    tracker.end("aborted-early");
+    cwd = other;
+    const cloned = structuredClone(prepared);
+    const survivorResult = await apply.execute("survivor", cloned, undefined, undefined, ctx);
+    tracker.end("survivor");
+    assert.equal(getCwd.mock.callCount(), callsBeforeFallback + 1);
+    assert.equal(survivorResult.details?.error, undefined);
+    assert.deepEqual(survivorResult.details?.modifiedFiles, [join(ctx.cwd, "target.txt")]);
+    assert.equal(await readFile(join(ctx.cwd, "target.txt"), "utf8"), "after\n");
+    assert.equal(await readFile(join(other, "target.txt"), "utf8"), "before\n");
+
+    await writeFile(join(ctx.cwd, "null-target.txt"), "before\n");
+    await writeFile(join(other, "null-target.txt"), "before\n");
+    cwd = ctx.cwd;
+    const callsBeforeNullFallback = getCwd.mock.callCount();
+    const rawWithNull = { input: patch("null-target.txt"), preview: null };
+    tracker.start("aborted-null", rawWithNull);
+    tracker.start("survivor-null", rawWithNull);
+    const preparedWithNull = apply.prepareArguments(rawWithNull);
+    assert.equal(Reflect.get(preparedWithNull, "preview"), null);
+    tracker.end("aborted-null");
+    cwd = other;
+    // Pi drops optional null fields during validation, passing a cloned object without `preview`.
+    const validatedWithoutNull = { input: preparedWithNull.input };
+    const nullSurvivorResult = await apply.execute(
+      "survivor-null",
+      validatedWithoutNull,
+      undefined,
+      undefined,
+      ctx,
+    );
+    tracker.end("survivor-null");
+    assert.equal(getCwd.mock.callCount(), callsBeforeNullFallback + 1);
+    assert.equal(nullSurvivorResult.details?.error, undefined);
+    assert.deepEqual(nullSurvivorResult.details?.modifiedFiles, [join(ctx.cwd, "null-target.txt")]);
+    assert.equal(await readFile(join(ctx.cwd, "null-target.txt"), "utf8"), "after\n");
+    assert.equal(await readFile(join(other, "null-target.txt"), "utf8"), "before\n");
+
+    // Normal callCwds hit discards its fallback entry so a later unrelated call does not consume it.
+    await writeFile(join(ctx.cwd, "clean.txt"), "before\n");
+    await writeFile(join(other, "clean.txt"), "before\n");
+    cwd = ctx.cwd;
+    const cleanInput = patch("clean.txt");
+    tracker.start("normal-1", cleanInput);
+    tracker.start("normal-2", cleanInput);
+    const preparedNormal = apply.prepareArguments(cleanInput);
+    const normalRes = await apply.execute(
+      "normal-1",
+      structuredClone(preparedNormal),
+      undefined,
+      undefined,
+      ctx,
+    );
+    tracker.end("normal-1");
+    tracker.end("normal-2");
+    assert.equal(normalRes.details?.error, undefined);
+    assert.deepEqual(normalRes.details?.modifiedFiles, [join(ctx.cwd, "clean.txt")]);
+
+    // Ending all siblings in an ambiguous group evicts the fallback entry so a later call in a new
+    // cwd never inherits the ended group's stale cwd; unrelated in-flight calls cannot steal it either.
+    await writeFile(join(ctx.cwd, "ended.txt"), "before\n");
+    await writeFile(join(other, "ended.txt"), "before\n");
+    cwd = ctx.cwd;
+    const endedInput = patch("ended.txt");
+    tracker.start("ended-1", endedInput);
+    tracker.start("ended-2", endedInput);
+    const endedPrepared = apply.prepareArguments(endedInput);
+    tracker.end("ended-1");
+    cwd = other;
+    // Unrelated call cannot steal ended-2's live fallback entry.
+    const callsBeforeOutsider = getCwd.mock.callCount();
+    const outsiderRes = await apply.execute(
+      "outsider",
+      { input: endedInput },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(outsiderRes.details?.error, undefined);
+    assert.equal(getCwd.mock.callCount(), callsBeforeOutsider + 1);
+    assert.deepEqual(outsiderRes.details?.modifiedFiles, [join(other, "ended.txt")]);
+    // Now end the remaining sibling without executing it, then run a later call with identical args.
+    tracker.end("ended-2");
+    await writeFile(join(other, "ended.txt"), "before\n");
+    const callsBeforeLater = getCwd.mock.callCount();
+    const laterRes = await apply.execute(
+      "later-call",
+      structuredClone(endedPrepared),
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(laterRes.details?.error, undefined);
+    assert.equal(getCwd.mock.callCount(), callsBeforeLater + 1);
+    assert.equal(await readFile(join(ctx.cwd, "ended.txt"), "utf8"), "after\n");
+
+    // Bounded eviction keeps fallback queue capped at 64 entries.
+    cwd = ctx.cwd;
+    const firstAmbiguous = {
+      files: [{ path: "evict-0.txt", mode: "create" as const, content: "x\n" }],
+    };
+    tracker.start("ev-0-a", firstAmbiguous);
+    tracker.start("ev-0-b", firstAmbiguous);
+    const firstPrepared = write.prepareArguments(firstAmbiguous);
+    tracker.end("ev-0-a");
+    for (let i = 1; i <= 65; i++) {
+      const raw = { files: [{ path: `evict-${i}.txt`, mode: "create" as const, content: "x\n" }] };
+      tracker.start(`ev-${i}-a`, raw);
+      tracker.start(`ev-${i}-b`, raw);
+      write.prepareArguments(raw);
+      tracker.end(`ev-${i}-a`);
+    }
+    cwd = other;
+    const callsBeforeEvicted = getCwd.mock.callCount();
+    const evictedRes = await write.execute(
+      "ev-0-b",
+      {
+        files: [{ path: firstPrepared.files[0]?.path ?? "", mode: "create", content: "x\n" }],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    tracker.clear();
+    assert.equal(evictedRes.details?.error, undefined);
+    assert.equal(getCwd.mock.callCount(), callsBeforeEvicted + 1);
+  },
+);
+
+nodeTest(
+  "structured and patch headers avoid dangling separators, double ellipses, and accented unparsed fallbacks",
+  async (t) => {
+    const { tools, session } = await harness(t);
+    const apply = tools.get("apply_patch");
+    const replace = tools.get("replace_text");
+    const write = tools.get("write_files");
+    assert(apply?.renderCall && replace?.renderCall && write?.renderCall);
+    initTheme("dark", false);
+    const { theme } = session.extensionRunner.getUIContext();
+    const cwd = session.extensionRunner.createContext().cwd;
+    const completeCtx = renderContext(cwd, false, false);
+    const streamingCtx = { ...completeCtx, argsComplete: false };
+    // Trim TUI layout padding outside ANSI reset codes, never after stripping ANSI, so any trailing
+    // space rendered inside styled spans fails the assertion.
+    const plain = (component: ReturnType<NonNullable<typeof replace.renderCall>>) =>
+      stripTerminalSequences(
+        component
+          .render(160)
+          .map((line) => line.trimEnd())
+          .join("\n"),
+      );
+
+    // L11-HE-08: drop dangling "; " and trailing space on empty/malformed complete headers.
+    assert.equal(plain(replace.renderCall({}, theme, completeCtx)), "replace_text");
+    assert.equal(plain(replace.renderCall(null, theme, completeCtx)), "replace_text");
+    assert.equal(plain(write.renderCall({ files: [] }, theme, completeCtx)), "write_files");
+    assert.equal(
+      plain(replace.renderCall({ preview: true }, theme, completeCtx)),
+      "replace_text preview",
+    );
+    assert.equal(
+      plain(write.renderCall({ files: [], preview: true }, theme, completeCtx)),
+      "write_files preview",
+    );
+    assert.equal(plain(replace.renderCall({}, theme, streamingCtx)), "replace_text …");
+    assert.equal(
+      plain(replace.renderCall({ preview: true }, theme, streamingCtx)),
+      "replace_text preview; …",
+    );
+
+    // L11-HE-09: avoid double ellipsis when streaming 4+ structured files without paths.
+    assert.equal(
+      plain(replace.renderCall({ files: [{}, {}, {}, {}] }, theme, streamingCtx)),
+      "replace_text …, …, …, … 1 more",
+    );
+    assert.equal(
+      plain(replace.renderCall({ files: [{}, {}, {}, {}], preview: true }, theme, streamingCtx)),
+      "replace_text preview; …, …, …, … 1 more",
+    );
+
+    // L11-HE-10: unparsed complete apply_patch header uses "muted" styling.
+    const unparsedComplete = apply.renderCall({ input: "not a valid patch" }, theme, completeCtx);
+    const unparsedAnsi = unparsedComplete.render(160).join("");
+    assert.equal(plain(unparsedComplete), "apply_patch patch");
+    assert(unparsedAnsi.includes(theme.fg("muted", "patch")), unparsedAnsi);
+    assert(!unparsedAnsi.includes(theme.fg("accent", "patch")), unparsedAnsi);
+    const parsedComplete = apply.renderCall({ input: patch("ok.txt") }, theme, completeCtx);
+    assert(parsedComplete.render(160).join("").includes(theme.fg("accent", "ok.txt")));
+  },
+);
+
+nodeTest(
+  "sanitizeTerminalText strips bidi controls and line separators across all rendered text sites",
+  async (t) => {
+    const bidiAndSep =
+      "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2028\u2029";
+    assert.equal(sanitizeTerminalText(`a${bidiAndSep}b\x1b[31mc`), "ab [31mc");
+
+    const { tools, session } = await harness(t);
+    const apply = tools.get("apply_patch");
+    const write = tools.get("write_files");
+    const replace = tools.get("replace_text");
+    assert(apply?.renderCall && write?.renderCall && replace?.renderResult);
+    initTheme("dark", false);
+    const { theme } = session.extensionRunner.getUIContext();
+    const cwd = session.extensionRunner.createContext().cwd;
+    const ctx = renderContext(cwd, false, false);
+
+    const patchHeader = stripTerminalSequences(
+      apply
+        .renderCall(
+          {
+            input: `*** Begin Patch\n*** Update File: src\u202e\u200f.txt\n*** Move to: dst\u061c\u2066\u2028.txt\n*** End Patch`,
+          },
+          theme,
+          ctx,
+        )
+        .render(200)
+        .join(""),
+    );
+    assert(patchHeader.includes("src.txt → dst.txt"), patchHeader);
+    assert.doesNotMatch(patchHeader, /[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
+
+    const writeHeader = stripTerminalSequences(
+      write
+        .renderCall(
+          { files: [{ path: "safe\u200e\u2067\u2029.ts", content: "x", mode: "create" }] },
+          theme,
+          ctx,
+        )
+        .render(200)
+        .join(""),
+    );
+    assert(writeHeader.includes("safe.ts"), writeHeader);
+    assert.doesNotMatch(writeHeader, /[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
+
+    const renderedResult = resultCard(
+      replace,
+      {
+        content: [{ type: "text", text: "Updated\u202e\u200e summary\u2028line" }],
+        details: {
+          files: [
+            {
+              path: "file\u202e\u061c.ts",
+              moveTo: "moved\u2066\u200f.ts",
+              operation: "move\u2029",
+              status: "applied\u2069",
+              warnings: ["warn\u202b\u200f\u2028msg"],
+              diff: "@@ -1 +1 @@\n+line\u202e\u200e\u2028text\n",
+            },
+          ],
+        },
+      },
+      { expanded: true, theme, cwd },
+    );
+    assert.doesNotMatch(renderedResult, /[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
+    assert(renderedResult.includes("Updated summaryline"), renderedResult);
+    assert(renderedResult.includes("file.ts → moved.ts (move; applied)"), renderedResult);
+    assert(renderedResult.includes("Warning: warnmsg"), renderedResult);
+    assert(renderedResult.includes("+linetext"), renderedResult);
+  },
+);
+
+nodeTest(
+  "collapsed cards avoid reading file.diff and check theme/colors outside deep equality",
+  async (t) => {
+    const { tools, session } = await harness(t);
+    const replace = tools.get("replace_text");
+    assert(replace?.renderResult);
+    initTheme("dark", false);
+    const { theme } = session.extensionRunner.getUIContext();
+    const cwd = session.extensionRunner.createContext().cwd;
+
+    let diffReads = 0;
+    const file = {
+      path: "a.txt",
+      operation: "edit",
+      status: "applied",
+      addedLines: 1,
+      deletedLines: 0,
+      get diff() {
+        diffReads++;
+        return "@@ -1 +1 @@\n+hello\n";
+      },
+    };
+    const result = {
+      content: [{ type: "text" as const, text: "Updated 1 file (+1/-0): a.txt." }],
+      details: { files: [file] },
+    };
+    const deepEqualCalls: Array<{ readonly a: unknown; readonly b: unknown }> = [];
+    const originalDeepStrictEqual = nodeUtil.isDeepStrictEqual.bind(nodeUtil);
+    t.mock.method(nodeUtil, "isDeepStrictEqual", (a: unknown, b: unknown) => {
+      deepEqualCalls.push({ a, b });
+      return originalDeepStrictEqual(a, b);
+    });
+    syncBuiltinESMExports();
+    try {
+      const collapsed = replace.renderResult(
+        result,
+        { expanded: false, isPartial: false },
+        theme,
+        renderContext(cwd, false, false),
+      );
+      assert.equal(diffReads, 0);
+      const linesBefore = collapsed.render(120);
+      const redraw = replace.renderResult(result, { expanded: false, isPartial: false }, theme, {
+        ...renderContext(cwd, false, false),
+        lastComponent: collapsed,
+      });
+      assert.equal(redraw, collapsed);
+      assert.equal(redraw.render(120), linesBefore);
+      assert.equal(diffReads, 0);
+      assert.equal(deepEqualCalls.length, 1);
+      const compared = deepEqualCalls[0]?.a;
+      assert(typeof compared === "object" && compared !== null);
+      assert.equal(Object.hasOwn(compared, "theme"), false);
+      assert.equal(Object.hasOwn(compared, "colors"), false);
+      const receiptObj: unknown = Reflect.get(compared, "receipt");
+      assert(typeof receiptObj === "object" && receiptObj !== null);
+      const filesVal: unknown = Reflect.get(receiptObj, "files");
+      assert(Array.isArray(filesVal));
+      const firstFile: unknown = filesVal[0];
+      assert(typeof firstFile === "object" && firstFile !== null);
+      assert.equal(Object.hasOwn(firstFile, "diff"), false);
+
+      // Mutating a plain file.diff in place while collapsed does not invalidate the cached render.
+      const mutableFile = {
+        path: "a.txt",
+        operation: "edit",
+        status: "applied",
+        addedLines: 1,
+        deletedLines: 0,
+        diff: "@@ -1 +1 @@\n+first\n",
+      };
+      const mutableResult = {
+        content: [{ type: "text" as const, text: "Updated 1 file (+1/-0): a.txt." }],
+        details: { files: [mutableFile] },
+      };
+      const firstMutable = replace.renderResult(
+        mutableResult,
+        { expanded: false, isPartial: false },
+        theme,
+        renderContext(cwd, false, false),
+      );
+      const cachedMutableLines = firstMutable.render(120);
+      mutableFile.diff = "@@ -1 +1 @@\n+second\n";
+      const secondMutable = replace.renderResult(
+        mutableResult,
+        { expanded: false, isPartial: false },
+        theme,
+        { ...renderContext(cwd, false, false), lastComponent: firstMutable },
+      );
+      assert.equal(secondMutable, firstMutable);
+      assert.equal(secondMutable.render(120), cachedMutableLines);
+
+      const expanded = replace.renderResult(result, { expanded: true, isPartial: false }, theme, {
+        ...renderContext(cwd, false, true),
+        lastComponent: collapsed,
+      });
+      assert.equal(diffReads, 1);
+      assert.match(stripTerminalSequences(expanded.render(120).join("\n")), /\+hello/);
+
+      // Changing theme.colors on the same theme proxy short-circuits before isDeepStrictEqual and redraws.
+      let activeColors = { ...theme.colors };
+      let fgTag = "v1";
+      const liveThemeProxy = new Proxy(theme, {
+        get(target, prop, receiver): unknown {
+          if (prop === "colors") {
+            return activeColors;
+          }
+          if (prop === "fg") {
+            return (_color: string, text: string) => `<${fgTag}:${text}>`;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const beforeSwap = replace.renderResult(
+        result,
+        { expanded: false, isPartial: false },
+        liveThemeProxy,
+        renderContext(cwd, false, false),
+      );
+      assert.match(beforeSwap.render(120).join("\n"), /<v1:✓ Updated 1 file /);
+      const callsBeforeSwap = deepEqualCalls.length;
+      activeColors = { ...theme.colors };
+      fgTag = "v2";
+      const afterSwap = replace.renderResult(
+        result,
+        { expanded: false, isPartial: false },
+        liveThemeProxy,
+        { ...renderContext(cwd, false, false), lastComponent: beforeSwap },
+      );
+      assert.equal(afterSwap, beforeSwap);
+      assert.equal(deepEqualCalls.length, callsBeforeSwap);
+      assert.match(afterSwap.render(120).join("\n"), /<v2:✓ Updated 1 file /);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeTest(
+  "expanded cards colorize headline totals, mute unsettled file counts, and handle missing count labels",
+  async (t) => {
+    const { tools, session } = await harness(t);
+    const replace = tools.get("replace_text");
+    assert(replace?.renderResult);
+    initTheme("dark", false);
+    const { theme } = session.extensionRunner.getUIContext();
+    const cwd = session.extensionRunner.createContext().cwd;
+
+    // L11-HE-14: expanded card headline diff totals match collapsed colorization.
+    const appliedResult = {
+      content: [{ type: "text" as const, text: "Updated 1 file (+3/-1): a.txt." }],
+      details: {
+        files: [
+          {
+            path: "a.txt",
+            operation: "edit",
+            status: "applied",
+            addedLines: 3,
+            deletedLines: 1,
+            diff: "@@ -1 +1 @@\n-old\n+new\n",
+          },
+        ],
+      },
+    };
+    const expandedAnsi = replace
+      .renderResult(appliedResult, { expanded: true, isPartial: false }, theme, renderContext(cwd))
+      .render(200)
+      .join("\n");
+    const [headlineAnsi = ""] = expandedAnsi.split("\n");
+    assert.equal(stripTerminalSequences(headlineAnsi).trimEnd(), "✓ Updated 1 file +3 -1: a.txt.");
+    assert(headlineAnsi.includes(theme.fg("toolDiffAdded", "+3")), headlineAnsi);
+    assert(headlineAnsi.includes(theme.fg("toolDiffRemoved", "-1")), headlineAnsi);
+
+    // L11-HE-13: non-preview unsettled statuses render counts in "muted", preview stays colored.
+    for (const status of ["failed", "unattempted", "uncertain"] as const) {
+      const unsettledAnsi = replace
+        .renderResult(
+          {
+            content: [{ type: "text", text: "Partial failure" }],
+            details: {
+              error: "failed",
+              files: [
+                {
+                  path: "a.txt",
+                  operation: "edit",
+                  status,
+                  addedLines: 3,
+                  deletedLines: 1,
+                  diff: "",
+                },
+              ],
+            },
+          },
+          { expanded: true, isPartial: false },
+          theme,
+          renderContext(cwd, true, true),
+        )
+        .render(200)
+        .join("\n");
+      assert(unsettledAnsi.includes(theme.fg("muted", "+3 -1")), `${status}: ${unsettledAnsi}`);
+      assert(
+        !unsettledAnsi.includes(theme.fg("toolDiffAdded", "+3")),
+        `${status}: ${unsettledAnsi}`,
+      );
+      assert(
+        !unsettledAnsi.includes(theme.fg("toolDiffRemoved", "-1")),
+        `${status}: ${unsettledAnsi}`,
+      );
+    }
+    const previewAnsi = replace
+      .renderResult(
+        {
+          content: [{ type: "text", text: "Would edit 1 file (+3/-1): a.txt. No files written." }],
+          details: {
+            preview: true,
+            files: [
+              {
+                path: "a.txt",
+                operation: "edit",
+                status: "unattempted",
+                preview: true,
+                addedLines: 3,
+                deletedLines: 1,
+                diff: "",
+              },
+            ],
+          },
+        },
+        { expanded: true, isPartial: false },
+        theme,
+        renderContext(cwd, false, true),
+      )
+      .render(200)
+      .join("\n");
+    assert(previewAnsi.includes(theme.fg("toolDiffAdded", "+3")), previewAnsi);
+    assert(previewAnsi.includes(theme.fg("toolDiffRemoved", "-1")), previewAnsi);
+
+    // L11-HE-15: missing counts.label renders prefix + text cleanly without prepending counts,
+    // and filenames containing (+N/-M) after ": " are never corrupted into +N -M.
+    const noLabelResult = {
+      content: [{ type: "text" as const, text: "Custom hook summary without counts" }],
+      details: {
+        files: [
+          { path: "a.txt", operation: "edit", status: "applied", addedLines: 2, deletedLines: 1 },
+        ],
+      },
+    };
+    assert.equal(
+      resultCard(replace, noLabelResult, { expanded: false, theme, cwd }),
+      `✓ Custom hook summary without counts\n${EXPAND_HINT}`,
+    );
+    assert.equal(
+      resultCard(replace, noLabelResult, { expanded: true, theme, cwd }).split("\n")[0],
+      "✓ Custom hook summary without counts",
+    );
+
+    const filenameWithCounts = {
+      content: [{ type: "text" as const, text: "Updated 1 file: report (+2/-1).txt" }],
+      details: {
+        files: [
+          {
+            path: "report (+2/-1).txt",
+            operation: "edit",
+            status: "applied",
+            addedLines: 2,
+            deletedLines: 1,
+          },
+        ],
+      },
+    };
+    assert.equal(
+      resultCard(replace, filenameWithCounts, { expanded: false, theme, cwd }),
+      `✓ Updated 1 file: report (+2/-1).txt\n${EXPAND_HINT}`,
+    );
+    assert.equal(
+      resultCard(replace, filenameWithCounts, { expanded: true, theme, cwd }).split("\n")[0],
+      "✓ Updated 1 file: report (+2/-1).txt",
+    );
+    const headerAndFilenameCounts = {
+      content: [{ type: "text" as const, text: "Updated 1 file (+2/-1): report (+2/-1).txt." }],
+      details: filenameWithCounts.details,
+    };
+    assert.equal(
+      resultCard(replace, headerAndFilenameCounts, { expanded: true, theme, cwd }).split("\n")[0],
+      "✓ Updated 1 file +2 -1: report (+2/-1).txt.",
+    );
+  },
+);
+
+nodeTest(
+  "renderer skips blank leading text blocks, falls back on blank partials, reflects file failures/uncertainties, and normalizes empty paths",
+  async (t) => {
+    const { tools, session } = await harness(t);
+    const replace = tools.get("replace_text");
+    assert(replace?.renderResult);
+    initTheme("dark", false);
+    const { theme } = session.extensionRunner.getUIContext();
+    const cwd = session.extensionRunner.createContext().cwd;
+
+    // L11-HE-16: skip empty/whitespace-only leading text blocks.
+    assert.equal(
+      resultCard(
+        replace,
+        {
+          content: [
+            { type: "text", text: "  \t\r\n" },
+            { type: "text", text: "Updated 1 file: a.txt" },
+          ],
+          details: {},
+        },
+        { expanded: false, theme, cwd },
+      ),
+      "✓ Updated 1 file: a.txt",
+    );
+
+    // L11-HE-17: whitespace-only partial message falls back to "Planning changes…".
+    const blankPartial = stripTerminalSequences(
+      replace
+        .renderResult(
+          { content: [{ type: "text", text: "   \t\r\n" }], details: undefined },
+          { expanded: false, isPartial: true },
+          theme,
+          { ...renderContext(cwd, false, false), argsComplete: false },
+        )
+        .render(120)
+        .join(""),
+    ).trim();
+    assert.equal(blankPartial, "Planning changes…");
+
+    // L11-HE-18: failed/uncertain files are reflected consistently even when isError and details.error are absent,
+    // including the empty-message fallback ("Editing failed") and 10-line collapsed error summary limit.
+    const failedFileOnly = {
+      content: [{ type: "text" as const, text: "Hook cleared error flag" }],
+      details: { files: [{ path: "a.txt", operation: "edit", status: "failed" }] },
+      isError: false,
+    };
+    assert.match(
+      resultCard(replace, failedFileOnly, { expanded: false, theme, cwd }),
+      /^✗ Hook cleared error flag/,
+    );
+    assert.match(
+      resultCard(replace, failedFileOnly, { expanded: true, theme, cwd }),
+      /^✗ Hook cleared error flag/,
+    );
+    const failedFileBlankMessage = {
+      content: [],
+      details: { files: [{ path: "a.txt", operation: "edit", status: "failed" }] },
+      isError: false,
+    };
+    assert.equal(
+      resultCard(replace, failedFileBlankMessage, { expanded: false, theme, cwd }),
+      `✗ Editing failed\n${EXPAND_HINT}`,
+    );
+    assert.equal(
+      resultCard(replace, failedFileBlankMessage, { expanded: true, theme, cwd }).split("\n")[0],
+      "✗ Editing failed",
+    );
+    const failedFileMultiline = {
+      content: [{ type: "text" as const, text: "line 1\nline 2\nline 3\nline 4" }],
+      details: { files: [{ path: "a.txt", operation: "edit", status: "failed" }] },
+      isError: false,
+    };
+    assert.equal(
+      resultCard(replace, failedFileMultiline, { expanded: false, theme, cwd }),
+      `✗ line 1\nline 2\nline 3\nline 4\n${EXPAND_HINT}`,
+    );
+    const uncertainFileOnly = {
+      content: [{ type: "text" as const, text: "Hook cleared uncertain error" }],
+      details: { files: [{ path: "a.txt", operation: "move", status: "uncertain" }] },
+      isError: false,
+    };
+    assert.match(
+      resultCard(replace, uncertainFileOnly, { expanded: false, theme, cwd }),
+      /^⚠ Hook cleared uncertain error/,
+    );
+    assert.match(
+      resultCard(replace, uncertainFileOnly, { expanded: true, theme, cwd }),
+      /^⚠ Hook cleared uncertain error/,
+    );
+
+    // L11-HE-19: empty file.path normalizes to "unknown path".
+    const emptyPathCard = resultCard(
+      replace,
+      {
+        content: [{ type: "text", text: "Failed" }],
+        details: { files: [{ path: "", operation: "edit", status: "failed" }] },
+        isError: true,
+      },
+      { expanded: true, theme, cwd },
+    );
+    assert(emptyPathCard.includes("unknown path (edit; failed)"), emptyPathCard);
+  },
+);
+
+nodeTest(
+  "abbreviateHomePath matches win32 home case-insensitively and POSIX case-sensitively",
+  () => {
+    assert.equal(abbreviateHomePath("c:\\users\\alice", "C:\\Users\\Alice", "win32"), "~");
+    assert.equal(
+      abbreviateHomePath("c:\\users\\alice\\Repo\\File.ts", "C:\\Users\\Alice\\", "win32"),
+      "~\\Repo\\File.ts",
+    );
+    assert.equal(
+      abbreviateHomePath("C:/USERS/ALICE/Repo/File.ts", "C:\\Users\\Alice", "win32"),
+      "~\\Repo/File.ts",
+    );
+    assert.equal(
+      abbreviateHomePath("c:\\users\\alice-other\\file.ts", "C:\\Users\\Alice", "win32"),
+      "c:\\users\\alice-other\\file.ts",
+    );
+    assert.equal(abbreviateHomePath("c:\\file.ts", "C:\\", "win32"), "c:\\file.ts");
+    assert.equal(
+      abbreviateHomePath("/Users/ALICE/file.ts", "/Users/alice", "darwin"),
+      "/Users/ALICE/file.ts",
+    );
+    assert.equal(abbreviateHomePath("/Users/alice/file.ts", "/Users/alice", "darwin"), "~/file.ts");
   },
 );
