@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import {
   lstat,
+  mkdir,
   mkdtemp,
   readFile,
   readdir,
@@ -923,3 +924,86 @@ nodeTest("malformed subject inputs, including throwing accessors, yield strict e
     );
   }
 });
+
+nodeTest(
+  "Durable editing tools terminate streamed progress chunks with newline and queueBuiltin computes readSpellings once per edit",
+  async (t) => {
+    const chunks: (string | Uint8Array)[] = [];
+    const editing = createApplyEditsExtension();
+    const captureOutput = defineExtension({
+      name: "capture-output",
+      wraps: (editing.tools ?? []).map((tool) =>
+        wrapTool<ToolRegistration>(tool, (base) => ({
+          ...base,
+          execute(args, api, ctx) {
+            return base.execute(
+              args,
+              {
+                ...api,
+                output(chunk, skipped) {
+                  chunks.push(chunk);
+                  api.output(chunk, skipped);
+                },
+              },
+              ctx,
+            );
+          },
+        })),
+      ),
+    });
+    const { cwd, turn } = await chat(t, [CodingTools, editing, captureOutput]);
+    await writeFile(join(cwd, "a.txt"), original);
+    await turn("replace_text", {
+      files: [{ path: "a.txt", edits: [{ oldText: "old", newText: "new" }] }],
+    });
+    await turn("write_files", {
+      files: [{ path: "b.txt", content: "hello\n", mode: "create" }],
+    });
+    await turn("apply_patch", {
+      input: patch("*** Update File: b.txt\n@@\n-hello\n+world"),
+    });
+
+    assert.ok(chunks.length >= 6, `expected streamed progress chunks, got ${chunks.length}`);
+    for (const chunk of chunks) {
+      assert.equal(typeof chunk, "string");
+      assert.equal(
+        typeof chunk === "string" && chunk.endsWith("\n"),
+        true,
+        `chunk missing trailing newline: ${JSON.stringify(chunk)}`,
+      );
+    }
+
+    // Runtime behavioral check: queueBuiltin computes readSpellings once per edit across lock retries
+    const { cwd: editCwd, env: editEnv, turn: editTurn } = await chat(t, [CodingTools, editing]);
+    await mkdir(join(editCwd, "sub"), { recursive: true });
+    const curlyFile = join(editCwd, "sub", "once-check\u2019s.txt");
+    await writeFile(curlyFile, original);
+    const straightRel = "sub/once-check's.txt";
+    let existsChecks = 0;
+    const origExists = editEnv.exists.bind(editEnv);
+    editEnv.exists = async (target, ctx) => {
+      if (target.endsWith("once-check\u2019s.txt")) {
+        existsChecks += 1;
+        if (existsChecks === 1) {
+          return { ok: true, value: false };
+        }
+      }
+      return origExists(target, ctx);
+    };
+    const normalizeMock = t.mock.method(String.prototype, "normalize");
+    await editTurn("edit", {
+      path: straightRel,
+      oldText: "old",
+      newText: "new",
+    });
+    const nfdCalls = normalizeMock.mock.calls.filter(
+      (entry) => entry.this === straightRel && entry.arguments[0] === "NFD",
+    ).length;
+    assert.ok(
+      existsChecks >= 3,
+      `expected editPaths retry across lock attempts, got ${existsChecks}`,
+    );
+    assert.equal(nfdCalls, 4);
+    assert.equal(await readFile(curlyFile, "utf8"), changed);
+  },
+);

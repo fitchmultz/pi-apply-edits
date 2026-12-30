@@ -66,7 +66,11 @@ interface EnvToolExecutionOutput {
 function formatExecution(execution: EditingExecution): EnvToolExecutionOutput {
   const formatted = formatEditingReceipt(execution);
   const output: Array<{ readonly type: "text"; readonly text: string }> = [
-    { type: "text", text: formatted.text },
+    {
+      type: "text",
+      text:
+        formatted.text.trim().length === 0 ? formatted.structuredReceipt.summary : formatted.text,
+    },
   ];
   if (formatted.previewDiff !== undefined) {
     output.push({ type: "text", text: formatted.previewDiff });

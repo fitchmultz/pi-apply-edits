@@ -16,7 +16,7 @@ import {
   unreachedMutations,
 } from "../editing/receipts.ts";
 import { IDENTICAL_PAIR } from "../editing/targeted.ts";
-import { decodeText, encodeUtf8 } from "../editing/text.ts";
+import { decodeText } from "../editing/text.ts";
 import { validateBatch } from "../editing/validation.ts";
 import { readPatch } from "../patch/parser.ts";
 import {
@@ -24,7 +24,6 @@ import {
   assertRegularFileCurrent,
   assertRegularKind,
   assertSafeModeToReplace,
-  bytesEqual,
   flushDirectories,
   hasSetIdBits,
   writeAndFlushFile,
@@ -46,10 +45,12 @@ import {
   type EntryMutationInput,
 } from "../editing/content-plan.ts";
 import {
+  ENV_IO_CONCURRENCY,
   assertConsistentMissingDirSpellings,
   assertDistinctEnvTargets,
   assertNoRemovedAncestors,
   assertValidTraversalPrefixes,
+  encodeBoundedOutput,
   formatFailures,
   formatIndexedNoWriteError,
   formatPartialPlanningError,
@@ -57,7 +58,8 @@ import {
   rawMutationPaths,
   receiptPlanMap,
   resolveFallbackPaths,
-  resolveMutationEntry,
+  resolveMutationEntries,
+  resolveParentChain,
   toReceiptPlan,
   type ContentFailure,
   type EnvPlannedMutation,
@@ -68,11 +70,11 @@ import {
 } from "./planning.ts";
 import {
   envBaseName,
-  joinEnvPath,
-  resolveCanonicalEnvPath,
   envDisplayPath,
   envParentDir,
   isWindowsEnv,
+  joinEnvPath,
+  resolveCanonicalEnvPath,
 } from "./paths.ts";
 import { commitMove, type MoveCommitOperations, type TouchDirectories } from "./move.ts";
 import { withEnvRefreshedLocks } from "./queue.ts";
@@ -85,7 +87,16 @@ import {
   type HostFileMutationQueues,
 } from "./types.ts";
 
-const ENV_IO_CONCURRENCY = 4;
+function assertMoveEntryKind(entry: EnvFileInfo, displayPath: string): void {
+  if (entry.kind === "symlink") {
+    throw new Error(
+      `Cannot safely move symbolic link over ExecutionEnv without symlink primitives: ${displayPath}. No changes were written.`,
+    );
+  }
+  if (entry.kind === "directory") {
+    throw new Error(`Cannot move directory: ${displayPath}. No changes were written.`);
+  }
+}
 
 export interface EnvExecutionOptions<TEnv extends EnvExecutionEnv = EnvExecutionEnv> {
   readonly context?: EnvContext | undefined;
@@ -136,6 +147,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     file: MutationInput,
     index: number,
     caseCache: Map<string, boolean>,
+    context: EnvContext,
   ): Promise<
     | {
         readonly ok: true;
@@ -146,7 +158,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
       }
     | { readonly ok: false; readonly index: number; readonly error: unknown }
   > {
-    const { env, context } = this.params;
+    const { env } = this.params;
     try {
       throwIfEnvAborted(context.abortSignal);
       const source = {
@@ -169,12 +181,16 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
             };
       return { ok: true, index, file, source, destination };
     } catch (error) {
+      throwIfEnvAborted(context.abortSignal);
+      if (isAbortFileError(error)) {
+        throw error;
+      }
       return { ok: false, index, error };
     }
   }
 
-  private async resolveBatch(): Promise<ResolvedEnvBatch> {
-    const { env, context } = this.params;
+  private async resolveBatch(context: EnvContext): Promise<ResolvedEnvBatch> {
+    const { env } = this.params;
     const caseCache = new Map<string, boolean>();
     const resolved: ResolvedEnvMutation[] = [];
     const targets: EnvQueueTarget[] = [];
@@ -183,7 +199,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
       const windowFiles = this.files.slice(start, start + ENV_IO_CONCURRENCY);
       const outcomes = await Promise.all(
         windowFiles.map((file, offset) =>
-          this.resolveSingleMutation(file, start + offset, caseCache),
+          this.resolveSingleMutation(file, start + offset, caseCache, context),
         ),
       );
       for (const outcome of outcomes) {
@@ -226,8 +242,8 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
   async run(): Promise<EditingExecution> {
     return withEnvRefreshedLocks(
       this.params.env,
-      async () => {
-        const batch = await this.resolveBatch();
+      async (scopedContext) => {
+        const batch = await this.resolveBatch(scopedContext);
         return {
           state: batch,
           pathKeys: batch.targets.map((target) => target.targetKey),
@@ -235,7 +251,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
           needsCreateLock: batch.targets.some((target) => target.needsCreateLock),
         };
       },
-      (batch) => this.executeUnderLock(batch),
+      (batch, scopedContext) => this.executeUnderLock(batch, scopedContext),
       this.params.context,
       this.params.hostFileMutationQueues,
     );
@@ -245,10 +261,12 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     item: ResolvedEnvMutation & { readonly file: EntryMutationInput },
     entry: EnvFileInfo,
     displayPath: string,
+    recordSize: (bytes: number) => void,
   ): EnvPreparedPlan {
     if (entry.kind === "directory") {
       throw new Error(`Cannot delete directory: ${displayPath}. No changes were written.`);
     }
+    recordSize(entry.size);
     return {
       plan: {
         inputPath: item.inputPath,
@@ -271,27 +289,26 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     entry: EnvFileInfo,
     displayPath: string,
     recordSize: (bytes: number) => void,
+    context: EnvContext,
   ): Promise<EnvPreparedPlan> {
-    const { env, context } = this.params;
-    if (entry.kind === "symlink") {
-      throw new Error(
-        `Cannot safely move symbolic link over ExecutionEnv without symlink primitives: ${displayPath}. No changes were written.`,
-      );
-    }
-    if (entry.kind === "directory") {
-      throw new Error(`Cannot move directory: ${displayPath}. No changes were written.`);
-    }
+    const { env } = this.params;
+    assertMoveEntryKind(entry, displayPath);
+    recordSize(entry.size);
     const dstPath = destination.inputPath;
     const dstDisplay = envDisplayPath(dstPath, this.cwd, destination.windows);
     const dstInfo = await inspectEntryInfo(env, dstPath, dstDisplay, context);
     const name = envBaseName(dstPath, destination.windows);
     const respelling =
       dstInfo?.kind === "file" &&
+      sameFileInfo(entry, dstInfo) &&
       destination.canonicalTarget === item.canonicalTarget &&
       name !== envBaseName(item.canonicalTarget, item.windows);
     if (dstInfo !== undefined && !respelling) {
       throw new Error(`Move destination already exists: ${dstDisplay}. No changes were written.`);
     }
+    const canonicalDestination = respelling
+      ? await joinEnvPath(env, [envParentDir(item.canonicalTarget, item.windows), name], context)
+      : destination.canonicalTarget;
     const move = {
       inputPath: item.inputPath,
       canonicalTarget: item.canonicalTarget,
@@ -302,10 +319,14 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
       destinationPath: dstPath,
       destinationDisplayPath: dstDisplay,
       destinationWindows: destination.windows,
-      canonicalDestination: respelling
-        ? await joinEnvPath(env, [envParentDir(item.canonicalTarget, item.windows), name], context)
-        : destination.canonicalTarget,
+      canonicalDestination,
       respelling,
+      existingAncestor:
+        destination.missingSegments.length > 0
+          ? destination.existingAncestor
+          : envParentDir(canonicalDestination, destination.windows),
+      missingSegments: destination.missingSegments,
+      caseInsensitive: destination.caseInsensitive,
     } as const;
     if (item.file.kind !== "patch" || item.file.patch.chunks.length === 0) {
       return {
@@ -319,6 +340,11 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
         nextText: "",
       };
     }
+    if (entry.size > MAX_ENV_FILE_BYTES) {
+      throw new Error(
+        `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${entry.size} bytes): ${displayPath}. No changes were written.`,
+      );
+    }
     const snapshot = await readRegularFileBytes(env, item.inputPath, displayPath, context);
     if (snapshot === undefined || !sameFileInfo(entry, snapshot.info)) {
       throw new Error(
@@ -331,12 +357,12 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     }
     const original = decodeText(snapshot.bytes, displayPath);
     const update = applyPatchContent(original.text, item.file.patch);
-    const nextBytes = encodeUtf8(update.text);
-    if (nextBytes.byteLength > MAX_ENV_FILE_BYTES) {
-      throw new Error(
-        `Edited move output exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${nextBytes.byteLength} bytes): ${displayPath}. No changes were written.`,
-      );
-    }
+    const { bytes: nextBytes } = encodeBoundedOutput(
+      update.text,
+      "Edited move output",
+      displayPath,
+      { text: original.text, bytes: snapshot.bytes },
+    );
     return {
       plan: {
         ...move,
@@ -353,8 +379,9 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     item: ResolvedEnvMutation & { readonly file: EntryMutationInput },
     displayPath: string,
     recordSize: (bytes: number) => void,
+    context: EnvContext,
   ): Promise<EnvPreparedPlan> {
-    const { env, context } = this.params;
+    const { env } = this.params;
     const entry = await inspectEntryInfo(env, item.inputPath, displayPath, context);
     if (entry === undefined) {
       if (item.destination !== undefined) {
@@ -379,21 +406,22 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
         `File does not exist: ${displayPath}. No changes were written.`,
       );
     }
-    recordSize(entry.size);
     return item.destination === undefined
-      ? this.planDeleteEntry(item, entry, displayPath)
-      : this.planMoveEntry(item, item.destination, entry, displayPath, recordSize);
+      ? this.planDeleteEntry(item, entry, displayPath, recordSize)
+      : this.planMoveEntry(item, item.destination, entry, displayPath, recordSize, context);
   }
 
   private async planContent(
     item: ResolvedEnvMutation & { readonly file: ContentMutationInput },
     displayPath: string,
     recordSize: (bytes: number) => void,
+    context: EnvContext,
   ): Promise<EnvPreparedPlan> {
-    const { env, context } = this.params;
+    const { env } = this.params;
     const info = await inspectEntryInfo(env, item.inputPath, displayPath, context);
     if (info !== undefined) {
       assertRegularKind(info, displayPath, "edit");
+      recordSize(info.size);
     }
     assertExistingSourceMode(item.file, info !== undefined, displayPath);
     if (info === undefined) {
@@ -403,12 +431,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
         false,
         displayPath,
       );
-      const nextBytes = encodeUtf8(update.text);
-      if (nextBytes.byteLength > MAX_ENV_FILE_BYTES) {
-        throw new Error(
-          `Output exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${nextBytes.byteLength} bytes): ${displayPath}. No changes were written.`,
-        );
-      }
+      const { bytes: nextBytes } = encodeBoundedOutput(update.text, "Output", displayPath);
       return {
         plan: {
           inputPath: item.inputPath,
@@ -416,12 +439,23 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
           displayPath,
           windows: item.windows,
           operation: "create",
+          existingAncestor:
+            item.missingSegments.length > 0
+              ? item.existingAncestor
+              : envParentDir(item.canonicalTarget, item.windows),
+          missingSegments: item.missingSegments,
+          caseInsensitive: item.caseInsensitive,
           nextBytes,
           matches: update.matches,
         },
         originalText: "",
         nextText: update.text,
       };
+    }
+    if (info.size > MAX_ENV_FILE_BYTES) {
+      throw new Error(
+        `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${info.size} bytes): ${displayPath}. No changes were written.`,
+      );
     }
     const snapshot = await readRegularFileBytes(env, item.inputPath, displayPath, context);
     if (snapshot === undefined || !sameFileInfo(info, snapshot.info)) {
@@ -440,13 +474,12 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
       }
       throw error;
     }
-    const nextBytes = encodeUtf8(update.text);
-    const unchanged = bytesEqual(nextBytes, snapshot.bytes);
-    if (!unchanged && nextBytes.byteLength > MAX_ENV_FILE_BYTES) {
-      throw new Error(
-        `Output exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${nextBytes.byteLength} bytes): ${displayPath}. No changes were written.`,
-      );
-    }
+    const { bytes: nextBytes, unchanged } = encodeBoundedOutput(
+      update.text,
+      "Output",
+      displayPath,
+      { text: original.text, bytes: snapshot.bytes },
+    );
     if (!this.params.preview && !unchanged) {
       assertSafeModeToReplace(snapshot.info, displayPath);
     }
@@ -469,6 +502,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
   private async planSingleItem(
     item: ResolvedEnvMutation,
     diffs: ReturnType<typeof createSyncDiffExecutor>,
+    context: EnvContext,
   ): Promise<
     | {
         readonly ok: true;
@@ -484,7 +518,6 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
         readonly sourceSize: number | undefined;
       }
   > {
-    const { context } = this.params;
     const displayPath = envDisplayPath(item.inputPath, this.cwd, item.windows);
     let sourceSize: number | undefined;
     const recordSize = (bytes: number): void => {
@@ -493,8 +526,8 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     try {
       throwIfEnvAborted(context.abortSignal);
       const prepared = isEntryMutation(item.file)
-        ? await this.planEntry({ ...item, file: item.file }, displayPath, recordSize)
-        : await this.planContent({ ...item, file: item.file }, displayPath, recordSize);
+        ? await this.planEntry({ ...item, file: item.file }, displayPath, recordSize, context)
+        : await this.planContent({ ...item, file: item.file }, displayPath, recordSize, context);
       const evidence = await this.receipts.prepare(
         item.index,
         toReceiptPlan(prepared.plan),
@@ -509,7 +542,10 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     }
   }
 
-  private async planFiles(batch: ResolvedEnvBatch): Promise<{
+  private async planFiles(
+    batch: ResolvedEnvBatch,
+    context: EnvContext,
+  ): Promise<{
     readonly plans: Map<number, EnvPlannedMutation>;
     readonly contentFailures: ContentFailure[];
     readonly omittedFailureIndices: number[];
@@ -518,7 +554,6 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     const plans = new Map<number, EnvPlannedMutation>();
     const contentFailures: ContentFailure[] = [];
     const omittedFailureIndices: number[] = [];
-    const { context } = this.params;
     const recordFailure = (index: number, error: unknown): void => {
       this.receipts.fail([index]);
       if (!(error instanceof FileContentPlanError) || context.abortSignal?.aborted === true) {
@@ -538,7 +573,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     for (let start = 0; start < batch.resolved.length; start += ENV_IO_CONCURRENCY) {
       const windowItems = batch.resolved.slice(start, start + ENV_IO_CONCURRENCY);
       const outcomes = await Promise.all(
-        windowItems.map((item) => this.planSingleItem(item, diffs)),
+        windowItems.map((item) => this.planSingleItem(item, diffs, context)),
       );
       for (const outcome of outcomes) {
         if (outcome.sourceSize !== undefined) {
@@ -580,50 +615,18 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     }
   }
 
-  private async parentChain(path: string, windows: boolean): Promise<string[]> {
-    const { env, context } = this.params;
-    const directories: string[] = [];
-    let current = envParentDir(path, windows);
-    for (;;) {
-      directories.push(current);
-      const info = await inspectEntryInfo(env, current, current, context);
-      if (info?.kind === "directory") {
-        return directories;
-      }
-      if (info?.kind === "symlink") {
-        const real = await env.canonicalPath(current, context);
-        if (!real.ok) {
-          if (real.error.code !== "not_found" && real.error.code !== "not_directory") {
-            throw real.error;
-          }
-        } else if (
-          (await inspectEntryInfo(env, real.value, current, context))?.kind === "directory"
-        ) {
-          return directories;
-        }
-      }
-      const parent = envParentDir(current, windows);
-      if (info !== undefined || parent === current) {
-        throw new Error(`Parent path is not a directory: ${current}. No changes were written.`);
-      }
-      current = parent;
-    }
-  }
-
   private async assertMoveDestinationAbsent(
     plan: Extract<EnvPlannedMutation, { readonly operation: "move" }>,
+    context: EnvContext,
   ): Promise<void> {
     const dstInfo = await inspectEntryInfo(
       this.params.env,
       plan.destinationPath,
       plan.destinationDisplayPath,
-      this.params.context,
+      context,
     );
     if (plan.respelling && dstInfo?.kind === "file") {
-      const current = await this.params.env.canonicalPath(
-        plan.destinationPath,
-        this.params.context,
-      );
+      const current = await this.params.env.canonicalPath(plan.destinationPath, context);
       if (!current.ok) {
         if (current.error.code !== "not_found" && current.error.code !== "not_directory") {
           throw current.error;
@@ -641,8 +644,9 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
 
   private async assertMoveSourceCurrent(
     plan: Extract<EnvPlannedMutation, { readonly operation: "move" }>,
+    context: EnvContext,
   ): Promise<void> {
-    const { env, context } = this.params;
+    const { env } = this.params;
     if (plan.snapshot !== undefined) {
       await assertRegularFileCurrent(env, plan.inputPath, plan.displayPath, plan.snapshot, context);
       return;
@@ -673,8 +677,13 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     return current.bytes;
   }
 
-  private async commitPlan(plan: EnvPlannedMutation, touch: TouchDirectories): Promise<void> {
-    const { env, context } = this.params;
+  private async commitPlan(
+    plan: EnvPlannedMutation,
+    touch: TouchDirectories,
+    warn: (warnings: readonly string[]) => void,
+    context: EnvContext,
+  ): Promise<void> {
+    const { env } = this.params;
     throwIfEnvAborted(context.abortSignal);
     switch (plan.operation) {
       case "no_change":
@@ -692,7 +701,17 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
       case "patch": {
         const directories =
           plan.operation === "create"
-            ? await this.parentChain(plan.inputPath, plan.windows)
+            ? await resolveParentChain(
+                env,
+                plan.inputPath,
+                plan.windows,
+                {
+                  expectedAncestor: plan.existingAncestor,
+                  missingSegments: plan.missingSegments,
+                  caseInsensitive: plan.caseInsensitive,
+                },
+                context,
+              )
             : [envParentDir(plan.inputPath, plan.windows)];
         if (plan.operation === "create") {
           if (
@@ -711,6 +730,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
             context,
           );
         }
+        throwIfEnvAborted(context.abortSignal);
         await writeAndFlushFile(
           env,
           plan.inputPath,
@@ -729,6 +749,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
             `File changed on disk during delete: ${plan.displayPath}. No changes were written.`,
           );
         }
+        throwIfEnvAborted(context.abortSignal);
         await publishFileChange(`delete ${plan.displayPath}`, plan.canonicalTarget, () =>
           env.remove(plan.inputPath, { recursive: false, force: false }, context),
         );
@@ -739,11 +760,14 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
         const operations: MoveCommitOperations = {
           env,
           context,
-          assertMoveSourceCurrent: (target) => this.assertMoveSourceCurrent(target),
-          assertMoveDestinationAbsent: (target) => this.assertMoveDestinationAbsent(target),
-          parentChain: (path, windows) => this.parentChain(path, windows),
+          assertMoveSourceCurrent: (target) => this.assertMoveSourceCurrent(target, context),
+          assertMoveDestinationAbsent: (target) =>
+            this.assertMoveDestinationAbsent(target, context),
+          parentChain: (path, windows, expectation) =>
+            resolveParentChain(env, path, windows, expectation, context),
           readMoveSourceAfterWrite: (target, cleanup) =>
             this.readMoveSourceAfterWrite(target, cleanup),
+          warn,
         };
         await commitMove(operations, plan, touch);
         return;
@@ -751,23 +775,32 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     }
   }
 
-  private async publish(plans: ReadonlyMap<number, EnvPlannedMutation>): Promise<void> {
+  private async publish(
+    plans: ReadonlyMap<number, EnvPlannedMutation>,
+    context: EnvContext,
+  ): Promise<void> {
     const receiptPlans = receiptPlanMap(plans);
     for (const [index, plan] of plans) {
       this.reportProgress(
         `Publishing ${plan.displayPath} (${this.receipts.completedCount()}/${plans.size} files complete).`,
       );
       try {
-        await this.commitPlan(plan, async (directories, paths) => {
-          const warnings = await flushDirectories(
-            this.params.env,
-            directories,
-            paths,
-            plan.displayPath,
-            this.params.context,
-          );
-          this.receipts.warnings(index, warnings);
-        });
+        await this.commitPlan(
+          plan,
+          async (directories, paths) => {
+            const warnings = await flushDirectories(
+              this.params.env,
+              directories,
+              paths,
+              plan.displayPath,
+              context,
+              this.windows,
+            );
+            this.receipts.warnings(index, warnings);
+          },
+          (warnings) => this.receipts.warnings(index, warnings),
+          context,
+        );
         this.receipts.complete(index, required(receiptPlans.get(index)));
         this.reportProgress(
           `Completed ${this.receipts.completedCount()}/${plans.size}: ${plan.displayPath}.`,
@@ -778,8 +811,11 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     }
   }
 
-  private async executeUnderLock(batch: ResolvedEnvBatch): Promise<EditingExecution> {
-    const { plans, contentFailures, omittedFailureIndices } = await this.planFiles(batch);
+  private async executeUnderLock(
+    batch: ResolvedEnvBatch,
+    context: EnvContext,
+  ): Promise<EditingExecution> {
+    const { plans, contentFailures, omittedFailureIndices } = await this.planFiles(batch, context);
     const totalContentFailures = contentFailures.length + omittedFailureIndices.length;
     if (totalContentFailures === 0) {
       this.assertSomeEditChanges(plans);
@@ -790,7 +826,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
         throw this.receipts.failure(formatFailures(contentFailures, omittedFailureIndices, true));
       }
       try {
-        await this.publish(plans);
+        await this.publish(plans, context);
       } catch (error) {
         throw this.receipts.failure(
           `${errorMessage(error)}\n\nEarlier planning failures (not attempted):\n\n${formatFailures(contentFailures, omittedFailureIndices, false)}`,
@@ -807,7 +843,7 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
       );
     }
     if (!this.params.preview) {
-      await this.publish(plans);
+      await this.publish(plans, context);
     }
     return describeBatch(this.receipts.snapshot(), this.cwd, this.windows);
   }
@@ -821,7 +857,13 @@ async function failedEnvExecution<TEnv extends EnvExecutionEnv>(
   resolvedPaths?: ReadonlyMap<string, string>,
 ): Promise<EditingExecution> {
   const { env, context, preview } = params;
-  const paths = await resolveFallbackPaths(files, env, context, resolvedPaths);
+  const paths = await resolveFallbackPaths(
+    files,
+    env,
+    context,
+    resolvedPaths,
+    isAbortFileError(error),
+  );
   return failedExecution(
     error,
     preview,
@@ -841,7 +883,13 @@ async function failedIndexedEnvExecution<TEnv extends EnvExecutionEnv>(
   resolvedPaths: ReadonlyMap<string, string>,
 ): Promise<EditingExecution> {
   const unreached = unreachedMutations(files);
-  const paths = await resolveFallbackPaths(unreached, params.env, params.context, resolvedPaths);
+  const paths = await resolveFallbackPaths(
+    unreached,
+    params.env,
+    params.context,
+    resolvedPaths,
+    isAbortFileError(error),
+  );
   const windows = isWindowsEnv({ cwd, os: params.env.os }, [...paths.values()]);
   const resolvePath = (path: string): string => paths.get(path) ?? path;
   const receipts = new BatchReceipts(files, cwd, params.preview, resolvePath, windows);
@@ -866,30 +914,25 @@ async function executeEnvFileBatch<TEnv extends EnvExecutionEnv>(
     throwIfEnvAborted(params.context.abortSignal);
     validateBatch(files);
     const rawWindows = isWindowsEnv({ cwd, os: params.env.os }, rawMutationPaths(files));
-    const resolved: MutationInput[] = [];
-    const paths: string[] = [];
-    const traversalPrefixes: string[][] = [];
-    for (const [index, file] of files.entries()) {
-      throwIfEnvAborted(params.context.abortSignal);
-      try {
-        const entry = await resolveMutationEntry({
-          file,
-          env: params.env,
-          context: params.context,
-          cwd,
-          rawWindows,
-          resolvedPaths,
-          paths,
-        });
-        resolved.push(entry.mutation);
-        traversalPrefixes.push(entry.prefixes);
-      } catch (error) {
-        if (params.context.abortSignal?.aborted === true || isAbortFileError(error)) {
-          throw error;
-        }
-        return await failedIndexedEnvExecution(error, index, files, params, cwd, resolvedPaths);
-      }
+    const entryOutcome = await resolveMutationEntries(
+      files,
+      params.env,
+      params.context,
+      cwd,
+      rawWindows,
+      resolvedPaths,
+    );
+    if (!entryOutcome.ok) {
+      return await failedIndexedEnvExecution(
+        entryOutcome.error,
+        entryOutcome.index,
+        files,
+        params,
+        cwd,
+        resolvedPaths,
+      );
     }
+    const { resolved, paths, traversalPrefixes } = entryOutcome;
     const windows = isWindowsEnv({ cwd, os: params.env.os }, paths);
     try {
       return await new EnvEditingBatch(resolved, params, windows, cwd, traversalPrefixes).run();

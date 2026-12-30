@@ -96,7 +96,11 @@ async function executeDurableEditingTool(
   return runEnvToolExecution(
     toolName,
     args,
-    { env: api.env, output: api.output, hostFileMutationQueues },
+    {
+      env: api.env,
+      output: (chunk) => api.output(chunk.endsWith("\n") ? chunk : `${chunk}\n`),
+      hostFileMutationQueues,
+    },
     context,
   );
 }
@@ -234,8 +238,12 @@ function readSpellings(path: string): string[] {
   return [...new Set(forms(path))];
 }
 
-async function editPaths(env: ExecutionEnv, path: string, context: EnvContext): Promise<string[]> {
-  const spellings = readSpellings(path);
+async function editPaths(
+  env: ExecutionEnv,
+  path: string,
+  spellings: readonly string[],
+  context: EnvContext,
+): Promise<string[]> {
   if (spellings.length > 1) {
     const tried = new Set<string>();
     for (const spelling of spellings) {
@@ -266,17 +274,18 @@ function queueBuiltin(base: ToolRegistration): ToolRegistration {
       }
       const { path } = args;
       const execute = (scopedContext: EnvContext) => base.execute(args, api, scopedContext);
-      if (base.name !== "edit" || readSpellings(path).length === 1) {
+      const spellings = base.name === "edit" ? readSpellings(path) : undefined;
+      if (spellings === undefined || spellings.length <= 1) {
         return withEnvMutationQueue(env, [path], execute, context);
       }
 
-      let paths = await editPaths(env, path, context);
+      let paths = await editPaths(env, path, spellings, context);
       for (let attempt = 0; attempt < 3; attempt++) {
         const outcome = await withEnvMutationQueue(
           env,
           paths,
           async (scopedContext) => {
-            const current = await editPaths(env, path, scopedContext);
+            const current = await editPaths(env, path, spellings, scopedContext);
             if (current.some((spelling) => !paths.includes(spelling))) {
               return { retry: true as const, paths: current };
             }

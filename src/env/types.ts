@@ -146,3 +146,7 @@ export function throwIfEnvAborted(
     throw createAbortError(signal, fallbackMessage);
   }
 }
+
+export function isAbortFileError(error: unknown): error is Error {
+  return error instanceof Error && "code" in error && error.code === "aborted";
+}

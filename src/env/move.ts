@@ -1,9 +1,19 @@
 import { PublicationError, errorMessage, required } from "../editing/contracts.ts";
 import { foldName } from "../editing/text.ts";
-import { bytesEqual, isDefinitePreWriteError, writeAndFlushFile } from "./fs-io.ts";
+import {
+  bytesEqual,
+  inspectEntryInfo,
+  isDefinitePreWriteError,
+  writeAndFlushFile,
+} from "./fs-io.ts";
 import { envBaseName, envParentDir } from "./paths.ts";
-import type { EnvPlannedMutation } from "./planning.ts";
-import { createCleanupContext, type EnvContext, type EnvExecutionEnv } from "./types.ts";
+import type { EnvPlannedMutation, ParentChainExpectation } from "./planning.ts";
+import {
+  createCleanupContext,
+  throwIfEnvAborted,
+  type EnvContext,
+  type EnvExecutionEnv,
+} from "./types.ts";
 
 type MovePlan = Extract<EnvPlannedMutation, { readonly operation: "move" }>;
 type EnvListDirResult = Awaited<ReturnType<NonNullable<EnvExecutionEnv["listDir"]>>>;
@@ -18,8 +28,13 @@ export interface MoveCommitOperations {
   readonly context: EnvContext;
   readonly assertMoveSourceCurrent: (plan: MovePlan) => Promise<void>;
   readonly assertMoveDestinationAbsent: (plan: MovePlan) => Promise<void>;
-  readonly parentChain: (path: string, windows: boolean) => Promise<string[]>;
+  readonly parentChain: (
+    path: string,
+    windows: boolean,
+    expectation: ParentChainExpectation,
+  ) => Promise<string[]>;
   readonly readMoveSourceAfterWrite: (plan: MovePlan, context: EnvContext) => Promise<Uint8Array>;
+  readonly warn?: ((warnings: readonly string[]) => void) | undefined;
 }
 
 function moveVerificationFailure(plan: MovePlan, message: string): PublicationError {
@@ -99,13 +114,21 @@ async function assertOriginalRespellingNameIntact(
   cleanup: EnvContext,
 ): Promise<void> {
   const originalName = envBaseName(plan.canonicalTarget, plan.windows);
-  if (env.listDir === undefined) {
+  const listDir = env.listDir;
+  if (listDir === undefined) {
     throw new Error(
       `Cannot verify whether original name ${originalName} is still present because listDir is unavailable`,
     );
   }
   const directory = envParentDir(plan.canonicalTarget, plan.windows);
-  const listed = await listDestination(env, directory, cleanup, plan);
+  let listed: EnvListDirResult;
+  try {
+    listed = await listDir.call(env, directory, cleanup);
+  } catch (error) {
+    throw new Error(`Original name ${originalName} could not be verified: ${errorMessage(error)}`, {
+      cause: error,
+    });
+  }
   if (!listed.ok) {
     throw new Error(
       `Original name ${originalName} could not be verified: ${listed.error.message}`,
@@ -114,6 +137,23 @@ async function assertOriginalRespellingNameIntact(
   }
   if (!listed.value.some((item) => item.name === originalName)) {
     throw new Error(`Original name ${originalName} is no longer present in ${directory}`);
+  }
+}
+
+async function flushRestoredSourceParent(
+  env: EnvExecutionEnv,
+  plan: MovePlan,
+  cleanup: EnvContext,
+): Promise<string | undefined> {
+  const parent = envParentDir(plan.inputPath, plan.windows);
+  try {
+    const flushedDir = await env.flushDir(parent, cleanup);
+    if (!flushedDir.ok && flushedDir.error.code !== "not_supported") {
+      return `Directory sync (${parent}) failed after restoring ${plan.displayPath}: ${flushedDir.error.message}.`;
+    }
+    return undefined;
+  } catch (flushError) {
+    return `Directory sync (${parent}) failed after restoring ${plan.displayPath}: ${errorMessage(flushError)}.`;
   }
 }
 
@@ -128,9 +168,22 @@ async function restoreMoveSource(
   const { env, context } = ops;
   // Mandatory cleanup must not inherit cancellation from the failed operation.
   const cleanup = createCleanupContext(context);
+  let flushWarning: string | undefined;
   try {
     if (plan.respelling && renameUncertain) {
       await assertOriginalRespellingNameIntact(env, plan, cleanup);
+    } else if (!plan.respelling && renameUncertain) {
+      const dstInfo = await inspectEntryInfo(
+        env,
+        plan.destinationPath,
+        plan.destinationDisplayPath,
+        cleanup,
+      );
+      if (dstInfo !== undefined) {
+        throw new Error(
+          `Move destination ${plan.destinationDisplayPath} exists after rename failure`,
+        );
+      }
     }
     const current = await ops.readMoveSourceAfterWrite(plan, cleanup);
     if (!bytesEqual(current, original)) {
@@ -145,6 +198,10 @@ async function restoreMoveSource(
         original,
         cleanup,
       );
+      flushWarning = await flushRestoredSourceParent(env, plan, cleanup);
+      if (flushWarning !== undefined) {
+        ops.warn?.([flushWarning]);
+      }
     }
   } catch (rollback) {
     throw new PublicationError(
@@ -154,20 +211,29 @@ async function restoreMoveSource(
       rollback,
     );
   }
-  throw new Error(`${errorMessage(error)} The original content of ${plan.displayPath} is intact.`, {
-    cause: error,
-  });
+  const warningNote = flushWarning === undefined ? "" : ` ${flushWarning}`;
+  throw new Error(
+    `${errorMessage(error)} The original content of ${plan.displayPath} is intact.${warningNote}`,
+    {
+      cause: error,
+    },
+  );
 }
 
 function withKeptDirectories(
   failure: unknown,
   directories: readonly string[],
+  maybeCreated: readonly string[],
 ): Error | PublicationError {
   const base = failure instanceof Error ? failure : new Error(errorMessage(failure));
-  if (directories.length === 0) {
+  if (directories.length === 0 && maybeCreated.length === 0) {
     return base;
   }
-  const message = `${errorMessage(base)} Destination directories were left in place: ${directories.join(", ")}.`;
+  const suffix =
+    directories.length > 0
+      ? `Destination directories were left in place: ${directories.join(", ")}.`
+      : `Destination directories may have been left in place: ${maybeCreated.join(", ")}.`;
+  const message = `${errorMessage(base)} ${suffix}`;
   return base instanceof PublicationError
     ? new PublicationError(message, base.modifiedFiles, base.uncertainFiles, base)
     : new Error(message, { cause: base });
@@ -227,6 +293,29 @@ async function renameMoveSource(
   }
 }
 
+async function createDestinationDirectories(
+  env: EnvExecutionEnv,
+  directory: string,
+  keptDirectories: readonly string[],
+  context: EnvContext,
+  markMaybeCreated: (dirs: readonly string[]) => void,
+): Promise<void> {
+  throwIfEnvAborted(context.abortSignal);
+  let created: Awaited<ReturnType<EnvExecutionEnv["createDir"]>>;
+  try {
+    created = await env.createDir(directory, { recursive: true }, context);
+  } catch (dirError) {
+    markMaybeCreated(keptDirectories);
+    throw dirError;
+  }
+  if (!created.ok) {
+    if (created.error.code !== "not_found" && created.error.code !== "not_supported") {
+      markMaybeCreated(keptDirectories);
+    }
+    throw created.error;
+  }
+}
+
 export async function commitMove(
   ops: MoveCommitOperations,
   plan: MovePlan,
@@ -235,7 +324,11 @@ export async function commitMove(
   const { env, context } = ops;
   await ops.assertMoveSourceCurrent(plan);
   await ops.assertMoveDestinationAbsent(plan);
-  const directories = await ops.parentChain(plan.destinationPath, plan.destinationWindows);
+  const directories = await ops.parentChain(plan.destinationPath, plan.destinationWindows, {
+    expectedAncestor: plan.existingAncestor,
+    missingSegments: plan.missingSegments,
+    caseInsensitive: plan.caseInsensitive,
+  });
   const keptDirectories = directories.length > 1 ? directories.slice(0, -1) : [];
   const original = plan.snapshot?.bytes;
   const edited = original !== undefined && !bytesEqual(original, plan.nextBytes);
@@ -244,20 +337,28 @@ export async function commitMove(
   let renameSucceeded = false;
   let canRestore = false;
   let createdDirectories: readonly string[] = [];
+  let maybeCreatedDirectories: readonly string[] = [];
   try {
     if (keptDirectories.length > 0) {
-      const created = await env.createDir(required(directories[0]), { recursive: true }, context);
-      if (!created.ok) {
-        throw created.error;
-      }
+      await createDestinationDirectories(
+        env,
+        required(directories[0]),
+        keptDirectories,
+        context,
+        (dirs) => {
+          maybeCreatedDirectories = dirs;
+        },
+      );
       createdDirectories = keptDirectories;
       await ops.assertMoveSourceCurrent(plan);
     }
     if (edited) {
+      throwIfEnvAborted(context.abortSignal);
       await writeAndVerifyEditedMove(ops, plan, original);
       canRestore = true;
     }
     await ops.assertMoveDestinationAbsent(plan);
+    throwIfEnvAborted(context.abortSignal);
     renameUncertain = true;
     const renamed = await renameMoveSource(env, plan, edited, movedPaths, context);
     if (!renamed.ok) {
@@ -284,6 +385,6 @@ export async function commitMove(
         failure = restoreError;
       }
     }
-    throw withKeptDirectories(failure, createdDirectories);
+    throw withKeptDirectories(failure, createdDirectories, maybeCreatedDirectories);
   }
 }

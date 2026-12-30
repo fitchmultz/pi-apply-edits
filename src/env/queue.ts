@@ -1,11 +1,19 @@
 import { inspectEntryInfo } from "./fs-io.ts";
-import { resolveCanonicalEnvPath, resolveEnvAbsolutePath, type EnvTarget } from "./paths.ts";
+import {
+  isWindowsEnv,
+  normalizeEnvComparisonKey,
+  resolveCanonicalEnvPath,
+  resolveEnvAbsolutePath,
+  type EnvTarget,
+} from "./paths.ts";
 import {
   createAbortError,
   createDefaultEnvContext,
+  isAbortFileError,
   throwIfEnvAborted,
   type EnvContext,
   type EnvExecutionEnv,
+  type EnvFileInfo,
   type HostFileMutationQueues,
 } from "./types.ts";
 
@@ -25,6 +33,10 @@ interface LockFrame {
   readonly claims: Map<string, Map<LockKey, Promise<void>>>;
   /** Inherited-key claims this frame currently holds on ancestors, covering its descendants. */
   readonly heldClaims: Map<string, Set<LockKey>>;
+  /** Active inherited-key claim targets held by this frame until after drain. */
+  claimTargets: readonly ClaimTarget[];
+  /** Normalized host-queue keys currently held by this frame, keyed by (host, envId). */
+  readonly heldHostKeys: Map<unknown, Map<string, Set<string>>>;
   active: boolean;
 }
 
@@ -56,6 +68,8 @@ function createRootFrame(): LockFrame {
     owned: new Map(),
     claims: new Map(),
     heldClaims: new Map(),
+    claimTargets: [],
+    heldHostKeys: new Map(),
     active: true,
   };
 }
@@ -81,6 +95,8 @@ function createChildFrame(parent: LockFrame): LockFrame {
     owned: new Map(),
     claims: new Map(),
     heldClaims: new Map(),
+    claimTargets: [],
+    heldHostKeys: new Map(),
     active: true,
   };
 }
@@ -170,6 +186,80 @@ function addHeldClaims(frame: LockFrame, envId: string, keys: readonly LockKey[]
       frame.heldClaims.delete(envId);
     }
   };
+}
+
+function isHostKeyHeld(frame: LockFrame, host: unknown, envId: string, key: string): boolean {
+  const covered = new Set<LockFrame>();
+  let current: LockFrame | undefined = frame;
+  while (current !== undefined) {
+    if (current.active || covered.has(current)) {
+      if (current.heldHostKeys.get(host)?.get(envId)?.has(key) === true) {
+        return true;
+      }
+      for (const target of current.claimTargets) {
+        covered.add(target.frame);
+      }
+    }
+    current = current.parent;
+  }
+  return false;
+}
+
+function addHeldHostKeys(
+  frame: LockFrame,
+  host: unknown,
+  envId: string,
+  keys: readonly string[],
+): () => void {
+  let byEnv = frame.heldHostKeys.get(host);
+  if (byEnv === undefined) {
+    byEnv = new Map();
+    frame.heldHostKeys.set(host, byEnv);
+  }
+  let held = byEnv.get(envId);
+  if (held === undefined) {
+    held = new Set();
+    byEnv.set(envId, held);
+  }
+  for (const key of keys) {
+    held.add(key);
+  }
+  return () => {
+    for (const key of keys) {
+      held.delete(key);
+    }
+    if (held.size === 0) {
+      byEnv.delete(envId);
+    }
+    if (byEnv.size === 0) {
+      frame.heldHostKeys.delete(host);
+    }
+  };
+}
+
+function unheldHostEntries(
+  frame: LockFrame,
+  host: unknown,
+  env: EnvExecutionEnv,
+  hostPaths: readonly string[] | undefined,
+): { readonly paths: string[]; readonly keys: string[] } {
+  if (hostPaths === undefined || hostPaths.length === 0) {
+    return { paths: [], keys: [] };
+  }
+  const windows = isWindowsEnv(env, hostPaths);
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  const keys: string[] = [];
+  for (const path of hostPaths) {
+    const key = normalizeEnvComparisonKey(path, windows);
+    if (seen.has(key) || isHostKeyHeld(frame, host, env.id, key)) {
+      continue;
+    }
+    seen.add(key);
+    paths.push(path);
+    keys.push(key);
+  }
+  return { paths, keys };
 }
 
 function deleteTail(map: Map<LockKey, Promise<void>>, key: LockKey, tail: Promise<void>): void {
@@ -296,6 +386,9 @@ function releaseSlots(
     for (const key of target.keys) {
       deleteTail(target.map, key, tail);
     }
+    if (target.map.size === 0 && target.frame.claims.get(envId) === target.map) {
+      target.frame.claims.delete(envId);
+    }
   }
   if (scope.pending.size === 0 && scopes.get(envId) === scope) {
     scopes.delete(envId);
@@ -393,6 +486,7 @@ async function withEnvMutationLocks<T>(
     freshKeys.length === 0 ? () => undefined : addOwnedKeys(frame, env.id, freshKeys);
   const untrackClaims =
     claimedKeys.length === 0 ? () => undefined : addHeldClaims(frame, env.id, claimedKeys);
+  frame.claimTargets = claimTargets;
   let retainFrame = false;
   try {
     throwIfEnvAborted(signal);
@@ -408,6 +502,7 @@ async function withEnvMutationLocks<T>(
     try {
       await drainFrameClaims(frame, env.id);
     } finally {
+      frame.claimTargets = [];
       cleanup();
       if (retainFrame && wasActive) {
         frame.active = true;
@@ -436,13 +531,28 @@ function samePathSet(left: readonly string[], right: readonly string[]): boolean
   );
 }
 
-function locksCover(held: EnvLockPlan<unknown>, needed: EnvLockPlan<unknown>): boolean {
+function normalizedHostKeys(
+  env: EnvExecutionEnv,
+  hostPaths: readonly string[] | undefined,
+): string[] {
+  if (hostPaths === undefined || hostPaths.length === 0) {
+    return [];
+  }
+  const windows = isWindowsEnv(env, hostPaths);
+  return hostPaths.map((path) => normalizeEnvComparisonKey(path, windows));
+}
+
+function locksCover(
+  env: EnvExecutionEnv,
+  held: EnvLockPlan<unknown>,
+  needed: EnvLockPlan<unknown>,
+): boolean {
   if (!held.needsCreateLock && needed.needsCreateLock) {
     return false;
   }
   return (
     samePathSet(held.pathKeys, needed.pathKeys) &&
-    samePathSet(held.hostPaths ?? [], needed.hostPaths ?? [])
+    samePathSet(normalizedHostKeys(env, held.hostPaths), normalizedHostKeys(env, needed.hostPaths))
   );
 }
 
@@ -462,13 +572,19 @@ async function resolvePathKeys(
       target = await resolveCanonicalEnvPath(env, absolutePath, context, cache);
     } catch (error) {
       throwIfEnvAborted(context.abortSignal);
-      const code = error instanceof Error && "code" in error ? error.code : undefined;
-      if (code === "aborted") {
+      if (isAbortFileError(error)) {
         throw error;
       }
-      const info = await inspectEntryInfo(env, absolutePath, absolutePath, context).catch(
-        () => undefined,
-      );
+      let info: EnvFileInfo | undefined;
+      try {
+        info = await inspectEntryInfo(env, absolutePath, absolutePath, context);
+      } catch (inspectError) {
+        throwIfEnvAborted(context.abortSignal);
+        if (isAbortFileError(inspectError)) {
+          throw inspectError;
+        }
+        info = undefined;
+      }
       if (info?.kind !== "symlink") {
         throw error;
       }
@@ -504,22 +620,52 @@ export async function withEnvRefreshedLocks<TEnv extends EnvExecutionEnv, TState
         throwIfEnvAborted(scopedContext.abortSignal);
         const current = refresh ? await resolve(scopedContext) : plan;
         throwIfEnvAborted(scopedContext.abortSignal);
-        if (refresh && !locksCover(plan, current)) {
+        if (refresh && !locksCover(env, plan, current)) {
           return { refreshed: true, nextPlan: current };
         }
-        const { hostPaths } = current;
-        if (host !== undefined && hostPaths !== undefined && hostPaths.length > 0) {
-          // Host queues do not report contention, so always refresh after admission.
-          return host(env, hostPaths, () => execute(true), scopedContext);
+        if (host !== undefined) {
+          const pendingHost = unheldHostEntries(frame, host, env, current.hostPaths);
+          if (pendingHost.paths.length > 0) {
+            // Host queues do not report contention, so always refresh after admission.
+            return host(
+              env,
+              pendingHost.paths,
+              async () => {
+                const untrackHost = addHeldHostKeys(frame, host, env.id, pendingHost.keys);
+                let retainFrame = false;
+                try {
+                  const result = await execute(true);
+                  retainFrame = result.refreshed;
+                  return result;
+                } finally {
+                  const wasActive = frame.active;
+                  frame.active = false;
+                  try {
+                    await drainFrameClaims(frame, env.id);
+                  } finally {
+                    untrackHost();
+                    if (retainFrame && wasActive) {
+                      frame.active = true;
+                    }
+                  }
+                }
+              },
+              scopedContext,
+            );
+          }
         }
         return { refreshed: false, value: await fn(current.state, scopedContext) };
       };
+      const willReserveHost =
+        hostFileMutationQueues !== undefined &&
+        unheldHostEntries(frame, hostFileMutationQueues, env, plan.hostPaths).paths.length > 0;
       const outcome = await withEnvMutationLocks<QueueAttemptResult<TState, TResult>>(
         frame,
         env,
         plan.pathKeys,
         plan.needsCreateLock,
-        (contended) => execute(contended, hostFileMutationQueues),
+        (contended) =>
+          execute(contended || (attempt > 0 && !willReserveHost), hostFileMutationQueues),
         scopedContext,
         (result) => result.refreshed,
       );
