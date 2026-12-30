@@ -165,7 +165,7 @@ function shellLine(command: string, offset: number): { headers: string[]; next: 
   return { headers, next: command.length };
 }
 
-function heredocDelimiter(word: string): string {
+function unquoteShellWord(word: string): string {
   return word.replace(
     /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/gu,
     (_match, single: string | undefined, double: string | undefined, escaped: string | undefined) =>
@@ -194,29 +194,43 @@ function readHeredoc(
   return { body: command.slice(start), next: command.length };
 }
 
-function* shellSegments(command: string): Generator<{ header: string; body: string }> {
+function* shellSegments(
+  command: string,
+): Generator<{ header: string; body: string; stdinHeredoc: string | undefined }> {
   for (let offset = 0; offset < command.length;) {
     const line = shellLine(command, offset);
     offset = line.next;
     // Bash reads pending heredocs in operator order after the whole command line.
     for (const header of line.headers) {
       let body = "";
+      let stdinHeredoc: string | undefined;
       const tokens = header.includes("<<") ? tokenizeCommandTail(header) : [];
       for (let index = 0; index + 1 < tokens.length; index++) {
-        const operator = /^\d*<<(-?)$/u.exec(tokens[index] ?? "");
-        const word = tokens[index + 1];
+        const redirect = redirectOutcome(tokens, index);
+        if (redirect === undefined) {
+          continue;
+        }
+        const token = tokens[index] ?? "";
+        const operator = /^\d*<<(-?)$/u.exec(token);
+        const word = tokens[redirect.nextIndex];
+        let docBody: string | undefined;
         if (
           operator !== null &&
           word !== undefined &&
-          redirectOutcome(tokens, index + 1) === undefined
+          redirectOutcome(tokens, redirect.nextIndex) === undefined
         ) {
-          const doc = readHeredoc(command, offset, heredocDelimiter(word), operator[1] === "-");
+          const stripTabs = operator[1] === "-";
+          const doc = readHeredoc(command, offset, unquoteShellWord(word), stripTabs);
           offset = doc.next;
-          body += doc.body;
-          index++;
+          docBody = stripTabs ? doc.body.replace(/^\t+/gmu, "") : doc.body;
+          body += docBody;
         }
+        if (/^(?:0*<|0+>)/u.test(token)) {
+          stdinHeredoc = docBody;
+        }
+        index = redirect.nextIndex;
       }
-      yield { header, body };
+      yield { header, body, stdinHeredoc };
     }
   }
 }
@@ -295,53 +309,97 @@ function teeWritesFile(tokens: readonly string[]): boolean {
   return false;
 }
 
-/** Recognizes common shell edit fallbacks without treating reads or test commands as edits. */
-function isBashEdit(command: string): boolean {
+function shellReadsStdin(tail: string): boolean {
+  const tokens = tokenizeCommandTail(tail);
+  let stdin = false;
+  let endOptions = false;
+  let optionValue = false;
+  for (let index = 0; index < tokens.length; index++) {
+    const redirect = redirectOutcome(tokens, index);
+    if (redirect !== undefined) {
+      index = redirect.nextIndex;
+      continue;
+    }
+    if (optionValue) {
+      optionValue = false;
+      continue;
+    }
+    const arg = unquoteShellWord(tokens[index] ?? "");
+    if (endOptions) {
+      return stdin;
+    }
+    if (/^--?$/u.test(arg)) {
+      endOptions = true;
+      continue;
+    }
+    if (!/^[-+][a-zA-Z]+$/u.test(arg)) {
+      return stdin;
+    }
+    const enable = arg.startsWith("-");
+    if (enable && arg.includes("c")) {
+      return false;
+    }
+    if (arg.includes("s")) {
+      stdin = enable;
+    }
+    optionValue = /^[-+][oO]$/u.test(arg);
+  }
+  return true;
+}
+
+function isSegmentEdit(name: string, tail: string, body: string): boolean {
   const writes =
     /\b(?:write_text|write_bytes|writeFile(?:Sync)?|appendFile(?:Sync)?|rename(?:Sync)?|unlink(?:Sync)?|createWriteStream)\s*\(|\bopen\s*\([^\n]*,\s*["'][wax][+bt]*["']/u;
-  for (const { header, body } of shellSegments(command)) {
+  switch (name) {
+    case "rm":
+    case "mv":
+    case "cp":
+      return true;
+    case "sed":
+    case "perl": {
+      const inPlace = name === "sed" ? /^(?:-[a-zEH]*i|--in-place(?:=|$))/u : /^-[a-zSTUWX]*i/u;
+      return tokenizeCommandTail(tail).some((token) => inPlace.test(token));
+    }
+    case "cat": {
+      const tokens = tokenizeCommandTail(tail);
+      return tokens.some((token) => /^\d*(?:<<-?|<<<)$/u.test(token)) && hasRedirectWrite(tokens);
+    }
+    case "echo":
+    case "printf":
+      return hasRedirectWrite(tokenizeCommandTail(tail));
+    case "tee":
+      return teeWritesFile(tokenizeCommandTail(tail));
+    default:
+      return (
+        /^(?:python(?:[23](?:\.\d+)?)?|node)$/u.test(name) &&
+        [tail, body].some((source) => writes.test(source))
+      );
+  }
+}
+
+const stdinShells = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const maxShellNesting = 16;
+
+/** Recognizes common shell edit fallbacks without treating reads or test commands as edits. */
+function isBashEdit(command: string, depth = 0): boolean {
+  if (depth >= maxShellNesting) {
+    return false;
+  }
+  for (const { header, body, stdinHeredoc } of shellSegments(command)) {
     const [, name, tail] = /^\s*([^\s<>&]+)([\s\S]*)$/u.exec(header) ?? [];
     if (name === undefined || tail === undefined || tail === "") {
       continue;
     }
-    switch (name) {
-      case "rm":
-      case "mv":
-      case "cp":
+    if (stdinShells.has(name)) {
+      if (
+        stdinHeredoc !== undefined &&
+        shellReadsStdin(tail) &&
+        isBashEdit(stdinHeredoc, depth + 1)
+      ) {
         return true;
-      case "sed":
-      case "perl": {
-        const inPlace = name === "sed" ? /^(?:-[a-zEH]*i|--in-place(?:=|$))/u : /^-[a-zSTUWX]*i/u;
-        if (tokenizeCommandTail(tail).some((token) => inPlace.test(token))) {
-          return true;
-        }
-        break;
       }
-      case "cat": {
-        const tokens = tokenizeCommandTail(tail);
-        if (tokens.some((token) => /^\d*(?:<<-?|<<<)$/u.test(token)) && hasRedirectWrite(tokens)) {
-          return true;
-        }
-        break;
-      }
-      case "echo":
-      case "printf":
-        if (hasRedirectWrite(tokenizeCommandTail(tail))) {
-          return true;
-        }
-        break;
-      case "tee":
-        if (teeWritesFile(tokenizeCommandTail(tail))) {
-          return true;
-        }
-        break;
-      default:
-        if (
-          /^(?:python(?:[23](?:\.\d+)?)?|node)$/u.test(name) &&
-          [tail, body].some((source) => writes.test(source))
-        ) {
-          return true;
-        }
+    } else if (isSegmentEdit(name, tail, body)) {
+      return true;
     }
   }
   return false;

@@ -2666,6 +2666,38 @@ nodeTest("runtime write detection scans only the heredocs owned by that segment"
   }
 });
 
+nodeTest("shells reading a script from stdin recognize edits in their heredocs", () => {
+  for (const [command, expected] of [
+    ["bash -s <<'SH'\nrm file\nSH", 1],
+    ["sh <<'SH'\nrm file\nSH", 1],
+    ["zsh <<'SH'\nrm file\nSH", 1],
+    ["dash -s <<'SH'\nrm file\nSH", 1],
+    ["ksh <<'SH'\nrm file\nSH", 1],
+    ["bash -es -- arg 0<<'SH'\nrm file\nSH", 1],
+    ["bash <<'OUTER'\nsh <<'INNER'\nrm file\nINNER\nOUTER", 1],
+    ["bash <<-SH\n\tcat <<DOC\n\trm input\n\tDOC\n\trm file\n\tSH", 1],
+    ["cat <<'EOF'\nrm file\nEOF", 0],
+    ["bash -c 'echo ok' <<'SH'\nrm file\nSH", 0],
+    ["bash -xc 'echo ok' <<'SH'\nrm file\nSH", 0],
+    ["bash '-c' 'echo ok' <<'SH'\nrm file\nSH", 0],
+    ["bash <<'SH' ./script.sh\nrm file\nSH", 0],
+    ["bash 3<<'SH'\nrm file\nSH", 0],
+    ["bash <<'SH' </dev/null\nrm file\nSH", 0],
+    ["bash <<'FIRST' <<'LAST'\nrm file\nFIRST\nprintf hi\nLAST", 0],
+    ["bash <<'SH'\ncat <<'DOC'\nrm input\nDOC\nSH", 0],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
+nodeTest("shell heredoc edit detection bounds nested script analysis", () => {
+  let command = "rm file";
+  for (let index = 0; index < 128; index++) {
+    command = `bash <<'SH${index}'\n${command}\nSH${index}`;
+  }
+  assert.equal(shellFallbacks(command), 0);
+});
+
 nodeTest("shell fallbacks detect edits only in the command segment that performs them", () => {
   for (const [command, expected] of [
     ["perl -Ilib -e 'print 1'", 0],
