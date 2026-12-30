@@ -1651,9 +1651,10 @@ nodeTest(
   async (t) => {
     for (const { step, content, entries } of [
       { step: "write", content: null, entries: 0 },
+      { step: "edited write", content: "external", entries: 2 },
       { step: "displaced write", content: "external", entries: 3 },
-      { step: "chmod write", content: "partial", entries: 2 },
-      { step: "linked write", content: "partial", entries: 3 },
+      { step: "chmod write", content: "comp", entries: 2 },
+      { step: "linked write", content: "comp", entries: 3 },
       { step: "sync", content: "complete", entries: 2 },
       { step: "close", content: "complete", entries: 2 },
     ] as const) {
@@ -1683,8 +1684,10 @@ nodeTest(
                       });
                     } else {
                       mock.method(handle, "writeFile", async () => {
-                        await handle.write("partial");
-                        if (step === "displaced write") {
+                        await handle.write("comp");
+                        if (step === "edited write") {
+                          await writeFile(target, "external");
+                        } else if (step === "displaced write") {
                           await rename(target, displaced);
                           await writeFile(target, "external");
                         } else if (step === "chmod write") {
@@ -1737,7 +1740,7 @@ nodeTest(
           const otherPath = step === "displaced write" || step === "linked write";
           assert.equal(
             otherPath ? await readFile(displaced, "utf8") : null,
-            otherPath ? "partial" : null,
+            otherPath ? "comp" : null,
           );
           assert.equal(
             step === "chmod write" ? (await stat(target)).mode & 0o777 : null,

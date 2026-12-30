@@ -235,7 +235,20 @@ class NestedFilePublication {
         throw new Error(`Fallback create file changed before cleanup: ${target}.`);
       }
       await this.closeCopyHandle();
-      const outcome = await unlinkOwnedPath(target, afterWrite, "Incomplete fallback create file");
+      const state = await readStableRegularEntry(target);
+      if (
+        !samePublishedState(afterWrite, state.stats) ||
+        state.bytes.length > this.entry.bytes.length ||
+        !this.entry.bytes.subarray(0, state.bytes.length).equals(state.bytes)
+      ) {
+        throw new Error(`Fallback create file changed before cleanup: ${target}.`);
+      }
+      const outcome = await unlinkOwnedPath(
+        target,
+        afterWrite,
+        "Incomplete fallback create file",
+        state,
+      );
       if (outcome.kind !== "unlinked") {
         throw new Error(`Fallback create file location changed before cleanup: ${target}.`);
       }
