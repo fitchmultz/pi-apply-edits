@@ -2559,9 +2559,9 @@ nodeTest(
       const reloadActiveAfterReturn = afterReload.getActive();
       const reloadBranchData = reloadBranch.map((entry) => entry.data);
 
-      // Case 4 (deferred custom-slot handoff): a declarable custom writer replacing a deferred
-      // suppressed edit slot is reactivated alongside eligible built-ins when editing returns,
-      // while a non-declarable custom writer stays inactive.
+      // Case 4 (deferred publication fallback scope): publication fallback restores only suppressed
+      // built-in/directory-owner writers, never activating custom replacements (which may have
+      // defaultActive: false), matching test/unsupported-filesystem.test.ts.
       const customDeferred = attachSession();
       await emit(customDeferred, { type: "session_start", reason: "new" }, ctx);
       customDeferred.setActive(["read"]);
@@ -2576,21 +2576,6 @@ nodeTest(
       customDeferred.setActive(["read", "replace_text"]);
       await emit(customDeferred, before, ctx);
       const customDeferredActive = customDeferred.getActive();
-
-      const gatedDeferred = attachSession();
-      await emit(gatedDeferred, { type: "session_start", reason: "new" }, ctx);
-      gatedDeferred.setActive(["read"]);
-      await gatedDeferred.tools.get("replace_text").execute(
-        "gated-ro-fail",
-        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
-        undefined,
-        undefined,
-        ctx,
-      );
-      gatedDeferred.tools.set("edit", { name: "edit", parameters: {}, exposure: "codemode" });
-      gatedDeferred.setActive(["read", "replace_text"]);
-      await emit(gatedDeferred, before, ctx);
-      const gatedDeferredActive = gatedDeferred.getActive();
 
       const customReloadBranch = [];
       const customReloadCtx = {
@@ -2633,7 +2618,6 @@ nodeTest(
         reloadActiveAfterReturn,
         reloadBranchData,
         customDeferredActive,
-        gatedDeferredActive,
         customReloadActiveAfterReturn,
       }));
     `;
@@ -2671,9 +2655,8 @@ nodeTest(
         { names: ["edit", "write"], restorePending: true },
         { names: [] },
       ],
-      customDeferredActive: ["read", "replace_text", "write", "edit"],
-      gatedDeferredActive: ["read", "replace_text", "write"],
-      customReloadActiveAfterReturn: ["read", "replace_text", "write", "edit"],
+      customDeferredActive: ["read", "replace_text", "write"],
+      customReloadActiveAfterReturn: ["read", "replace_text", "write"],
     });
   },
 );
@@ -2698,7 +2681,7 @@ nodeTest(
         replace.prepareArguments?.({
           files: [{ path: "target.txt", edits: [{ oldText: "a", newText: "b" }] }],
         }),
-      /Editing session context is not initialized/,
+      /Editing session context is stale/,
     );
     await runner.emit({ type: "session_start", reason: "new" });
     assert.partialDeepStrictEqual(

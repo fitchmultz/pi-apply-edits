@@ -27,6 +27,7 @@ import {
 export default function editingExtension(pi: ExtensionAPI): void {
   installDefaultMutationQueueAdapter(host);
   let nativeContext: ExtensionContext | undefined;
+  let sessionShutdown = false;
   let writerReplacement: ReturnType<typeof builtinWriterReplacement> | undefined;
   const tracker = createEditingCallTracker();
   pi.registerFlag("apply-edits-with-builtins", {
@@ -41,7 +42,9 @@ export default function editingExtension(pi: ExtensionAPI): void {
     const current = ctx ?? nativeContext;
     if (current === undefined) {
       throw new Error(
-        "Editing session context is not initialized. Start a session or prompt first.",
+        sessionShutdown
+          ? "Editing session context is stale after session shutdown. Start a session or prompt first."
+          : "Editing session context is not initialized. Start a session or prompt first.",
       );
     }
     return resolveExecutionCwd(pi, current, isDirectoryOwner);
@@ -78,6 +81,7 @@ export default function editingExtension(pi: ExtensionAPI): void {
   let allowPersistedAdoption = true;
   const start = (ctx: ExtensionContext, adoptPersisted: boolean) => {
     nativeContext = ctx;
+    sessionShutdown = false;
     if (writerReplacement === undefined) {
       writerReplacement = builtinWriterReplacement(
         pi,
@@ -99,6 +103,7 @@ export default function editingExtension(pi: ExtensionAPI): void {
       writerReplacement?.restore(false);
     }
     nativeContext = undefined;
+    sessionShutdown = true;
     writerReplacement = undefined;
     allowPersistedAdoption = false;
   });
@@ -278,15 +283,8 @@ function persistedSuppressedWriters(
   if (entry.names.length === 0) {
     return { names: [], restorePending: false };
   }
-  const catalog = pi.getAllTools();
-  const replaceable = replaceableWriters(catalog);
-  const names = entry.names.filter(
-    (name) =>
-      replaceable.has(name) ||
-      (entry.restorePending &&
-        (name === "edit" || name === "write") &&
-        catalog.some((tool) => tool.name === name && isDeclarableExposure(tool))),
-  );
+  const replaceable = replaceableWriters(pi.getAllTools());
+  const names = entry.names.filter((name) => replaceable.has(name));
   return { names, restorePending: entry.restorePending && names.length > 0 };
 }
 
@@ -324,9 +322,8 @@ function builtinWriterReplacement(
     }
     const eligible = replaceableWriters(catalog);
     const restored = names.filter((name) => !active.includes(name) && eligible.has(name));
-    const custom = inheritedCustomWriters(names, active, catalog, eligible);
-    if (restored.length > 0 || custom.length > 0) {
-      pi.setActiveTools([...active, ...restored, ...custom]);
+    if (restored.length > 0) {
+      pi.setActiveTools([...active, ...restored]);
     }
     return true;
   };
