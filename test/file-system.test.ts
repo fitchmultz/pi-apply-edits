@@ -1646,7 +1646,11 @@ nodeTest(
           t.mock.method(handle, "stat", async () => {
             throw new Error("primary stat failure");
           });
-        } else if (mode === "fail-prepare" && path === privateTarget) {
+        } else if (
+          mode === "fail-prepare" &&
+          path === privateTarget &&
+          flags === (constants.O_RDWR | constants.O_NOFOLLOW)
+        ) {
           t.mock.method(handle, "stat", async () => lstat(file, { bigint: true }));
         } else if (mode === "fail-dir-stat" && path === dirA) {
           t.mock.method(handle, "stat", async () => {
@@ -1974,10 +1978,38 @@ nodeTest(
         changed: "Metadata changed",
       };
 
-      // 1. Abort before open (triggered during clonePrivateFile's own callback)
+      const rdwrNoFollow = constants.O_RDWR | constants.O_NOFOLLOW;
+      const originalOpen = open;
+
+      // 1a. Already-aborted signal rejects before clonePrivateFile opens anything
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const preAbortTarget = join(directory, "private-0");
+      const preOpenSpy = t.mock.method(nodeFs.promises, "open", originalOpen);
+      await withFsMocks(t, async () => {
+        await assert.rejects(
+          preparePrivateCopy(
+            { path: preAbortTarget, ownsPrivateTree: true },
+            snapshot,
+            Buffer.from("new"),
+            preAborted.signal,
+            messages,
+          ),
+          /aborted/,
+        );
+      });
+      assert.equal(preOpenSpy.mock.callCount(), 0);
+
+      // 1b. Abort triggered during clonePrivateFile's own callback skips O_RDWR reopen
       const abortBeforeOpen = new AbortController();
       const target1 = join(directory, "private-1");
-      const openSpy = t.mock.method(nodeFs.promises, "open", open);
+      let rdwrOpenCalls = 0;
+      t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
+        if (entry === target1 && flags === rdwrNoFollow) {
+          rdwrOpenCalls++;
+        }
+        return originalOpen(entry, flags, openMode);
+      });
       await withFsMocks(t, async () => {
         await assert.rejects(
           preparePrivateCopy(
@@ -1995,16 +2027,15 @@ nodeTest(
           /aborted/,
         );
       });
-      assert.equal(openSpy.mock.callCount(), 0);
+      assert.equal(rdwrOpenCalls, 0);
 
       // 2. Abort before truncate and before sync
       const target2 = join(directory, "private-2");
       const abortBeforeTruncate = new AbortController();
       let truncateCalls = 0;
-      const originalOpen = open;
       t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
         const handle = await originalOpen(entry, flags, openMode);
-        if (entry === target2) {
+        if (entry === target2 && flags === rdwrNoFollow) {
           const realStat = handle.stat.bind(handle);
           t.mock.method(handle, "stat", async () => {
             const info = await realStat({ bigint: true });
@@ -2036,7 +2067,7 @@ nodeTest(
       let syncCalls = 0;
       t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
         const handle = await originalOpen(entry, flags, openMode);
-        if (entry === target3) {
+        if (entry === target3 && flags === rdwrNoFollow) {
           const realWrite = handle.writeFile.bind(handle);
           t.mock.method(handle, "writeFile", async (...args: Parameters<typeof realWrite>) => {
             await realWrite(...args);
@@ -2066,7 +2097,7 @@ nodeTest(
       const target4 = join(directory, "private-4");
       const hardlink4 = join(directory, "hardlink-4");
       t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
-        if (entry === target4) {
+        if (entry === target4 && flags === rdwrNoFollow) {
           await hardLink(target4, hardlink4);
         }
         return originalOpen(entry, flags, openMode);
@@ -2093,7 +2124,7 @@ nodeTest(
       const hardlink5 = join(directory, "hardlink-5");
       t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
         const handle = await originalOpen(entry, flags, openMode);
-        if (entry === target5) {
+        if (entry === target5 && flags === rdwrNoFollow) {
           const realSync = handle.sync.bind(handle);
           t.mock.method(handle, "sync", async () => {
             await realSync();
@@ -2123,7 +2154,7 @@ nodeTest(
       const target6 = join(directory, "private-6");
       t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
         const handle = await originalOpen(entry, flags, openMode);
-        if (entry === target6) {
+        if (entry === target6 && flags === rdwrNoFollow) {
           const realSync = handle.sync.bind(handle);
           t.mock.method(handle, "sync", async () => {
             await realSync();

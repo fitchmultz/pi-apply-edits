@@ -70,6 +70,7 @@ export async function preparePrivateCopy(
   signal: AbortSignal | undefined,
   messages: PrivateCopyMessages,
 ): Promise<BigIntStats> {
+  throwIfAborted(signal);
   const created = await clonePrivateFile(
     snapshot.actualPath,
     target,
