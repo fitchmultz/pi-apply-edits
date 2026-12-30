@@ -14,7 +14,7 @@ import {
   removeEmptyOwnedDirectory,
 } from "./cleanup.ts";
 import { errorMessage, isCode, throwIfAborted } from "./errors.ts";
-import { lstatIfExists } from "./observation.ts";
+import { lstatIfExists, sameIdentity } from "./observation.ts";
 import { assertPublicationFilesystem } from "./volume-support.ts";
 
 /** Bind a missing target to its validated canonical ancestor and traversal preconditions. */
@@ -25,9 +25,11 @@ export async function planNewFile(
   const inputPath = operationPath(targetPath);
   assertFileAddress(inputPath);
   const targetName = basename(inputPath);
-  const { path: parent, missing: traversedMissing } = await discoverProspectiveDirectory(
-    dirname(inputPath),
-  );
+  const {
+    path: parent,
+    missing: traversedMissing,
+    existing: discoveredExisting,
+  } = await discoverProspectiveDirectory(dirname(inputPath));
   if (traversedMissing.has(join(parent, targetName))) {
     throw new Error(
       `Create target is required as a traversal directory: ${inputPath}. No changes were written.`,
@@ -39,10 +41,27 @@ export async function planNewFile(
   const traversalParents = await captureTraversalParents(
     traversalDirectories,
     traversedMissing,
+    discoveredExisting,
     requireWritable,
     targetPath,
+    inputPath,
   );
   const ancestor = await findCreateAncestor(parent, targetPath);
+  const discoveredAncestor = discoveredExisting.get(ancestor.path);
+  if (
+    join(ancestor.path, ...ancestor.missing) !== parent ||
+    discoveredAncestor === undefined ||
+    !sameIdentity(discoveredAncestor, ancestor.stats)
+  ) {
+    throw createParentChanged({ inputPath });
+  }
+  assertTraversalDirectoryAncestors(
+    inputPath,
+    traversalDirectories,
+    traversalParents,
+    ancestor.path,
+    ancestor.missing,
+  );
   if (requireWritable) {
     await assertDirectoryWritableForPublish(ancestor.path, targetPath);
   }
@@ -94,20 +113,64 @@ export function stagedTargetPath(
   return join(staging, stagedRelativePath(plan));
 }
 
+function hasRecordedAncestor(path: string, parents: ReadonlyMap<string, BigIntStats>): boolean {
+  let current = dirname(path);
+  while (true) {
+    if (parents.has(current)) {
+      return true;
+    }
+    const next = dirname(current);
+    if (next === current) {
+      return false;
+    }
+    current = next;
+  }
+}
+
+function assertTraversalDirectoryAncestors(
+  inputPath: string,
+  traversalDirectories: readonly string[],
+  traversalParents: ReadonlyMap<string, BigIntStats>,
+  ancestorPath: string,
+  missingDirectories: readonly string[],
+): void {
+  const firstMissing = missingDirectories.at(0);
+  const stagedRootPrefix =
+    firstMissing === undefined ? undefined : `${join(ancestorPath, firstMissing)}${sep}`;
+  for (const path of traversalDirectories) {
+    const underStagedRoot = stagedRootPrefix !== undefined && path.startsWith(stagedRootPrefix);
+    if (!underStagedRoot && !hasRecordedAncestor(path, traversalParents)) {
+      throw createParentChanged({ inputPath });
+    }
+  }
+}
+
 async function captureTraversalParents(
   paths: readonly string[],
   missing: ReadonlySet<string>,
+  discoveredExisting: ReadonlyMap<string, BigIntStats>,
   requireWritable: boolean,
   targetPath: string,
+  inputPath: string,
 ): Promise<Map<string, BigIntStats>> {
   const parents = new Map<string, BigIntStats>();
   for (const path of paths) {
     const parent = dirname(path);
-    if (!missing.has(parent)) {
+    if (!missing.has(parent) && !parents.has(parent)) {
+      const info = await lstat(parent, { bigint: true });
+      if (!info.isDirectory()) {
+        throw new Error(
+          `Cannot create ${targetPath}: a parent path is not a directory. No changes were written.`,
+        );
+      }
+      const discovered = discoveredExisting.get(parent);
+      if (discovered !== undefined && !sameIdentity(discovered, info)) {
+        throw createParentChanged({ inputPath });
+      }
       if (requireWritable) {
         await assertDirectoryWritableForPublish(parent, targetPath);
       }
-      parents.set(parent, await stat(parent, { bigint: true }));
+      parents.set(parent, info);
     }
   }
   return parents;
@@ -137,7 +200,7 @@ async function findCreateAncestor(
       continue;
     }
     const path = await canonicalCreateAncestor(current, stats, targetPath);
-    const ancestorStats = await stat(path, { bigint: true });
+    const ancestorStats = await lstat(path, { bigint: true });
     if (!ancestorStats.isDirectory()) {
       throw new Error(
         `Cannot create ${targetPath}: a parent path is not a directory. No changes were written.`,
@@ -199,22 +262,28 @@ export async function assertDirectoryWritableForPublish(
   }
 }
 
-function createParentChanged(plan: ReadonlyNewFilePlan, options?: ErrorOptions): Error {
+function createParentChanged(plan: { readonly inputPath: string }, options?: ErrorOptions): Error {
   return new Error(
     `Create parent changed after planning ${plan.inputPath}. No changes were written.`,
     options,
   );
 }
 
+function matchesPlannedAncestor(plan: ReadonlyNewFilePlan, stats: BigIntStats): boolean {
+  return stats.isDirectory() && stats.dev === plan.ancestorDev && stats.ino === plan.ancestorIno;
+}
+
 export async function assertNewFilePlanCurrent(plan: ReadonlyNewFilePlan): Promise<void> {
-  const ancestor = await stat(plan.ancestorPath, { bigint: true }).catch((error: unknown) => {
+  const ancestor = await lstat(plan.ancestorPath, { bigint: true }).catch((error: unknown) => {
     throw createParentChanged(plan, { cause: error });
   });
-  if (
-    !ancestor.isDirectory() ||
-    ancestor.dev !== plan.ancestorDev ||
-    ancestor.ino !== plan.ancestorIno
-  ) {
+  if (!matchesPlannedAncestor(plan, ancestor)) {
+    throw createParentChanged(plan);
+  }
+  const followed = await stat(plan.ancestorPath, { bigint: true }).catch((error: unknown) => {
+    throw createParentChanged(plan, { cause: error });
+  });
+  if (!matchesPlannedAncestor(plan, followed)) {
     throw createParentChanged(plan);
   }
   await assertDirectoryWritableForPublish(plan.ancestorPath, plan.inputPath);
@@ -231,6 +300,7 @@ export async function assertNewFilePlanCurrent(plan: ReadonlyNewFilePlan): Promi
       throw createParentChanged(plan);
     }
   }
+  await assertPublishedDirectoriesCurrent(plan.traversalParents);
 }
 
 export function stagedTraversalDirectories(plan: {

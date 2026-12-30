@@ -1,7 +1,7 @@
+import type { BigIntStats } from "node:fs";
 import { lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import { isCode, isMissingPathError } from "./fs/errors.ts";
 import { displayRelativePath } from "./patch/parser.ts";
 
@@ -47,23 +47,55 @@ export function operationPath(input: string, cwd = process.cwd()): string {
   return relativePath(expanded, directory);
 }
 
+function decodeFileUrlSegments(rawPath: string, windows: boolean): string[] | undefined {
+  const decoded: string[] = [];
+  for (const segment of rawPath.split("/")) {
+    let value: string;
+    try {
+      value = decodeURIComponent(segment);
+    } catch {
+      return;
+    }
+    if (value.includes("/") || (windows && value.includes("\\"))) {
+      return;
+    }
+    decoded.push(value);
+  }
+  return decoded;
+}
+
 function localFileUrlPath(input: string): string | undefined {
   if (!/^file:\/\//iu.test(input)) {
     return;
   }
-  try {
-    const url = new URL(input);
-    if (
-      url.protocol !== "file:" ||
-      (url.hostname !== "" && url.hostname.toLowerCase() !== "localhost")
-    ) {
-      return;
-    }
-    return fileURLToPath(url);
-  } catch {
-    // Malformed and non-local file URLs remain literal local paths.
+  const windows = process.platform === "win32";
+  const rest = input.slice(7);
+  if (rest.toLowerCase() === "localhost") {
+    return windows ? undefined : "/";
+  }
+  const slash = rest.indexOf("/");
+  if (slash === -1) {
     return;
   }
+  const host = rest.slice(0, slash);
+  let rawPath = rest.slice(slash);
+  if (/^[A-Za-z][:|]$/u.test(host)) {
+    rawPath = `/${host}${rawPath}`;
+  } else if (host !== "" && host.toLowerCase() !== "localhost") {
+    return;
+  }
+  const decodedSegments = decodeFileUrlSegments(rawPath, windows);
+  if (!decodedSegments) {
+    return;
+  }
+  if (windows) {
+    const drive = decodedSegments[1];
+    if (drive === undefined || !/^[A-Za-z][:|]$/u.test(drive) || decodedSegments.length < 3) {
+      return;
+    }
+    return `${drive.slice(0, 1)}:\\${decodedSegments.slice(2).join("\\")}`;
+  }
+  return decodedSegments.join("/");
 }
 
 function windowsShellPath(path: string): string {
@@ -84,32 +116,57 @@ function windowsShellPath(path: string): string {
 
 export async function nativeRealpath(path: string): Promise<string> {
   // macOS realpath alone accepts file/ and file/..; stat enforces native traversal.
+  const resolved = await realpath(path);
   await stat(path);
-  return realpath(path);
+  return resolved;
 }
 
-async function existingDirectory(path: string): Promise<string> {
-  const info = await stat(path);
+async function existingDirectory(
+  path: string,
+): Promise<{ readonly path: string; readonly stats: BigIntStats }> {
+  const info = await stat(path, { bigint: true });
   if (!info.isDirectory()) {
     throw Object.assign(new Error(`A parent path is not a directory: ${path}`), {
       code: "ENOTDIR",
     });
   }
-  return realpath(path);
+  const resolved = await realpath(path);
+  const verified = await lstat(resolved, { bigint: true });
+  if (!verified.isDirectory() || verified.dev !== info.dev || verified.ino !== info.ino) {
+    throw new Error(`Parent directory changed during path resolution: ${path}`);
+  }
+  return { path: resolved, stats: verified };
 }
 
 export interface ProspectiveDirectory {
   readonly path: string;
   readonly missing: ReadonlySet<string>;
+  readonly existing: ReadonlyMap<string, BigIntStats>;
 }
 
 /** Owns discovery state; resolution never creates the missing directories. */
 class DirectoryDiscovery {
   readonly #missing = new Set<string>();
+  readonly #existing = new Map<string, BigIntStats>();
+
+  private recordExisting(directory: {
+    readonly path: string;
+    readonly stats: BigIntStats;
+  }): string {
+    const previous = this.#existing.get(directory.path);
+    if (
+      previous !== undefined &&
+      (previous.dev !== directory.stats.dev || previous.ino !== directory.stats.ino)
+    ) {
+      throw new Error(`Parent directory changed during path resolution: ${directory.path}`);
+    }
+    this.#existing.set(directory.path, directory.stats);
+    return directory.path;
+  }
 
   async resolve(path: string): Promise<string> {
     try {
-      return await existingDirectory(path);
+      return this.recordExisting(await existingDirectory(path));
     } catch (error) {
       if (!isCode(error, "ENOENT")) {
         throw error;
@@ -122,7 +179,7 @@ class DirectoryDiscovery {
     }
     const candidate = join(await this.resolve(parent), basename(path));
     try {
-      return await existingDirectory(candidate);
+      return this.recordExisting(await existingDirectory(candidate));
     } catch (error) {
       if (!isCode(error, "ENOENT")) {
         throw error;
@@ -134,7 +191,7 @@ class DirectoryDiscovery {
   }
 
   async discover(path: string): Promise<ProspectiveDirectory> {
-    return { path: await this.resolve(path), missing: this.#missing };
+    return { path: await this.resolve(path), missing: this.#missing, existing: this.#existing };
   }
 }
 
@@ -155,9 +212,9 @@ export async function prospectiveTarget(path: string): Promise<string> {
   }
   let canonicalParent: string;
   try {
-    canonicalParent = await realpath(parent);
+    canonicalParent = await nativeRealpath(parent);
   } catch (error) {
-    if (!isMissingPathError(error)) {
+    if (!isCode(error, "ENOENT")) {
       throw error;
     }
     await assertNotDanglingSymbolicLink(parent);
@@ -165,7 +222,7 @@ export async function prospectiveTarget(path: string): Promise<string> {
   }
   const candidate = join(canonicalParent, basename(path));
   try {
-    return await realpath(candidate);
+    return await nativeRealpath(candidate);
   } catch (error) {
     if (!isMissingPathError(error)) {
       throw error;
@@ -186,10 +243,29 @@ export async function assertNotDanglingSymbolicLink(path: string): Promise<void>
   }
 }
 
+const WINDOWS_DRIVE_ROOT = /^[A-Za-z]:$/u;
+const WINDOWS_EXTENDED_DRIVE_ROOT = /^\\\\\?\\[A-Za-z]:[\\/]?$/u;
+const WINDOWS_EXTENDED_UNC_ROOT = /^\\\\\?\\UNC\\[^\\/]+\\[^\\/]+[\\/]?$/iu;
+const WINDOWS_UNC_SHARE_ROOT = /^\\\\[^\\/]+\\[^\\/]+[\\/]?$/u;
+
+function isWindowsRootAddress(path: string): boolean {
+  return (
+    WINDOWS_DRIVE_ROOT.test(path) ||
+    WINDOWS_EXTENDED_DRIVE_ROOT.test(path) ||
+    WINDOWS_EXTENDED_UNC_ROOT.test(path) ||
+    WINDOWS_UNC_SHARE_ROOT.test(path) ||
+    (process.platform === "win32" &&
+      /^(?:\\\\|\/\/)\?[\\/]UNC[\\/][^\\/]+[\\/][^\\/]+[\\/]?$/iu.test(path))
+  );
+}
+
 export function assertFileAddress(path: string): void {
   if (
+    path.length === 0 ||
     path.endsWith(sep) ||
     (process.platform === "win32" && path.endsWith("/")) ||
+    dirname(path) === path ||
+    isWindowsRootAddress(path) ||
     basename(path) === "." ||
     basename(path) === ".."
   ) {

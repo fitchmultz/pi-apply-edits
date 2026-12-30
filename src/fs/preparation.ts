@@ -1,12 +1,13 @@
 import { constants, type BigIntStats } from "node:fs";
 import { open } from "node:fs/promises";
 import type { ReadonlyEntrySnapshot, ReadonlyFileSnapshot } from "./contracts.ts";
-import { isCode, PrivateEntryChangedError } from "./errors.ts";
+import { isCode, PrivateEntryChangedError, throwIfAborted } from "./errors.ts";
 import {
   lstatIfExists,
   sameIdentity,
   samePreservedMetadata,
   sameSnapshotStats,
+  withOpenHandle,
 } from "./observation.ts";
 import { assertNoLinuxCapabilities, clonePrivateFile, type PrivateCopyTarget } from "./platform.ts";
 import {
@@ -51,6 +52,16 @@ interface PrivateCopyMessages {
   readonly changed: string;
 }
 
+function assertPrivateEntryIdentity(
+  created: BigIntStats,
+  current: BigIntStats,
+  identityMessage: string,
+): void {
+  if (!sameIdentity(created, current) || !current.isFile() || current.nlink !== 1n) {
+    throw new PrivateEntryChangedError(identityMessage);
+  }
+}
+
 /** Clone metadata into a private file, then replace its empty payload with verified bytes. */
 export async function preparePrivateCopy(
   target: PrivateCopyTarget,
@@ -66,6 +77,7 @@ export async function preparePrivateCopy(
     androidMetadataForSnapshot(snapshot),
     true,
   );
+  throwIfAborted(signal);
   const handle = await open(target.path, constants.O_RDWR | constants.O_NOFOLLOW).catch(
     async (error: unknown) => {
       if (["ELOOP", "ENOENT", "EISDIR", "ENOTDIR"].some((code) => isCode(error, code))) {
@@ -78,26 +90,28 @@ export async function preparePrivateCopy(
       throw error;
     },
   );
-  try {
+  return withOpenHandle(handle, async () => {
     const cloned = await handle.stat({ bigint: true });
-    if (!sameIdentity(created, cloned)) {
-      throw new PrivateEntryChangedError(messages.identity);
-    }
-    if (!cloned.isFile() || cloned.nlink !== 1n || !samePreservedMetadata(snapshot.stats, cloned)) {
+    assertPrivateEntryIdentity(created, cloned, messages.identity);
+    if (!samePreservedMetadata(snapshot.stats, cloned)) {
       throw new Error(messages.preserve);
     }
+    throwIfAborted(signal);
     await handle.truncate(0);
     await handle.writeFile(bytes, { signal });
+    throwIfAborted(signal);
     await handle.sync();
     const prepared = await handle.stat({ bigint: true });
-    if (!samePreservedMetadata(snapshot.stats, prepared)) {
+    assertPrivateEntryIdentity(created, prepared, messages.identity);
+    if (
+      BigInt(bytes.length) !== prepared.size ||
+      !samePreservedMetadata(snapshot.stats, prepared)
+    ) {
       throw new Error(messages.changed);
     }
     if (process.platform === "linux") {
       await assertNoLinuxCapabilities(target.path, signal, handle.fd);
     }
     return prepared;
-  } finally {
-    await handle.close();
-  }
+  });
 }
