@@ -1730,7 +1730,10 @@ nodeTest(
         swapOnOpen = true;
         await assert.rejects(
           captureSnapshot(target),
-          withErrorCode(/a symbolic-link loop was detected\. No changes were written/u, "ELOOP"),
+          withErrorCode(
+            /File changed while it was being read: .*file\. Re-read and retry/u,
+            "ELOOP",
+          ),
         );
         await rm(target);
         await rename(saved, target);

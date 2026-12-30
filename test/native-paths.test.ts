@@ -568,7 +568,7 @@ nodeTest(
 );
 
 nodeTest(
-  "file:// URLs decode segment-wise without collapsing .. or stripping query/fragment",
+  "file:// URLs decode segment-wise without collapsing .. and strip raw query/fragment",
   async (t) => {
     const cwd = await fixture(t);
     assert.equal(operationPath(`file://${cwd}/link/../target`, cwd), `${cwd}/link/../target`);
@@ -577,10 +577,20 @@ nodeTest(
       operationPath(`file://localhost${cwd}/link/%2e%2e/target`, cwd),
       `${cwd}/link/../target`,
     );
-    assert.equal(operationPath(`file://${cwd}/a%20b?query=1`, cwd), `${cwd}/a b?query=1`);
-    assert.equal(operationPath(`file://${cwd}/a#frag`, cwd), `${cwd}/a#frag`);
+    // Raw URL queries and fragments are stripped before path parsing/decoding
+    assert.equal(operationPath(`file://${cwd}/a%20b?query=1`, cwd), `${cwd}/a b`);
+    assert.equal(operationPath(`file://${cwd}/a#section`, cwd), `${cwd}/a`);
+    assert.equal(operationPath(`file://${cwd}/a#/../b`, cwd), `${cwd}/a`);
+    assert.equal(
+      operationPath(`file://${cwd}/link/%2e%2e/target?q=1#L2`, cwd),
+      `${cwd}/link/../target`,
+    );
+    // Percent-encoded # and ? decode to literal filename characters
+    assert.equal(operationPath(`file://${cwd}/a%23section`, cwd), `${cwd}/a#section`);
+    assert.equal(operationPath(`file://${cwd}/a%3Fq=1`, cwd), `${cwd}/a?q=1`);
     assert.equal(operationPath("file://localhost", cwd), "/");
     assert.equal(operationPath("file://LOCALHOST", cwd), "/");
+    assert.equal(operationPath("file://localhost?q=1#frag", cwd), "/");
     assert.throws(
       () => assertFileAddress(operationPath("file://localhost", cwd)),
       /Target is a directory path, not a regular file/,

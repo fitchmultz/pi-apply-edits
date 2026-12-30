@@ -267,7 +267,7 @@ async function tryCaptureSnapshot(
     if (!actualStats.isFile()) {
       throw new Error(`Target is not a regular file: ${inputPath}`);
     }
-    const state = await tryReadSnapshot(actualPath, inputPath, requireWritable);
+    const state = await tryReadSnapshot(actualPath, inputPath, requireWritable, symbolicLink);
     if (!state) {
       return;
     }
@@ -314,12 +314,30 @@ async function tryCaptureSnapshot(
   }
 }
 
+async function isSymbolicLinkLoop(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return false;
+  } catch (error) {
+    return isCode(error, "ELOOP");
+  }
+}
+
 async function tryReadSnapshot(
   actualPath: string,
   inputPath: string,
   requireWritable: boolean,
+  symbolicLink: boolean,
 ): Promise<{ readonly stats: BigIntStats; readonly bytes: Buffer } | undefined> {
-  const handle = await open(actualPath, SNAPSHOT_OPEN_FLAGS);
+  const handle = await open(actualPath, SNAPSHOT_OPEN_FLAGS).catch(async (error: unknown) => {
+    if (isCode(error, "ELOOP") && !(await isSymbolicLinkLoop(actualPath))) {
+      const message = symbolicLink
+        ? `Symbolic-link target changed while reading ${inputPath}`
+        : `File changed while it was being read: ${inputPath}`;
+      throw new Error(`${message}. Re-read and retry.`, { cause: error });
+    }
+    throw error;
+  });
   return withOpenHandle(handle, async () => {
     const before = await handle.stat({ bigint: true });
     if (!before.isFile()) {

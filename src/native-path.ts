@@ -69,7 +69,8 @@ function localFileUrlPath(input: string): string | undefined {
     return;
   }
   const windows = process.platform === "win32";
-  const rest = input.slice(7);
+  const queryOrFragment = input.search(/[?#]/u);
+  const rest = (queryOrFragment === -1 ? input : input.slice(0, queryOrFragment)).slice(7);
   if (rest.toLowerCase() === "localhost") {
     return windows ? undefined : "/";
   }
