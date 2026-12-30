@@ -27,7 +27,7 @@
       "reason": "Upstream @earendil-works/pi-roam, @earendil-works/chord, and UI peer declarations fail tsc --skipLibCheck false in tsconfig.json and inherited tsconfig.build.json (247 / 193 errors across 9 node_modules packages, 0 owned repo errors: exactOptionalPropertyTypes TS2344 in pi-roam/chord, DOM globals in UI/genai deps, missing @types/ws).",
       "compensatingCheck": "Zero handwritten .d.ts files enforced by scripts/check-policy.ts; dedicated packed-tarball consumer typecheck verifies the root '.' entrypoint with skipLibCheck: false and exactOptionalPropertyTypes: true.",
       "expiresOn": "2027-06-30",
-      "removalCommand": "test -x ./node_modules/.bin/tsc || exit 2; (./node_modules/.bin/tsc -p tsconfig.json --noEmit --skipLibCheck false && ./node_modules/.bin/tsc -p tsconfig.build.json --noEmit --skipLibCheck false) >/dev/null 2>&1 || exit 1"
+      "removalCommand": "test -x ./node_modules/.bin/tsc || exit 2; active=0; for config in tsconfig.json tsconfig.build.json; do\n  output=$(./node_modules/.bin/tsc -p \"$config\" --noEmit --skipLibCheck false --pretty false 2>&1) && continue\n  case $? in 1|2) ;; *) exit 2 ;; esac\n  printf '%s\\n' \"$output\" | awk '/^(\\.\\/)?node_modules\\/.+\\.[cm]?tsx?\\([0-9]+,[0-9]+\\): error TS[0-9]+:/ { upstream=1; next } /^[^[:space:]]/ { broken=1 } END { exit !(upstream && !broken) }' || exit 2\n  active=1\ndone; exit \"$active\""
     },
     {
       "id": "W-CI-FIRST-PARTY-MAIN",

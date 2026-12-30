@@ -35,14 +35,18 @@ yaml_to_json() {
 
 # Enforce 40-char lowercase hex commit SHA pinning for all third-party actions
 # and @sha256 digest pinning for container/service images via parsed YAML AST.
-# Local workflows (./.github/workflows/...) and first-party fitchmultz/.github
-# reusable workflows (@main or 40-char SHA, per approved waiver W-CI-FIRST-PARTY-MAIN)
-# are permitted.
+# Local workflows (./.github/workflows/...) are permitted. Waiver
+# W-CI-FIRST-PARTY-MAIN allows @main only for first-party reusable workflow jobs.
 bad=0
 for file in "${all_workflows[@]}"; do
   json="$(yaml_to_json "$file")"
-  uses_list="$(printf '%s\n' "$json" | jq -r '.. | objects | .uses? | strings')"
-  while IFS= read -r val; do
+  uses_list="$(jq -r '
+    .jobs[] | (
+      (.uses? | strings | ["job", .]),
+      (.steps[]? | .uses? | strings | ["step", .])
+    ) | @tsv
+  ' <<< "$json")"
+  while IFS=$'\t' read -r kind val; do
     [[ -n $val ]] || continue
     if [[ $val =~ ^\./\.github/workflows/[^[:space:]]+$ ]]; then
       continue
@@ -50,7 +54,7 @@ for file in "${all_workflows[@]}"; do
     if [[ $val =~ ^[^[:space:]@]+@[0-9a-f]{40}$ ]]; then
       continue
     fi
-    if [[ $val =~ ^fitchmultz/\.github/.+@main$ ]]; then
+    if [[ $kind == job && $val =~ ^fitchmultz/\.github/\.github/workflows/[^/@[:space:]]+\.ya?ml@main$ ]]; then
       continue
     fi
     printf '%s: unpinned uses: %s (expected 40-char lowercase hex commit SHA)\n' "$file" "$val" >&2

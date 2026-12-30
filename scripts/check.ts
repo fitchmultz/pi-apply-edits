@@ -16,6 +16,8 @@ if (phase === undefined || phase === "static") {
   gates.push(
     "policy:check",
     "check:size",
+    // The waiver typechecks tests that import the built package exports.
+    "build",
     "check:waivers",
     "lint",
     "format:check",
@@ -27,7 +29,10 @@ if (phase === undefined || phase === "runtime") {
   if (process.platform === "darwin" || process.platform === "linux") {
     checkNative();
   }
-  gates.push("build", "typecheck");
+  if (phase === "runtime") {
+    gates.push("build");
+  }
+  gates.push("typecheck");
   if (roamCliSkip === false) {
     gates.push("check:roam");
   } else {
