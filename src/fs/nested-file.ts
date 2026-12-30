@@ -6,7 +6,11 @@ import type {
   ReadonlyPlannedNewFile,
   ReplacementSupport,
 } from "./contracts.ts";
-import { assertPublishedDirectoriesCurrent, unlinkOwnedPath } from "./cleanup.ts";
+import {
+  assertPublishedDirectoriesCurrent,
+  unlinkIncompleteCreate,
+  unlinkOwnedPath,
+} from "./cleanup.ts";
 import {
   errorMessage,
   fallbackAllowed,
@@ -18,9 +22,7 @@ import {
   assertPreparedFileCurrent,
   readStableFile,
   readStableRegularEntry,
-  sameIdentity,
   sameLinkedSnapshot,
-  samePreservedMetadata,
   samePublishedState,
   sameSnapshotStats,
 } from "./observation.ts";
@@ -41,7 +43,7 @@ export interface NestedFileDestination {
 export async function publishNestedFile(
   entry: ReadonlyPlannedNewFile,
   destination: NestedFileDestination,
-  support: ReplacementSupport,
+  support: ReplacementSupport | undefined,
   signal?: AbortSignal,
 ): Promise<void> {
   await new NestedFilePublication(entry, destination, support, signal).run();
@@ -50,13 +52,13 @@ export async function publishNestedFile(
 type NestedFileStrategy =
   | { readonly kind: "link" }
   | { readonly kind: "move-from-staged"; readonly identity: BigIntStats }
-  | { readonly kind: "copy"; readonly copied: BigIntStats };
+  | { readonly kind: "copy"; readonly state: FileState };
 
 /** Owns one staged file's link/move/copy transition and its identity-checked rollback. */
 class NestedFilePublication {
   private readonly entry: ReadonlyPlannedNewFile;
   private readonly destination: NestedFileDestination;
-  private readonly support: ReplacementSupport;
+  private readonly support: ReplacementSupport | undefined;
   private readonly signal: AbortSignal | undefined;
   private strategy: NestedFileStrategy = { kind: "link" };
   private copyHandle: Awaited<ReturnType<typeof open>> | undefined;
@@ -65,7 +67,7 @@ class NestedFilePublication {
   constructor(
     entry: ReadonlyPlannedNewFile,
     destination: NestedFileDestination,
-    support: ReplacementSupport,
+    support: ReplacementSupport | undefined,
     signal?: AbortSignal,
   ) {
     this.entry = entry;
@@ -107,7 +109,7 @@ class NestedFilePublication {
   }
 
   private async publishCandidate(): Promise<void> {
-    if (this.support.supported && this.support.strategy === "exchange") {
+    if (this.support?.supported === true && this.support.strategy === "exchange") {
       await this.publishAtomicMove();
     } else {
       await this.publishLinkOrCopy();
@@ -163,7 +165,11 @@ class NestedFilePublication {
     this.evidence = "unverified";
     const opened = await handle.stat({ bigint: true });
     const pathStats = await lstat(this.destination.target, { bigint: true });
-    if (!pathStats.isFile() || pathStats.isSymbolicLink() || !sameIdentity(opened, pathStats)) {
+    if (
+      !pathStats.isFile() ||
+      pathStats.isSymbolicLink() ||
+      !sameSnapshotStats(opened, pathStats)
+    ) {
       throw new Error(`Created file path changed during publication: ${this.destination.target}.`);
     }
     try {
@@ -175,6 +181,7 @@ class NestedFilePublication {
           this.destination.target,
           opened,
           "Escaped fallback create file",
+          { stats: opened, bytes: Buffer.alloc(0) },
         );
         if (outcome.kind !== "unlinked") {
           throw new Error(
@@ -188,9 +195,8 @@ class NestedFilePublication {
           `${errorMessage(error)} Cleanup was incomplete: ${errorMessage(cleanupError)}`,
           { cause: cleanupError },
         );
-      } finally {
-        await this.closeCopyHandle();
       }
+      // The outer failure handler closes the descriptor without masking this error.
       throw error;
     }
     try {
@@ -202,11 +208,11 @@ class NestedFilePublication {
     await handle.sync();
     const copied = await handle.stat({ bigint: true });
     await this.closeCopyHandle();
-    this.strategy = { kind: "copy", copied };
     const state = await readStableRegularEntry(this.destination.target);
     if (!samePublishedState(copied, state.stats) || !state.bytes.equals(this.entry.bytes)) {
       throw new Error(`Created file changed during publication: ${this.destination.target}.`);
     }
+    this.strategy = { kind: "copy", state };
     this.destination.warn(
       `Atomic hard-link publication was unavailable for ${this.destination.target}; exclusive create fallback was used.`,
     );
@@ -224,31 +230,7 @@ class NestedFilePublication {
   ): Promise<void> {
     const target = this.destination.target;
     try {
-      const afterWrite = await handle.stat({ bigint: true });
-      const pathStats = await lstat(target, { bigint: true });
-      if (
-        !sameIdentity(opened, afterWrite) ||
-        !samePreservedMetadata(opened, afterWrite) ||
-        afterWrite.nlink !== 1n ||
-        !sameSnapshotStats(afterWrite, pathStats)
-      ) {
-        throw new Error(`Fallback create file changed before cleanup: ${target}.`);
-      }
-      await this.closeCopyHandle();
-      const state = await readStableRegularEntry(target);
-      if (
-        !samePublishedState(afterWrite, state.stats) ||
-        state.bytes.length > this.entry.bytes.length ||
-        !this.entry.bytes.subarray(0, state.bytes.length).equals(state.bytes)
-      ) {
-        throw new Error(`Fallback create file changed before cleanup: ${target}.`);
-      }
-      const outcome = await unlinkOwnedPath(
-        target,
-        afterWrite,
-        "Incomplete fallback create file",
-        state,
-      );
+      const outcome = await unlinkIncompleteCreate(target, handle, opened, this.entry.bytes);
       if (outcome.kind !== "unlinked") {
         throw new Error(`Fallback create file location changed before cleanup: ${target}.`);
       }
@@ -261,8 +243,15 @@ class NestedFilePublication {
     }
   }
 
+  private async readPublishedState(): Promise<FileState> {
+    if (this.strategy.kind === "copy" && this.destination.hooks?.afterFilePublish === undefined) {
+      return this.strategy.state;
+    }
+    return readStableRegularEntry(this.destination.target);
+  }
+
   private async verify(): Promise<void> {
-    const state = await readStableRegularEntry(this.destination.target);
+    const state = await this.readPublishedState();
     if (!state.bytes.equals(this.entry.bytes)) {
       throw new Error(`Created file changed during publication: ${this.destination.target}.`);
     }
@@ -282,7 +271,7 @@ class NestedFilePublication {
       this.destination.rememberStaging(staged);
     } else if (
       !samePublishedState(
-        this.strategy.kind === "copy" ? this.strategy.copied : this.strategy.identity,
+        this.strategy.kind === "copy" ? this.strategy.state.stats : this.strategy.identity,
         state.stats,
       )
     ) {

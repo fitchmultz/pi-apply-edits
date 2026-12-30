@@ -5,6 +5,7 @@ import { assertEntryMovePathBudget, assertPlannedPathBudget } from "../path-budg
 import { operationPath } from "../native-path.ts";
 import type {
   EntryMovePlan,
+  FileState,
   MoveReplacement,
   ReadonlyEntryMovePlan,
   ReadonlyEntryPublishHooks,
@@ -137,17 +138,23 @@ async function cleanupProbePaths(
   target: string,
   probe: string,
   probeStats: BigIntStats,
+  targetMayExist: boolean,
 ): Promise<string[]> {
   const cleanupErrors: string[] = [];
-  try {
-    await unlinkOwnedPath(target, probeStats, "Move probe link");
-  } catch (error) {
-    cleanupErrors.push(errorMessage(error));
-  }
-  try {
-    await unlinkOwnedPath(probe, probeStats, "Move probe source");
-  } catch (error) {
-    cleanupErrors.push(errorMessage(error));
+  const paths = targetMayExist
+    ? ([
+        [target, "Move probe link"],
+        [probe, "Move probe source"],
+      ] as const)
+    : ([[probe, "Move probe source"]] as const);
+  for (const [path, label] of paths) {
+    try {
+      if ((await unlinkOwnedPath(path, probeStats, label)).kind !== "unlinked") {
+        cleanupErrors.push(`${label} is no longer at ${path}; its location is uncertain`);
+      }
+    } catch (error) {
+      cleanupErrors.push(errorMessage(error));
+    }
   }
   return cleanupErrors;
 }
@@ -164,9 +171,11 @@ async function probeEntryLink(
   const probeState = { created: false };
   let probeStats: BigIntStats | undefined;
   let probeFailure: Error | undefined;
+  let targetMayExist = false;
   try {
     probeStats = await createProbeEntry(probe, probeSymlink, probeState);
     const linked = await linkEntry(probe, target, probeSymlink);
+    targetMayExist = linked.kind !== "not-published";
     if (linked.kind === "uncertain") {
       throw linked.error;
     }
@@ -191,7 +200,9 @@ async function probeEntryLink(
     );
   }
   const cleanupErrors =
-    probeStats === undefined ? [] : await cleanupProbePaths(target, probe, probeStats);
+    probeStats === undefined
+      ? []
+      : await cleanupProbePaths(target, probe, probeStats, targetMayExist);
   if (probeFailure !== undefined) {
     if (cleanupErrors.length > 0) {
       throw new Error(
@@ -266,6 +277,7 @@ class DestinationMove {
   private readonly publication: Exclude<MovePublication, "respelling">;
   private stage: MoveStage = { kind: "not-started" };
   private destinationStats: BigIntStats | undefined;
+  private destinationFile: FileState | undefined;
 
   constructor(
     plan: ReadonlyEntryMovePlan,
@@ -297,26 +309,37 @@ class DestinationMove {
         await this.candidate.hooks.beforeCommit();
         await this.validateCandidate();
       }
-      await this.traversal.publish([this.plan.destination], this.signal);
+      if (this.directories === undefined) {
+        await this.traversal.publish([this.plan.destination], this.signal);
+      } else {
+        await assertPublishedDirectoriesCurrent(this.directories);
+        await assertNewFilePlanCurrent(this.plan.destination);
+      }
       throwIfAborted(this.signal);
       await this.publish();
       await this.verifyDestination();
       await this.verifyReservedDirectories();
       this.modified.push(this.plan.destination.targetPath);
       this.stage = { kind: "destination-verified" };
-      return await this.finishSource();
+      const warnings =
+        this.publication === "atomic-entry"
+          ? await this.finishAtomicSource()
+          : await this.removeLinkedSource();
+      return [...warnings, ...(await this.syncVerifiedParents())];
     } catch (error) {
       if (this.stage.kind === "not-started") {
         try {
           await this.traversal.remove();
         } catch (cleanupError) {
-          throw new Error(
+          throw new PublicationError(
             `${errorMessage(error)} Cleanup was incomplete: ${errorMessage(cleanupError)}`,
-            { cause: cleanupError },
+            [],
+            [],
+            error,
           );
         }
       }
-      throw this.publicationFailure(error);
+      throw this.publicationFailure(error, await this.syncVerifiedParents());
     }
   }
 
@@ -381,6 +404,7 @@ class DestinationMove {
       ) {
         throw new Error(`Moved content could not be verified: ${destination.inputPath}`);
       }
+      this.destinationFile = state;
     } else if (
       entry.linkTarget &&
       !(await readlink(destination.targetPath, { encoding: "buffer" })).equals(entry.linkTarget)
@@ -447,13 +471,28 @@ class DestinationMove {
       });
     }
     try {
-      if (usesAtomicMove(this.publication) && !this.candidate.replacement) {
-        await this.rollbackAtomicEntry(stats);
+      if (usesAtomicMove(this.publication)) {
+        if (this.candidate.replacement) {
+          await this.restoreAtomicCandidate();
+        } else {
+          await this.rollbackAtomicEntry(stats);
+        }
       } else {
+        const { entry, destination } = this.plan;
+        const target = destination.targetPath;
+        const current = await lstat(target, { bigint: true });
+        if (
+          !samePublishedState(stats, current) ||
+          (entry.linkTarget &&
+            !(await readlink(target, { encoding: "buffer" })).equals(entry.linkTarget))
+        ) {
+          throw new Error(`Move destination changed before rollback: ${target}`);
+        }
         const outcome = await unlinkOwnedPath(
-          this.plan.destination.targetPath,
+          target,
           stats,
           "Move destination rollback",
+          await this.verifyRollbackFile(target, stats),
         );
         if (outcome.kind !== "unlinked") {
           throw new Error(
@@ -470,22 +509,69 @@ class DestinationMove {
     }
   }
 
-  private async finishSource(): Promise<string[]> {
-    const { entry, destination } = this.plan;
-    const atomicEntry = usesAtomicMove(this.publication) && !this.candidate.replacement;
-    const warnings = atomicEntry
-      ? await this.finishAtomicSource()
-      : await this.removeLinkedSource();
-    const destinationParent = dirname(destination.targetPath);
-    const directories = new Set<string>();
-    if (atomicEntry) {
-      directories.add(entry.parentPath);
-      directories.add(destinationParent);
-    } else if (destinationParent !== entry.parentPath) {
-      directories.add(destinationParent);
+  private async verifyRollbackFile(
+    target: string,
+    stats: BigIntStats,
+  ): Promise<FileState | undefined> {
+    if (this.destinationFile || !stats.isFile()) {
+      return this.destinationFile;
     }
-    for (const directory of directories) {
-      // Source and destination cleanup durability follows completed source removal.
+    // A pure move does not need read access. Read its bytes only if rollback needs proof.
+    const file = await readStableRegularEntry(target);
+    if (!sameSnapshotStats(stats, file.stats)) {
+      throw new Error(`Move destination changed before rollback: ${target}`);
+    }
+    return file;
+  }
+
+  private async restoreAtomicCandidate(): Promise<void> {
+    const target = this.plan.destination.targetPath;
+    const state = this.destinationFile;
+    const current = await readStableRegularEntry(target);
+    if (
+      !state ||
+      !sameSnapshotStats(state.stats, current.stats) ||
+      !state.bytes.equals(current.bytes)
+    ) {
+      throw new Error(`Move destination changed before rollback: ${target}`);
+    }
+    const restored = await movePreparedFileNoReplace(target, this.candidate.path, current.stats);
+    if (restored.kind === "uncertain") {
+      throw restored.error;
+    }
+    if (restored.kind === "not-published") {
+      throw (
+        restored.cause ??
+        new Error(`Atomic move candidate could not be restored at ${this.candidate.path}`)
+      );
+    }
+    const candidate = await readStableRegularEntry(this.candidate.path);
+    if (
+      !samePublishedState(current.stats, candidate.stats) ||
+      !current.bytes.equals(candidate.bytes)
+    ) {
+      throw new Error(`Atomic move candidate changed during rollback: ${this.candidate.path}`);
+    }
+  }
+
+  private async syncVerifiedParents(): Promise<string[]> {
+    const sourceRemoved = this.stage.kind === "source-removal-verified";
+    if (!sourceRemoved && this.stage.kind !== "destination-verified") {
+      return [];
+    }
+    const sourceParent = this.plan.entry.parentPath;
+    const destinationParent = dirname(this.plan.destination.targetPath);
+    const atomicEntry = this.publication === "atomic-entry";
+    const parents = new Set<string>();
+    if (sourceRemoved && atomicEntry) {
+      parents.add(sourceParent);
+    }
+    // For a linked source, verified deletion already attempted to sync its parent.
+    if (!sourceRemoved || atomicEntry || destinationParent !== sourceParent) {
+      parents.add(destinationParent);
+    }
+    const warnings: string[] = [];
+    for (const directory of parents) {
       const warning = await syncDirectory(directory, this.candidate.hooks?.deferParentSync);
       if (warning !== undefined) {
         warnings.push(warning);
@@ -519,22 +605,30 @@ class DestinationMove {
     }
     // Once the destination is verified, finish removal even if cancellation arrives.
     const deferParentSync = this.candidate.hooks?.deferParentSync;
-    const warnings = await publishEntryDelete(
-      this.candidate.replacement ? entry : { ...entry, stats: sourceStats },
-      undefined,
-      deferParentSync === undefined ? undefined : { deferParentSync },
-    );
+    let warnings: string[];
+    try {
+      warnings = await publishEntryDelete(
+        this.candidate.replacement ? entry : { ...entry, stats: sourceStats },
+        undefined,
+        deferParentSync === undefined ? undefined : { deferParentSync },
+      );
+    } catch (error) {
+      if (error instanceof PublicationError && error.modifiedFiles.includes(entry.actualPath)) {
+        this.stage = { kind: "source-removal-verified" };
+      }
+      throw error;
+    }
     this.modified.push(entry.actualPath);
     this.stage = { kind: "source-removal-verified" };
     return warnings;
   }
 
-  private publicationFailure(error: unknown): PublicationError {
+  private publicationFailure(error: unknown, warnings: readonly string[]): PublicationError {
     const child = error instanceof PublicationError ? error : undefined;
     const verified = [...new Set([...this.modified, ...(child?.modifiedFiles ?? [])])];
     const uncertain = [...(child?.uncertainFiles ?? []), ...this.unverifiedPublicationPaths()];
     return new PublicationError(
-      errorMessage(error),
+      [errorMessage(error), ...warnings].join(" "),
       verified,
       [...new Set(uncertain)].filter((path) => !verified.includes(path)),
       error,
@@ -612,6 +706,8 @@ class ReplacementMove {
   }
 
   async run(): Promise<string[]> {
+    const parents = new Set<string>();
+    let failure: { readonly error: unknown } | undefined;
     try {
       throwIfAborted(this.signal);
       await assertPublicationFilesystem(
@@ -619,7 +715,9 @@ class ReplacementMove {
         this.plan.destination.inputPath,
         true,
       );
+      throwIfAborted(this.signal);
       await assertSafeToReplace(this.replacement.snapshot, this.signal);
+      throwIfAborted(this.signal);
       await mkdir(this.directory, { mode: 0o700 });
       const directoryStats = await lstat(this.directory, { bigint: true });
       assertCreatedDirectoryOwner(directoryStats, this.directory);
@@ -641,7 +739,13 @@ class ReplacementMove {
           path: this.candidate,
           stats: candidateStats,
           replacement: this.replacement,
-          hooks: this.hooks,
+          hooks: {
+            ...this.hooks,
+            deferParentSync: (directory) => {
+              parents.add(directory);
+              return Promise.resolve();
+            },
+          },
         },
         this.signal,
       );
@@ -649,10 +753,27 @@ class ReplacementMove {
         this.warnings.push(warning);
       }
     } catch (error) {
-      await this.cleanup(error);
-      throw error;
+      failure = { error };
     }
-    await this.cleanup();
+    await this.cleanup(failure?.error);
+    for (const directory of parents) {
+      const warning = await syncDirectory(directory, this.hooks?.deferParentSync);
+      if (warning !== undefined) {
+        this.warnings.push(warning);
+      }
+    }
+    if (failure) {
+      if (this.warnings.length === 0 && failure.error instanceof Error) {
+        throw failure.error;
+      }
+      const outcome = failure.error instanceof PublicationError ? failure.error : undefined;
+      throw new PublicationError(
+        [errorMessage(failure.error), ...this.warnings].join(" "),
+        outcome?.modifiedFiles,
+        outcome?.uncertainFiles,
+        failure.error,
+      );
+    }
     return this.warnings;
   }
 
@@ -714,19 +835,6 @@ class ReplacementMove {
         );
       }
     }
-    if (issues.length === 0) {
-      return;
-    }
-    const message = issues.join("; ");
-    if (failure !== undefined) {
-      const outcome = failure instanceof PublicationError ? failure : undefined;
-      throw new PublicationError(
-        `${errorMessage(failure)} ${message}`,
-        outcome?.modifiedFiles,
-        outcome?.uncertainFiles,
-        failure,
-      );
-    }
-    this.warnings.push(message);
+    this.warnings.push(...issues);
   }
 }

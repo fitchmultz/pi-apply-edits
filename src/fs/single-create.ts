@@ -92,10 +92,13 @@ class SingleCreation {
     let failed = false;
     let failure: unknown;
     try {
+      throwIfAborted(this.signal);
       assertCreatePathBudget(this.plan, displayPathFor(this.plan.inputPath, process.cwd()));
       await assertNewFileTargetAbsent(this.plan);
+      throwIfAborted(this.signal);
       await assertPublicationFilesystem(this.directory, this.plan.inputPath, false);
-      const support = await replacementSupportInfo();
+      throwIfAborted(this.signal);
+      const support = process.platform === "android" ? await replacementSupportInfo() : undefined;
       await this.prepare();
       await this.hooks?.beforeFilePublish?.({
         temporary: this.temporary,
@@ -139,11 +142,13 @@ class SingleCreation {
     throwIfAborted(this.signal);
     await assertNewFileTargetAbsent(this.plan);
     await assertNewFilePlanCurrent(this.plan);
+    throwIfAborted(this.signal);
     await mkdir(this.temporaryDirectory, { mode: 0o700 });
     const directory = await lstat(this.temporaryDirectory, { bigint: true });
     assertCreatedDirectoryOwner(directory, this.temporaryDirectory);
     this.temporaryDirectoryStats = directory;
     await transferMacosAcl(this.directory, this.temporaryDirectory, this.signal);
+    throwIfAborted(this.signal);
     this.handle = await open(this.temporary, "wx", 0o666);
     this.temporaryIdentity = await this.handle.stat({ bigint: true });
     await this.handle.writeFile(this.bytes, { signal: this.signal });
@@ -160,9 +165,9 @@ class SingleCreation {
     }
   }
 
-  private async publish(support: ReplacementSupport): Promise<void> {
+  private async publish(support: ReplacementSupport | undefined): Promise<void> {
     try {
-      if (support.supported && support.strategy === "exchange") {
+      if (support?.supported === true && support.strategy === "exchange") {
         await this.publishMove();
       } else {
         await this.publishLink();
@@ -369,10 +374,12 @@ class SingleCreation {
     }
     await this.cleanupUnpublishedSource("failed");
     const failures = this.warnings;
-    try {
-      await this.traversal.remove();
-    } catch (error) {
-      failures.push(errorMessage(error));
+    if (this.publication.kind === "not-visible") {
+      try {
+        await this.traversal.remove();
+      } catch (error) {
+        failures.push(errorMessage(error));
+      }
     }
     if (failures.length > 0) {
       throw this.receipt(

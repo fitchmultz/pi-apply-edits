@@ -9,7 +9,7 @@ import {
   temporaryDirectoryPath,
   unlinkOwnedPath,
 } from "./cleanup.ts";
-import { errorMessage, PublicationError, throwIfAborted } from "./errors.ts";
+import { errorMessage, isMissingPathError, PublicationError, throwIfAborted } from "./errors.ts";
 import { lstatIfExists, samePublishedState, syncDirectory } from "./observation.ts";
 import { assertEntryCurrent, assertEntryParentCurrent } from "./snapshot.ts";
 
@@ -35,7 +35,7 @@ class EntryDeletion {
   private readonly retained: string;
   private directoryStats: BigIntStats | undefined;
   private stage: DeletionStage = { kind: "not-started" };
-  private parentSynced = false;
+  private retainedLocation: "recorded" | "uncertain" = "recorded";
   private readonly warnings: string[] = [];
 
   constructor(
@@ -52,36 +52,36 @@ class EntryDeletion {
 
   async run(): Promise<string[]> {
     assertEntryDeletePathBudget(this.entry.actualPath, this.entry.inputPath);
-    let failure: PublicationError | undefined;
+    let failure: { readonly error: unknown } | undefined;
     try {
       await this.commit();
     } catch (error) {
-      failure = new PublicationError(
-        `${errorMessage(error)}${this.stage.kind !== "not-started" ? ` The removed entry may remain at ${this.retained}.` : ""}`,
+      failure = { error };
+    }
+    await this.cleanup();
+    if (this.stage.kind === "deletion-verified") {
+      const warning = await syncDirectory(this.entry.parentPath, this.hooks?.deferParentSync);
+      if (warning !== undefined) {
+        this.warnings.push(warning);
+      }
+    }
+    if (failure) {
+      const location =
+        this.stage.kind === "not-started"
+          ? []
+          : [
+              this.retainedLocation === "recorded"
+                ? `The removed entry may remain at ${this.retained}.`
+                : "The removed entry's location is uncertain; it may remain elsewhere.",
+            ];
+      throw new PublicationError(
+        [errorMessage(failure.error), ...location, ...this.warnings].join(" "),
         this.stage.kind === "deletion-verified" ? [this.entry.actualPath] : [],
         this.stage.kind === "retained-unverified" ? [this.entry.actualPath] : [],
-        error,
+        failure.error,
       );
     }
-    if (this.stage.kind === "deletion-verified" && !this.parentSynced) {
-      await this.syncParent();
-    }
-    await this.cleanup(failure);
-    if (failure) {
-      throw failure;
-    }
     return this.warnings;
-  }
-
-  private async syncParent(): Promise<void> {
-    if (this.parentSynced) {
-      return;
-    }
-    this.parentSynced = true;
-    const warning = await syncDirectory(this.entry.parentPath, this.hooks?.deferParentSync);
-    if (warning !== undefined) {
-      this.warnings.push(warning);
-    }
   }
 
   private async commit(): Promise<void> {
@@ -96,7 +96,12 @@ class EntryDeletion {
     throwIfAborted(this.signal);
     await rename(this.entry.actualPath, this.retained);
     this.stage = { kind: "retained-unverified" };
-    const moved = await lstat(this.retained, { bigint: true });
+    const moved = await lstat(this.retained, { bigint: true }).catch((error: unknown) => {
+      if (isMissingPathError(error)) {
+        this.retainedLocation = "uncertain";
+      }
+      throw error;
+    });
     await assertEntryParentCurrent(this.entry);
     if (
       !samePublishedState(this.entry.stats, moved) ||
@@ -109,34 +114,23 @@ class EntryDeletion {
     this.stage = { kind: "deletion-verified" };
     await this.hooks?.afterCommit?.();
     if ((await unlinkOwnedPath(this.retained, moved, "Deleted entry")).kind !== "unlinked") {
+      this.retainedLocation = "uncertain";
       throw new Error(
         `Deleted entry is no longer at ${this.retained}; cleanup could not be verified.`,
       );
     }
-    await this.syncParent();
   }
 
-  private async cleanup(failure?: {
-    readonly message: string;
-    readonly modifiedFiles: readonly string[];
-    readonly uncertainFiles: readonly string[];
-  }): Promise<void> {
+  private async cleanup(): Promise<void> {
     if (!this.directoryStats) {
       return;
     }
     try {
       await rmdirOwnedPath(this.directory, this.directoryStats, "Entry cleanup directory");
     } catch (error) {
-      const message = `Entry cleanup directory remains at ${this.directory}: ${errorMessage(error)}`;
-      if (failure) {
-        throw new PublicationError(
-          `${failure.message} ${message}`,
-          failure.modifiedFiles,
-          failure.uncertainFiles,
-          failure,
-        );
-      }
-      this.warnings.push(message);
+      this.warnings.push(
+        `Entry cleanup directory remains at ${this.directory}: ${errorMessage(error)}`,
+      );
     }
   }
 }

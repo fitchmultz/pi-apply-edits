@@ -1,7 +1,7 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
-import type { FileState, ReadonlyNewFilePlan } from "./contracts.ts";
-import { unlinkOwnedPath, type CleanupOutcome } from "./cleanup.ts";
+import type { ReadonlyNewFilePlan } from "./contracts.ts";
+import { unlinkIncompleteCreate, unlinkOwnedPath, type CleanupOutcome } from "./cleanup.ts";
 import { errorMessage, isCode, throwIfAborted } from "./errors.ts";
 import { readStableRegularEntry, samePublishedState, sameSnapshotStats } from "./observation.ts";
 import { assertNewFilePlanCurrent } from "./planning.ts";
@@ -15,17 +15,13 @@ export type ExclusiveCreateOutcome =
       readonly error: unknown;
     };
 
-type ExclusiveRemoval = {
-  readonly identity: BigIntStats;
-  readonly expectedFile?: FileState;
-};
-
 type ExclusiveTarget =
   | { readonly kind: "not-visible" }
   | {
       readonly kind: "visible";
-      /** The created inode once known; "unknown" when the post-open stat failed. */
-      readonly removal: ExclusiveRemoval | "unknown";
+      /** The created inode once known; absent if the post-open stat failed. */
+      readonly identity: BigIntStats | undefined;
+      readonly writing: boolean;
     }
   | { readonly kind: "visible-preserved" }
   | { readonly kind: "content-verified"; readonly path: string }
@@ -66,15 +62,16 @@ class ExclusiveCreation {
       await this.create();
       return { kind: "verified" };
     } catch (error) {
-      await this.handle?.close().catch(() => {
-        // Preserve the original write failure while identity-checked target recovery runs.
-      });
       let failure: unknown;
       try {
         await this.recoverFailure(error);
         failure = error;
       } catch (recoveryError) {
         failure = recoveryError;
+      } finally {
+        await this.handle?.close().catch(() => {
+          // Preserve the write and identity-checked cleanup outcome.
+        });
       }
       return this.failureOutcome(failure);
     }
@@ -98,15 +95,9 @@ class ExclusiveCreation {
     await assertNewFilePlanCurrent(this.plan);
     throwIfAborted(this.signal);
     this.handle = await open(target, "wx", 0o666);
-    this.target = { kind: "visible", removal: "unknown" };
+    this.target = { kind: "visible", identity: undefined, writing: false };
     const targetStats = await this.handle.stat({ bigint: true });
-    this.target = {
-      kind: "visible",
-      removal: {
-        identity: targetStats,
-        expectedFile: { stats: targetStats, bytes: Buffer.alloc(0) },
-      },
-    };
+    this.target = { kind: "visible", identity: targetStats, writing: false };
     const pathStats = await lstat(target, { bigint: true });
     if (
       !pathStats.isFile() ||
@@ -118,7 +109,7 @@ class ExclusiveCreation {
     }
     await assertNewFilePlanCurrent(this.plan);
     throwIfAborted(this.signal);
-    this.target = { kind: "visible", removal: { identity: targetStats } };
+    this.target = { kind: "visible", identity: targetStats, writing: true };
     await this.handle.writeFile(this.bytes, { signal: this.signal });
     this.target = { kind: "visible-preserved" };
     await this.handle.sync();
@@ -142,8 +133,8 @@ class ExclusiveCreation {
   }
 
   private async recoverFailure(error: unknown): Promise<void> {
-    if (this.target.kind === "visible" && this.target.removal !== "unknown") {
-      await this.removeIncompleteTarget(this.target.removal, error);
+    if (this.target.kind === "visible" && this.target.identity !== undefined) {
+      await this.removeIncompleteTarget(this.target.identity, this.target.writing, error);
     }
     if (this.target.kind === "content-verified") {
       throw new Error(
@@ -159,15 +150,24 @@ class ExclusiveCreation {
     }
   }
 
-  private async removeIncompleteTarget(removal: ExclusiveRemoval, error: unknown): Promise<void> {
+  private async removeIncompleteTarget(
+    identity: BigIntStats,
+    writing: boolean,
+    error: unknown,
+  ): Promise<void> {
     let outcome: CleanupOutcome;
     try {
-      outcome = await unlinkOwnedPath(
-        this.plan.targetPath,
-        removal.identity,
-        "Incomplete fallback create file",
-        removal.expectedFile,
-      );
+      if (identity.nlink !== 1n || !this.handle) {
+        throw new Error(
+          `Incomplete fallback create file changed before cleanup: ${this.plan.targetPath}.`,
+        );
+      }
+      outcome = writing
+        ? await unlinkIncompleteCreate(this.plan.targetPath, this.handle, identity, this.bytes)
+        : await unlinkOwnedPath(this.plan.targetPath, identity, "Incomplete fallback create file", {
+            stats: identity,
+            bytes: Buffer.alloc(0),
+          });
     } catch (cleanupError) {
       throw new Error(
         `${errorMessage(error)} Cleanup was incomplete: ${errorMessage(cleanupError)}`,

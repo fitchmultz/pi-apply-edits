@@ -45,20 +45,25 @@ export async function assertPublicationFilesystem(
 }
 
 async function volumeSupport(directory: string, label: string): Promise<VolumeSupport> {
-  const key = await volumeCacheKey(directory).catch((error: unknown) => {
+  try {
+    const key = await volumeCacheKey(directory);
+    let probe = volumes.get(key);
+    if (probe === undefined) {
+      probe = probeVolume(directory);
+      volumes.set(key, probe);
+    }
+    try {
+      return await probe;
+    } catch (error) {
+      // Failed observations are not cached. Other waiters may already have installed a retry.
+      if (volumes.get(key) === probe) {
+        volumes.delete(key);
+      }
+      throw error;
+    }
+  } catch (error) {
     throw volumeCheckError(directory, label, error);
-  });
-  const cached = volumes.get(key);
-  if (cached !== undefined) {
-    return cached;
   }
-  const probe = probeVolume(directory).catch((error: unknown) => {
-    // A failed probe says nothing about the filesystem, so the next publication probes again.
-    volumes.delete(key);
-    throw volumeCheckError(directory, label, error);
-  });
-  volumes.set(key, probe);
-  return probe;
 }
 
 function volumeCheckError(directory: string, label: string, error: unknown): Error {
@@ -110,10 +115,12 @@ async function probeVolume(directory: string): Promise<VolumeSupport> {
   return result;
 }
 
-async function createProbeFile(
-  path: string,
-  owned: Map<string, BigIntStats>,
-): Promise<{ created: BigIntStats; stable: boolean }> {
+interface ProbeFile {
+  readonly created: BigIntStats;
+  readonly stable: boolean;
+}
+
+async function createProbeFile(path: string, owned: Map<string, BigIntStats>): Promise<ProbeFile> {
   const handle = await open(path, "wx", 0o600);
   let opened: BigIntStats;
   let written: BigIntStats;
@@ -128,6 +135,15 @@ async function createProbeFile(
   const created = await lstat(path, { bigint: true });
   owned.set(path, created);
   return { created, stable: sameIdentity(opened, written) && sameIdentity(written, created) };
+}
+
+function independentProbeEntries(original: ProbeFile, replacement: ProbeFile): boolean {
+  return (
+    replacement.stable &&
+    original.created.nlink === 1n &&
+    replacement.created.nlink === 1n &&
+    !sameIdentity(original.created, replacement.created)
+  );
 }
 
 /** Repeat replacement publication's steps on private files: write, link, and rename over. */
@@ -169,7 +185,7 @@ async function observeVolume(
     owned.set(recovery, retained);
   }
   if (
-    !replacement.stable ||
+    !independentProbeEntries(original, replacement) ||
     !sameIdentity(replacement.created, published) ||
     published.nlink !== 1n ||
     (linked !== undefined && (!sameIdentity(original.created, linked) || linked.nlink !== 2n)) ||
