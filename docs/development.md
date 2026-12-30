@@ -13,7 +13,7 @@ PI_OFFLINE=1 npm run check:compat
 
 `npm run check:compat` runs both phases of `scripts/check.ts`:
 
-- `npm run check:static` checks native C formatting, banned C APIs, and prebuild exports/ELF constraints (`readelf`/`llvm-readelf` for Linux/Android and `nm` on macOS), then runs `policy:check`, `check:size` (`scripts/check-size.sh`), `check:waivers` (`node scripts/check-waivers.mjs --probe`), `lint`, `format:check`, `quality:probes`, and `pack:check` (`npm pack --dry-run`) once.
+- `npm run check:static` checks native C formatting, banned C APIs, and prebuild exports/ELF constraints (`readelf`/`llvm-readelf` for Linux/Android and `nm` on macOS), then runs `policy:check`, `check:size` (`scripts/check-size.sh`), `build`, `check:waivers` (`node scripts/check-waivers.mjs --probe`), `lint`, `format:check`, `quality:probes`, and `pack:check` (`npm pack --dry-run`) once.
 - `npm run check:runtime` runs native C23 checks on macOS and Linux (standalone headers, `-Wvla`, Clang Static Analyzer, fatal ASan/UBSan, forced compatibility fallback, `-O2 -DNDEBUG` release fixtures, and Clang TSan), then executes gates in order: `build`, `typecheck`, `check:roam` (required in CI; locally skips only the CLI check and its CLI subtest on Node `< 26.15.1`), and finally the runtime test suites (`test/*.test.ts` excluding `quality*.test.ts`, ordered largest-first and run concurrently). Run `PI_OFFLINE=1 npm run check:compat` on Node `>=26.15.1` for full Roam CLI validation.
 
 Use `npm run lint:agent`, `npm run lint:fix`, `npm run format`, and `npm run check:roam` (`pi-roam plugin check .`) during iteration.
@@ -74,4 +74,4 @@ Run with `--help` for model, repeat, timeout, and gate flags. The default suite 
 
 ## Standards record and waivers
 
-[`.fitchhub/standards-record.json`](../.fitchhub/standards-record.json) pins the adopted FitchHub standards, standing waivers, and `sizeOverrides`. `npm run check:waivers` (`node scripts/check-waivers.mjs --probe`) validates the schema, checks waiver expiry dates and tracked scopes, and probes active `removalCommand` checks so resolved waivers fail CI instead of lingering. See [`quality-qualification.md`](quality-qualification.md) for the repository's verification architecture.
+[`.fitchhub/standards-record.json`](../.fitchhub/standards-record.json) pins the adopted FitchHub standards, standing waivers, and `sizeOverrides`. `npm run check:waivers` (`node scripts/check-waivers.mjs --probe`) validates the schema, checks waiver expiry dates and tracked scopes, and probes active `removalCommand` checks so resolved waivers fail CI instead of lingering. Run `npm run build` first when invoking the waiver check directly in a fresh checkout: the TypeScript probe checks tests that import the built package exports. See [`quality-qualification.md`](quality-qualification.md) for the repository's verification architecture.
