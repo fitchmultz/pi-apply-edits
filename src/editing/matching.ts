@@ -125,12 +125,19 @@ function exactReplacements(
   );
 }
 
-function exactMatches(content: string, search: EditSearch, presence = false): Replacement[] {
+function exactMatches(
+  content: string,
+  search: EditSearch,
+  presence: boolean,
+): FoundMatch | undefined {
   let matched = search.oldText;
   const limit = presence ? PRESENCE_LINE_LIMIT : MAX_REPLACEMENTS + 1;
   let offsets = findOccurrences(content, matched, limit);
   if (offsets.length === 0 && /[\r\n]/.test(matched)) {
     const ending = uniformLineEnding(content);
+    if (ending === undefined && content.includes("\r")) {
+      return mixedEndingMatches(content, search, presence, limit);
+    }
     const converted = ending === undefined ? matched : convertLineEndings(matched, ending);
     if (converted !== matched) {
       matched = converted;
@@ -138,14 +145,17 @@ function exactMatches(content: string, search: EditSearch, presence = false): Re
     }
   }
   if (offsets.length === 0) {
-    return [];
+    return;
   }
-  return exactReplacements(
-    content,
-    search,
-    offsets.map((start) => ({ start, end: start + matched.length })),
-    presence,
-  );
+  return {
+    strategy: "exact",
+    replacements: exactReplacements(
+      content,
+      search,
+      offsets.map((start) => ({ start, end: start + matched.length })),
+      presence,
+    ),
+  };
 }
 
 /** Map normalized boundaries back to physical offsets. Only CRLF changes text length. */
@@ -161,22 +171,16 @@ function physicalOffsets(content: string): (offset: number) => number {
   };
 }
 
-function mixedEndingMatches(content: string, search: EditSearch, presence: boolean): MatchAttempt {
-  if (
-    !/[\r\n]/.test(search.oldText) ||
-    !content.includes("\r") ||
-    uniformLineEnding(content) !== undefined
-  ) {
-    return CORRECTION_LIMIT;
-  }
+function mixedEndingMatches(
+  content: string,
+  search: EditSearch,
+  presence: boolean,
+  limit: number,
+): FoundMatch | undefined {
   const needle = convertLineEndings(search.oldText, "\n");
-  const offsets = findOccurrences(
-    convertLineEndings(content, "\n"),
-    needle,
-    presence ? PRESENCE_LINE_LIMIT : MAX_REPLACEMENTS + 1,
-  );
+  const offsets = findOccurrences(convertLineEndings(content, "\n"), needle, limit);
   if (offsets.length === 0) {
-    return CORRECTION_LIMIT;
+    return;
   }
   const startOffset = physicalOffsets(content);
   const endOffset = physicalOffsets(content);
@@ -194,7 +198,8 @@ interface MatchFailure {
   readonly strategy: "missing";
   readonly correctionSkipped: boolean;
 }
-export type MatchAttempt = (MatchResult & { readonly [LINE_ENDING_EXACT]?: true }) | MatchFailure;
+type FoundMatch = MatchResult & { readonly [LINE_ENDING_EXACT]?: true };
+export type MatchAttempt = FoundMatch | MatchFailure;
 interface SearchLines {
   readonly content: CorrectionLines;
   readonly bodies: readonly string[];
@@ -243,23 +248,23 @@ export class MatchingDocument {
 
   private findMatches(search: EditSearch, presence: boolean): MatchAttempt {
     const exact = exactMatches(this.text, search, presence);
-    if (exact.length > 0) {
-      return { strategy: "exact", replacements: exact };
+    if (exact !== undefined) {
+      return exact;
     }
     if (
       this.text.length > FUZZY_CONTENT_CHARS ||
       search.oldText.length > FUZZY_PATTERN_BYTES ||
       utf8ByteLength(search.oldText) > FUZZY_PATTERN_BYTES
     ) {
-      return mixedEndingMatches(this.text, search, presence);
+      return CORRECTION_LIMIT;
     }
     const pattern = splitLines(search.oldText);
     if (pattern.length > FUZZY_PATTERN_LINES) {
-      return mixedEndingMatches(this.text, search, presence);
+      return CORRECTION_LIMIT;
     }
     this.lines ??= new CorrectionLines(this.text);
     if (this.lines.overBudget) {
-      return mixedEndingMatches(this.text, search, presence);
+      return CORRECTION_LIMIT;
     }
     const first = search.partialFirstLine === true ? 1 : 0;
     if (pattern.length === 0 || this.lines.length - first < pattern.length) {
@@ -269,7 +274,7 @@ export class MatchingDocument {
     const probeOffsets = selectProbeOffsets(bodies);
     const probe = literalProbe(bodies, probeOffsets);
     const candidates = this.lines.candidates(probe, first, this.lines.length - pattern.length);
-    const match = correctedMatch(
+    return correctedMatch(
       this.text,
       search,
       {
@@ -280,7 +285,6 @@ export class MatchingDocument {
       },
       presence,
     );
-    return match === CORRECTION_LIMIT ? mixedEndingMatches(this.text, search, presence) : match;
   }
 }
 

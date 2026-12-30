@@ -345,11 +345,29 @@ nodeTest("over-budget mixed-EOL anchors match verbatim bodies and retain physica
   const large = applyTargetedEdits(original, edits, "file");
   assert.equal(large.text, prefix + "pre done!");
   assert.deepEqual(large.matches, [{ index: 0, strategy: "exact", replacements: 1, lines: [2] }]);
-  const small = applyTargetedEdits("pre\nstart\r\nmiddle\rlast", edits, "file");
-  assert.equal(small.matches[0]?.strategy, "normalized");
   const literal = applyTargetedEdits(original + "\nstart\nmiddle\nlast", edits, "file");
   assert.equal(literal.text, original + "\ndone");
 });
+
+nodeTest(
+  "mixed-EOL exact matches beat whole-line correction on both sides of the size budget",
+  () => {
+    const suffix = "pre start\r\nmiddle\rlast!\nstart  \r\nmiddle\rlast";
+    const expected = "pre done!\nstart  \r\nmiddle\rlast";
+    const edits = [{ oldText: "start\nmiddle\nlast", newText: "done" }];
+    for (const [prefix, line] of [
+      ["", 1],
+      ["x".repeat(FUZZY_CONTENT_CHARS - suffix.length - 1) + "\n", 2],
+      ["x".repeat(FUZZY_CONTENT_CHARS - suffix.length) + "\n", 2],
+    ] as const) {
+      const result = applyTargetedEdits(prefix + suffix, edits, "file");
+      assert.equal(result.text, prefix + expected);
+      assert.deepEqual(result.matches, [
+        { index: 0, strategy: "exact", replacements: 1, lines: [line] },
+      ]);
+    }
+  },
+);
 
 nodeTest("correction probes favor literal tokens over separator-heavy lines", (t) => {
   const at = t.mock.method(CorrectionLines.prototype, "at");
