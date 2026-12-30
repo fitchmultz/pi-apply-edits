@@ -3,7 +3,38 @@ import { lstat, open, stat, type FileHandle } from "node:fs/promises";
 import { FILE_IO_CONCURRENCY, type DeferParentSync, type FileState } from "./contracts.ts";
 import { errorMessage, isCode, isMissingPathError } from "./errors.ts";
 
-const DIRECTORY_OPEN_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK;
+function optionalOpenFlag(flag: number | undefined): number {
+  return flag ?? 0;
+}
+
+const DIRECTORY_OPEN_FLAGS =
+  constants.O_RDONLY |
+  optionalOpenFlag(constants.O_DIRECTORY) |
+  optionalOpenFlag(constants.O_NONBLOCK);
+const FILE_TYPE_MASK = BigInt(constants.S_IFMT);
+
+export async function closeHandleQuietly(handle: FileHandle): Promise<void> {
+  try {
+    await handle.close();
+  } catch {
+    // Preserve the primary failure when closing a handle after an error.
+  }
+}
+
+export async function withOpenHandle<T>(
+  handle: FileHandle,
+  run: (handle: FileHandle) => Promise<T>,
+): Promise<T> {
+  let result: T;
+  try {
+    result = await run(handle);
+  } catch (error) {
+    await closeHandleQuietly(handle);
+    throw error;
+  }
+  await handle.close();
+  return result;
+}
 
 /** Stable cache key for one mounted device. */
 export async function volumeCacheKey(directory: string): Promise<string> {
@@ -44,7 +75,7 @@ export function sameIdentity(left: BigIntStats, right: BigIntStats): boolean {
   return (
     left.dev === right.dev &&
     left.ino === right.ino &&
-    left.isSymbolicLink() === right.isSymbolicLink()
+    (left.mode & FILE_TYPE_MASK) === (right.mode & FILE_TYPE_MASK)
   );
 }
 
@@ -79,7 +110,7 @@ export async function readStableRegularEntry(path: string): Promise<FileState> {
     throw new Error(`Created file path changed during publication: ${path}`);
   }
   const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-  try {
+  return withOpenHandle(handle, async () => {
     const before = await handle.stat({ bigint: true });
     if (!sameSnapshotStats(entryBefore, before)) {
       throw new Error(`Created file path changed during publication: ${path}`);
@@ -95,12 +126,14 @@ export async function readStableRegularEntry(path: string): Promise<FileState> {
       throw new Error(`Created file changed during publication: ${path}`);
     }
     return { stats: after, bytes };
-  } finally {
-    await handle.close();
-  }
+  });
 }
 
-export async function readStableFile(path: string): Promise<FileState> {
+async function readStableFileChecked(
+  path: string,
+  expected?: BigIntStats,
+  changedMessage?: string,
+): Promise<FileState> {
   const message = `File changed while verifying ${path}`;
   const handle = await open(
     path,
@@ -111,10 +144,13 @@ export async function readStableFile(path: string): Promise<FileState> {
     }
     throw error;
   });
-  try {
+  return withOpenHandle(handle, async () => {
     const before = await handle.stat({ bigint: true });
     if (!before.isFile() || before.isSymbolicLink()) {
       throw new Error(message);
+    }
+    if (expected !== undefined && !sameSnapshotStats(expected, before)) {
+      throw new Error(changedMessage ?? message);
     }
     const bytes = await handle.readFile();
     const after = await handle.stat({ bigint: true });
@@ -132,9 +168,11 @@ export async function readStableFile(path: string): Promise<FileState> {
       throw new Error(message);
     }
     return { stats: after, bytes };
-  } finally {
-    await handle.close();
-  }
+  });
+}
+
+export async function readStableFile(path: string): Promise<FileState> {
+  return readStableFileChecked(path);
 }
 
 export async function assertPreparedFileCurrent(
@@ -146,9 +184,10 @@ export async function assertPreparedFileCurrent(
   if (!expected) {
     throw new Error(`${label} identity was not recorded. No changes were written.`);
   }
-  const current = await readStableFile(path);
+  const changedMessage = `${label} changed before commit: ${path}. No changes were written.`;
+  const current = await readStableFileChecked(path, expected, changedMessage);
   if (!sameSnapshotStats(expected, current.stats) || !current.bytes.equals(bytes)) {
-    throw new Error(`${label} changed before commit: ${path}. No changes were written.`);
+    throw new Error(changedMessage);
   }
 }
 
@@ -157,11 +196,7 @@ function syncWarning(error: unknown): string {
 }
 
 async function syncAndClose(handle: FileHandle): Promise<void> {
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
+  await withOpenHandle(handle, () => handle.sync());
 }
 
 export async function syncDirectory(
@@ -196,7 +231,12 @@ export class DirtyParentSyncTracker {
     if (process.platform === "win32") {
       return;
     }
-    const current = await stat(directory, { bigint: true });
+    const current = await lstat(directory, { bigint: true });
+    if (!current.isDirectory()) {
+      throw Object.assign(new Error(`Parent path is not a directory: ${directory}`), {
+        code: "ENOTDIR",
+      });
+    }
     const key = `${current.dev}:${current.ino}`;
     const parent = this.parents.get(key);
     if (parent) {
@@ -206,24 +246,47 @@ export class DirtyParentSyncTracker {
       return;
     }
     const handle = await open(directory, DIRECTORY_OPEN_FLAGS);
+    let duplicate = false;
     try {
       const pinned = await handle.stat({ bigint: true });
       if (!pinned.isDirectory() || !sameIdentity(current, pinned)) {
         throw new Error(`Parent directory changed before sync: ${directory}`);
       }
-      this.parents.set(key, { handle, indices: [index] });
+      const existing = this.parents.get(key);
+      if (existing) {
+        if (!existing.indices.includes(index)) {
+          existing.indices.push(index);
+        }
+        duplicate = true;
+      } else {
+        this.parents.set(key, { handle, indices: [index] });
+      }
     } catch (error) {
-      await handle.close();
+      await closeHandleQuietly(handle);
       throw error;
+    }
+    if (duplicate) {
+      await handle.close();
     }
   }
 
   async flush(warn: (index: number, warning: string) => void): Promise<void> {
     const pending = [...this.parents.values()];
     this.parents.clear();
+    let firstError: { readonly value: unknown } | undefined;
     for (let start = 0; start < pending.length; start += FILE_IO_CONCURRENCY) {
       const window = pending.slice(start, start + FILE_IO_CONCURRENCY);
-      await Promise.all(window.map((parent) => this.flushParent(parent, warn)));
+      const outcomes = await Promise.allSettled(
+        window.map((parent) => this.flushParent(parent, warn)),
+      );
+      for (const outcome of outcomes) {
+        if (outcome.status === "rejected" && firstError === undefined) {
+          firstError = { value: outcome.reason };
+        }
+      }
+    }
+    if (firstError !== undefined) {
+      await Promise.reject(firstError.value);
     }
   }
 

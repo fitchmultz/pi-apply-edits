@@ -21,6 +21,12 @@ import * as pi from "@earendil-works/pi-coding-agent";
 import { applyPatchToFiles, replaceTextInFiles, writeFiles } from "../src/apply-edits.ts";
 import { setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
 import { planNewFile, publishNewFile } from "../src/file-system.ts";
+import {
+  assertFileAddress,
+  discoverProspectiveDirectory,
+  operationPath,
+  prospectiveTarget,
+} from "../src/native-path.ts";
 import { createEditingTools } from "../src/tools.ts";
 
 setDefaultMutationQueueAdapter(pi);
@@ -558,5 +564,154 @@ nodeTest(
     );
     assert.equal(linkBatch.details.error, undefined, linkBatch.summary);
     assert.equal(await readFile(join(cwd, "~", "local.txt"), "utf8"), "via-link\n");
+  },
+);
+
+nodeTest(
+  "file:// URLs decode segment-wise without collapsing .. and strip raw query/fragment",
+  async (t) => {
+    const cwd = await fixture(t);
+    assert.equal(operationPath(`file://${cwd}/link/../target`, cwd), `${cwd}/link/../target`);
+    assert.equal(operationPath(`file://${cwd}/link/%2e%2e/target`, cwd), `${cwd}/link/../target`);
+    assert.equal(
+      operationPath(`file://localhost${cwd}/link/%2e%2e/target`, cwd),
+      `${cwd}/link/../target`,
+    );
+    // Raw URL queries and fragments are stripped before path parsing/decoding
+    assert.equal(operationPath(`file://${cwd}/a%20b?query=1`, cwd), `${cwd}/a b`);
+    assert.equal(operationPath(`file://${cwd}/a#section`, cwd), `${cwd}/a`);
+    assert.equal(operationPath(`file://${cwd}/a#/../b`, cwd), `${cwd}/a`);
+    assert.equal(
+      operationPath(`file://${cwd}/link/%2e%2e/target?q=1#L2`, cwd),
+      `${cwd}/link/../target`,
+    );
+    // Percent-encoded # and ? decode to literal filename characters
+    assert.equal(operationPath(`file://${cwd}/a%23section`, cwd), `${cwd}/a#section`);
+    assert.equal(operationPath(`file://${cwd}/a%3Fq=1`, cwd), `${cwd}/a?q=1`);
+    assert.equal(operationPath("file://localhost", cwd), "/");
+    assert.equal(operationPath("file://LOCALHOST", cwd), "/");
+    assert.equal(operationPath("file://localhost?q=1#frag", cwd), "/");
+    assert.throws(
+      () => assertFileAddress(operationPath("file://localhost", cwd)),
+      /Target is a directory path, not a regular file/,
+    );
+    // Decoded %00 propagates NUL so text validation rejects it instead of creating a literal relative path
+    assert.equal(operationPath(`file://${cwd}/a%00b`, cwd), `${cwd}/a\0b`);
+    const nulResult = await writeFiles(
+      { files: [{ path: `file://${cwd}/a%00b`, content: "bad", mode: "create" }] },
+      cwd,
+    );
+    assert.match(nulResult.details.error ?? "", /path cannot contain NUL bytes/);
+    // Encoded slash and non-local hosts remain literal relative paths
+    assert.equal(operationPath(`file://${cwd}/a%2Fb`, cwd), `${cwd}/file://${cwd}/a%2Fb`);
+    assert.equal(operationPath(`file://remote${cwd}/a`, cwd), `${cwd}/file://remote${cwd}/a`);
+
+    // Windows drive forms (file://C:/..., file:///C|/...) match Node fileURLToPath without collapsing ..
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    assert(originalPlatform);
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      assert.equal(operationPath("file://C:/dir/file", "C:\\work"), "C:\\dir\\file");
+      assert.equal(operationPath("file:///C:/dir/file", "C:\\work"), "C:\\dir\\file");
+      assert.equal(operationPath("file:///C|/dir/file", "C:\\work"), "C:\\dir\\file");
+      assert.equal(operationPath("file://localhost/C|/dir/file", "C:\\work"), "C:\\dir\\file");
+      assert.equal(
+        operationPath("file://C:/dir/link/%2e%2e/file", "C:\\work"),
+        "C:\\dir\\link\\..\\file",
+      );
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform);
+    }
+
+    // End-to-end write via file:// URL with %2e%2e follows native symlink/.. traversal
+    const result = await writeFiles(
+      {
+        files: [
+          { path: `file://${cwd}/link/%2e%2e/target`, content: "via-url\n", mode: "replace" },
+        ],
+      },
+      cwd,
+    );
+    assert.equal(result.details.error, undefined, result.summary);
+    assert.equal(await readFile(join(cwd, "actual", "target"), "utf8"), "via-url\n");
+    assert.equal(await readFile(join(cwd, "target"), "utf8"), "lexical\n");
+  },
+);
+
+nodeTest(
+  "prospectiveTarget rejects traversal beneath an existing regular file with ENOTDIR",
+  async (t) => {
+    const cwd = await fixture(t);
+    const existingFile = join(cwd, "target");
+    await assert.rejects(prospectiveTarget(`${existingFile}/../other`), { code: "ENOTDIR" });
+    await assert.rejects(prospectiveTarget(`${existingFile}/a/b`), { code: "ENOTDIR" });
+  },
+);
+
+nodeTest(
+  "assertFileAddress rejects empty, root, drive, extended-drive, and UNC share roots",
+  () => {
+    for (const invalid of [
+      "",
+      "/",
+      "C:",
+      "\\\\?\\C:",
+      "\\\\?\\C:\\",
+      "\\\\server\\share",
+      "\\\\?\\UNC\\server\\share",
+      "/tmp/dir/",
+      "/tmp/.",
+      "/tmp/..",
+    ]) {
+      assert.throws(
+        () => assertFileAddress(invalid),
+        /Target is a directory path, not a regular file/,
+      );
+    }
+    for (const valid of [
+      "/tmp/file.txt",
+      "/tmp/dir/C:",
+      "C:\\work\\file.txt",
+      "\\\\?\\C:\\file.txt",
+      "\\\\server\\share\\file.txt",
+      "\\\\?\\UNC\\server\\share\\file.txt",
+    ]) {
+      assert.doesNotThrow(() => assertFileAddress(valid));
+    }
+  },
+);
+
+nodeTest(
+  "discoverProspectiveDirectory rejects a directory swapped between stat and realpath/lstat",
+  async (t) => {
+    const cwd = await fixture(t);
+    const dirA = join(cwd, "dir-a");
+    const dirB = join(cwd, "dir-b");
+    await mkdir(dirA);
+    await mkdir(dirB);
+
+    const originalRealpath = nodeFs.promises.realpath;
+    let swapped = false;
+    const mock = t.mock.method(
+      nodeFs.promises,
+      "realpath",
+      async (...args: Readonly<Parameters<typeof originalRealpath>>) => {
+        if (args[0] === dirA && !swapped) {
+          swapped = true;
+          return originalRealpath(dirB);
+        }
+        return originalRealpath(...args);
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        discoverProspectiveDirectory(dirA),
+        /Parent directory changed during path resolution/,
+      );
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
   },
 );
