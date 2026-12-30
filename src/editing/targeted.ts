@@ -13,7 +13,12 @@ import {
   type MatchStrategy,
   type InsertPosition,
 } from "./contracts.ts";
-import { MatchingDocument, toReplacement, type MatchAttempt } from "./matching.ts";
+import {
+  MatchPlanningError,
+  MatchingDocument,
+  toReplacement,
+  type MatchAttempt,
+} from "./matching.ts";
 import { missingEditMessage, orderedEditState } from "./diagnostics.ts";
 import { targetedAmbiguity, type AmbiguityMode } from "./ambiguity.ts";
 import {
@@ -315,7 +320,7 @@ function endMatchAfter(
   }
   const lineOffset = required(lineNumbersAt(content, [offset])[0]) - 1;
   return {
-    strategy: endMatch.strategy,
+    ...endMatch,
     replacements: endMatch.replacements.map((item) => ({
       start: item.start + offset,
       end: item.end + offset,
@@ -407,8 +412,12 @@ function effectiveReplacements(
     ? nonOverlapping(match.replacements)
     : match.replacements.slice(0, 1);
   const selected = candidates.map((item) => preserveCrLf(content, item, mode));
-  if (hasOverlaps(selected)) {
-    throw new Error(
+  const overlaps =
+    mode.kind === "insert"
+      ? selected.some((item, index) => item.start === selected[index - 1]?.start)
+      : hasOverlaps(selected);
+  if (overlaps) {
+    throw new MatchPlanningError(
       `edits[${location.index}] has overlapping matches in ${location.path}. Add more surrounding text so matches do not overlap. No changes were written.`,
     );
   }
@@ -417,7 +426,7 @@ function effectiveReplacements(
       ? selected
       : selected.filter((item) => content.slice(item.start, item.end) !== item.text);
   if (effective.length === 0) {
-    throw new Error(
+    throw new MatchPlanningError(
       `edits[${location.index}] already produces the requested text at its matched location in ${location.path}. No changes were written.`,
     );
   }
@@ -588,18 +597,31 @@ function adjacentText(
   parts: readonly string[],
   slot: number,
   direction: -1 | 1,
-  radius: number,
-): string {
+): (radius: number) => string {
   let text = "";
-  for (let i = slot + direction; text.length < radius; i += direction) {
-    const part = parts[i];
-    if (part === undefined) {
-      break;
+  let index = slot + direction;
+  let consumed = 0;
+  return (radius) => {
+    while (text.length < radius) {
+      const part = parts[index];
+      if (part === undefined) {
+        break;
+      }
+      const count = Math.min(radius - text.length, part.length - consumed);
+      if (direction === 1) {
+        text += part.slice(consumed, consumed + count);
+      } else {
+        const end = part.length - consumed;
+        text = part.slice(end - count, end) + text;
+      }
+      consumed += count;
+      if (consumed === part.length) {
+        index += direction;
+        consumed = 0;
+      }
     }
-    const remaining = radius - text.length;
-    text = direction === 1 ? text + part.slice(0, remaining) : part.slice(-remaining) + text;
-  }
-  return text;
+    return direction === 1 ? text.slice(0, radius) : text.slice(-radius);
+  };
 }
 
 function createsLaterMatch(
@@ -608,18 +630,29 @@ function createsLaterMatch(
   edits: readonly ReadonlyTargetedEdit[],
   index: number,
 ): boolean {
-  let radius = 0;
-  for (let j = index + 1; j < edits.length; j++) {
-    radius = Math.max(radius, required(edits[j]).oldText.length - 1);
-  }
-  const left = adjacentText(parts, slot, -1, radius);
   const middle = required(parts[slot]);
-  const window = left + middle + adjacentText(parts, slot, 1, radius);
+  const left = adjacentText(parts, slot, -1);
+  const right = adjacentText(parts, slot, 1);
   // A new occurrence must intersect the inserted text or straddle the deletion seam.
   for (let j = index + 1; j < edits.length; j++) {
     const needle = required(edits[j]).oldText;
-    const hit = window.indexOf(needle, left.length - needle.length + 1);
-    if (hit !== -1 && hit < left.length + middle.length) {
+    if (middle.includes(needle)) {
+      return true;
+    }
+    const need = needle.length - 1;
+    if (need === 0) {
+      continue;
+    }
+    const before = left(need);
+    const first = required(needle[0]);
+    const crossesRight = middle.includes(first, Math.max(0, middle.length - need));
+    if (!before.includes(first) && !crossesRight) {
+      continue;
+    }
+    const after = crossesRight || middle.length < need ? right(need) : "";
+    const window = before + middle + after;
+    const hit = window.indexOf(needle);
+    if (hit !== -1 && hit < before.length + middle.length) {
       return true;
     }
   }
@@ -728,7 +761,12 @@ function sequentialReplacements(
       }
       totalFailures++;
       if (failures.length < MAX_REPORTED_FAILURES) {
-        failures.push({ index, message: errorMessage(error) });
+        let message = errorMessage(error);
+        const end = " No changes were written.";
+        if (appliedEarlier && error instanceof MatchPlanningError && message.endsWith(end)) {
+          message = `${message.slice(0, -end.length)} This issue was found after preceding edits in memory. Keep preceding edits when retrying the complete ordered request.${end}`;
+        }
+        failures.push({ index, message });
       }
     }
   }

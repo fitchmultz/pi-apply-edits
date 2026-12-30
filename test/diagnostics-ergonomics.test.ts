@@ -651,3 +651,144 @@ nodeTest(
     assert.deepEqual(write.parameters.properties.files.items.required, ["path", "content", "mode"]);
   },
 );
+
+nodeTest("exact Dice ties respect the cutoff, including empty and Unicode inputs", () => {
+  for (const text of ["", "a", "abab", "😸a😸"]) {
+    const score = diceSimilarityTo(text);
+    assert.equal(score(text, 0.999), 1);
+    assert.equal(score(text, 1), 0);
+    assert.equal(score(text, 1.1), 0);
+  }
+});
+
+nodeTest(
+  "multiline scorers reuse overlapping Unicode lines and ignore unprobed ASCII windows",
+  () => {
+    for (const wanted of ["abc ab🙂 xyz", "abc abd xyz"]) {
+      const variants = [" \t", "abc ab🙂", "xyz xyz"];
+      const rows = Array.from({ length: 100 }, (_, i) => variants[i % variants.length] ?? "");
+      const reads = new Map<number, number>();
+      const observed = new Proxy(rows, {
+        get(target, key, receiver): unknown {
+          if (typeof key === "string" && /^\d+$/.test(key)) {
+            const index = Number(key);
+            reads.set(index, (reads.get(index) ?? 0) + 1);
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const score = windowScorer(wanted, observed, 4);
+      assert.equal(reads.size, 0);
+      for (const start of [1, 2, 3, 60, 62, 96]) {
+        assert.equal(
+          score(start, 0),
+          reference(wanted, normalizeForSimilarity(rows.slice(start, start + 4).join("\n"))),
+        );
+      }
+      assert.deepEqual(
+        [...reads.keys()],
+        [1, 2, 3, 4, 5, 6, 60, 61, 62, 63, 64, 65, 96, 97, 98, 99],
+      );
+      assert([...reads.values()].every((count) => count === 1));
+    }
+  },
+);
+
+nodeTest(
+  "packed Unicode Dice counts surrogate pairs and repeats without slicing candidate bigrams",
+  (t) => {
+    const wanted = "猫🙂猫🙂猫\uFFFF";
+    const rows = ["猫🙂猫\udbff", "🙂猫🙂🙂猫", "猫猫猫\uFFFF", "猫🙂猫\udbff"];
+    const expected = rows.map((row) => reference(wanted, row));
+    const slice = t.mock.method(String.prototype, "slice");
+    const score = diceSimilarityTo(wanted);
+    const actual = rows.map((row) => score(row));
+    const calls = slice.mock.calls.filter(
+      ({ this: value }) => value === wanted || rows.includes(String(value)),
+    );
+    slice.mock.restore();
+    assert.deepEqual(actual, expected);
+    assert.equal(calls.length, 0);
+  },
+);
+
+nodeTest(
+  "short ASCII scorers share typed-array scratch without leaking counts between patterns",
+  (t) => {
+    const signed = t.mock.method(globalThis, "Int32Array");
+    const unsigned = t.mock.method(globalThis, "Uint32Array");
+    const scores = ["ababaca", "abaaaaa", "xyzzy"].map(diceSimilarityTo);
+    const rows = ["ababa🙂", "ababaaa", "zzyx", "ababa🙂"];
+    const actual = rows.map((row) => scores.map((score) => score(row)));
+    const allocations = signed.mock.callCount() + unsigned.mock.callCount();
+    signed.mock.restore();
+    unsigned.mock.restore();
+    assert.deepEqual(
+      actual,
+      rows.map((row) => ["ababaca", "abaaaaa", "xyzzy"].map((wanted) => reference(wanted, row))),
+    );
+    assert.equal(allocations, 0);
+  },
+);
+
+nodeTest("ASCII searches budget the cost of expensive Unicode candidate lines", () => {
+  const filler = "漢\t" + "x".repeat(248);
+  const actual = Array.from({ length: 18 }, (_, i) => `const value${i} = build(${i});`).join("\n");
+  const message = missingEditMessage(`${filler}\n`.repeat(3500) + actual, {
+    index: 0,
+    path: "file",
+    oldText: actual.replace("value5", "valye5"),
+    newText: "changed",
+  });
+  assert.match(message, /Similar sampled block is lines 3501-3518/);
+  assert.match(message, /const value5 = build\(5\);/);
+});
+
+nodeTest("sparse diagnostic probes leave unvisited Unicode lines unnormalized", (t) => {
+  const filler = "漢\t" + "x".repeat(248);
+  const rows = Array.from(
+    { length: 18 },
+    (_, i) => `const value${i} = build(${i}); ${"Q".repeat(800)}`,
+  );
+  const actual = rows.join("\n");
+  const wanted = actual.replace("value5", "valye5");
+  const content = `${filler}\n`.repeat(3500) + actual;
+  const replace = t.mock.method(String.prototype, "replace");
+  const message = missingEditMessage(content, {
+    index: 0,
+    path: "file",
+    oldText: wanted,
+    newText: "changed",
+  });
+  const normalizations = replace.mock.calls.filter(
+    ({ this: value, arguments: [pattern] }) =>
+      value === filler && pattern instanceof RegExp && pattern.source === "\\p{White_Space}+",
+  ).length;
+  replace.mock.restore();
+  assert.match(message, /Similar sampled block is lines 3501-3518/);
+  assert(normalizations > 0 && normalizations < 3000, `normalized ${normalizations} filler lines`);
+});
+
+nodeTest("already-present hints find LF replacements in native CR and CRLF files", async (t) => {
+  for (const ending of ["\r", "\r\n"]) {
+    const content = ["first value", "second value", "other"].join(ending);
+    const file = await fixture(t, content);
+    const message = failed(
+      await file.replace({ oldText: "unrelated\nmissing", newText: "first value\nsecond value" }),
+    );
+    assert.match(message, /replacement text already appears at line 1/);
+    assert.equal(await file.read(), content);
+  }
+});
+
+nodeTest("mixed-EOL duplicates of a suggested block require distinguishing context", async (t) => {
+  const content = "same start\nsame end\nother\rsame start\r\nsame end\r\n";
+  const file = await fixture(t, content);
+  const message = failed(
+    await file.replace({ oldText: "same strt\nsame end", newText: "changed" }),
+  );
+  assert.match(message, /Closest block is lines 1-2/);
+  assert.match(message, /appears more than once in scope/);
+  assert.doesNotMatch(message, /Use the actual block above/);
+  assert.equal(await file.read(), content);
+});

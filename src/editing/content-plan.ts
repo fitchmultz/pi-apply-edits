@@ -1,5 +1,6 @@
 import {
   MAX_EDITS_PER_FILE,
+  MAX_BATCH_FILES,
   errorMessage,
   isRecord,
   type MutationInput,
@@ -194,14 +195,13 @@ function parseRawTargetedEdit(
   fileIndex: number,
   editIndex: number,
 ): ReadonlyTargetedEdit {
-  if (
-    !isRecord(rawEdit) ||
-    typeof rawEdit.oldText !== "string" ||
-    typeof rawEdit.newText !== "string"
-  ) {
-    throw new Error(
-      `files[${fileIndex}].edits[${editIndex}] must contain string oldText and newText fields`,
-    );
+  const message = `files[${fileIndex}].edits[${editIndex}] must contain string oldText and newText fields`;
+  if (!isRecord(rawEdit)) {
+    throw new Error(message);
+  }
+  const { oldText, newText } = rawEdit;
+  if (typeof oldText !== "string" || typeof newText !== "string") {
+    throw new Error(message);
   }
   const endText = rawEdit.endText;
   if (endText !== undefined && typeof endText !== "string") {
@@ -216,8 +216,8 @@ function parseRawTargetedEdit(
     throw new Error(`files[${fileIndex}].edits[${editIndex}].insert must be "before" or "after"`);
   }
   return {
-    oldText: rawEdit.oldText,
-    newText: rawEdit.newText,
+    oldText,
+    newText,
     ...(endText === undefined ? {} : { endText }),
     ...(all === undefined ? {} : { all }),
     ...(insert === undefined ? {} : { insert }),
@@ -228,36 +228,40 @@ function replaceMutation(file: unknown, index: number): MutationInput {
   if (!isRecord(file)) {
     throw new Error(`files[${index}]: File mutation input must be an object`);
   }
-  if (typeof file.path !== "string") {
+  const path = file.path;
+  if (typeof path !== "string") {
     throw new Error(`files[${index}]: path must be a non-empty string`);
   }
-  if (!Array.isArray(file.edits)) {
+  const rawEdits = file.edits;
+  if (!Array.isArray(rawEdits)) {
     throw new Error(`files[${index}]: edits must be an array`);
   }
-  if (file.edits.length > MAX_EDITS_PER_FILE) {
+  if (rawEdits.length > MAX_EDITS_PER_FILE) {
     throw new Error(
       `files[${index}]: edits cannot contain more than ${MAX_EDITS_PER_FILE} entries`,
     );
   }
   const edits: ReadonlyTargetedEdit[] = [];
-  for (const [editIndex, rawEdit] of file.edits.entries()) {
+  for (const [editIndex, rawEdit] of rawEdits.entries()) {
     edits.push(parseRawTargetedEdit(rawEdit, index, editIndex));
   }
-  return { kind: "edit", path: file.path, edits };
+  return { kind: "edit", path, edits };
 }
 
 function writeMutation(file: unknown, index: number): MutationInput {
   if (!isRecord(file)) {
     throw new Error(`files[${index}]: File mutation input must be an object`);
   }
-  if (typeof file.path !== "string") {
+  const path = file.path;
+  if (typeof path !== "string") {
     throw new Error(`files[${index}]: path must be a non-empty string`);
   }
   const mode = file.mode;
   if (mode !== "create" && mode !== "replace") {
     throw new Error(`files[${index}]: mode must be "create" or "replace"`);
   }
-  if (typeof file.content !== "string") {
+  const content = file.content;
+  if (typeof content !== "string") {
     throw new Error(`files[${index}]: content must be a string`);
   }
   const preserveFormatting = file.preserveFormatting;
@@ -266,8 +270,8 @@ function writeMutation(file: unknown, index: number): MutationInput {
   }
   return {
     kind: "write",
-    path: file.path,
-    content: file.content,
+    path,
+    content,
     mode,
     preserveFormatting,
   };
@@ -310,6 +314,9 @@ export function parseBatchFiles(
     rawFiles = raw.files;
     if (!Array.isArray(rawFiles)) {
       throw new Error("files must be an array");
+    }
+    if (rawFiles.length > MAX_BATCH_FILES) {
+      throw new Error(`files must contain 1–${MAX_BATCH_FILES} entries`);
     }
     const parseFile = fallback === "edit" ? replaceMutation : writeMutation;
     const files: MutationInput[] = [];

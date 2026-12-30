@@ -36,17 +36,24 @@ export function applyReplacements(
   replacements: readonly Replacement[],
   maxResultLength: number,
 ): string {
-  const ordered = replacements.toSorted((left, right) => left.start - right.start);
-  const projectedLength = ordered.reduce(
-    (length, replacement) =>
-      length + replacement.text.length - (replacement.end - replacement.start),
-    content.length,
-  );
+  const ordered = replacements.toSorted((left, right) => {
+    const start = left.start - right.start;
+    return start === 0 ? left.end - right.end : start;
+  });
+  let projectedLength = content.length;
+  let cursor = 0;
+  for (const { start, end, text } of ordered) {
+    if (!(cursor <= start && start <= end && end <= content.length)) {
+      throw new Error("Invalid replacement range. No changes were written.");
+    }
+    projectedLength += text.length - (end - start);
+    cursor = end;
+  }
   if (projectedLength > maxResultLength) {
     throwExpansionError();
   }
   const parts: string[] = [];
-  let cursor = 0;
+  cursor = 0;
   for (const replacement of ordered) {
     parts.push(content.slice(cursor, replacement.start), replacement.text);
     cursor = replacement.end;

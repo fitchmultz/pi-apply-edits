@@ -12,6 +12,8 @@ import {
   diceSimilarityTo,
   failedMatchPercentage,
   normalizeForSimilarity,
+  normalizedLineAt,
+  normalizedWindowText,
   windowScorer,
   sampleWindowStarts,
   windowStart,
@@ -70,7 +72,8 @@ function alreadyPresentHint(
   if (field === "endText" || mode === "insert" || mode === "range" || edit.newText.length === 0) {
     return "";
   }
-  const offsets = findOccurrences(content, edit.newText, 7);
+  const multiline = /[\r\n]/.test(edit.newText);
+  const { matched, offsets } = replacementOccurrences(content, edit.newText, multiline);
   if (offsets.length === 0) {
     return "";
   }
@@ -78,19 +81,31 @@ function alreadyPresentHint(
   if (trimmed.length < 2) {
     return "";
   }
-  const multiline = /[\r\n]/.test(edit.newText);
   const distinctive =
     multiline ||
     (offsets.length === 1 &&
       (trimmed.length >= 12 ||
         (offsets[0] !== undefined &&
-          isWholeLineOccurrence(content, offsets[0], offsets[0] + edit.newText.length))));
+          isWholeLineOccurrence(content, offsets[0], offsets[0] + matched.length))));
   if (!distinctive) {
     return "";
   }
   const lines = lineNumbersAt(content, offsets.slice(0, 6));
   const suffix = offsets.length > lines.length ? ", …" : "";
   return ` The replacement text already appears at line${offsets.length === 1 ? "" : "s"} ${lines.join(", ")}${suffix}; the edit may already be applied.`;
+}
+function replacementOccurrences(content: string, text: string, multiline: boolean) {
+  const offsets = findOccurrences(content, text, 7);
+  if (offsets.length === 0 && multiline) {
+    const ending = uniformLineEnding(content);
+    if (ending !== undefined) {
+      const matched = convertLineEndings(text, ending);
+      if (matched !== text) {
+        return { matched, offsets: findOccurrences(content, matched, 7) };
+      }
+    }
+  }
+  return { matched: text, offsets };
 }
 function isWholeLineOccurrence(content: string, start: number, end: number): boolean {
   const atStart = start === 0 || content[start - 1] === "\n" || content[start - 1] === "\r";
@@ -106,25 +121,36 @@ const MAX_FULL_SCORE_CANDIDATES = 16;
 function formatLineRange(start: number, end: number): string {
   return start === end ? `line ${start}` : `lines ${start}-${end}`;
 }
-function blockOccursMultipleTimes(scoped: string, text: string): boolean {
-  let offsets = findOccurrences(scoped, text, 2);
-  if (offsets.length === 0 && text.includes("\n")) {
+function blockRetryGuidance(
+  scoped: string,
+  text: string,
+  line: number,
+  field: "oldText" | "endText",
+): string {
+  let content = scoped;
+  let matched = text;
+  if (text.includes("\n")) {
     const ending = uniformLineEnding(scoped);
     if (ending === undefined) {
-      offsets = findOccurrences(scoped.replace(/\r\n|\r/g, "\n"), text, 2);
+      content = convertLineEndings(scoped, "\n");
     } else {
-      const converted = convertLineEndings(text, ending);
-      if (converted !== text) {
-        offsets = findOccurrences(scoped, converted, 2);
-      }
+      matched = convertLineEndings(text, ending);
     }
   }
-  return offsets.length > 1;
+  const offsets = findOccurrences(content, matched, 2);
+  if (offsets.length > 1) {
+    return `This block appears more than once in scope and is not unique; include distinguishing surrounding context in ${field} before retrying.`;
+  }
+  if (offsets.length === 1 && lineNumbersAt(content, offsets)[0] === line) {
+    return `Use the actual block above as ${field} and retry.`;
+  }
+  return `Check the line endings and surrounding text at the shown location before retrying ${field}.`;
 }
 function closestBlockHint(
   block: SimilarBlock,
   field: "oldText" | "endText",
   scoped: string,
+  lineOffset: number,
 ): string {
   const label = block.sampled ? "Similar sampled block" : "Closest block";
   const { startLine, endLine, actual, requested } = block;
@@ -141,9 +167,7 @@ function closestBlockHint(
   if (looksInline(actual, requested)) {
     return header + "Check the differing text and preserve surrounding content.";
   }
-  const retry = blockOccursMultipleTimes(scoped, excerpt.text)
-    ? `This block appears more than once in scope and is not unique; include distinguishing surrounding context in ${field} before retrying.`
-    : `Use the actual block above as ${field} and retry.`;
+  const retry = blockRetryGuidance(scoped, excerpt.text, startLine - lineOffset, field);
   if (utf8ByteLength(excerpt.text) > EXCERPT_BYTES) {
     const diff = startLine + excerpt.diff;
     const line = actual[excerpt.diff];
@@ -266,13 +290,13 @@ function probeLineOffsets(length: number): readonly number[] {
 }
 /** Lines have already been normalized. Empty lines collapse into the same single separator. */
 function probeWindowText(
-  lines: readonly string[],
+  normalize: (index: number) => string,
   start: number,
   offsets: readonly number[],
 ): string {
   let text = "";
   for (const offset of offsets) {
-    const line = lines[start + offset] ?? "";
+    const line = normalize(start + offset);
     if (line.length > 0) {
       text = text.length === 0 ? line : text + " " + line;
     }
@@ -331,6 +355,8 @@ function fullWindowWork(lines: readonly string[], windowLength: number): number 
 function bestProbeWindows(
   contentLines: readonly string[],
   searchLines: readonly string[],
+  unicodeContent: boolean,
+  normalize: (index: number) => string,
 ):
   | {
       readonly candidates: readonly ScoredWindow[];
@@ -341,14 +367,15 @@ function bestProbeWindows(
   const windowLength = searchLines.length;
   const offsets = probeLineOffsets(windowLength);
   const partialProbe = offsets.length < windowLength;
-  const wanted = probeWindowText(searchLines.map(normalizeForSimilarity), 0, offsets);
+  const wanted = probeWindowText(normalizedLineAt(searchLines), 0, offsets);
   if (wanted.length === 0) {
     return;
   }
   const totalWindows = contentLines.length - windowLength + 1;
-  const totalWork = /[^\x00-\x7f]/.test(wanted)
-    ? totalWindows * wanted.length + normalizedWindowWork(contentLines, totalWindows, offsets)
-    : totalWindows * wanted.length;
+  const totalWork =
+    unicodeContent || /[^\x00-\x7f]/.test(wanted)
+      ? totalWindows * wanted.length + normalizedWindowWork(contentLines, totalWindows, offsets)
+      : totalWindows * wanted.length;
   const workPerWindow = Math.max(wanted.length, Math.ceil(totalWork / totalWindows));
   const windows = Math.min(
     totalWindows,
@@ -356,7 +383,7 @@ function bestProbeWindows(
   );
   const limit = partialProbe ? MAX_FULL_SCORE_CANDIDATES : 1;
   const scoreAt = partialProbe
-    ? probeScorer(wanted, contentLines, offsets)
+    ? probeScorer(wanted, normalize, offsets)
     : windowScorer(wanted, contentLines, windowLength);
   const top = topWindows(scoreAt, totalWindows, windows, limit);
   const best = top[0];
@@ -373,12 +400,11 @@ function normalizedPatternText(lines: readonly string[]): string {
 }
 function probeScorer(
   wanted: string,
-  lines: readonly string[],
+  normalize: (index: number) => string,
   offsets: readonly number[],
 ): (start: number, best: number) => number {
   const score = diceSimilarityTo(wanted);
-  const normalized = lines.map(normalizeForSimilarity);
-  return (start, best) => score(probeWindowText(normalized, start, offsets), best);
+  return (start, best) => score(probeWindowText(normalize, start, offsets), best);
 }
 function scopeDiagnosticContent(
   content: string,
@@ -413,20 +439,29 @@ function missingHint(
       : undefined;
   const closest =
     pattern !== undefined && pattern.length > 0 && pattern.length <= lines.length
-      ? findClosestBlock({ content: lines, search: pattern }, lineOffset)
+      ? findClosestBlock(
+          { content: lines, search: pattern },
+          lineOffset,
+          /[^\x00-\x7f]/.test(scoped),
+        )
       : undefined;
   return closest === undefined
     ? fileHeadHint(scoped, searchFromOffset > 0, field, appliedEarlier)
-    : closestBlockHint(closest, field, scoped);
+    : closestBlockHint(closest, field, scoped, lineOffset);
 }
 function bestCandidateWindow(
   contentLines: readonly string[],
   windowLength: number,
   fullWanted: string,
   candidates: readonly ScoredWindow[],
+  unicodeContent: boolean,
+  normalize: (index: number) => string,
 ): ScoredWindow | undefined {
   const fullSimilarity = diceSimilarityTo(fullWanted);
-  const prefix = /[^\x00-\x7f]/.test(fullWanted) ? lineLengthPrefixSums(contentLines) : undefined;
+  const prefix =
+    unicodeContent || /[^\x00-\x7f]/.test(fullWanted)
+      ? lineLengthPrefixSums(contentLines)
+      : undefined;
   let remaining = EDIT_DIAGNOSTIC_WORK;
   let winner: ScoredWindow | undefined;
   for (const [index, candidate] of candidates.entries()) {
@@ -437,8 +472,10 @@ function bestCandidateWindow(
       }
       remaining -= work;
     }
-    const matched = contentLines.slice(candidate.start, candidate.start + windowLength);
-    const score = fullSimilarity(normalizeForSimilarity(matched.join("\n")), winner?.score);
+    const score = fullSimilarity(
+      normalizedWindowText(normalize, candidate.start, windowLength),
+      winner?.score,
+    );
     if (winner === undefined || score > winner.score) {
       winner = { start: candidate.start, score };
     }
@@ -448,6 +485,7 @@ function bestCandidateWindow(
 function findClosestBlock(
   lines: { readonly content: readonly string[]; readonly search: readonly string[] },
   lineOffset: number,
+  unicodeContent: boolean,
 ): SimilarBlock | undefined {
   const windowLength = lines.search.length;
   const partialProbe = probeLineOffsets(windowLength).length < windowLength;
@@ -455,14 +493,16 @@ function findClosestBlock(
   const fullWanted = normalizedPatternText(lines.search);
   let winner: ScoredWindow | undefined;
   let sampled = false;
-  const exhaustiveWork = /[^\x00-\x7f]/.test(fullWanted)
-    ? totalWindows * fullWanted.length + fullWindowWork(lines.content, windowLength)
-    : totalWindows * fullWanted.length;
+  const exhaustiveWork =
+    unicodeContent || /[^\x00-\x7f]/.test(fullWanted)
+      ? totalWindows * fullWanted.length + fullWindowWork(lines.content, windowLength)
+      : totalWindows * fullWanted.length;
   if (partialProbe && fullWanted.length > 0 && exhaustiveWork <= EDIT_DIAGNOSTIC_WORK) {
     const scoreAt = windowScorer(fullWanted, lines.content, windowLength);
     winner = topWindows(scoreAt, totalWindows, totalWindows, 1)[0];
   } else {
-    const probed = bestProbeWindows(lines.content, lines.search);
+    const normalize = normalizedLineAt(lines.content);
+    const probed = bestProbeWindows(lines.content, lines.search, unicodeContent, normalize);
     if (probed === undefined) {
       return;
     }
@@ -470,7 +510,14 @@ function findClosestBlock(
     if (!probed.partialProbe) {
       winner = probed.candidates[0];
     } else {
-      winner = bestCandidateWindow(lines.content, windowLength, fullWanted, probed.candidates);
+      winner = bestCandidateWindow(
+        lines.content,
+        windowLength,
+        fullWanted,
+        probed.candidates,
+        unicodeContent,
+        normalize,
+      );
     }
   }
   if (winner === undefined || winner.score < MIN_SIMILARITY) {

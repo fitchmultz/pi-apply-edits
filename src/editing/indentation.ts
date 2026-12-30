@@ -67,18 +67,23 @@ export function prepareCorrectionLine(line: string): {
   };
 }
 
-function targetIndentation(lines: readonly string[]): ReadonlyMap<number, string | null> {
+function targetIndentation(lines: readonly string[]): {
+  readonly indents: ReadonlyMap<number, string | null>;
+  readonly usesTabs: boolean;
+} {
   const indents = new Map<number, string | null>();
+  let usesTabs = false;
   for (const line of lines) {
     if (isBlankLine(line)) {
       continue;
     }
     const indent = leadingWhitespace(line);
+    usesTabs ||= indent.includes("\t");
     const width = indentationWidth(indent);
     const prior = indents.get(width);
     indents.set(width, prior === undefined || prior === indent ? indent : null);
   }
-  return indents;
+  return { indents, usesTabs };
 }
 interface Indentation {
   readonly delta: number;
@@ -118,10 +123,10 @@ export function reindentReplacement(
   searchLines: readonly string[],
   candidateLines: readonly string[],
 ): string {
-  const indents = targetIndentation(candidateLines);
+  const { indents, usesTabs } = targetIndentation(candidateLines);
   const target = {
     delta: minimumIndentWidth(candidateLines) - minimumIndentWidth(searchLines),
-    usesTabs: [...indents.values()].some((indent) => indent?.includes("\t") === true),
+    usesTabs,
   };
   return splitLines(replacement)
     .map((line) => shiftLine(line, target, (width) => indents.get(width)))
