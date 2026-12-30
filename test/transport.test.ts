@@ -24,7 +24,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../src/editing/contracts.ts";
-import { PATCH_GRAMMAR } from "../src/patch.ts";
+import { PATCH_GRAMMAR } from "../src/patch/parser.ts";
 
 type Api = "openai-responses" | "openai-codex-responses";
 type Reply = { readonly native: boolean; readonly input: string } | { readonly text: string };
@@ -49,8 +49,8 @@ function parseRequest(body: string): RequestBody {
   const value: unknown = JSON.parse(body);
   assert(isRecord(value));
   return {
-    input: recordArray(value.input),
-    tools: value.tools === undefined ? undefined : recordArray(value.tools),
+    input: recordArray(value["input"]),
+    tools: value["tools"] === undefined ? undefined : recordArray(value["tools"]),
   };
 }
 const patch = (before: string, after: string, path = "fixture.txt") =>
@@ -88,10 +88,10 @@ function sse(reply: Reply, sequence: number): Response {
       ...[raw.slice(0, cut), raw.slice(cut)].map((delta) => ({
         type: `response.${eventName}.delta`,
         output_index: 0,
-        item_id: item.id,
+        item_id: item["id"],
         delta,
       })),
-      { type: `response.${eventName}.done`, output_index: 0, item_id: item.id, [field]: raw },
+      { type: `response.${eventName}.done`, output_index: 0, item_id: item["id"], [field]: raw },
       { type: "response.output_item.done", output_index: 0, item },
     ];
   } else {
@@ -107,7 +107,7 @@ function sse(reply: Reply, sequence: number): Response {
       {
         type: "response.output_text.delta",
         output_index: 0,
-        item_id: item.id,
+        item_id: item["id"],
         content_index: 0,
         delta: reply.text,
       },
@@ -312,43 +312,46 @@ for (const api of ["openai-responses", "openai-codex-responses"] as const) {
           assert.deepEqual(
             request.tools
               ?.map((tool) => {
-                assert(typeof tool.name === "string");
-                return tool.name;
+                assert(typeof tool["name"] === "string");
+                return tool["name"];
               })
               .sort(),
             ["apply_patch", "replace_text", "write_files"],
           );
           const definition: Readonly<Record<string, unknown>> | undefined = request.tools.find(
-            (tool) => tool.name === "apply_patch",
+            (tool) => tool["name"] === "apply_patch",
           );
           assert(definition);
-          assert.equal(definition.type, native ? "custom" : "function");
-          if (native) {
-            // Exhaustive transport variants validate native grammar or JSON parameters, never omit a schema.
-            // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-            assert.deepEqual(definition.format, {
-              type: "grammar",
-              syntax: "lark",
-              definition: PATCH_GRAMMAR,
-            });
-          } else {
-            // Exhaustive transport variants validate the function-call schema when native grammar is absent.
-            // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-            assert.partialDeepStrictEqual(definition.parameters, {
-              type: "object",
-              required: ["input"],
-              properties: { input: { type: "string" }, preview: { type: "boolean" } },
-            });
-          }
+          assert.partialDeepStrictEqual(
+            definition,
+            native
+              ? {
+                  type: "custom",
+                  format: {
+                    type: "grammar",
+                    syntax: "lark",
+                    definition: PATCH_GRAMMAR,
+                  },
+                }
+              : {
+                  type: "function",
+                  parameters: {
+                    type: "object",
+                    required: ["input"],
+                    properties: { input: { type: "string" }, preview: { type: "boolean" } },
+                  },
+                },
+          );
         }
         const latest = f.requests.at(-1);
         assert(latest);
         const replay = latest.input;
         const calls = replay.filter(
-          (item) => item.type === "custom_tool_call" || item.type === "function_call",
+          (item) => item["type"] === "custom_tool_call" || item["type"] === "function_call",
         );
         const outputs = replay.filter(
-          (item) => item.type === "custom_tool_call_output" || item.type === "function_call_output",
+          (item) =>
+            item["type"] === "custom_tool_call_output" || item["type"] === "function_call_output",
         );
         assert.equal(calls.length, inputs.length);
         assert.equal(outputs.length, inputs.length);
@@ -359,14 +362,14 @@ for (const api of ["openai-responses", "openai-codex-responses"] as const) {
           assert(replayed);
           assert(output);
           assert(settled);
-          assert.equal(replayed.type, native ? "custom_tool_call" : "function_call");
+          assert.equal(replayed["type"], native ? "custom_tool_call" : "function_call");
           assert.equal(
             replayed[native ? "input" : "arguments"],
             native ? original : JSON.stringify({ input: original }),
           );
-          assert.equal(output.type, native ? "custom_tool_call_output" : "function_call_output");
-          assert.equal(output.call_id, replayed.call_id);
-          assert.equal(output.output, contentText(settled.content));
+          assert.equal(output["type"], native ? "custom_tool_call_output" : "function_call_output");
+          assert.equal(output["call_id"], replayed["call_id"]);
+          assert.equal(output["output"], contentText(settled.content));
         }
         before = after;
       }

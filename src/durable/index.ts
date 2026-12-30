@@ -35,23 +35,23 @@ import {
   type StructuredReceipt,
 } from "../editing/schemas.ts";
 import {
+  applyPatchInEnv,
+  replaceTextInEnv,
+  writeFilesInEnv,
+  type EnvExecutionOptions,
+} from "../env/apply-edits.ts";
+import { withEnvMutationQueue } from "../env/queue.ts";
+import {
   APPLY_PATCH_CONSTRAINED_SAMPLING,
   EDITING_TOOL_DESCRIPTIONS,
   JSON_SCHEMA_CONSTRAINED_SAMPLING,
-  applyPatchInEnv,
   getHostFileMutationQueues,
   ownsToolInExtensions,
   renderEditingPromptSection,
-  replaceTextInEnv,
   runEnvToolExecution,
-  withEnvMutationQueue,
-  writeFilesInEnv,
   type EditingToolName,
-  type EnvContext,
-  type EnvExecutionEnv,
-  type EnvExecutionOptions,
-  type HostFileMutationQueues,
-} from "../env/index.ts";
+} from "../env/tool-runner.ts";
+import type { EnvContext, EnvExecutionEnv, HostFileMutationQueues } from "../env/types.ts";
 
 export {
   applyPatchInEnv,
@@ -269,7 +269,7 @@ function queueBuiltin(base: ToolRegistration): ToolRegistration {
     ...base,
     async execute(args, api, context) {
       const { env } = api;
-      if (env === undefined || !isRecord(args) || typeof args.path !== "string") {
+      if (env === undefined || !isRecord(args) || typeof args["path"] !== "string") {
         return base.execute(args, api, context);
       }
       const { path } = args;

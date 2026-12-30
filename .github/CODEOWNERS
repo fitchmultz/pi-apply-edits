@@ -12,3 +12,8 @@
 /test/racing.ts @fitchmultz
 /.github/ @fitchmultz
 /AGENTS.md @fitchmultz
+/.fitchhub/ @fitchmultz
+/.ignore @fitchmultz
+/.gitattributes @fitchmultz
+/scripts/check-size.sh @fitchmultz
+/scripts/check-waivers.mjs @fitchmultz

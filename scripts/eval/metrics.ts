@@ -49,8 +49,11 @@ function parseLine(line: string): Event | undefined {
   try {
     const value: unknown = JSON.parse(line);
     return isRecord(value) ? value : undefined;
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return undefined;
+    }
+    throw error;
   }
 }
 
@@ -60,7 +63,9 @@ function contentText(content: unknown): string {
   }
   return content
     .flatMap((item: unknown) =>
-      isRecord(item) && item.type === "text" && typeof item.text === "string" ? [item.text] : [],
+      isRecord(item) && item["type"] === "text" && typeof item["text"] === "string"
+        ? [item["text"]]
+        : [],
     )
     .join("\n");
 }
@@ -69,11 +74,11 @@ function editErrorCategory(result: unknown): string {
   if (!isRecord(result)) {
     return "other";
   }
-  const details = result.details;
+  const details = result["details"];
   const message =
-    isRecord(details) && typeof details.error === "string"
-      ? details.error
-      : contentText(result.content);
+    isRecord(details) && typeof details["error"] === "string"
+      ? details["error"]
+      : contentText(result["content"]);
   for (const line of message.split("\n")) {
     const match = errorPatterns.find(([, pattern]) => pattern.test(line));
     if (match !== undefined) {
@@ -111,14 +116,14 @@ function editTargets(args: Event | undefined, cwd: string): readonly string[] {
   if (args === undefined) {
     return [];
   }
-  const patch = args.input ?? args.patch;
+  const patch = args["input"] ?? args["patch"];
   if (typeof patch === "string") {
     return metricPaths(cwd, patchTargets(patch));
   }
-  const files = normalizeStructuredArray(args.files, isRecord) ?? [args];
+  const files = normalizeStructuredArray(args["files"], isRecord) ?? [args];
   return metricPaths(
     cwd,
-    files.map((file) => (isRecord(file) ? file.path : undefined)),
+    files.map((file) => (isRecord(file) ? file["path"] : undefined)),
   );
 }
 
@@ -415,25 +420,27 @@ function isBashEdit(command: string, depth = 0): boolean {
 }
 
 function usageTokens(usage: Event | undefined): number {
-  const reported = number(usage?.totalTokens);
+  const reported = number(usage?.["totalTokens"]);
   return reported > 0
     ? reported
-    : number(usage?.input) +
-        number(usage?.output) +
-        number(usage?.cacheRead) +
-        number(usage?.cacheWrite);
+    : number(usage?.["input"]) +
+        number(usage?.["output"]) +
+        number(usage?.["cacheRead"]) +
+        number(usage?.["cacheWrite"]);
 }
 
 function usageCost(usage: Event | undefined): number {
-  return isRecord(usage?.cost) ? number(usage.cost.total) : 0;
+  return isRecord(usage?.["cost"]) ? number(usage["cost"]["total"]) : 0;
 }
 
 function assistantError(message: Event): string | undefined {
-  const reason = message.stopReason;
+  const reason = message["stopReason"];
   if (reason !== "error" && reason !== "aborted" && reason !== "length") {
     return undefined;
   }
-  return typeof message.errorMessage === "string" ? message.errorMessage : `Assistant ${reason}`;
+  return typeof message["errorMessage"] === "string"
+    ? message["errorMessage"]
+    : `Assistant ${reason}`;
 }
 
 export class PiMetrics {
@@ -524,7 +531,7 @@ export class PiMetrics {
 
   #accept(line: string): void {
     const event = parseLine(line);
-    switch (event?.type) {
+    switch (event?.["type"]) {
       case "turn_start":
         this.#closeTurn();
         this.#awaitingAssistant = true;
@@ -534,12 +541,12 @@ export class PiMetrics {
         this.#closeTurn();
         break;
       case "message_update":
-        if (isRecord(event.usage)) {
-          this.#streamUsage = event.usage;
+        if (isRecord(event["usage"])) {
+          this.#streamUsage = event["usage"];
         }
         break;
       case "message_end":
-        this.#recordMessage(event.message);
+        this.#recordMessage(event["message"]);
         break;
       case "tool_execution_start":
         this.#startTool(event);
@@ -575,22 +582,22 @@ export class PiMetrics {
   }
 
   #recordMessage(message: unknown): void {
-    if (!isRecord(message) || message.role !== "assistant") {
+    if (!isRecord(message) || message["role"] !== "assistant") {
       return;
     }
     this.#awaitingAssistant = false;
     this.#assistantMessages++;
-    if (typeof message.provider === "string" && typeof message.model === "string") {
-      this.#models.add(`${message.provider}/${message.model}`);
+    if (typeof message["provider"] === "string" && typeof message["model"] === "string") {
+      this.#models.add(`${message["provider"]}/${message["model"]}`);
     }
-    if (typeof message.responseModel === "string") {
-      this.#responseModels.add(message.responseModel);
+    if (typeof message["responseModel"] === "string") {
+      this.#responseModels.add(message["responseModel"]);
     }
     this.#assistantError = assistantError(message);
     if (this.#assistantError !== undefined) {
       this.#assistantErrors++;
     }
-    const usage = isRecord(message.usage) ? message.usage : undefined;
+    const usage = isRecord(message["usage"]) ? message["usage"] : undefined;
     if (usageTokens(usage) === 0) {
       this.#missingUsage++;
       const cost = usageCost(usage);
@@ -602,10 +609,10 @@ export class PiMetrics {
   }
 
   #recordUsage(usage: Event | undefined, cost = usageCost(usage)): void {
-    this.#inputTokens += number(usage?.input);
-    this.#outputTokens += number(usage?.output);
-    this.#cacheReadTokens += number(usage?.cacheRead);
-    this.#cacheWriteTokens += number(usage?.cacheWrite);
+    this.#inputTokens += number(usage?.["input"]);
+    this.#outputTokens += number(usage?.["output"]);
+    this.#cacheReadTokens += number(usage?.["cacheRead"]);
+    this.#cacheWriteTokens += number(usage?.["cacheWrite"]);
     this.#totalTokens += usageTokens(usage);
     this.#costUsd += cost;
   }
@@ -616,7 +623,7 @@ export class PiMetrics {
       return;
     }
     increment(this.#tools, toolName);
-    const args = isRecord(event.args) ? event.args : undefined;
+    const args = isRecord(event["args"]) ? event["args"] : undefined;
     if (isMutationAttempt(toolName, args)) {
       this.#startEdit(toolCallId, editTargets(args, this.#cwd));
     } else {
@@ -625,10 +632,14 @@ export class PiMetrics {
   }
 
   #recordOtherTool(toolName: string, args: Event | undefined): void {
-    if (toolName === "read" && this.#isRecoveryRead(args?.path)) {
+    if (toolName === "read" && this.#isRecoveryRead(args?.["path"])) {
       this.#postErrorReads++;
     }
-    if (toolName === "bash" && typeof args?.command === "string" && isBashEdit(args.command)) {
+    if (
+      toolName === "bash" &&
+      typeof args?.["command"] === "string" &&
+      isBashEdit(args["command"])
+    ) {
       this.#bashEditFallbacks++;
     }
   }
@@ -658,20 +669,20 @@ export class PiMetrics {
   }
 
   #endTool(event: Event): void {
-    if (typeof event.toolCallId !== "string" || typeof event.isError !== "boolean") {
+    if (typeof event["toolCallId"] !== "string" || typeof event["isError"] !== "boolean") {
       return;
     }
-    if (event.isError) {
+    if (event["isError"]) {
       this.#toolFailures++;
     }
-    const edit = this.#activeEdits.get(event.toolCallId);
+    const edit = this.#activeEdits.get(event["toolCallId"]);
     if (edit === undefined) {
       return;
     }
-    this.#activeEdits.delete(event.toolCallId);
-    const receipt = receiptTargetOutcomes(event.result, this.#cwd);
-    if (event.isError || hasReceiptFailure(event.result, receipt)) {
-      this.#recordEditFailure(edit, event.result, receipt);
+    this.#activeEdits.delete(event["toolCallId"]);
+    const receipt = receiptTargetOutcomes(event["result"], this.#cwd);
+    if (event["isError"] || hasReceiptFailure(event["result"], receipt)) {
+      this.#recordEditFailure(edit, event["result"], receipt);
     } else if (edit.firstTry) {
       this.#firstTryEditSuccesses++;
     } else {
@@ -709,7 +720,9 @@ export class PiMetrics {
 function hasReceiptFailure(result: unknown, receipt: ReceiptTargetOutcomes | undefined): boolean {
   return (
     (receipt?.failed.length ?? 0) > 0 ||
-    (isRecord(result) && isRecord(result.details) && typeof result.details.error === "string")
+    (isRecord(result) &&
+      isRecord(result["details"]) &&
+      typeof result["details"]["error"] === "string")
   );
 }
 
@@ -720,16 +733,20 @@ interface ReceiptTargetOutcomes {
 }
 
 function receiptFiles(result: unknown): readonly unknown[] | undefined {
-  if (!isRecord(result) || !isRecord(result.details) || !Array.isArray(result.details.files)) {
+  if (
+    !isRecord(result) ||
+    !isRecord(result["details"]) ||
+    !Array.isArray(result["details"]["files"])
+  ) {
     return undefined;
   }
-  return Array.from<unknown>(result.details.files);
+  return Array.from<unknown>(result["details"]["files"]);
 }
 
 const succeededStatuses = new Set(["applied", "unchanged"]);
 
 function entryPaths(entry: Event, cwd: string): readonly string[] {
-  return metricPaths(cwd, [entry.path, entry.moveTo]);
+  return metricPaths(cwd, [entry["path"], entry["moveTo"]]);
 }
 
 function receiptTargetOutcomes(result: unknown, cwd: string): ReceiptTargetOutcomes | undefined {
@@ -741,9 +758,9 @@ function receiptTargetOutcomes(result: unknown, cwd: string): ReceiptTargetOutco
   const failed: string[] = [];
   let applied = false;
   for (const entry of files) {
-    if (isRecord(entry) && typeof entry.status === "string") {
-      applied ||= entry.status === "applied";
-      const bucket = succeededStatuses.has(entry.status) ? succeeded : failed;
+    if (isRecord(entry) && typeof entry["status"] === "string") {
+      applied ||= entry["status"] === "applied";
+      const bucket = succeededStatuses.has(entry["status"]) ? succeeded : failed;
       bucket.push(...entryPaths(entry, cwd));
     }
   }

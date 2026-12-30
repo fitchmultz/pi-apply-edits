@@ -13,7 +13,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import * as pi from "@earendil-works/pi-coding-agent";
 import { applyPatchToFiles, writeFiles } from "../src/apply-edits.ts";
 import { setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
@@ -55,31 +55,27 @@ nodeTest(
   },
 );
 
-for (const operation of ["delete", "move"] as const) {
-  nodeTest(
-    `entry ${operation} queues a self-referential link without resolving its target`,
-    async (t) => {
-      const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-queue-")));
-      t.after(() => rm(cwd, { recursive: true, force: true }));
-      const path = join(cwd, "loop");
-      await symlink("loop", path);
-      const patch = `*** Begin Patch\n${operation === "delete" ? "*** Delete File: loop" : "*** Update File: loop\n*** Move to: moved"}\n*** End Patch`;
-      const result = await applyPatchToFiles(patch, cwd);
-      assert.equal(result.details.error, undefined, result.summary);
-      assert(result.details.modifiedFiles.includes(path));
-      await assert.rejects(lstat(path), /ENOENT/);
-      if (operation === "move") {
-        // Exhaustive entry variants preserve the moved link or leave no move destination after deletion.
-        // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-        assert.equal(await readlink(join(cwd, "moved")), "loop");
-      } else {
-        // Exhaustive entry variants forbid a move destination when only deletion was requested.
-        // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-        await assert.rejects(lstat(join(cwd, "moved")), /ENOENT/);
-      }
-    },
-  );
+async function runSelfReferentialLinkEntry(t: TestContext, patchEntry: string): Promise<string> {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-queue-")));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const path = join(cwd, "loop");
+  await symlink("loop", path);
+  const result = await applyPatchToFiles(`*** Begin Patch\n${patchEntry}\n*** End Patch`, cwd);
+  assert.equal(result.details.error, undefined, result.summary);
+  assert(result.details.modifiedFiles.includes(path));
+  await assert.rejects(lstat(path), /ENOENT/);
+  return cwd;
 }
+
+nodeTest("entry delete queues a self-referential link without resolving its target", async (t) => {
+  const cwd = await runSelfReferentialLinkEntry(t, "*** Delete File: loop");
+  await assert.rejects(lstat(join(cwd, "moved")), /ENOENT/);
+});
+
+nodeTest("entry move queues a self-referential link without resolving its target", async (t) => {
+  const cwd = await runSelfReferentialLinkEntry(t, "*** Update File: loop\n*** Move to: moved");
+  assert.equal(await readlink(join(cwd, "moved")), "loop");
+});
 
 nodeTest("a later create waits for deletion of an unresolvable link entry", async (t) => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-order-")));
@@ -98,32 +94,28 @@ nodeTest("a later create waits for deletion of an unresolvable link entry", asyn
   assert.equal(await readFile(join(cwd, "loop"), "utf8"), "created\n");
 });
 
-for (const operation of ["delete", "move"] as const) {
-  for (const path of ["created", "nested/created"]) {
-    nodeTest(`entry ${operation} waits for an earlier create of ${path}`, async (t) => {
-      const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-create-order-")));
-      t.after(() => rm(cwd, { recursive: true, force: true }));
-      const creation = writeFiles({ files: [{ path, content: "created\n", mode: "create" }] }, cwd);
-      const entry =
-        operation === "delete"
-          ? `*** Delete File: ${path}`
-          : `*** Update File: ${path}\n*** Move to: moved`;
-      const mutation = applyPatchToFiles(`*** Begin Patch\n${entry}\n*** End Patch`, cwd);
-      for (const result of await Promise.all([creation, mutation])) {
-        assert.equal(result.details.error, undefined, result.summary);
-      }
-      await assert.rejects(lstat(join(cwd, path)), /ENOENT/);
-      if (operation === "move") {
-        // Exhaustive queued-entry variants verify moved bytes or the absence of a delete-only destination.
-        // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-        assert.equal(await readFile(join(cwd, "moved"), "utf8"), "created\n");
-      } else {
-        // Exhaustive queued-entry variants forbid a move destination after a delete-only operation.
-        // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-        await assert.rejects(lstat(join(cwd, "moved")), /ENOENT/);
-      }
-    });
+async function runCreateThenEntry(t: TestContext, path: string, entry: string): Promise<string> {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-create-order-")));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const creation = writeFiles({ files: [{ path, content: "created\n", mode: "create" }] }, cwd);
+  const mutation = applyPatchToFiles(`*** Begin Patch\n${entry}\n*** End Patch`, cwd);
+  for (const result of await Promise.all([creation, mutation])) {
+    assert.equal(result.details.error, undefined, result.summary);
   }
+  await assert.rejects(lstat(join(cwd, path)), /ENOENT/);
+  return cwd;
+}
+
+for (const path of ["created", "nested/created"]) {
+  nodeTest(`entry delete waits for an earlier create of ${path}`, async (t) => {
+    const cwd = await runCreateThenEntry(t, path, `*** Delete File: ${path}`);
+    await assert.rejects(lstat(join(cwd, "moved")), /ENOENT/);
+  });
+
+  nodeTest(`entry move waits for an earlier create of ${path}`, async (t) => {
+    const cwd = await runCreateThenEntry(t, path, `*** Update File: ${path}\n*** Move to: moved`);
+    assert.equal(await readFile(join(cwd, "moved"), "utf8"), "created\n");
+  });
 }
 
 nodeTest(

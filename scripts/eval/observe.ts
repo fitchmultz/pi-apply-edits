@@ -98,7 +98,7 @@ export function matchesExtension(
       return false;
     }
     const sourceInfo: unknown = tool.sourceInfo;
-    const source = isRecord(sourceInfo) ? canonicalPath(sourceInfo.path) : undefined;
+    const source = isRecord(sourceInfo) ? canonicalPath(sourceInfo["path"]) : undefined;
     return source !== undefined && (source === selected || source.startsWith(selected + sep));
   });
 }
@@ -128,8 +128,8 @@ export function resolveTurnShell(
 // Pi awaits turn_end before the next request. Reading streamed stdout in the parent
 // instead can race a subsequent edit. Run the independent oracle after Pi exits.
 export default function observe(pi: ExtensionAPI): void {
-  const out = process.env.PAE_EVAL_OBSERVATION;
-  const extension = process.env.PAE_EVAL_EXTENSION;
+  const out = process.env["PAE_EVAL_OBSERVATION"];
+  const extension = process.env["PAE_EVAL_EXTENSION"];
   if (out === undefined || extension === undefined) {
     return;
   }

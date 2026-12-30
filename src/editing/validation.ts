@@ -52,15 +52,15 @@ function validatePatch(input: Extract<MutationInput, { readonly kind: "patch" }>
   if (!isRecord(patch)) {
     throw new Error("patch must be an object");
   }
-  validatePath(patch.path);
-  if (!Array.isArray(patch.chunks)) {
+  validatePath(patch["path"]);
+  if (!Array.isArray(patch["chunks"])) {
     throw new Error("patch.chunks must be an array");
   }
-  if (patch.chunks.length > MAX_CHUNKS) {
+  if (patch["chunks"].length > MAX_CHUNKS) {
     throw new Error(`patch.chunks cannot contain more than ${MAX_CHUNKS} entries`);
   }
-  if (patch.moveTo !== undefined) {
-    validatePath(patch.moveTo);
+  if (patch["moveTo"] !== undefined) {
+    validatePath(patch["moveTo"]);
   }
 }
 function validateMutation(input: MutationInput): void {

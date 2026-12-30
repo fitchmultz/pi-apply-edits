@@ -34,24 +34,29 @@ export function isDefinitePreWriteError(code: EnvFileErrorCode): boolean {
   );
 }
 
+function isCallable(value: unknown): value is (this: unknown, ...args: unknown[]) => unknown {
+  return typeof value === "function";
+}
+
 function tryBufferEquals(left: Uint8Array, right: Uint8Array): boolean | undefined {
-  const ctor: unknown = Reflect.get(globalThis, "Buffer");
-  if (typeof ctor !== "function") {
+  const globals: Readonly<Record<string, unknown>> = globalThis;
+  const ctor = globals["Buffer"];
+  if (typeof ctor !== "function" || !("from" in ctor)) {
     return undefined;
   }
-  const from: unknown = Reflect.get(ctor, "from");
-  if (typeof from !== "function") {
+  const { from } = ctor;
+  if (!isCallable(from)) {
     return undefined;
   }
-  const view: unknown = Reflect.apply(from, ctor, [left.buffer, left.byteOffset, left.byteLength]);
-  if (typeof view !== "object" || view === null) {
+  const view = from.call(ctor, left.buffer, left.byteOffset, left.byteLength);
+  if (typeof view !== "object" || view === null || !("equals" in view)) {
     return undefined;
   }
-  const equals: unknown = Reflect.get(view, "equals");
-  if (typeof equals !== "function") {
+  const { equals } = view;
+  if (!isCallable(equals)) {
     return undefined;
   }
-  const matched: unknown = Reflect.apply(equals, view, [right]);
+  const matched = equals.call(view, right);
   return typeof matched === "boolean" ? matched : undefined;
 }
 

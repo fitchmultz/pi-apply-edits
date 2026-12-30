@@ -268,12 +268,12 @@ function scriptOutput(result: Awaited<ReturnType<typeof lastResult>>) {
   if (
     output?.type !== "text" ||
     !isRecord(result.details) ||
-    !Array.isArray(result.details.calls)
+    !Array.isArray(result.details["calls"])
   ) {
     throw new Error("Missing QuickJS output or nested calls");
   }
   const value: unknown = JSON.parse(output.text);
-  const calls: unknown[] = result.details.calls;
+  const calls: unknown[] = result.details["calls"];
   return {
     value,
     calls: calls.map((row) => {
@@ -307,7 +307,7 @@ nodeTest("QuickJS edits through Durable and replace_text keep both updates", asy
     });
     const { calls } = scriptOutput(await lastResult(root));
     assert.deepEqual(
-      calls.map((row) => row.status),
+      calls.map((row) => row["status"]),
       ["ok", "ok"],
     );
     assert.equal(await readFile(path, "utf8"), "ALPHA BETA");
@@ -425,7 +425,7 @@ nodeTest(
     assert(reader.mock.callCount() > 0);
     const { calls } = scriptOutput(await lastResult(root));
     assert.deepEqual(
-      calls.map((row) => row.status),
+      calls.map((row) => row["status"]),
       ["ok", "ok"],
     );
     assert.equal(await readFile(path, "utf8"), changed);
@@ -564,20 +564,20 @@ nodeTest(
   `,
     });
     const { value, calls } = scriptOutput(await lastResult(root));
-    if (!isRecord(value) || typeof value.error !== "string") {
+    if (!isRecord(value) || typeof value["error"] !== "string") {
       throw new Error("Partial failure did not resolve to a receipt");
     }
-    assert.equal(value.declared, true);
-    assert.equal(value.preview, true);
-    assert.deepEqual(value.receipts, [
+    assert.equal(value["declared"], true);
+    assert.equal(value["preview"], true);
+    assert.deepEqual(value["receipts"], [
       [[a], ["applied"], false],
       [[b], ["applied"], false],
       [[], ["unattempted"], false],
       [[a], ["applied", "failed"], true],
     ]);
-    assert.match(value.error, /oldText/);
+    assert.match(value["error"], /oldText/);
     assert.deepEqual(
-      calls.map((row) => [row.name, row.status, row.subject]),
+      calls.map((row) => [row["name"], row["status"], row["subject"]]),
       [
         ["apply_patch", "ok", { count: 1, paths: ["a"] }],
         ["write_files", "ok", { count: 1, paths: ["b"] }],
@@ -585,8 +585,8 @@ nodeTest(
         ["replace_text", "error", { count: 2, paths: ["a", "b"] }],
       ],
     );
-    assert.equal(calls[3]?.error, value.firstLine);
-    assert.notEqual(calls[3]?.error, value.error);
+    assert.equal(calls[3]?.["error"], value["firstLine"]);
+    assert.notEqual(calls[3]?.["error"], value["error"]);
     assert.equal(await readFile(a, "utf8"), changed);
     assert.equal(await readFile(b, "utf8"), "untouched\n");
   },
@@ -627,7 +627,7 @@ nodeTest(
     const path = join(cwd, "redirected");
     assert.deepEqual(value, [[path], "applied", true, "Tool call blocked: keep redirected"]);
     assert.deepEqual(
-      calls.map((row) => [row.status, row.subject, row.error]),
+      calls.map((row) => [row["status"], row["subject"], row["error"]]),
       [
         ["ok", { count: 1, paths: ["redirected"] }, undefined],
         ["error", undefined, "Tool call blocked: keep redirected"],
@@ -681,7 +681,7 @@ nodeTest(
     const { value, calls } = scriptOutput(await lastResult(reopened.root));
     assert.match(JSON.stringify(value), /replace_text was interrupted/);
     assert.deepEqual(
-      calls.map((row) => [row.name, row.status]),
+      calls.map((row) => [row["name"], row["status"]]),
       [["replace_text", "error"]],
     );
     assert.equal(writes, 1);
@@ -733,24 +733,24 @@ nodeTest(
       }
       assert.equal(result.isError, error !== undefined);
       const { details, structuredOutput } = result;
-      if (!isRecord(details) || !Array.isArray(details.files) || !isRecord(structuredOutput)) {
+      if (!isRecord(details) || !Array.isArray(details["files"]) || !isRecord(structuredOutput)) {
         throw new Error("Missing receipt channels");
       }
       assert.equal(
         error === undefined
-          ? details.error === undefined
-          : typeof details.error === "string" && error.test(details.error),
+          ? details["error"] === undefined
+          : typeof details["error"] === "string" && error.test(details["error"]),
         true,
-        JSON.stringify(details.error),
+        JSON.stringify(details["error"]),
       );
-      assert.deepEqual(details.modifiedFiles, modifiedFiles);
-      assert.deepEqual(structuredOutput.files, details.files);
-      assert.deepEqual(structuredOutput.modifiedFiles, modifiedFiles);
-      assert.equal(structuredOutput.error, details.error);
-      assert.equal(structuredOutput.preview, details.preview);
-      const files: unknown[] = details.files;
+      assert.deepEqual(details["modifiedFiles"], modifiedFiles);
+      assert.deepEqual(structuredOutput["files"], details["files"]);
+      assert.deepEqual(structuredOutput["modifiedFiles"], modifiedFiles);
+      assert.equal(structuredOutput["error"], details["error"]);
+      assert.equal(structuredOutput["preview"], details["preview"]);
+      const files: unknown[] = details["files"];
       assert.deepEqual(
-        files.map((file) => (isRecord(file) ? [file.operation, file.status] : null)),
+        files.map((file) => (isRecord(file) ? [file["operation"], file["status"]] : null)),
         expected,
       );
       const file = files[0];
@@ -815,7 +815,7 @@ nodeTest(
     assert.equal(await readFile(a, "utf8"), "new\n".repeat(40));
     const large = "larger\n".repeat(MAX_DIFF_LINES + 1);
     const omitted = await check("write_files", rewrite(large), [["rewrite", "applied"]], [a]);
-    assert.equal(omitted.diffTruncated, true);
+    assert.equal(omitted["diffTruncated"], true);
     assert.equal(Object.hasOwn(omitted, "addedLines"), false);
     assert.equal(Object.hasOwn(omitted, "deletedLines"), false);
     assert.equal(await readFile(a, "utf8"), large);

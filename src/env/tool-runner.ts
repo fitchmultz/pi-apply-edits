@@ -103,7 +103,7 @@ export function ownsToolInExtensions<TTool extends { readonly name: string }>(
 
 function readRawPreview(args: unknown): boolean {
   try {
-    return isRecord(args) && previewRequested(args.preview);
+    return isRecord(args) && previewRequested(args["preview"]);
   } catch {
     return false;
   }

@@ -6,7 +6,8 @@
 #include <sys/xattr.h>
 
 static bool reject(const char *name) {
-    if (!strcmp(program_invocation_short_name, "cp") && !strcmp(name, "user.pi-apply-edits-test")) {
+    if (name != nullptr && !strcmp(program_invocation_short_name, "cp") &&
+        !strcmp(name, "user.pi-apply-edits-test")) {
         errno = EOPNOTSUPP;
         return true;
     }
@@ -15,7 +16,7 @@ static bool reject(const char *name) {
 
 // POSIX dlsym returns the function address as void *. Copy its representation
 // into the exact libc prototype without aliasing through a void **.
-static bool resolve(const char *symbol, void *destination) {
+[[nodiscard]] static bool resolve(const char *symbol, void *destination) {
     void *address = dlsym(RTLD_NEXT, symbol);
     if (address == nullptr) {
         errno = ENOSYS;
@@ -26,7 +27,7 @@ static bool resolve(const char *symbol, void *destination) {
 }
 
 int fsetxattr(int fd, const char *name, const void *value, size_t size, int flags) {
-    typeof(&fsetxattr) next;
+    typeof(&fsetxattr) next = nullptr;
     static_assert(sizeof(next) == sizeof(void *));
     if (reject(name) || !resolve("fsetxattr", &next))
         return -1;
@@ -34,7 +35,7 @@ int fsetxattr(int fd, const char *name, const void *value, size_t size, int flag
 }
 
 int setxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
-    typeof(&setxattr) next;
+    typeof(&setxattr) next = nullptr;
     static_assert(sizeof(next) == sizeof(void *));
     if (reject(name) || !resolve("setxattr", &next))
         return -1;
@@ -42,7 +43,7 @@ int setxattr(const char *path, const char *name, const void *value, size_t size,
 }
 
 int lsetxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
-    typeof(&lsetxattr) next;
+    typeof(&lsetxattr) next = nullptr;
     static_assert(sizeof(next) == sizeof(void *));
     if (reject(name) || !resolve("lsetxattr", &next))
         return -1;

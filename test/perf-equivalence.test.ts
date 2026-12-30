@@ -17,7 +17,7 @@ import {
   truncateUtf8,
   utf8ByteLength,
 } from "../src/editing/text.ts";
-import { applyPatchUpdate } from "../src/patch.ts";
+import { applyPatchUpdate } from "../src/patch/update.ts";
 import { PatchMatcher, type MatchScope } from "../src/patch/matching.ts";
 import type { PatchUpdate } from "../src/patch/source.ts";
 

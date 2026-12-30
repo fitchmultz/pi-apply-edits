@@ -13,6 +13,8 @@
 // Standalone ACL transfers also support write-only paths. During a file copy
 // always use the same open descriptor for both the contents and the ACL.
 [[nodiscard]] static int copy_acl(const char *path, int source, int target) {
+    if (source < 0 && path == nullptr)
+        return EINVAL;
     acl_t acl = source < 0 ? acl_get_file(path, ACL_TYPE_EXTENDED)
                            : acl_get_fd_np(source, ACL_TYPE_EXTENDED);
     if (acl == nullptr) {
@@ -37,6 +39,7 @@
 
 [[nodiscard]] static int forward_entries(acl_t acl, const char *target) {
     acl_entry_t entry = nullptr;
+    errno = 0;
     for (int pos = ACL_FIRST_ENTRY; acl_get_entry(acl, pos, &entry) == 0; pos = ACL_NEXT_ENTRY) {
         acl_flagset_t flags = nullptr;
         if (acl_get_flagset_np(entry, &flags) || acl_add_flag_np(flags, ACL_ENTRY_ONLY_INHERIT))
@@ -85,13 +88,13 @@
     if (cloned) {
         // fclonefileat returns no descriptor. A replacement before this open
         // cannot be distinguished from the clone in the private staging directory.
-        dst_fd = open(target, O_EVTONLY | O_NOFOLLOW);
+        dst_fd = open(target, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC);
     } else {
         if (errno != EXDEV && errno != ENOTSUP && errno != ENOSYS) {
             error = errno;
             goto cleanup;
         }
-        constexpr int flags = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW;
+        constexpr int flags = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC;
         dst_fd = open(target, flags, 0600);
     }
     if (dst_fd < 0 || fstat(dst_fd, &created) != 0) {
@@ -109,11 +112,12 @@
 cleanup:
     if (dst_fd >= 0 && close(dst_fd) != 0 && error == 0)
         error = errno;
+    if (close(src_fd) != 0 && error == 0)
+        error = errno;
     // Best effort only: never unlink after a failed open or fstat.
     if (error != 0 && identified && lstat(target, &current) == 0 &&
         created.st_dev == current.st_dev && created.st_ino == current.st_ino)
         (void)unlink(target);
-    (void)close(src_fd);
     return error;
 }
 
@@ -146,6 +150,9 @@ static void execute(napi_env, void *data) {
     case COPY_FILE:
         job->error = copy_file(job->source, job->target);
         break;
+    default:
+        job->error = EINVAL;
+        break;
     }
 }
 
@@ -164,10 +171,10 @@ static void complete(napi_env env, napi_status status, void *data) {
 }
 
 [[nodiscard]] static bool read_path(napi_env env, napi_value value, char *path) {
-    size_t length = 0;
-    size_t copied = 0;
-    return napi_get_value_string_utf8(env, value, nullptr, 0, &length) == napi_ok && length > 0 &&
-           length < PATH_MAX &&
+    size_t length = 0u;
+    size_t copied = 0u;
+    return napi_get_value_string_utf8(env, value, nullptr, 0u, &length) == napi_ok && length > 0u &&
+           length < (size_t)PATH_MAX &&
            napi_get_value_string_utf8(env, value, path, PATH_MAX, &copied) == napi_ok &&
            copied == length && memchr(path, '\0', copied) == nullptr;
 }
@@ -182,9 +189,10 @@ static napi_value submit(napi_env env, napi_callback_info info) {
     napi_value args[2] = {};
     napi_value name = nullptr;
     napi_value promise = nullptr;
-    size_t count = 2;
+    size_t count = 2u;
     void *op = nullptr;
-    if (napi_get_cb_info(env, info, &count, args, nullptr, &op) != napi_ok || count != 2) {
+    if (napi_get_cb_info(env, info, &count, args, nullptr, &op) != napi_ok || op == nullptr ||
+        count != 2u) {
         napi_throw_type_error(env, nullptr, "Expected a source and destination");
         return nullptr;
     }
@@ -218,6 +226,9 @@ cleanup:
     return nullptr;
 }
 
+// Node-API defines node_api_module_get_api_version_v1 without a prior prototype.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
 NAPI_MODULE_INIT() {
     napi_value digest = nullptr;
     if (napi_create_string_utf8(env, PI_APPLY_EDITS_SOURCE_DIGEST, NAPI_AUTO_LENGTH, &digest) !=
@@ -226,13 +237,13 @@ NAPI_MODULE_INIT() {
         napi_throw_error(env, nullptr, "Could not export macOS addon source digest");
         return nullptr;
     }
-    static enum operation ops[] = {COPY, INHERIT, LINK, COPY_FILE};
-    const char *names[] = {"copyAcl", "inheritAcl", "linkEntry", "copyFile"};
+    static const enum operation ops[] = {COPY, INHERIT, LINK, COPY_FILE};
+    static const char *const names[] = {"copyAcl", "inheritAcl", "linkEntry", "copyFile"};
     static_assert(sizeof(ops) / sizeof(ops[0]) == sizeof(names) / sizeof(names[0]));
-    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+    for (size_t i = 0u; i < sizeof(ops) / sizeof(ops[0]); i++) {
         napi_value function = nullptr;
-        if (napi_create_function(env, names[i], NAPI_AUTO_LENGTH, submit, &ops[i], &function) !=
-                napi_ok ||
+        if (napi_create_function(env, names[i], NAPI_AUTO_LENGTH, submit, (void *)&ops[i],
+                                 &function) != napi_ok ||
             napi_set_named_property(env, exports, names[i], function) != napi_ok) {
             napi_throw_error(env, nullptr, "Could not initialize macOS filesystem addon");
             return nullptr;
@@ -240,4 +251,5 @@ NAPI_MODULE_INIT() {
     }
     return exports;
 }
+#pragma clang diagnostic pop
 #endif

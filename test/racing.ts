@@ -60,11 +60,11 @@ function isEditingModule(value: unknown): value is EditingModule {
 }
 
 function isVolumeSupportModule(value: unknown): value is VolumeSupportModule {
-  return isNamespace(value) && typeof value.assertPublicationFilesystem === "function";
+  return isNamespace(value) && typeof value["assertPublicationFilesystem"] === "function";
 }
 
 function isPlatformSupportModule(value: unknown): value is PlatformSupportModule {
-  return isNamespace(value) && typeof value.replacementSupportInfo === "function";
+  return isNamespace(value) && typeof value["replacementSupportInfo"] === "function";
 }
 
 /**
@@ -166,7 +166,7 @@ function isQueue(value: unknown): value is {
 } {
   return (
     isNamespace(value) &&
-    typeof value.registerMutation === "function" &&
-    typeof value.setDefaultMutationQueueAdapter === "function"
+    typeof value["registerMutation"] === "function" &&
+    typeof value["setDefaultMutationQueueAdapter"] === "function"
   );
 }

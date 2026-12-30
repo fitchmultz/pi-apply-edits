@@ -13,8 +13,8 @@ PI_OFFLINE=1 npm run check:compat
 
 `npm run check:compat` runs both phases of `scripts/check.ts`:
 
-- `npm run check:static` checks native C formatting (and Linux addon ELF/glibc constraints on Linux), then runs `policy:check`, `lint`, `format:check`, `quality:probes`, and `pack:check` (`npm pack --dry-run`) once.
-- `npm run check:runtime` runs native C23 static analysis and sanitizer/optimized fixtures on macOS and Linux, then executes gates in order: `build`, `typecheck`, `check:roam` (when running Node `>=26.15.1`, matching `@earendil-works/pi-roam`; earlier Node releases skip only the CLI check and its CLI subtest), and finally the runtime test suites (`test/*.test.ts` excluding `quality*.test.ts`, ordered largest-first and run concurrently). Run `PI_OFFLINE=1 npm run check:compat` on Node `>=26.15.1` for full Roam CLI validation.
+- `npm run check:static` checks native C formatting, banned C APIs, and prebuild exports/ELF constraints (`readelf`/`llvm-readelf` for Linux/Android and `nm` on macOS), then runs `policy:check`, `check:size` (`scripts/check-size.sh`), `check:waivers` (`node scripts/check-waivers.mjs --probe`), `lint`, `format:check`, `quality:probes`, and `pack:check` (`npm pack --dry-run`) once.
+- `npm run check:runtime` runs native C23 checks on macOS and Linux (standalone headers, `-Wvla`, Clang Static Analyzer, fatal ASan/UBSan, forced compatibility fallback, `-O2 -DNDEBUG` release fixtures, and Clang TSan), then executes gates in order: `build`, `typecheck`, `check:roam` (required in CI; locally skips only the CLI check and its CLI subtest on Node `< 26.15.1`), and finally the runtime test suites (`test/*.test.ts` excluding `quality*.test.ts`, ordered largest-first and run concurrently). Run `PI_OFFLINE=1 npm run check:compat` on Node `>=26.15.1` for full Roam CLI validation.
 
 Use `npm run lint:agent`, `npm run lint:fix`, `npm run format`, and `npm run check:roam` (`pi-roam plugin check .`) during iteration.
 
@@ -41,16 +41,18 @@ Use `npm run lint:agent`, `npm run lint:fix`, `npm run format`, and `npm run che
 
 For Linux x64 (glibc 2.35) and Android arm64 (Bionic API 24), run `npm run build:linux` on each target with Clang and the running Node's headers, or cross-compile with the matching sysroot and target Node headers. Use the flags and `sourceDigest()` from the [build recipe](../scripts/build-linux-addon.mjs). Commit the affected binaries together. The digest covers each platform's C source, private headers, builder, and shared `scripts/native.mjs`. Consumers do not compile addons.
 
-`npm run check:static` requires clang-format 23.1.8 and checks the Linux prebuild with `readelf` on Linux. `npm run check:runtime` analyzes the C sources with the Node headers, then runs fatal sanitizer, forced compatibility fallback, and optimized fixtures on macOS and Linux. `npm run check:native` combines these native checks. Set `CC` to select another supported compiler. On Termux, include the Clang runtime in `LD_LIBRARY_PATH` when running native checks.
+`npm run check:static` requires clang-format 23.1.8, checks banned C APIs, and verifies tracked prebuild exports and ELF/glibc constraints. `npm run check:runtime` runs standalone header and `-Wvla` checks, analyzes the C sources with Clang Static Analyzer and Node headers, then runs fatal ASan/UBSan, forced compatibility fallback (`-DCOMPAT_C23_FORCE_FALLBACK`), `-O2 -DNDEBUG` release, and Clang TSan fixtures on macOS and Linux. `npm run check:native` combines these native checks. Set `CC` to select another supported compiler. On Termux, include the Clang runtime in `LD_LIBRARY_PATH` when running native checks.
 
 ```sh
 npm run check:native
+npm run check:size
+npm run check:waivers
+npm run check:workflows
 npm run check:roam
 node --test test/macos-acl.test.ts test/linux-fs.test.ts test/native-metadata.test.ts
-bash scripts/check-workflows.sh
 ```
 
-The workflow check requires actionlint, ShellCheck, and `yq`. It checks `concurrency.queue: max` in `npm-version.yml` before ignoring actionlint's unsupported-key diagnostic for that file alone. Every other `.yml` and `.yaml` workflow runs without ignores.
+`npm run check:workflows` (`bash scripts/check-workflows.sh`) requires actionlint, ShellCheck, and `yq`. It runs `shellcheck -x` on `scripts/check-workflows.sh` and `scripts/check-size.sh`, checks `concurrency.queue: max` in `npm-version.yml` before ignoring actionlint's unsupported-key diagnostic (`rhysd/actionlint#657`) for that file alone, runs strict actionlint on every other `.yml` and `.yaml` workflow, and enforces 40-character lowercase hex commit SHA pinning for every third-party `uses:` entry (allowing local `./.github/workflows/...` and first-party `fitchmultz/.github/...` per `.fitchhub/standards-record.json`).
 
 Platform skips are not platform qualification. The `@earendil-works/pi-coding-agent`, `@earendil-works/pi-durable`, and `@earendil-works/pi-roam` dev dependencies set the local development versions and the declared official target in CI. CI also tests the latest official release and `fitchmultz/pi`. See the [host requirements](reference.md#requirements) for the supported runtime floor.
 
@@ -70,6 +72,6 @@ Run with `--help` for model, repeat, timeout, and gate flags. The default suite 
 - **Shell attribution:** Each Bash call compares the workspace before and after execution, ignoring `.git`. Changes overlapping an editor call are unattributed. Shell-assisted and unattributed completions count toward verified tasks, not clean editor completions or recoveries. A command that leaves no change does not affect attribution.
 - **Limitations:** Runs invoke the `pi` CLI with `--no-extensions`, so live runs rely on Pi's built-in credentials unless an arm supplies its own. Workspace comparisons are not a shell sandbox.
 
-## Quality exceptions
+## Standards record and waivers
 
-`scripts/quality-exceptions.json` binds `QX-003` (`node-test/no-conditional-assertions` on exhaustive variant branches; decision record in [`quality-qualification.md`](quality-qualification.md)) to exact file, rule, and operation selectors, while `node-test/valid-exceptions` still verifies assertion ownership in every branch. Update `scripts/quality-exceptions.json`, `docs/quality-qualification.md`, and the quality tests together if an authorized test operation changes.
+[`.fitchhub/standards-record.json`](../.fitchhub/standards-record.json) pins the adopted FitchHub standards, standing waivers, and `sizeOverrides`. `npm run check:waivers` (`node scripts/check-waivers.mjs --probe`) validates the schema, checks waiver expiry dates and tracked scopes, and probes active `removalCommand` checks so resolved waivers fail CI instead of lingering. See [`quality-qualification.md`](quality-qualification.md) for the repository's verification architecture.

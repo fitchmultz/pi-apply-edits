@@ -15,7 +15,7 @@ const targets = ["linux-x64", "android-arm64"];
 const addon = linuxAddon();
 const skip =
   !targets.includes(`${process.platform}-${process.arch}`) ||
-  (addon === undefined && process.env.PI_APPLY_EDITS_REQUIRE_NATIVE !== "1");
+  (addon === undefined && process.env["PI_APPLY_EDITS_REQUIRE_NATIVE"] !== "1");
 
 nodeTest(
   "the Linux sanitizer check fails without a C23 compiler",

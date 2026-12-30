@@ -12,7 +12,10 @@ export function hasNativeAddonShape(value: unknown, methods: readonly string[]):
     value !== null &&
     "sourceDigest" in value &&
     typeof value.sourceDigest === "string" &&
-    methods.every((name) => typeof Reflect.get(value, name) === "function")
+    methods.every(
+      (name) =>
+        name in value && typeof (value as Readonly<Record<string, unknown>>)[name] === "function",
+    )
   );
 }
 

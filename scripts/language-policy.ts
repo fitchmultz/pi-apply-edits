@@ -11,6 +11,7 @@ import {
   type ParamPattern,
   type Statement,
 } from "oxc-parser";
+import { isNegativeTypeTest } from "./lint-directives.ts";
 import type { PolicyFinding } from "./suppression-policy.ts";
 
 export function checkLanguageScope(
@@ -42,7 +43,7 @@ function testOnly(path: string): boolean {
   return (
     /(?:^|[/\\])(?:__tests__|tests?|test-support|test-fixtures)[/\\]/u.test(path) ||
     /\.(?:test|spec|test-fixtures|test-support)\.[cm]?[jt]sx?$/u.test(path) ||
-    /\.(?:test|spec)-d\.[cm]?ts$/u.test(path)
+    isNegativeTypeTest(path)
   );
 }
 

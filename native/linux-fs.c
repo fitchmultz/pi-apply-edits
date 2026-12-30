@@ -30,6 +30,9 @@ static void execute(napi_env, void *data) {
         job->error = rename_entry(job->path, job->argument,
                                   job->operation == EXCHANGE ? RENAME_EXCHANGE : RENAME_NOREPLACE);
         break;
+    default:
+        job->error = EINVAL;
+        break;
     }
 }
 
@@ -58,15 +61,15 @@ static void complete(napi_env env, napi_status status, void *data) {
 }
 
 [[nodiscard]] static bool read_string(napi_env env, napi_value value, char *buffer) {
-    size_t length = 0;
-    size_t size = 0;
-    size_t copied = 0;
-    if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok ||
+    size_t length = 0u;
+    size_t size = 0u;
+    size_t copied = 0u;
+    if (napi_get_value_string_utf8(env, value, nullptr, 0u, &length) != napi_ok ||
         !fits_path(length, &size) ||
         napi_get_value_string_utf8(env, value, buffer, size, &copied) != napi_ok ||
         copied != length)
         return false;
-    if (copied > 0)
+    if (copied > 0u)
         return memchr(buffer, '\0', copied) == nullptr;
     return false;
 }
@@ -88,9 +91,10 @@ static napi_value submit(napi_env env, napi_callback_info info) {
     napi_value args[2] = {};
     napi_value name = nullptr;
     napi_value promise = nullptr;
-    size_t count = 2;
+    size_t count = 2u;
     void *operation = nullptr;
-    if (napi_get_cb_info(env, info, &count, args, nullptr, &operation) != napi_ok)
+    if (napi_get_cb_info(env, info, &count, args, nullptr, &operation) != napi_ok ||
+        operation == nullptr)
         return nullptr;
     struct job *job = malloc(sizeof(*job));
     if (job == nullptr) {
@@ -99,7 +103,7 @@ static napi_value submit(napi_env env, napi_callback_info info) {
     }
     *job = (struct job){.operation = *(const enum operation *)operation};
     if (count != (job->operation == LIST ? 1u : 2u) || !read_source(env, args[0], job) ||
-        (count == 2 && !read_string(env, args[1], job->argument))) {
+        (count == 2u && !read_string(env, args[1], job->argument))) {
         napi_throw_type_error(env, nullptr, "Invalid Linux filesystem arguments");
         goto cleanup;
     }
@@ -121,18 +125,26 @@ cleanup:
     return nullptr;
 }
 
+// Node-API defines node_api_module_get_api_version_v1 without a prior prototype.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-prototypes"
+#endif
 NAPI_MODULE_INIT() {
     napi_value digest = nullptr;
     if (napi_create_string_utf8(env, PI_APPLY_EDITS_SOURCE_DIGEST, NAPI_AUTO_LENGTH, &digest) !=
             napi_ok ||
         napi_set_named_property(env, exports, "sourceDigest", digest) != napi_ok)
         goto failed;
-    static enum operation operations[] = {GET, LIST, EXCHANGE, NO_REPLACE};
-    const char *names[] = {"getXattr", "listXattrs", "exchange", "noReplace"};
+    static const enum operation operations[] = {GET, LIST, EXCHANGE, NO_REPLACE};
+    static const char *const names[] = {"getXattr", "listXattrs", "exchange", "noReplace"};
     static_assert(sizeof(operations) / sizeof(operations[0]) == sizeof(names) / sizeof(names[0]));
-    for (size_t i = 0; i < sizeof(operations) / sizeof(operations[0]); ++i) {
+    for (size_t i = 0u; i < sizeof(operations) / sizeof(operations[0]); ++i) {
         napi_value function = nullptr;
-        if (napi_create_function(env, names[i], NAPI_AUTO_LENGTH, submit, &operations[i],
+        if (napi_create_function(env, names[i], NAPI_AUTO_LENGTH, submit, (void *)&operations[i],
                                  &function) != napi_ok ||
             napi_set_named_property(env, exports, names[i], function) != napi_ok)
             goto failed;
@@ -142,3 +154,8 @@ failed:
     napi_throw_error(env, nullptr, "Could not initialize Linux filesystem addon");
     return nullptr;
 }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif

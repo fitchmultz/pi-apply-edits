@@ -19,27 +19,31 @@ import { FileLinks, useFileLink } from "@earendil-works/pi-roam/v1/web/files";
 import type { ToolCall, ToolCard } from "@earendil-works/pi-roam/v1/web/transcript";
 import { type ReactNode, useCallback, useId, useMemo, useState } from "react";
 import {
-  callErrorText,
-  createEditingCardWords,
   type FileDisplayPaths,
   fileDisplayPaths,
+  parseBatchDetails,
+  type ParsedFileReceipt,
+  reconstructBatchDetails,
+} from "./card-receipts.ts";
+import {
+  callErrorText,
+  createEditingCardWords,
   filePathRules,
   fileSectionLabelKey,
   fileStatusKey,
-  linesOf,
   moveHeader,
-  parseBatchDetails,
-  type ParsedDiffLine,
-  type ParsedFileReceipt,
-  type ParsedUnifiedDiff,
-  parseUnifiedDiff,
-  reconstructBatchDetails,
-  sliceParsedDiff,
   visibleFileWarnings,
 } from "./card-words.ts";
 import styles from "./cards.module.css";
 import { APPLY_EDITS_TOOLS, type ApplyEditsTool } from "./contract.ts";
-import { textLines } from "./diff-parser.ts";
+import {
+  linesOf,
+  type ParsedDiffLine,
+  type ParsedUnifiedDiff,
+  parseUnifiedDiff,
+  sliceParsedDiff,
+  textLines,
+} from "./diff-parser.ts";
 import { messages } from "./messages.ts";
 
 const DEFAULT_COLLAPSED_LINES = 12;
@@ -165,6 +169,39 @@ function statusBadgeTone(file: ParsedFileReceipt): BadgeTone {
   return "neutral";
 }
 
+function keyedWarnings(
+  filePath: string,
+  warnings: readonly string[],
+): readonly { readonly key: string; readonly text: string }[] {
+  const counts = new Map<string, number>();
+  return warnings.map((warning) => {
+    const occurrence = (counts.get(warning) ?? 0) + 1;
+    counts.set(warning, occurrence);
+    return { key: `${filePath}\0${warning}\0${occurrence}`, text: warning };
+  });
+}
+
+function keyedFileReceipts(
+  files: readonly ParsedFileReceipt[],
+  displayPaths: readonly FileDisplayPaths[],
+): readonly {
+  readonly key: string;
+  readonly file: ParsedFileReceipt;
+  readonly display: FileDisplayPaths | undefined;
+}[] {
+  const counts = new Map<string, number>();
+  return files.map((file, index) => {
+    const baseKey = `${file.path}\0${file.moveTo ?? ""}\0${file.operation ?? ""}`;
+    const occurrence = (counts.get(baseKey) ?? 0) + 1;
+    counts.set(baseKey, occurrence);
+    return {
+      key: `${baseKey}\0${occurrence}`,
+      file,
+      display: displayPaths[index],
+    };
+  });
+}
+
 function LineCounts({
   addedLines,
   deletedLines,
@@ -181,11 +218,13 @@ function LineCounts({
   }
   return (
     <span
-      className={styles.counts}
+      className={styles["counts"]}
       data-apply-edits-unapplied={unapplied === true ? "" : undefined}
     >
-      {added > 0 ? <span className={styles.added}>{`+${formatNumber(added)}`}</span> : null}
-      {deleted > 0 ? <span className={styles.removed}>{`−${formatNumber(deleted)}`}</span> : null}
+      {added > 0 ? <span className={styles["added"]}>{`+${formatNumber(added)}`}</span> : null}
+      {deleted > 0 ? (
+        <span className={styles["removed"]}>{`−${formatNumber(deleted)}`}</span>
+      ) : null}
     </span>
   );
 }
@@ -194,12 +233,12 @@ function LinkedPath({ label, path }: { readonly label: string; readonly path: st
   const { t } = useMessages(messages);
   const open = useFileLink(path);
   if (open === undefined) {
-    return <span className={styles.pathText}>{label}</span>;
+    return <span className={styles["pathText"]}>{label}</span>;
   }
   return (
     <button
       aria-label={t("openFile", label)}
-      className={styles.pathLink}
+      className={styles["pathLink"]}
       onClick={(event) => {
         open(undefined, event.currentTarget);
       }}
@@ -244,18 +283,18 @@ function GutterLine({
   const displayed = line ?? oldLine;
   if (displayed === undefined) {
     const pad = lineWidth > 0 ? " ".repeat(lineWidth) : "";
-    return <span className={styles.gutter}>{`${sign}${pad}`}</span>;
+    return <span className={styles["gutter"]}>{`${sign}${pad}`}</span>;
   }
   const numberText = String(displayed);
   const pad = " ".repeat(Math.max(0, lineWidth - numberText.length));
   if (line === undefined || line < 1 || open === undefined) {
-    return <span className={styles.gutter}>{`${sign}${pad}${numberText}`}</span>;
+    return <span className={styles["gutter"]}>{`${sign}${pad}${numberText}`}</span>;
   }
   return (
-    <span className={styles.gutter}>
+    <span className={styles["gutter"]}>
       <button
         aria-label={label(line)}
-        className={styles.lineLink}
+        className={styles["lineLink"]}
         data-apply-edits-line={line}
         onClick={(event) => {
           open(line, event.currentTarget);
@@ -264,7 +303,7 @@ function GutterLine({
       >
         <span>
           {`${sign}${pad}`}
-          <span className={styles.lineNumber}>{numberText}</span>
+          <span className={styles["lineNumber"]}>{numberText}</span>
         </span>
       </button>
     </span>
@@ -281,6 +320,7 @@ function CollapsibleCodeBlock({
   readonly error?: boolean;
 }): ReactNode {
   const { t } = useMessages(messages);
+  const labelId = useId();
   const snippetId = useId();
   const [expanded, setExpanded] = useState(false);
   const lines = useMemo(() => textLines(text), [text]);
@@ -294,24 +334,34 @@ function CollapsibleCodeBlock({
   const snippetState = resolveSnippetState(expanded, cut);
 
   return (
-    <section className={styles.section} data-apply-edits-error={error === true ? "" : undefined}>
-      <div className={styles.head}>
-        <span className={styles.label}>{label}</span>
+    <section
+      aria-labelledby={labelId}
+      className={styles["section"]}
+      data-apply-edits-error={error === true ? "" : undefined}
+    >
+      <div className={styles["head"]}>
+        <span className={styles["label"]} id={labelId}>
+          {label}
+        </span>
         <CopyButton
           aria-label={t("copy")}
-          className={styles.copyButton}
+          className={styles["copyButton"]}
           density="compact"
           value={text}
         />
       </div>
-      <CodeSnippet className={styles.snippet} data-apply-edits-state={snippetState} id={snippetId}>
-        <span className={styles.lines}>{visibleText}</span>
+      <CodeSnippet
+        className={styles["snippet"]}
+        data-apply-edits-state={snippetState}
+        id={snippetId}
+      >
+        <span className={styles["lines"]}>{visibleText}</span>
       </CodeSnippet>
       {cut ? (
         <Button
           aria-controls={snippetId}
           aria-expanded={expanded}
-          className={styles.toggle}
+          className={styles["toggle"]}
           density="compact"
           hierarchy="tertiary"
           iconEnd={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
@@ -356,7 +406,7 @@ function DiffLines({
     (index: number, content: ReactNode): ReactNode => {
       const entry = visible.lines[index];
       return (
-        <span className={styles.diffLine} data-diff={entry?.kind ?? "same"}>
+        <span className={styles["diffLine"]} data-diff={entry?.kind ?? "same"}>
           <GutterLine
             label={label}
             line={entry?.line}
@@ -365,7 +415,7 @@ function DiffLines({
             open={open}
             sign={entry?.sign ?? ""}
           />
-          <span className={styles.diffCode}>{content}</span>
+          <span className={styles["diffCode"]}>{content}</span>
         </span>
       );
     },
@@ -390,6 +440,7 @@ function FileDiffBlock({
   readonly unapplied: boolean;
 }): ReactNode {
   const { t } = useMessages(messages);
+  const labelId = useId();
   const snippetId = useId();
   const [expanded, setExpanded] = useState(false);
   const [shown, setShown] = useState<ShownLines | undefined>(undefined);
@@ -430,24 +481,26 @@ function FileDiffBlock({
   );
 
   return (
-    <section className={styles.section}>
-      <div className={styles.head}>
-        <span className={styles.label}>{t(labelKey)}</span>
+    <section aria-labelledby={labelId} className={styles["section"]}>
+      <div className={styles["head"]}>
+        <span className={styles["label"]} id={labelId}>
+          {t(labelKey)}
+        </span>
         <CopyButton
           aria-label={t("copy")}
-          className={styles.copyButton}
+          className={styles["copyButton"]}
           density="compact"
           value={diffText}
         />
       </div>
       <CodeSnippet
-        className={styles.snippet}
+        className={styles["snippet"]}
         data-apply-edits-state={snippetState}
         data-apply-edits-unapplied={unapplied ? "" : undefined}
         data-language="diff"
         id={snippetId}
       >
-        <span className={styles.lines} data-apply-edits-lines="">
+        <span className={styles["lines"]} data-apply-edits-lines="">
           {linkLines ? (
             <WithFileLink file={filePath}>{renderLines}</WithFileLink>
           ) : (
@@ -459,7 +512,7 @@ function FileDiffBlock({
         <Button
           aria-controls={snippetId}
           aria-expanded={expanded}
-          className={styles.toggle}
+          className={styles["toggle"]}
           density="compact"
           hierarchy="tertiary"
           iconEnd={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
@@ -490,22 +543,22 @@ function FilePathHeader({
   const displayPath = display?.path ?? file.path;
   const displayMoveTo = display?.moveTo ?? file.moveTo;
   return (
-    <div className={styles.pathGroup}>
+    <div className={styles["pathGroup"]}>
       {rules.linkSource ? (
         <LinkedPath label={displayPath} path={file.path} />
       ) : (
-        <span className={styles.pathText}>{displayPath}</span>
+        <span className={styles["pathText"]}>{displayPath}</span>
       )}
       {move === undefined || displayMoveTo === undefined ? null : (
         <>
-          <span aria-hidden={move.arrowAriaHidden} className={styles.moveArrow}>
+          <span aria-hidden={move.arrowAriaHidden} className={styles["moveArrow"]}>
             {move.arrow}
           </span>
-          <span className={styles.srOnly}>{move.hiddenLabel}</span>
+          <span className={styles["srOnly"]}>{move.hiddenLabel}</span>
           {rules.linkTarget ? (
             <LinkedPath label={displayMoveTo} path={move.target} />
           ) : (
-            <span className={styles.pathText}>{displayMoveTo}</span>
+            <span className={styles["pathText"]}>{displayMoveTo}</span>
           )}
         </>
       )}
@@ -525,13 +578,13 @@ function FileMeta({ file }: { readonly file: ParsedFileReceipt }): ReactNode {
   const { t } = useMessages(messages);
   const outcome = fileStatusKey(file);
   return (
-    <div className={styles.metaGroup}>
+    <div className={styles["metaGroup"]}>
       <LineCounts
         addedLines={file.addedLines}
         deletedLines={file.deletedLines}
         unapplied={isUnappliedReceipt(file)}
       />
-      <span className={styles.badge} data-tone={statusBadgeTone(file)}>
+      <span className={styles["badge"]} data-tone={statusBadgeTone(file)}>
         {t(outcome)}
       </span>
     </div>
@@ -553,7 +606,7 @@ function FileBodyContent({
   const linkTarget = file.moveTo ?? file.path;
   let body: ReactNode = null;
   if (file.diffTruncated) {
-    body = <p className={styles.note}>{t("diffTruncated")}</p>;
+    body = <p className={styles["note"]}>{t("diffTruncated")}</p>;
   } else if (parsed !== undefined && parsed.lines.length > 0) {
     body = (
       <FileDiffBlock
@@ -568,13 +621,14 @@ function FileBodyContent({
   } else if (file.content !== undefined) {
     body = <FileContentBlock content={file.content} />;
   }
+  const warningItems = keyedWarnings(file.path, warnings);
 
   return (
     <>
-      {warnings.length > 0 ? (
-        <ul aria-label={t("warnings")} className={styles.warnings}>
-          {warnings.map((warning, index) => (
-            <li key={`${file.path}-warn-${index}`}>{warning}</li>
+      {warningItems.length > 0 ? (
+        <ul aria-label={t("warnings")} className={styles["warnings"]}>
+          {warningItems.map(({ key, text }) => (
+            <li key={key}>{text}</li>
           ))}
         </ul>
       ) : null}
@@ -610,8 +664,8 @@ function FileReceiptItem({
 
   if (single) {
     return (
-      <div className={styles.fileSingle} data-apply-edits-file={file.path}>
-        <div className={styles.fileSingleHeader}>
+      <div className={styles["fileSingle"]} data-apply-edits-file={file.path}>
+        <div className={styles["fileSingleHeader"]}>
           <FilePathHeader display={display} file={file} />
           <FileMeta file={file} />
         </div>
@@ -623,13 +677,13 @@ function FileReceiptItem({
   }
 
   return (
-    <article className={styles.fileCard} data-apply-edits-file={file.path}>
-      <div className={styles.fileCardHeader}>
+    <article className={styles["fileCard"]} data-apply-edits-file={file.path}>
+      <div className={styles["fileCardHeader"]}>
         <FilePathHeader display={display} file={file} />
         <FileMeta file={file} />
       </div>
       {hasBody ? (
-        <div className={styles.fileCardBody}>
+        <div className={styles["fileCardBody"]}>
           <FileBodyContent committed={committed} file={file} parsed={parsed} warnings={warnings} />
         </div>
       ) : null}
@@ -654,40 +708,39 @@ function EditBatchDetail({ call }: { readonly call: ToolCall }): ReactNode {
   const hasFiles = parsed !== undefined && parsed.files.length > 0;
   const singleFile = parsed !== undefined && parsed.files.length === 1;
   const batchPreview = parsed?.preview === true;
+  const fileItems = hasFiles ? keyedFileReceipts(parsed.files, displayPaths) : [];
 
   return (
     <FileLinks session={call.session}>
-      <div className={styles.detail} data-apply-edits-detail="">
+      <div className={styles["detail"]} data-apply-edits-detail="">
         {batchPreview ? (
-          <div className={styles.previewBanner}>
-            <span className={styles.badge} data-tone="information">
+          <div className={styles["previewBanner"]}>
+            <span className={styles["badge"]} data-tone="information">
               {t("preview")}
             </span>
-            <p className={styles.note}>{t("previewNote")}</p>
+            <p className={styles["note"]}>{t("previewNote")}</p>
           </div>
         ) : null}
         {call.status === "cancelled" ? (
-          <div className={styles.previewBanner}>
-            <span className={styles.badge} data-tone="neutral">
+          <div className={styles["previewBanner"]}>
+            <span className={styles["badge"]} data-tone="neutral">
               {t("canceled")}
             </span>
           </div>
         ) : null}
         {error === undefined ? null : <ErrorBlock text={error} />}
-        {hasFiles
-          ? parsed.files.map((file, index) => (
-              <FileReceiptItem
-                diagnostics={call.diagnostics}
-                display={displayPaths[index]}
-                file={file}
-                key={`${file.path}-${index}`}
-                single={singleFile}
-              />
-            ))
-          : null}
+        {fileItems.map(({ key, file, display }) => (
+          <FileReceiptItem
+            diagnostics={call.diagnostics}
+            display={display}
+            file={file}
+            key={key}
+            single={singleFile}
+          />
+        ))}
         {!hasFiles && error === undefined && call.output.length > 0 ? (
-          <CodeSnippet className={styles.snippet}>
-            <span className={styles.lines}>{call.output}</span>
+          <CodeSnippet className={styles["snippet"]}>
+            <span className={styles["lines"]}>{call.output}</span>
           </CodeSnippet>
         ) : null}
       </div>

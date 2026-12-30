@@ -22,7 +22,7 @@ if (import.meta.main) {
   }
   const { values } = parseArgs({ options: { out: { type: "string" } } });
   execFileSync(
-    process.env.CC ?? "clang",
+    process.env["CC"] ?? "clang",
     [
       ...cFlags,
       "-O2",

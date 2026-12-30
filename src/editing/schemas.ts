@@ -371,9 +371,11 @@ export function normalizeStructuredArray(
   let resolved = value;
   if (typeof resolved === "string") {
     try {
-      const parsed: unknown = JSON.parse(resolved);
-      resolved = parsed;
-    } catch {
+      resolved = JSON.parse(resolved);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) {
+        throw error;
+      }
       return;
     }
   }
@@ -400,17 +402,17 @@ export function normalizePatchArguments(raw: unknown): unknown {
 
 export function preparePatchArguments(raw: unknown): PreparedPatchArguments {
   const args = normalizePatchArguments(raw);
-  if (!isRecord(args) || typeof args.input !== "string") {
+  if (!isRecord(args) || typeof args["input"] !== "string") {
     throw new Error("input must be a patch string");
   }
-  return { ...preparePreview(args), input: args.input };
+  return { ...preparePreview(args), input: args["input"] };
 }
 
 function prepareStructuredInput(raw: unknown): PreparedStructuredArguments {
   if (!isRecord(raw)) {
     throw new Error("files must be an array");
   }
-  const files = normalizeStructuredArray(raw.files, isRecord);
+  const files = normalizeStructuredArray(raw["files"], isRecord);
   if (files === undefined) {
     throw new Error("files must be an array");
   }
@@ -420,10 +422,10 @@ function prepareStructuredInput(raw: unknown): PreparedStructuredArguments {
 function prepareFilePath(
   file: unknown,
 ): Readonly<Record<string, unknown>> & { readonly path: string } {
-  if (!isRecord(file) || typeof file.path !== "string") {
+  if (!isRecord(file) || typeof file["path"] !== "string") {
     throw new Error("Each file needs a string path");
   }
-  return { ...file, path: file.path };
+  return { ...file, path: file["path"] };
 }
 
 function optionalString(value: Readonly<Record<string, unknown>>, key: string): void {
@@ -436,17 +438,21 @@ function prepareEdit(edit: unknown): Record<string, unknown> & {
   oldText: string;
   newText: string;
 } {
-  if (!isRecord(edit) || typeof edit.oldText !== "string" || typeof edit.newText !== "string") {
+  if (
+    !isRecord(edit) ||
+    typeof edit["oldText"] !== "string" ||
+    typeof edit["newText"] !== "string"
+  ) {
     throw new Error("Each edit needs string oldText and newText fields");
   }
   optionalString(edit, "endText");
   optionalString(edit, "insert");
-  return { ...edit, oldText: edit.oldText, newText: edit.newText };
+  return { ...edit, oldText: edit["oldText"], newText: edit["newText"] };
 }
 
 function prepareReplaceFile(raw: unknown) {
   const file = prepareFilePath(raw);
-  const edits = normalizeStructuredArray(file.edits, isRecord);
+  const edits = normalizeStructuredArray(file["edits"], isRecord);
   if (edits === undefined) {
     throw new Error("edits must be an array");
   }
@@ -468,13 +474,13 @@ function prepareWriteFile(raw: unknown): Record<string, unknown> & {
   mode: "create" | "replace";
 } {
   const file = prepareFilePath(raw);
-  if (typeof file.content !== "string") {
+  if (typeof file["content"] !== "string") {
     throw new Error("content must be a string");
   }
-  if (file.mode !== "create" && file.mode !== "replace") {
+  if (file["mode"] !== "create" && file["mode"] !== "replace") {
     throw new Error('mode must be "create" or "replace"');
   }
-  return { ...file, content: file.content, mode: file.mode };
+  return { ...file, content: file["content"], mode: file["mode"] };
 }
 
 function prepareStructuredFiles<File>(
@@ -547,31 +553,31 @@ function extractSubjectTarget(
   | undefined {
   if (toolName === "apply_patch") {
     const normalized = normalizePatchArguments(args);
-    if (!isRecord(normalized) || typeof normalized.input !== "string") {
+    if (!isRecord(normalized) || typeof normalized["input"] !== "string") {
       return undefined;
     }
-    const { operations, paths } = readPatch(normalized.input);
+    const { operations, paths } = readPatch(normalized["input"]);
     return {
       count: operations.length,
       paths: paths.map((span) => span.path),
-      preview: previewRequested(normalized.preview),
+      preview: previewRequested(normalized["preview"]),
     };
   }
   if (!isRecord(args)) {
     return undefined;
   }
-  const files = normalizeStructuredArray(args.files, isRecord);
+  const files = normalizeStructuredArray(args["files"], isRecord);
   if (files === undefined) {
     return undefined;
   }
   const paths: string[] = [];
   for (const file of files) {
-    if (!isRecord(file) || typeof file.path !== "string") {
+    if (!isRecord(file) || typeof file["path"] !== "string") {
       return undefined;
     }
-    paths.push(file.path);
+    paths.push(file["path"]);
   }
-  return { paths, count: paths.length, preview: previewRequested(args.preview) };
+  return { paths, count: paths.length, preview: previewRequested(args["preview"]) };
 }
 
 function boundedPathTail(base: EditingSubject, firstPath: string): EditingSubject {

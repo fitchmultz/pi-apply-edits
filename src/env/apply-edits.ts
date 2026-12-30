@@ -19,16 +19,13 @@ import { IDENTICAL_PAIR } from "../editing/targeted.ts";
 import { decodeText } from "../editing/text.ts";
 import { validateBatch } from "../editing/validation.ts";
 import { readPatch } from "../patch/parser.ts";
+import { commitEnvPlan } from "./commit.ts";
 import {
   MAX_ENV_FILE_BYTES,
-  assertRegularFileCurrent,
   assertRegularKind,
   assertSafeModeToReplace,
   flushDirectories,
-  hasSetIdBits,
-  writeAndFlushFile,
   inspectEntryInfo,
-  publishFileChange,
   readRegularFileBytes,
   sameFileInfo,
 } from "./fs-io.ts";
@@ -59,7 +56,6 @@ import {
   receiptPlanMap,
   resolveFallbackPaths,
   resolveMutationEntries,
-  resolveParentChain,
   toReceiptPlan,
   type ContentFailure,
   type EnvPlannedMutation,
@@ -76,7 +72,6 @@ import {
   joinEnvPath,
   resolveCanonicalEnvPath,
 } from "./paths.ts";
-import { commitMove, type MoveCommitOperations, type TouchDirectories } from "./move.ts";
 import { withEnvRefreshedLocks } from "./queue.ts";
 import {
   createDefaultEnvContext,
@@ -615,166 +610,6 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
     }
   }
 
-  private async assertMoveDestinationAbsent(
-    plan: Extract<EnvPlannedMutation, { readonly operation: "move" }>,
-    context: EnvContext,
-  ): Promise<void> {
-    const dstInfo = await inspectEntryInfo(
-      this.params.env,
-      plan.destinationPath,
-      plan.destinationDisplayPath,
-      context,
-    );
-    if (plan.respelling && dstInfo?.kind === "file") {
-      const current = await this.params.env.canonicalPath(plan.destinationPath, context);
-      if (!current.ok) {
-        if (current.error.code !== "not_found" && current.error.code !== "not_directory") {
-          throw current.error;
-        }
-      } else if (current.value === plan.canonicalTarget) {
-        return;
-      }
-    }
-    if (dstInfo !== undefined) {
-      throw new Error(
-        `Move destination already exists: ${plan.destinationDisplayPath}. No changes were written.`,
-      );
-    }
-  }
-
-  private async assertMoveSourceCurrent(
-    plan: Extract<EnvPlannedMutation, { readonly operation: "move" }>,
-    context: EnvContext,
-  ): Promise<void> {
-    const { env } = this.params;
-    if (plan.snapshot !== undefined) {
-      await assertRegularFileCurrent(env, plan.inputPath, plan.displayPath, plan.snapshot, context);
-      return;
-    }
-    const srcInfo = await inspectEntryInfo(env, plan.inputPath, plan.displayPath, context);
-    if (srcInfo === undefined || !sameFileInfo(plan.entry, srcInfo)) {
-      throw new Error(
-        `File changed on disk during move: ${plan.displayPath}. No changes were written.`,
-      );
-    }
-  }
-
-  private async readMoveSourceAfterWrite(
-    plan: Extract<EnvPlannedMutation, { readonly operation: "move" }>,
-    context: EnvContext,
-  ): Promise<Uint8Array> {
-    const { env } = this.params;
-    const current = await readRegularFileBytes(env, plan.inputPath, plan.displayPath, context);
-    if (current === undefined) {
-      throw new Error("Move source changed during publication");
-    }
-    if (hasSetIdBits(current.info)) {
-      throw new Error("Move source gained setuid or setgid bits during publication");
-    }
-    if (current.info.mode !== plan.entry.mode) {
-      throw new Error("Move source mode changed during publication");
-    }
-    return current.bytes;
-  }
-
-  private async commitPlan(
-    plan: EnvPlannedMutation,
-    touch: TouchDirectories,
-    warn: (warnings: readonly string[]) => void,
-    context: EnvContext,
-  ): Promise<void> {
-    const { env } = this.params;
-    throwIfEnvAborted(context.abortSignal);
-    switch (plan.operation) {
-      case "no_change":
-        await assertRegularFileCurrent(
-          env,
-          plan.inputPath,
-          plan.displayPath,
-          plan.snapshot,
-          context,
-        );
-        return;
-      case "create":
-      case "edit":
-      case "rewrite":
-      case "patch": {
-        const directories =
-          plan.operation === "create"
-            ? await resolveParentChain(
-                env,
-                plan.inputPath,
-                plan.windows,
-                {
-                  expectedAncestor: plan.existingAncestor,
-                  missingSegments: plan.missingSegments,
-                  caseInsensitive: plan.caseInsensitive,
-                },
-                context,
-              )
-            : [envParentDir(plan.inputPath, plan.windows)];
-        if (plan.operation === "create") {
-          if (
-            (await inspectEntryInfo(env, plan.inputPath, plan.displayPath, context)) !== undefined
-          ) {
-            throw new Error(
-              `File already exists: ${plan.displayPath}. Create mode refuses to overwrite an existing target. No changes were written.`,
-            );
-          }
-        } else {
-          await assertRegularFileCurrent(
-            env,
-            plan.inputPath,
-            plan.displayPath,
-            plan.snapshot,
-            context,
-          );
-        }
-        throwIfEnvAborted(context.abortSignal);
-        await writeAndFlushFile(
-          env,
-          plan.inputPath,
-          plan.displayPath,
-          plan.canonicalTarget,
-          plan.nextBytes,
-          context,
-        );
-        await touch(directories, [plan.canonicalTarget]);
-        return;
-      }
-      case "delete": {
-        const current = await inspectEntryInfo(env, plan.inputPath, plan.displayPath, context);
-        if (current === undefined || !sameFileInfo(plan.entry, current)) {
-          throw new Error(
-            `File changed on disk during delete: ${plan.displayPath}. No changes were written.`,
-          );
-        }
-        throwIfEnvAborted(context.abortSignal);
-        await publishFileChange(`delete ${plan.displayPath}`, plan.canonicalTarget, () =>
-          env.remove(plan.inputPath, { recursive: false, force: false }, context),
-        );
-        await touch([envParentDir(plan.inputPath, plan.windows)], [plan.canonicalTarget]);
-        return;
-      }
-      case "move": {
-        const operations: MoveCommitOperations = {
-          env,
-          context,
-          assertMoveSourceCurrent: (target) => this.assertMoveSourceCurrent(target, context),
-          assertMoveDestinationAbsent: (target) =>
-            this.assertMoveDestinationAbsent(target, context),
-          parentChain: (path, windows, expectation) =>
-            resolveParentChain(env, path, windows, expectation, context),
-          readMoveSourceAfterWrite: (target, cleanup) =>
-            this.readMoveSourceAfterWrite(target, cleanup),
-          warn,
-        };
-        await commitMove(operations, plan, touch);
-        return;
-      }
-    }
-  }
-
   private async publish(
     plans: ReadonlyMap<number, EnvPlannedMutation>,
     context: EnvContext,
@@ -785,7 +620,8 @@ class EnvEditingBatch<TEnv extends EnvExecutionEnv> {
         `Publishing ${plan.displayPath} (${this.receipts.completedCount()}/${plans.size} files complete).`,
       );
       try {
-        await this.commitPlan(
+        await commitEnvPlan(
+          this.params.env,
           plan,
           async (directories, paths) => {
             const warnings = await flushDirectories(

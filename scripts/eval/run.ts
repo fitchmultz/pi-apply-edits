@@ -75,12 +75,12 @@ function resolveExecutable(input: string, env: NodeJS.ProcessEnv): string | unde
     const candidate = resolve(input);
     return isExecutable(candidate) ? candidate : undefined;
   }
-  return findOnPath(input, env.PATH ?? "");
+  return findOnPath(input, env["PATH"] ?? "");
 }
 
 /** Resolve Pi once before starting paid runs, preferring an explicit host binary. */
 export function resolvePiExecutable(env: NodeJS.ProcessEnv = process.env): string {
-  const configured = env.PI_HOST_CLI?.trim();
+  const configured = env["PI_HOST_CLI"]?.trim();
   if (configured !== undefined && configured.length > 0) {
     const executable = resolveExecutable(configured, env);
     if (executable === undefined) {
@@ -95,7 +95,7 @@ export function resolvePiExecutable(env: NodeJS.ProcessEnv = process.env): strin
     }
     return local;
   }
-  const found = findOnPath("pi", env.PATH ?? "");
+  const found = findOnPath("pi", env["PATH"] ?? "");
   if (found === undefined) {
     throw new Error(
       `No executable Pi CLI found. Set PI_HOST_CLI or put pi on PATH (also checked ${local}).`,

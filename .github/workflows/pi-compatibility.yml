@@ -38,6 +38,7 @@ jobs:
 
   manifest:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       declared: ${{ steps.package.outputs.declared }}
     steps:
@@ -53,6 +54,7 @@ jobs:
 
   static:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           PM="$(node -p 'require("./package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
+          NPM_CONFIG_IGNORE_SCRIPTS=true npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM" --no-audit --no-fund
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check:static
 
@@ -118,7 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           PM="$(node -p 'require("./extension/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
+          NPM_CONFIG_IGNORE_SCRIPTS=true npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM" --no-audit --no-fund
       - name: Qualify official Pi and Git consumer
         shell: bash
         env:
@@ -200,7 +202,7 @@ jobs:
         run: |
           set -euo pipefail
           PM="$(node -p 'require("./extension/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM" --no-audit --no-fund
+          NPM_CONFIG_IGNORE_SCRIPTS=true npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM" --no-audit --no-fund
       - name: Install Linux metadata tools
         timeout-minutes: 5
         run: |
@@ -244,6 +246,7 @@ jobs:
     if: ${{ !cancelled() }}
     needs: [hosts, manifest, static, official, fork]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Require static checks and every distinct runtime target
         env:
@@ -272,3 +275,4 @@ jobs:
           name: qualification-receipt
           path: qualification-receipt.json
           if-no-files-found: error
+          retention-days: 7

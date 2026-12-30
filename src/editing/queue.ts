@@ -71,7 +71,6 @@ interface LockPlan {
 type LockAttemptResult<T> =
   | { readonly refreshed: true; readonly nextPlan: LockPlan }
   | { readonly refreshed: false; readonly value: T };
-export { resolveInputPath } from "../native-path.ts";
 function hostMutationKey(path: string): string {
   // Pi folds Windows queue keys even when the file does not exist. Use the key only for comparison.
   return process.platform === "win32" ? win32.resolve(path).toLowerCase() : path;
@@ -440,7 +439,8 @@ export async function registerMutation<T>(
   try {
     registered = await Promise.race([registration, abortSignal]);
   } catch (error) {
-    void registration.then(({ operation }) => operation.catch(ignoreSettlement), ignoreSettlement);
+    // After abort, this caller no longer owns any operation delivered by discovery.
+    registration.then(({ operation }) => operation).catch(ignoreSettlement);
     throw error;
   }
   return await registered.operation;

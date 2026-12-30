@@ -19,11 +19,10 @@ import {
 import { isMissingPathError } from "../fs/errors.ts";
 import { stagedTraversalDirectories } from "../fs/planning.ts";
 import { ReplacementPublicationError } from "../fs/replacement.ts";
-import { displayPathFor } from "../native-path.ts";
+import { displayPathFor, resolveInputPath } from "../native-path.ts";
 import {
   registerMutation,
   withMutationLocks,
-  resolveInputPath,
   mutationQueueKeys,
   entryMutationQueueKeys,
   assertDistinctTargets,

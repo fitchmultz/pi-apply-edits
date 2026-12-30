@@ -98,3 +98,44 @@ export async function harness(
   }
   return { state, tools, sources, session };
 }
+
+type RenderContext = Parameters<
+  NonNullable<ToolDefinition<TSchema, unknown, unknown>["renderResult"]>
+>[3] & {
+  args: { files: never[]; input: string };
+};
+
+export function renderContext(cwd: string, isError = false, expanded = true): RenderContext {
+  return {
+    args: { files: [], input: "" },
+    toolCallId: "render-fixture",
+    cwd,
+    state: undefined,
+    lastComponent: undefined,
+    executionStarted: true,
+    argsComplete: true,
+    isPartial: false,
+    expanded,
+    showImages: false,
+    isError,
+    durationMs: undefined,
+    outputPad: 1,
+    keyText: () => "",
+    keyHint: (keybinding: string, description: string) => `${keybinding} ${description}`,
+    invalidate() {
+      // There is no live TUI to invalidate in this rendered-output fixture.
+    },
+  };
+}
+
+export const patch = (path: string, before = "before", after = "after"): string =>
+  `*** Begin Patch\n*** Update File: ${path}\n@@\n-${before}\n+${after}\n*** End Patch`;
+
+export function firstStructuredFile(receipt: unknown): object {
+  assert(receipt !== null && typeof receipt === "object");
+  assert("files" in receipt);
+  assert(Array.isArray(receipt.files));
+  const file: unknown = receipt.files[0];
+  assert(file !== null && typeof file === "object");
+  return file;
+}

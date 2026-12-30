@@ -1,6 +1,10 @@
 #ifndef PI_APPLY_EDITS_LINUX_FS_H
 #define PI_APPLY_EDITS_LINUX_FS_H
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -17,23 +21,23 @@ struct attribute {
     size_t length;
 };
 
-[[nodiscard]] static bool fits_path(size_t length, size_t *size) {
-    return length > 0 && !compat_ckd_add(size, length, 1) && *size <= PATH_MAX;
+[[nodiscard]] static inline bool fits_path(size_t length, size_t *size) {
+    return length > 0u && !compat_ckd_add(size, length, 1u) && *size <= (size_t)PATH_MAX;
 }
 
-[[nodiscard]] static int grow_attribute(size_t *capacity) {
+[[nodiscard]] static inline int grow_attribute(size_t *capacity) {
     static_assert(XATTR_LIST_MAX == XATTR_SIZE_MAX);
-    size_t next = 0;
-    if (compat_ckd_mul(&next, *capacity, 2))
+    size_t next = 0u;
+    if (compat_ckd_mul(&next, *capacity, 2u))
         return EOVERFLOW;
-    if (next > XATTR_SIZE_MAX)
+    if (next > (size_t)XATTR_SIZE_MAX)
         return ERANGE;
     *capacity = next;
     return 0;
 }
 
-[[nodiscard]] static ssize_t query_attribute(const char *path, int fd, const char *name, char *data,
-                                             size_t capacity) {
+[[nodiscard]] static inline ssize_t query_attribute(const char *path, int fd, const char *name,
+                                                    char *data, size_t capacity) {
     if (name == nullptr)
         return fd < 0 ? llistxattr(path, data, capacity) : flistxattr(fd, data, capacity);
     return fd < 0 ? lgetxattr(path, name, data, capacity) : fgetxattr(fd, name, data, capacity);
@@ -41,9 +45,9 @@ struct attribute {
 
 // Both list and value calls can race a growing attribute. A nonzero initial
 // buffer also distinguishes an empty value from a size-only query.
-[[nodiscard]] static int read_attribute(const char *path, int fd, const char *name,
-                                        struct attribute *result) {
-    constexpr size_t initial = 256;
+[[nodiscard]] static inline int read_attribute(const char *path, int fd, const char *name,
+                                               struct attribute *result) {
+    constexpr size_t initial = 256u;
     size_t capacity = initial;
     int error = 0;
     char *data = nullptr;
@@ -71,7 +75,8 @@ cleanup:
     return error;
 }
 
-[[nodiscard]] static int rename_entry(const char *source, const char *target, unsigned int flags) {
+[[nodiscard]] static inline int rename_entry(const char *source, const char *target,
+                                             unsigned int flags) {
     return syscall(SYS_renameat2, AT_FDCWD, source, AT_FDCWD, target, flags) == 0 ? 0 : errno;
 }
 

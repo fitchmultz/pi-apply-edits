@@ -17,7 +17,7 @@ On Pi coding-agent (local Node backend), existing-file replacement requires thes
 - Linux: GNU `/bin/cp`. Install `getcap` if the optional Linux x64 addon cannot load.
 - Android/Termux: `pkg install coreutils`. If the optional Android arm64 addon cannot load, also install `attr` and `libacl`. The move fallback needs GNU `mv` with `--exchange` and `--no-clobber`.
 
-Both addons ship prebuilt. No compiler or install script is needed. Other Linux and Android architectures use the same command-line fallbacks. Android/Termux rejects extended ACLs and non-SELinux extended attributes.
+All three addons ship prebuilt. No compiler or install script is needed. Other Linux and Android architectures use the same command-line fallbacks. Android/Termux rejects extended ACLs and non-SELinux extended attributes.
 
 Pi Durable and Pi Roam run strictly through `ExecutionEnv` (`api.env`) and do not load native local filesystem addons.
 

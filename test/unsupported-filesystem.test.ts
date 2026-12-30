@@ -484,7 +484,7 @@ esac
       "Stale file handle",
       "Stale NFS file handle",
     ]) {
-      process.env.PI_TEST_MV_DIAGNOSTIC = diagnostic;
+      process.env["PI_TEST_MV_DIAGNOSTIC"] = diagnostic;
       await assert.rejects(verify, (error: unknown) => {
         assert(error instanceof Error);
         assert.match(error.message, /Atomic replacement.*unavailable.*No changes were written/s);
@@ -494,8 +494,8 @@ esac
       assert.equal(listener.mock.callCount(), 0);
       assert.deepEqual(await readdir(probeDirectory), []);
     }
-    delete process.env.PI_TEST_MV_DIAGNOSTIC;
-    process.env.PI_TEST_MV_SCENARIO = "killed";
+    delete process.env["PI_TEST_MV_DIAGNOSTIC"];
+    process.env["PI_TEST_MV_SCENARIO"] = "killed";
     await assert.rejects(verify, (error: unknown) => {
       assert(error instanceof Error);
       const cause = error.cause;
@@ -506,7 +506,7 @@ esac
     assert.equal(listener.mock.callCount(), 0);
     assert.deepEqual(await readdir(probeDirectory), []);
 
-    process.env.PI_TEST_MV_SCENARIO = "working";
+    process.env["PI_TEST_MV_SCENARIO"] = "working";
     const originalRm = rm;
     const busy = Object.assign(new Error("probe directory is busy"), { code: "EBUSY" });
     let busyDirectory = "";
@@ -535,7 +535,7 @@ esac
     assert.deepEqual((await readdir(busyDirectory)).sort(), ["left", "right", "target"]);
     await originalRm(busyDirectory, { recursive: true, force: true });
 
-    delete process.env.PI_TEST_MV_SCENARIO;
+    delete process.env["PI_TEST_MV_SCENARIO"];
     await assert.rejects(
       verify,
       /Atomic replacement.*unavailable.*ENOENT.*left.*No changes were written/s,

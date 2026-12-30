@@ -14,12 +14,12 @@ nodeTest(
   async () => {
     const config: unknown = JSON.parse(mainConfig);
     assert(isRecord(config));
-    assert(isRecord(config.compilerOptions));
+    assert(isRecord(config["compilerOptions"]));
     await inProbe(
       {
         "base.json": JSON.stringify({
           ...config,
-          compilerOptions: { ...config.compilerOptions, allowJs: true, checkJs: true },
+          compilerOptions: { ...config["compilerOptions"], allowJs: true, checkJs: true },
         }),
         "tsconfig.json": '{"extends":"./base.json","files":["consumer.ts"]}',
         "consumer.ts": 'import { value } from "./imported.js"; export const observed = value;',
@@ -41,6 +41,16 @@ for (const downgrade of [
     value: false,
     message: "tsconfig.json must retain noUncheckedIndexedAccess: true",
   },
+  {
+    option: "noPropertyAccessFromIndexSignature",
+    value: false,
+    message: "tsconfig.json must retain noPropertyAccessFromIndexSignature: true",
+  },
+  {
+    option: "allowUnreachableCode",
+    value: true,
+    message: "tsconfig.json must retain allowUnreachableCode: false",
+  },
   { option: "noCheck", value: true, message: "tsconfig.json must retain noCheck: false" },
   {
     option: "strictBindCallApply",
@@ -51,12 +61,12 @@ for (const downgrade of [
   nodeTest(`compiler inventory rejects effective ${downgrade.option} weakening`, async () => {
     const config: unknown = JSON.parse(mainConfig);
     assert(isRecord(config));
-    assert(isRecord(config.compilerOptions));
+    assert(isRecord(config["compilerOptions"]));
     await inProbe(
       {
         "tsconfig.json": JSON.stringify({
           ...config,
-          compilerOptions: { ...config.compilerOptions, [downgrade.option]: downgrade.value },
+          compilerOptions: { ...config["compilerOptions"], [downgrade.option]: downgrade.value },
         }),
         "src/probe.ts": "export const value = 1;",
       },
