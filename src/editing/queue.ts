@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { addAbortListener } from "node:events";
 import type { BigIntStats } from "node:fs";
 import { lstat, opendir, readlink, realpath } from "node:fs/promises";
@@ -32,6 +33,7 @@ const MAX_LOCK_REFRESHES = 2;
 const createMutationKey = Symbol("create");
 const pendingMutations = new Map<string | symbol, Promise<void>>();
 const caseInsensitiveMounts = new Map<string, boolean>();
+const discoveryMountProbes = new AsyncLocalStorage<Map<string, Promise<boolean | undefined>>>();
 export function setDefaultMutationQueueAdapter(adapter: MutationQueueAdapter | undefined): void {
   defaultQueues = adapter ?? standalone;
 }
@@ -225,12 +227,37 @@ async function mountIsCaseInsensitive(path: string): Promise<boolean> {
     if (cached !== undefined) {
       return cached;
     }
-    const probed = await probeCaseInsensitivity(existing);
-    if (probed === undefined) {
-      return true;
+    const pendingProbes = discoveryMountProbes.getStore();
+    const active = pendingProbes?.get(key);
+    if (active !== undefined) {
+      const shared = await active;
+      if (shared !== undefined) {
+        return shared;
+      }
+      const refreshed = caseInsensitiveMounts.get(key);
+      if (refreshed !== undefined) {
+        return refreshed;
+      }
     }
-    caseInsensitiveMounts.set(key, probed);
-    return probed;
+    const probe = probeCaseInsensitivity(existing)
+      .then(
+        (result) => {
+          if (result !== undefined) {
+            caseInsensitiveMounts.set(key, result);
+          }
+          return result;
+        },
+        () => undefined,
+      )
+      .finally(() => {
+        if (pendingProbes?.get(key) === probe) {
+          pendingProbes.delete(key);
+        }
+      });
+    if (pendingProbes !== undefined && !pendingProbes.has(key)) {
+      pendingProbes.set(key, probe);
+    }
+    return (await probe) ?? true;
   } catch {
     return true;
   }
@@ -247,16 +274,17 @@ export async function normalizeLockKey(path: string): Promise<string> {
   return (await mountIsCaseInsensitive(fullPath)) ? foldLockKey(normalized) : normalized;
 }
 export async function entryMutationQueueKeys(filePath: string): Promise<QueueKeys> {
+  const resolvedPath = operationPath(filePath);
   try {
-    await lstat(filePath);
+    await lstat(resolvedPath);
   } catch (error) {
     if (isMissingPathError(error) && error.code === "ENOENT") {
-      return mutationQueueKeys(filePath);
+      return mutationQueueKeys(resolvedPath);
     }
     throw error;
   }
-  const parent = await nativeRealpath(dirname(filePath));
-  const entryPath = join(parent, basename(filePath));
+  const parent = await nativeRealpath(dirname(resolvedPath));
+  const entryPath = join(parent, basename(resolvedPath));
   const entry = await lstat(entryPath);
   const key = await realpath(entryPath).catch((error: unknown) => {
     // ponytail: Pi resolves queue paths, so unresolvable links share their parent queue.
@@ -331,8 +359,10 @@ export function assertDistinctTargets(
     }
     seen.set(target.targetKey, target.index);
   }
-  for (const [index, target] of targets.entries()) {
-    for (const earlier of targets.slice(0, index)) {
+  for (let index = 0; index < targets.length; index++) {
+    const target = required(targets[index]);
+    for (let earlierIndex = 0; earlierIndex < index; earlierIndex++) {
+      const earlier = required(targets[earlierIndex]);
       rejectAncestorPair(earlier, target);
       rejectAncestorPair(target, earlier);
     }
@@ -383,32 +413,35 @@ export async function registerMutation<T>(
 ): Promise<T> {
   throwIfAborted(signal);
   // Discovery/reservation is ordered, but publication does not block unrelated discovery.
-  const registration = canonicalLockRegistration.then(async () => {
-    throwIfAborted(signal);
-    return await discover();
-  });
-  canonicalLockRegistration = registration.then(ignoreSettlement, ignoreSettlement);
-  let registered: { readonly operation: Promise<T> };
+  const previous = canonicalLockRegistration;
   if (signal === undefined) {
-    registered = await registration;
-  } else {
-    const aborted: PromiseWithResolvers<void> = Promise.withResolvers();
-    using _listener = addAbortListener(signal, () => aborted.resolve());
-    try {
-      registered = await Promise.race([
-        registration,
-        aborted.promise.then(() => {
-          throwIfAborted(signal);
-          return registration;
-        }),
-      ]);
-    } catch (error) {
-      void registration.then(
-        ({ operation }) => operation.catch(ignoreSettlement),
-        ignoreSettlement,
-      );
-      throw error;
-    }
+    const registration = previous.then(() => discoveryMountProbes.run(new Map(), discover));
+    canonicalLockRegistration = registration.then(ignoreSettlement, ignoreSettlement);
+    return await (
+      await registration
+    ).operation;
+  }
+  const aborted: PromiseWithResolvers<void> = Promise.withResolvers();
+  using _listener = addAbortListener(signal, () => aborted.resolve());
+  const abortSignal = aborted.promise.then((): never => {
+    throwIfAborted(signal);
+    throw new Error("Operation aborted");
+  });
+  abortSignal.catch(ignoreSettlement);
+  const registration = previous.then(async () => {
+    throwIfAborted(signal);
+    return await discoveryMountProbes.run(new Map(), discover);
+  });
+  // Keep ordering behind predecessor, but release the global registration turn immediately on abort.
+  canonicalLockRegistration = previous.then(() =>
+    Promise.race([registration, abortSignal]).then(ignoreSettlement, ignoreSettlement),
+  );
+  let registered: { readonly operation: Promise<T> };
+  try {
+    registered = await Promise.race([registration, abortSignal]);
+  } catch (error) {
+    void registration.then(({ operation }) => operation.catch(ignoreSettlement), ignoreSettlement);
+    throw error;
   }
   return await registered.operation;
 }

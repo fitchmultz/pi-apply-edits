@@ -13,12 +13,19 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative as relativePath } from "node:path";
+import { basename, dirname, join, relative as relativePath, sep } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setImmediate as immediate, setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import * as pi from "@earendil-works/pi-coding-agent";
 import { writeFiles, replaceTextInFiles, resolveInputPath } from "../src/apply-edits.ts";
-import { registerMutation, setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
+import { FILE_IO_CONCURRENCY } from "../src/fs/contracts.ts";
+import {
+  assertDistinctTargets,
+  entryMutationQueueKeys,
+  registerMutation,
+  setDefaultMutationQueueAdapter,
+} from "../src/editing/queue.ts";
 
 import { withRacingFileSystem, withRacingEditing } from "./racing.ts";
 import { filePath, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
@@ -1897,3 +1904,477 @@ nodeTest(
     });
   },
 );
+
+nodeTest("resolveFiles bounds concurrency and aborts promptly between windows", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const names = Array.from({ length: 10 }, (_, index) => `file-${index}.txt`);
+    await Promise.all(names.map((name) => writeFile(join(directory, name), "old\n")));
+    const originalRealpath = nodeFs.promises.realpath;
+    const firstResolution = new Set<string>();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const seen = new Set<string>();
+    const controller = new AbortController();
+
+    await withRacingEditing(
+      (mock) => {
+        mock.method(
+          nodeFs.promises,
+          "realpath",
+          async (...args: Readonly<Parameters<typeof originalRealpath>>) => {
+            const name = basename(filePath(args[0]));
+            // Count only the first realpath per target (resolveFiles); host queue adapters such
+            // as withFileMutationQueues may later resolve all queued keys in parallel.
+            if (name.startsWith("file-") && !firstResolution.has(name)) {
+              firstResolution.add(name);
+              inFlight++;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              try {
+                await delay(10);
+                return await originalRealpath(...args);
+              } finally {
+                inFlight--;
+              }
+            }
+            return originalRealpath(...args);
+          },
+        );
+      },
+      async (module) => {
+        const result = await module.writeFiles(
+          {
+            files: names.map((path) => ({ path, content: "new\n", mode: "replace" })),
+            preview: true,
+          },
+          directory,
+        );
+        assert.equal(result.details.error, undefined, result.summary);
+        assert.equal(firstResolution.size, names.length);
+        assert(
+          maxInFlight > 0 && maxInFlight <= FILE_IO_CONCURRENCY,
+          `expected 1..${FILE_IO_CONCURRENCY} concurrent resolutions, saw ${maxInFlight}`,
+        );
+      },
+    );
+
+    await withRacingEditing(
+      (mock) => {
+        mock.method(
+          nodeFs.promises,
+          "realpath",
+          async (...args: Readonly<Parameters<typeof originalRealpath>>) => {
+            const name = basename(filePath(args[0]));
+            if (name.startsWith("file-")) {
+              seen.add(name);
+              if (name === "file-0.txt") {
+                controller.abort();
+              }
+            }
+            return originalRealpath(...args);
+          },
+        );
+      },
+      async (module) => {
+        const aborted = await module.writeFiles(
+          {
+            files: names.map((path) => ({ path, content: "aborted\n", mode: "replace" })),
+          },
+          directory,
+          controller.signal,
+        );
+        assert.match(aborted.details.error ?? "", /Operation aborted/);
+        assert.equal(
+          aborted.details.files.every((file) => file.status === "unattempted"),
+          true,
+        );
+        assert(
+          !seen.has("file-9.txt"),
+          `expected abort before later resolution windows, saw: ${[...seen].join(", ")}`,
+        );
+      },
+    );
+  });
+});
+
+nodeTest(
+  "aborting a batch stalled in discovery realpath releases the global registration queue immediately",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const stalled = join(directory, "stalled.txt");
+      const other = join(directory, "other.txt");
+      await Promise.all([writeFile(stalled, "old\n"), writeFile(other, "before\n")]);
+      const originalRealpath = nodeFs.promises.realpath;
+      const enteredStalled: PromiseWithResolvers<void> = Promise.withResolvers();
+      const releaseStalled: PromiseWithResolvers<void> = Promise.withResolvers();
+      let held = false;
+
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "realpath",
+            async (...args: Readonly<Parameters<typeof originalRealpath>>) => {
+              if (!held && basename(filePath(args[0])) === "stalled.txt") {
+                held = true;
+                enteredStalled.resolve();
+                await releaseStalled.promise;
+              }
+              return originalRealpath(...args);
+            },
+          );
+        },
+        async (module) => {
+          const controller = new AbortController();
+          const first = module.writeFiles(
+            { files: [{ path: "stalled.txt", content: "aborted\n", mode: "replace" }] },
+            directory,
+            controller.signal,
+          );
+          try {
+            await withTimeout(enteredStalled.promise, "first batch reaches stalled realpath");
+            controller.abort();
+            const aborted = await withTimeout(first, "aborted batch exits while realpath stalls");
+            assert.match(aborted.details.error ?? "", /Operation aborted/);
+            assert.equal(aborted.details.files[0]?.status, "unattempted");
+
+            // While the aborted batch's realpath is STILL pending, an unrelated write must complete.
+            const unrelated = await withTimeout(
+              module.writeFiles(
+                { files: [{ path: "other.txt", content: "after\n", mode: "replace" }] },
+                directory,
+              ),
+              "unrelated write must not block behind stalled aborted discovery",
+            );
+            assert.equal(unrelated.details.error, undefined, unrelated.summary);
+            assert.equal(await readFile(other, "utf8"), "after\n");
+          } finally {
+            releaseStalled.resolve();
+          }
+          await immediate();
+          assert.equal(await readFile(stalled, "utf8"), "old\n");
+        },
+      );
+    });
+  },
+);
+
+nodeTest("entryMutationQueueKeys normalizes relative and file URL symlink paths", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const target = join(directory, "target.txt");
+    const linkPath = join(directory, "alias.txt");
+    const danglingPath = join(directory, "dangling.txt");
+    await writeFile(target, "content\n");
+    await symlink("target.txt", linkPath);
+    await symlink("absent.txt", danglingPath);
+
+    const expectedLink = await entryMutationQueueKeys(linkPath);
+    const fromLinkUrl = await entryMutationQueueKeys(pathToFileURL(linkPath).href);
+    const fromLinkRelative = await entryMutationQueueKeys(relativePath(process.cwd(), linkPath));
+    assert.deepEqual(fromLinkUrl, expectedLink);
+    assert.deepEqual(fromLinkRelative, expectedLink);
+    assert.notEqual(fromLinkUrl.targetKey, (await entryMutationQueueKeys(target)).targetKey);
+
+    const expectedDangling = await entryMutationQueueKeys(danglingPath);
+    const fromDanglingUrl = await entryMutationQueueKeys(pathToFileURL(danglingPath).href);
+    assert.deepEqual(fromDanglingUrl, expectedDangling);
+  });
+});
+
+nodeTest(
+  "mountIsCaseInsensitive coalesces concurrent in-flight probes per device",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    await inTemporaryDirectory(async (directory) => {
+      const canonical = await realpath(directory);
+      if (!(await caseInsensitiveDirectory(canonical))) {
+        t.skip("Requires a case-insensitive filesystem");
+        return;
+      }
+      const subDir = join(canonical, "CoalesceProbe");
+      await mkdir(subDir);
+      const flipped = join(canonical, "coalesceProbe");
+      const originalLstat = nodeFs.promises.lstat;
+      let probeCalls = 0;
+
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "lstat",
+            async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+              if (filePath(args[0]) === flipped) {
+                probeCalls++;
+                await delay(20);
+              }
+              return originalLstat(...args);
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.writeFiles(
+            {
+              files: Array.from({ length: FILE_IO_CONCURRENCY }, (_, index) => ({
+                path: join(subDir, `missing-${index}.txt`),
+                content: `${index}\n`,
+                mode: "create" as const,
+              })),
+              preview: true,
+            },
+            canonical,
+          );
+          assert.equal(result.details.error, undefined, result.summary);
+          assert.equal(probeCalls, 1);
+        },
+      );
+    });
+  },
+);
+
+nodeTest(
+  "mountIsCaseInsensitive does not share a failed mount-root probe across independent directories",
+  { skip: process.platform !== "darwin" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const canonical = await realpath(directory);
+      const mountRoot = join(canonical, "mount-root");
+      const numericDir = join(mountRoot, "123");
+      const stableDir = join(mountRoot, "stable");
+      const flippedStable = join(mountRoot, "Stable");
+      await mkdir(numericDir, { recursive: true });
+      await mkdir(stableDir, { recursive: true });
+
+      const originalLstat = nodeFs.promises.lstat;
+      const originalOpendir = nodeFs.promises.opendir;
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "lstat",
+            async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+              const target = filePath(args[0]);
+              // Simulate a case-sensitive mount for the readable nested directory.
+              if (target === flippedStable) {
+                throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+              }
+              const stats = await originalLstat(...args);
+              // Give canonical a different dev so mountRoot is probed as a mount root.
+              if (target === canonical) {
+                return new Proxy(stats, {
+                  get(obj, property, receiver) {
+                    if (property === "dev") {
+                      return typeof obj.dev === "bigint" ? obj.dev + 1n : obj.dev + 1;
+                    }
+                    const value: unknown = Reflect.get(obj, property, receiver);
+                    return value;
+                  },
+                });
+              }
+              return stats;
+            },
+          );
+          mock.method(
+            nodeFs.promises,
+            "opendir",
+            async (...args: Readonly<Parameters<typeof originalOpendir>>) => {
+              if (filePath(args[0]) === mountRoot) {
+                // Delay so sibling targets join the in-flight probe before EACCES occurs.
+                await delay(20);
+                throw Object.assign(new Error("EACCES: search-only mount root"), {
+                  code: "EACCES",
+                });
+              }
+              return originalOpendir(...args);
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.writeFiles(
+            {
+              files: [
+                { path: join(numericDir, "only-digits.txt"), content: "0\n", mode: "create" },
+                { path: join(stableDir, "Target"), content: "1\n", mode: "create" },
+                { path: join(stableDir, "target"), content: "2\n", mode: "create" },
+              ],
+              preview: true,
+            },
+            canonical,
+          );
+          assert.equal(result.details.error, undefined, result.summary);
+        },
+      );
+    });
+  },
+);
+
+nodeTest(
+  "aborting a batch stalled in mount case-sensitivity probe does not block a sibling write on the same device",
+  { skip: process.platform !== "darwin" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const canonical = await realpath(directory);
+      const stalledDir = join(canonical, "StalledProbe");
+      const otherDir = join(canonical, "OtherDir");
+      const otherFile = join(otherDir, "sibling.txt");
+      await mkdir(stalledDir);
+      await mkdir(otherDir);
+      await writeFile(otherFile, "before\n");
+
+      const flippedStalled = join(canonical, "stalledProbe");
+      const originalLstat = nodeFs.promises.lstat;
+      const probeEntered: PromiseWithResolvers<void> = Promise.withResolvers();
+      const releaseProbe: PromiseWithResolvers<void> = Promise.withResolvers();
+      let held = false;
+
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "lstat",
+            async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+              if (!held && filePath(args[0]) === flippedStalled) {
+                held = true;
+                probeEntered.resolve();
+                await releaseProbe.promise;
+              }
+              return originalLstat(...args);
+            },
+          );
+        },
+        async (module) => {
+          const controller = new AbortController();
+          const first = module.writeFiles(
+            {
+              files: [{ path: join(stalledDir, "aborted.txt"), content: "x\n", mode: "create" }],
+            },
+            canonical,
+            controller.signal,
+          );
+          try {
+            await withTimeout(probeEntered.promise, "first batch enters mount case probe");
+            controller.abort();
+            const aborted = await withTimeout(
+              first,
+              "aborted batch exits while mount case probe stalls",
+            );
+            assert.match(aborted.details.error ?? "", /Operation aborted/);
+            assert.equal(aborted.details.files[0]?.status, "unattempted");
+
+            // While the aborted batch's mount probe is STILL pending, a sibling write on the
+            // same device must run its own probe and complete immediately.
+            const sibling = await withTimeout(
+              module.writeFiles(
+                { files: [{ path: otherFile, content: "after\n", mode: "replace" }] },
+                canonical,
+              ),
+              "sibling write on the same device must not await an abandoned mount probe",
+            );
+            assert.equal(sibling.details.error, undefined, sibling.summary);
+            assert.equal(await readFile(otherFile, "utf8"), "after\n");
+          } finally {
+            releaseProbe.resolve();
+          }
+          await immediate();
+          await assert.rejects(lstat(join(stalledDir, "aborted.txt")), /ENOENT/);
+        },
+      );
+    });
+  },
+);
+
+nodeTest("assertDistinctTargets handles interlopers, roots, and respellings", () => {
+  const root = process.platform === "win32" ? "C:\\" : sep;
+  const key = (...parts: string[]) => join(root, ...parts);
+  const target = (targetKey: string, index: number) => ({
+    inputPath: targetKey,
+    targetKey,
+    queueKeys: [targetKey],
+    needsCreateLock: false,
+    index,
+  });
+
+  // Multiple interlopers whose char codes sort before sep.
+  assert.throws(
+    () =>
+      assertDistinctTargets([
+        target(key("d", "a"), 0),
+        target(key("d", "a-"), 1),
+        target(key("d", "a--"), 2),
+        target(key("d", "a-0"), 3),
+        target(key("d", "a."), 4),
+        target(key("d", "a", "x"), 5),
+      ]),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert(
+        error.message.includes(
+          `files[5] (${key("d", "a", "x")}) is nested under files[0] (${key("d", "a")})`,
+        ),
+        error.message,
+      );
+      return true;
+    },
+  );
+
+  // Child listed before parent.
+  assert.throws(
+    () => assertDistinctTargets([target(key("d", "a", "x"), 0), target(key("d", "a"), 1)]),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert(
+        error.message.includes(
+          `files[0] (${key("d", "a", "x")}) is nested under files[1] (${key("d", "a")})`,
+        ),
+        error.message,
+      );
+      return true;
+    },
+  );
+
+  // Root ancestor conflict.
+  assert.throws(
+    () => assertDistinctTargets([target(root, 0), target(key("file"), 1)]),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert(
+        error.message.includes(`files[1] (${key("file")}) is nested under files[0] (${root})`),
+        error.message,
+      );
+      return true;
+    },
+  );
+
+  // Same-index respelling is allowed alongside disjoint siblings, but still catches nested children.
+  assertDistinctTargets([
+    target(key("d", "a"), 0),
+    target(key("d", "a"), 0),
+    target(key("d", "a-"), 1),
+    target(key("d", "b"), 2),
+  ]);
+  assert.throws(
+    () =>
+      assertDistinctTargets([
+        target(key("d", "a"), 0),
+        target(key("d", "a"), 0),
+        target(key("d", "a", "child"), 1),
+      ]),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert(
+        error.message.includes(
+          `files[1] (${key("d", "a", "child")}) is nested under files[0] (${key("d", "a")})`,
+        ),
+        error.message,
+      );
+      return true;
+    },
+  );
+
+  // Disjoint sibling prefixes pass without false positives.
+  assertDistinctTargets(
+    Array.from({ length: 128 }, (_, index) => target(key("d", `a-${index}`), index)).concat([
+      target(key("d", "a"), 128),
+      target(key("d", "a0"), 129),
+      target(key("d", "ab"), 130),
+    ]),
+  );
+});

@@ -378,7 +378,7 @@ export function normalizeStructuredArray(
     }
   }
   if (Array.isArray(resolved)) {
-    return resolved.map((item: unknown) => item);
+    return Array.from<unknown>(resolved);
   }
   return isItem(resolved) ? [resolved] : undefined;
 }
@@ -525,6 +525,9 @@ export function editingGuideline(writers: readonly string[], model: string, grep
   }
   if (writers.includes("write_files")) {
     choices.push("write_files for whole files");
+  }
+  if (choices.length === 0) {
+    return "";
   }
   const locate = grep ? "Locate edits with grep context before full reads. " : "";
   const lead = gemini
@@ -673,12 +676,21 @@ function previewPrefix(
       continue;
     }
     for (const part of [parts.length === 0 ? "" : "\n", file.path, "\n", file.diff]) {
-      const chunk = part.slice(0, remaining);
-      parts.push(chunk);
-      remaining -= chunk.length;
-      if (remaining <= 0) {
-        return { text: parts.join(""), clipped: true };
+      if (part.length < remaining) {
+        parts.push(part);
+        remaining -= part.length;
+        continue;
       }
+      let end = remaining;
+      if (end > 0 && end < part.length) {
+        const high = part.charCodeAt(end - 1);
+        const low = part.charCodeAt(end);
+        if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) {
+          end--;
+        }
+      }
+      parts.push(part.slice(0, end));
+      return { text: parts.join(""), clipped: true };
     }
   }
   return { text: parts.join(""), clipped: false };
@@ -691,9 +703,13 @@ function formatPreviewDiff(
   if (result.details.preview !== true) {
     return undefined;
   }
-  const maxBytes = options?.maxPreviewBytes ?? DEFAULT_MAX_PREVIEW_BYTES;
+  const maxBytes = Math.max(0, options?.maxPreviewBytes ?? DEFAULT_MAX_PREVIEW_BYTES);
+  const hasTruncatedFile = result.details.files.some((file) => file.diffTruncated);
   const prefix = previewPrefix(result.details.files, maxBytes);
   if (prefix.text.length === 0) {
+    if (prefix.clipped || hasTruncatedFile) {
+      return { text: PREVIEW_TRUNCATION_FOOTER.trimStart(), truncated: true };
+    }
     return undefined;
   }
   let preview: PreviewTruncationResult;
@@ -707,7 +723,7 @@ function formatPreviewDiff(
   const contentTruncated = preview.truncated || prefix.clipped;
   return {
     text: preview.content + (contentTruncated ? PREVIEW_TRUNCATION_FOOTER : ""),
-    truncated: contentTruncated || result.details.files.some((file) => file.diffTruncated),
+    truncated: contentTruncated || hasTruncatedFile,
   };
 }
 

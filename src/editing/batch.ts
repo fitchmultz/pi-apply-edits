@@ -270,21 +270,31 @@ class EditingBatch {
     } else {
       reason = stripNoWritesSuffix(errorMessage(error));
     }
-    return this.receipts.failure(`files[${index}]: ${reason} No changes were written.`);
+    const trimmed = reason.trim();
+    const punctuated =
+      trimmed.length === 0
+        ? "No changes were written."
+        : `${/[.!?]$/u.test(trimmed) ? trimmed : `${trimmed}.`} No changes were written.`;
+    return this.receipts.failure(`files[${index}]: ${punctuated}`);
   }
   private async resolveTarget(
     path: string,
     index: number,
     queueKeys: typeof mutationQueueKeys,
   ): Promise<QueueTarget> {
+    throwIfAborted(this.options.signal);
     let inputPath = path;
+    let keys: Awaited<ReturnType<typeof mutationQueueKeys>>;
     try {
       inputPath = resolveInputPath(path, this.options.cwd);
       validateText(inputPath, "path");
-      return { inputPath, ...(await queueKeys(inputPath)), index };
+      keys = await queueKeys(inputPath);
     } catch (error) {
+      throwIfAborted(this.options.signal);
       throw this.resolutionFailure(error, inputPath, index);
     }
+    throwIfAborted(this.options.signal);
+    return { inputPath, ...keys, index };
   }
   private async resolveFile(file: MutationInput, index: number): Promise<ResolvedMutation> {
     const source = this.resolveTarget(
@@ -303,9 +313,18 @@ class EditingBatch {
     return { file, ...target, destination };
   }
   private async resolveFiles(): Promise<ResolvedBatch> {
-    const resolved = await Promise.all(
-      this.files.map((file, index) => this.resolveFile(file, index)),
-    );
+    const resolved: ResolvedMutation[] = [];
+    for (let start = 0; start < this.files.length; start += FILE_IO_CONCURRENCY) {
+      throwIfAborted(this.options.signal);
+      const window = this.files.slice(start, start + FILE_IO_CONCURRENCY);
+      const outcomes = await Promise.all(
+        window.map((file, offset) => this.resolveFile(file, start + offset)),
+      );
+      for (const outcome of outcomes) {
+        resolved.push(outcome);
+      }
+    }
+    throwIfAborted(this.options.signal);
     const targets = resolved.flatMap((item) =>
       item.destination === undefined ? [item] : [item, item.destination],
     );
@@ -314,6 +333,7 @@ class EditingBatch {
   }
   async register(): Promise<{ readonly operation: Promise<EditingExecution> }> {
     this.resolved = await this.resolveFiles();
+    throwIfAborted(this.options.signal);
     return {
       operation: withMutationLocks(
         this.resolved.targets,
@@ -579,15 +599,16 @@ class EditingBatch {
   }
   /** The reserved targets are disjoint. Only private staging can get ahead of publication. */
   private fillReplacements(plans: ReadonlyMap<number, PlannedEntry>, index: number): void {
-    for (let next = index; next < index + FILE_IO_CONCURRENCY; next++) {
+    let filled = 0;
+    for (let next = index; next < this.files.length && filled < FILE_IO_CONCURRENCY; next++) {
       const plan = plans.get(next)?.plan;
-      if (
-        plan?.operation !== "edit" &&
-        plan?.operation !== "rewrite" &&
-        plan?.operation !== "patch"
-      ) {
+      if (plan === undefined || plan.operation === "no_change") {
+        continue;
+      }
+      if (plan.operation !== "edit" && plan.operation !== "rewrite" && plan.operation !== "patch") {
         break;
       }
+      filled++;
       if (!this.replacements.has(next)) {
         const pending = prepareReplacement(plan.snapshot, plan.nextBytes, this.options.signal, {
           deferParentSync: (directory) => this.parents.register(directory, next),
@@ -617,6 +638,17 @@ class EditingBatch {
     }
     if (this.files.length === 1) {
       throwIfAborted(signal);
+      if (plan.operation === "edit" || plan.operation === "rewrite" || plan.operation === "patch") {
+        const prepared = await prepareReplacement(plan.snapshot, plan.nextBytes, signal);
+        try {
+          throwIfAborted(signal);
+        } catch (error) {
+          this.replacements.set(index, Promise.resolve({ prepared }));
+          throw error;
+        }
+        this.publicationStarted = true;
+        return prepared.publish();
+      }
       this.publicationStarted = true;
       return commitPlannedMutation(plan, signal);
     }

@@ -16,8 +16,9 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
   applyPatchToFiles,
@@ -29,8 +30,32 @@ import {
   type ReplaceTextRequest,
   type TargetedEdit,
 } from "../src/apply-edits.ts";
-import type { ReadonlyApplyEditsBatchDetails } from "../src/editing/contracts.ts";
-import { unreachedMutations } from "../src/editing/receipts.ts";
+import {
+  PublicationError,
+  errorMessage,
+  type MutationInput,
+  type ReadonlyApplyEditsBatchDetails,
+  type ReadonlyEditingExecution,
+} from "../src/editing/contracts.ts";
+import { executeFileBatch } from "../src/editing/batch.ts";
+import {
+  BatchPublicationError,
+  BatchReceipts,
+  failedExecution,
+  joinWarnings,
+  stripNoWritesSuffix,
+  unreachedMutations,
+  type ReceiptPlan,
+} from "../src/editing/receipts.ts";
+import {
+  editingGuideline,
+  formatEditingReceipt,
+  normalizeStructuredArray,
+  prepareReplaceTextArguments,
+  prepareWriteFilesArguments,
+} from "../src/editing/schemas.ts";
+import { validateBatch } from "../src/editing/validation.ts";
+import { MAX_CHUNKS } from "../src/patch/source.ts";
 import { createEditingTools } from "../src/tools.ts";
 import { toolResult } from "../src/tool-results.ts";
 
@@ -2356,5 +2381,568 @@ nodeTest(
       );
       assert.equal(await readFile(path, "utf8"), "original\n");
     });
+  },
+);
+
+nodeTest("unreachedMutations and executeFileBatch guard malformed runtime inputs", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const parseReceipt = (raw: unknown): { error: string; files: unknown[] } => {
+      assert(typeof raw === "object" && raw !== null && "details" in raw);
+      const { details } = raw;
+      assert(typeof details === "object" && details !== null && "error" in details);
+      assert(typeof details.error === "string");
+      assert("files" in details && Array.isArray(details.files));
+      return { error: details.error, files: details.files };
+    };
+
+    for (const nonArray of [null, undefined, "files", 42, { length: 1 }]) {
+      const recovered: unknown = Reflect.apply(unreachedMutations, undefined, [nonArray]);
+      assert.deepEqual(recovered, []);
+      const rawReceipt: unknown = await Reflect.apply(executeFileBatch, undefined, [
+        nonArray,
+        { cwd: directory, preview: false },
+      ]);
+      const receipt = parseReceipt(rawReceipt);
+      assert.match(receipt.error, /files must be an array/);
+      assert.deepEqual(receipt.files, []);
+    }
+
+    const malformed = [
+      { kind: "unknown", path: "skip.txt" },
+      { path: "missing-kind.txt" },
+      { kind: "patch", path: "null-patch.txt", patch: null },
+      { kind: "patch", path: "bad-chunks.txt", patch: { path: "bad-chunks.txt", chunks: "nope" } },
+      { kind: "write", path: "invalid-mode.txt", mode: "invalid", content: "x" },
+      { kind: "write", path: "create-mode.txt", mode: "create", content: "x" },
+    ];
+    const recovered: unknown = Reflect.apply(unreachedMutations, undefined, [malformed]);
+    assert.deepEqual(recovered, [
+      { path: "null-patch.txt", operation: "patch", editsRequested: 1 },
+      { path: "bad-chunks.txt", operation: "patch", editsRequested: 1 },
+      { path: "invalid-mode.txt", operation: "rewrite", editsRequested: 1 },
+      { path: "create-mode.txt", operation: "create", editsRequested: 1 },
+    ]);
+
+    const rawBatch: unknown = await Reflect.apply(executeFileBatch, undefined, [
+      malformed,
+      { cwd: directory, preview: false },
+    ]);
+    const batchResult = parseReceipt(rawBatch);
+    assert.match(batchResult.error, /kind must be/);
+    const rows = batchResult.files.map((file: unknown) => {
+      assert(typeof file === "object" && file !== null);
+      const path = "path" in file ? file.path : undefined;
+      const operation = "operation" in file ? file.operation : undefined;
+      const status = "status" in file ? file.status : undefined;
+      assert(
+        typeof path === "string" && typeof operation === "string" && typeof status === "string",
+      );
+      return [basename(path), operation, status];
+    });
+    assert.deepEqual(rows, [
+      ["null-patch.txt", "patch", "unattempted"],
+      ["bad-chunks.txt", "patch", "unattempted"],
+      ["invalid-mode.txt", "rewrite", "unattempted"],
+      ["create-mode.txt", "create", "unattempted"],
+    ]);
+  });
+});
+
+nodeTest(
+  "validateBatch rejects non-arrays, array edits, unknown kinds, and malformed patches",
+  () => {
+    for (const nonArray of [null, undefined, "abc", { length: 1 }]) {
+      assert.throws(
+        () => Reflect.apply(validateBatch, undefined, [nonArray]),
+        /files must be an array/,
+      );
+    }
+
+    assert.throws(
+      () =>
+        Reflect.apply(validateBatch, undefined, [[{ kind: "edit", path: "a.txt", edits: [[]] }]]),
+      /edits\[0\] must be an object/,
+    );
+
+    assert.throws(
+      () => Reflect.apply(validateBatch, undefined, [[{ kind: "bogus", path: "a.txt" }]]),
+      /files\[0\]: kind must be "edit", "write", "patch", or "delete"/,
+    );
+
+    const invalidPatches: readonly [unknown, RegExp][] = [
+      [null, /patch must be an object/],
+      [[], /patch must be an object/],
+      [{ path: "", chunks: [] }, /path must be a non-empty string/],
+      [{ path: "a\0b", chunks: [] }, /NUL bytes/],
+      [{ path: "a.txt", chunks: "not-array" }, /patch\.chunks must be an array/],
+      [
+        {
+          path: "a.txt",
+          chunks: Array.from({ length: MAX_CHUNKS + 1 }, () => ({
+            anchors: [],
+            lines: [],
+            endOfFile: false,
+          })),
+        },
+        new RegExp(`cannot contain more than ${MAX_CHUNKS}`),
+      ],
+      [{ path: "a.txt", chunks: [], moveTo: "" }, /path must be a non-empty string/],
+      [{ path: "a.txt", chunks: [], moveTo: "dest\0x" }, /NUL bytes/],
+    ];
+    for (const [patch, expected] of invalidPatches) {
+      assert.throws(
+        () => Reflect.apply(validateBatch, undefined, [[{ kind: "patch", path: "a.txt", patch }]]),
+        expected,
+      );
+    }
+
+    const validMove: MutationInput = {
+      kind: "patch",
+      path: "a.txt",
+      patch: { kind: "update", path: "a.txt", moveTo: "b.txt", chunks: [] },
+    };
+    validateBatch([validMove]);
+  },
+);
+
+nodeTest("stripNoWritesSuffix and joinWarnings handle CRLF, standalone, and blank entries", () => {
+  assert.equal(stripNoWritesSuffix("No changes were written."), "");
+  assert.equal(stripNoWritesSuffix("Failed.\r\nNo changes were written."), "Failed.");
+  assert.equal(stripNoWritesSuffix("Failed.\nNo changes were written."), "Failed.");
+  assert.equal(stripNoWritesSuffix("Failed. No changes were written."), "Failed.");
+
+  assert.equal(joinWarnings(["", "   ", "\t\n"]), "");
+  assert.equal(joinWarnings(["  ", "first", "", "second!"]), "first. second!");
+});
+
+nodeTest(
+  "partially committed move warnings surface and deduplicate after punctuation normalization",
+  () => {
+    const cwd = "/work";
+    const source = "/work/lower.txt";
+    const destination = "/work/LOWER.txt";
+    const inputs: readonly MutationInput[] = [
+      {
+        kind: "patch",
+        path: "lower.txt",
+        patch: { kind: "update", path: "lower.txt", moveTo: "LOWER.txt", chunks: [] },
+      },
+    ];
+    const plan: ReceiptPlan = {
+      inputPath: source,
+      displayPath: "lower.txt",
+      operation: "move",
+      matches: [],
+      bytesBefore: 4,
+      bytesAfter: 4,
+      committedPaths: [source, destination],
+      moveTo: destination,
+    };
+    const receipts = new BatchReceipts(inputs, cwd, false, (path) => join(cwd, path));
+    receipts.warnings(0, ["  parent sync failed  ", "   "]);
+    const publishError = new PublicationError(
+      "rename failed",
+      [source],
+      [destination, destination],
+    );
+    const failure = receipts.publicationFailure(publishError, 0, [0], new Map([[0, plan]]));
+
+    assert.deepEqual(receipts.completedWarnings(), ["  parent sync failed  ", "   "]);
+    assert.doesNotMatch(failure.message, /Earlier warnings from completed files/);
+    assert.match(
+      failure.message,
+      /\nWarnings from partially committed files: parent sync failed\.$/,
+    );
+    assert.equal(
+      failure.message.split("\n").find((line) => line.startsWith("Uncertain paths:")),
+      `Uncertain paths: ${destination}`,
+    );
+
+    // failedExecution must not append a duplicate warning when message already includes it normalized.
+    const executed = failedExecution(failure, false, [], cwd);
+    assert.equal(executed.summary.split("parent sync failed.").length - 1, 1);
+    assert.doesNotMatch(executed.summary, /\n\nWarnings:/);
+
+    // When a BatchPublicationError message omits the warning, failedExecution surfaces it once.
+    const bareFailure = new BatchPublicationError(
+      "rename failed",
+      failure.details,
+      failure.partiallyCommittedMoves,
+    );
+    const bareExecuted = failedExecution(bareFailure, false, [], cwd);
+    assert.match(bareExecuted.summary, /\n\nWarnings: parent sync failed\.$/);
+  },
+);
+
+nodeTest("publicationFailure annotates unchanged completed files", () => {
+  const cwd = "/work";
+  const inputs: readonly MutationInput[] = [
+    { kind: "write", path: "same.txt", content: "x\n", mode: "replace" },
+    { kind: "write", path: "fail.txt", content: "y\n", mode: "replace" },
+  ];
+  const plans = new Map<number, ReceiptPlan>([
+    [
+      0,
+      {
+        inputPath: "/work/same.txt",
+        displayPath: "same.txt",
+        operation: "no_change",
+        matches: [],
+        bytesBefore: 2,
+        bytesAfter: 2,
+        committedPaths: ["/work/same.txt"],
+      },
+    ],
+    [
+      1,
+      {
+        inputPath: "/work/fail.txt",
+        displayPath: "fail.txt",
+        operation: "rewrite",
+        matches: [],
+        bytesBefore: 2,
+        bytesAfter: 2,
+        committedPaths: ["/work/fail.txt"],
+      },
+    ],
+  ]);
+  const receipts = new BatchReceipts(inputs, cwd, false, (path) => join(cwd, path));
+  const unchangedPlan = plans.get(0);
+  assert(unchangedPlan !== undefined);
+  receipts.complete(0, unchangedPlan);
+  const failure = receipts.publicationFailure(new Error("commit failed"), 1, [1], plans);
+  assert.match(failure.message, /Completed: same\.txt \(unchanged\)\n/);
+  assert.match(failure.message, /Failed or uncertain: fail\.txt\n/);
+});
+
+nodeTest(
+  "single-file pre-commit replacement preparation failure does not claim publication started",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const target = join(directory, "single.txt");
+      await writeFile(target, "before\n");
+      const originalMkdir = nodeFs.promises.mkdir;
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "mkdir",
+            async (...args: Readonly<Parameters<typeof originalMkdir>>) => {
+              if (basename(filePath(args[0])).startsWith(".pi-apply-edits-")) {
+                throw Object.assign(new Error("forced staging failure"), { code: "EACCES" });
+              }
+              return originalMkdir(...args);
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.writeFiles(
+            { files: [{ path: "single.txt", content: "after\n", mode: "replace" }] },
+            directory,
+          );
+          assert.match(result.details.error ?? "", /^files\[0\]: .*No changes were written\.$/);
+          assert.doesNotMatch(result.details.error ?? "", /failed while publishing after 0/);
+          assert.deepEqual(result.details.modifiedFiles, []);
+          assert.deepEqual(
+            result.details.files.map((file) => file.status),
+            ["failed"],
+          );
+        },
+      );
+      assert.equal(await readFile(target, "utf8"), "before\n");
+    });
+  },
+);
+
+nodeTest(
+  "resolutionFailure punctuates unpunctuated reasons without duplicating the no-writes suffix",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const badUrl = `${pathToFileURL(join(directory, "bad")).href}%00name`;
+      const nulResult = await writeFiles(
+        { files: [{ path: badUrl, mode: "create", content: "x\n" }] },
+        directory,
+      );
+      assert.equal(
+        nulResult.details.error,
+        "files[0]: path cannot contain NUL bytes. No changes were written.",
+      );
+
+      await writeFile(join(directory, "plain.txt"), "old\n");
+      const originalRealpath = nodeFs.promises.realpath;
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "realpath",
+            async (...args: Readonly<Parameters<typeof originalRealpath>>) => {
+              if (basename(filePath(args[0])) === "plain.txt") {
+                throw new Error("No changes were written.");
+              }
+              return originalRealpath(...args);
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.writeFiles(
+            { files: [{ path: "plain.txt", mode: "replace", content: "new\n" }] },
+            directory,
+          );
+          assert.equal(result.details.error, "files[0]: No changes were written.");
+        },
+      );
+    });
+  },
+);
+
+nodeTest(
+  "fillReplacements continues past no_change and failed plans while respecting create barriers",
+  { skip: process.platform === "android" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const canonical = await realpath(directory);
+      const dirA = join(canonical, "dir-a");
+      const dirB = join(canonical, "dir-b");
+      const dirC = join(canonical, "dir-c");
+      await Promise.all([dirA, dirB, dirC].map((dir) => mkdir(dir)));
+      await Promise.all([
+        writeFile(join(dirA, "a.txt"), "old\n"),
+        writeFile(join(dirB, "same.txt"), "same\n"),
+        writeFile(join(dirC, "c.txt"), "old\n"),
+      ]);
+
+      const originalMkdir = nodeFs.promises.mkdir;
+      let holdA: PromiseWithResolvers<void> | undefined;
+      let stagedA: PromiseWithResolvers<void> | undefined;
+      let stagedC: PromiseWithResolvers<void> | undefined;
+      let dirCStaged = false;
+
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "mkdir",
+            async (...args: Readonly<Parameters<typeof originalMkdir>>) => {
+              const target = filePath(args[0]);
+              const parent = dirname(target);
+              if (basename(target).startsWith(".pi-apply-edits-")) {
+                if (parent === dirA && holdA !== undefined) {
+                  stagedA?.resolve();
+                  await holdA.promise;
+                } else if (parent === dirC) {
+                  dirCStaged = true;
+                  stagedC?.resolve();
+                }
+              }
+              return originalMkdir(...args);
+            },
+          );
+        },
+        async (module) => {
+          const waitFor = async (promise: Promise<void>, label: string): Promise<void> => {
+            const timeout = new AbortController();
+            try {
+              await Promise.race([
+                promise,
+                delay(3000, undefined, { signal: timeout.signal }).then(() => {
+                  throw new Error(`timeout: ${label}`);
+                }),
+              ]);
+            } finally {
+              timeout.abort();
+            }
+          };
+
+          // 1. no_change slot between two replacements: c.txt enters staging while a.txt is gated.
+          holdA = Promise.withResolvers();
+          stagedC = Promise.withResolvers();
+          const withNoChange = module.writeFiles(
+            {
+              files: [
+                { path: "dir-a/a.txt", content: "new-a\n", mode: "replace" },
+                { path: "dir-b/same.txt", content: "same\n", mode: "replace" },
+                { path: "dir-c/c.txt", content: "new-c\n", mode: "replace" },
+              ],
+            },
+            canonical,
+          );
+          try {
+            await waitFor(stagedC.promise, "c.txt must stage speculatively past no_change");
+          } finally {
+            holdA.resolve();
+          }
+          const noChangeResult = await withNoChange;
+          assert.equal(noChangeResult.details.error, undefined, noChangeResult.summary);
+
+          // 2. Failed plan slot (undefined in plans) between two replacements: c.txt still stages.
+          holdA = Promise.withResolvers();
+          stagedC = Promise.withResolvers();
+          const withFailedPlan = module.writeFiles(
+            {
+              files: [
+                { path: "dir-a/a.txt", content: "failed-plan-a\n", mode: "replace" },
+                { path: "dir-b/missing.txt", content: "nope\n", mode: "replace" },
+                { path: "dir-c/c.txt", content: "failed-plan-c\n", mode: "replace" },
+              ],
+            },
+            canonical,
+          );
+          try {
+            await waitFor(stagedC.promise, "c.txt must stage speculatively past failed plan");
+          } finally {
+            holdA.resolve();
+          }
+          const failedPlanResult = await withFailedPlan;
+          assert.match(failedPlanResult.details.error ?? "", /Applied 2\/3 files/);
+
+          // 3. Create barrier between two replacements: c.txt must NOT stage while a.txt is gated.
+          holdA = Promise.withResolvers();
+          stagedA = Promise.withResolvers();
+          stagedC = undefined;
+          dirCStaged = false;
+          const withBarrier = module.writeFiles(
+            {
+              files: [
+                { path: "dir-a/a.txt", content: "barrier-a\n", mode: "replace" },
+                { path: "dir-b/created.txt", content: "created\n", mode: "create" },
+                { path: "dir-c/c.txt", content: "barrier-c\n", mode: "replace" },
+              ],
+            },
+            canonical,
+          );
+          try {
+            await waitFor(stagedA.promise, "a.txt reaches staging");
+            await delay(30);
+            assert.equal(dirCStaged, false, "create barrier must block speculative staging");
+          } finally {
+            holdA.resolve();
+          }
+          const barrierResult = await withBarrier;
+          assert.equal(barrierResult.details.error, undefined, barrierResult.summary);
+          assert.equal(dirCStaged, true);
+        },
+      );
+      assert.equal(await readFile(join(dirA, "a.txt"), "utf8"), "barrier-a\n");
+      assert.equal(await readFile(join(dirC, "c.txt"), "utf8"), "barrier-c\n");
+      assert.equal(await readFile(join(dirB, "created.txt"), "utf8"), "created\n");
+    });
+  },
+);
+
+nodeTest(
+  "schemas preserve surrogate pairs, clamp negative preview budgets, report empty truncated previews, materialize sparse arrays, and handle empty writers",
+  () => {
+    // Surrogate pair clipping in previewPrefix.
+    let seenByCustom = "";
+    const emojiPreview: ReadonlyEditingExecution = {
+      summary: "Previewed 1 file",
+      details: {
+        preview: true,
+        modifiedFiles: [],
+        files: [
+          {
+            path: "a",
+            operation: "edit",
+            status: "unattempted",
+            preview: true,
+            editsRequested: 1,
+            editsApplied: 0,
+            matches: [],
+            diff: "😀rest",
+            diffTruncated: false,
+            warnings: [],
+          },
+        ],
+      },
+    };
+    // "a\n" is 2 UTF-16 units; maxPreviewBytes: 2 => remaining = 3 => clips at index 1 of "😀rest" (mid-surrogate).
+    const clipped = formatEditingReceipt(emojiPreview, {
+      maxPreviewBytes: 2,
+      truncatePreview: (text) => {
+        seenByCustom = text;
+        return { content: text, truncated: false };
+      },
+    });
+    assert.equal(seenByCustom.isWellFormed(), true);
+    assert.equal((clipped.previewDiff ?? "").isWellFormed(), true);
+    assert.equal(clipped.previewDiffTruncated, true);
+
+    // Negative maxPreviewBytes clamps to 0 and still returns a truncated footer instead of slicing from end.
+    const negativeBudget = formatEditingReceipt(emojiPreview, { maxPreviewBytes: -10 });
+    assert.equal(negativeBudget.previewDiffTruncated, true);
+    assert.match(negativeBudget.previewDiff ?? "", /Preview truncated/);
+    assert.doesNotMatch(negativeBudget.previewDiff ?? "", /rest/);
+
+    // Empty diff with diffTruncated: true retains previewDiffTruncated and footer.
+    const omittedOnly: ReadonlyEditingExecution = {
+      summary: "Previewed 1 file",
+      details: {
+        preview: true,
+        modifiedFiles: [],
+        files: [
+          {
+            path: "huge.txt",
+            operation: "edit",
+            status: "unattempted",
+            preview: true,
+            editsRequested: 1,
+            editsApplied: 0,
+            matches: [],
+            diff: "",
+            diffTruncated: true,
+            warnings: [],
+          },
+        ],
+      },
+    };
+    const formattedOmitted = formatEditingReceipt(omittedOnly);
+    assert.equal(formattedOmitted.previewDiffTruncated, true);
+    assert.equal(formattedOmitted.structuredReceipt.previewDiffTruncated, true);
+    assert.match(formattedOmitted.previewDiff ?? "", /^\[Preview truncated\./);
+
+    // Sparse arrays materialize holes as explicit undefined and fail indexed validation.
+    const sparseFiles: unknown[] = [];
+    sparseFiles[1] = { path: "b.txt", content: "x", mode: "create" };
+    const normalized = normalizeStructuredArray(sparseFiles, () => true);
+    assert(normalized !== undefined);
+    assert.equal(0 in normalized, true);
+    assert.equal(normalized[0], undefined);
+    assert.throws(
+      () => prepareWriteFilesArguments({ files: sparseFiles }),
+      /files\[0\]: Each file needs a string path/,
+    );
+
+    const sparseEdits: unknown[] = [];
+    sparseEdits[1] = { oldText: "a", newText: "b" };
+    assert.throws(
+      () => prepareReplaceTextArguments({ files: [{ path: "a.txt", edits: sparseEdits }] }),
+      /files\[0\]: edits\[0\]: Each edit needs string oldText and newText fields/,
+    );
+
+    // editingGuideline returns "" when no recognized editing writers are active.
+    assert.equal(editingGuideline([], "claude-sonnet", false), "");
+    assert.equal(editingGuideline(["read", "grep"], "gemini-4-neon", true), "");
+  },
+);
+
+nodeTest(
+  "errorMessage formats AggregateError members while preserving empty Error messages",
+  () => {
+    assert.equal(
+      errorMessage(new AggregateError([new Error("e1"), new Error("e2")])),
+      "AggregateError: e1; e2",
+    );
+    assert.equal(
+      errorMessage(new AggregateError([new Error("e1"), new Error("e2")], "outer")),
+      "outer: e1; e2",
+    );
+    assert.equal(errorMessage(new AggregateError([], "outer")), "outer");
+    assert.equal(errorMessage(new AggregateError([])), "");
+    assert.equal(errorMessage(new Error("")), "");
+    assert.equal(errorMessage(new TypeError()), "");
+
+    const cyclic = new AggregateError([]);
+    cyclic.errors.push(cyclic);
+    assert.equal(errorMessage(cyclic), "AggregateError: AggregateError");
   },
 );

@@ -17,7 +17,32 @@ export class PublicationError extends Error {
   }
 }
 
-export function errorMessage(error: unknown): string {
+function aggregateLabel(error: AggregateError): string {
+  if (error.message.length > 0) {
+    return error.message;
+  }
+  return error.name.length > 0 ? error.name : "AggregateError";
+}
+
+function formatAggregateError(error: AggregateError, seen: Set<unknown>): string {
+  const label = aggregateLabel(error);
+  if (seen.has(error)) {
+    return label;
+  }
+  seen.add(error);
+  const errors: unknown = error.errors;
+  const nested = Array.isArray(errors)
+    ? errors
+        .map((item: unknown) => formatErrorMessage(item, seen))
+        .filter((message) => message.length > 0)
+    : [];
+  return nested.length > 0 ? `${label}: ${nested.join("; ")}` : error.message;
+}
+
+function formatErrorMessage(error: unknown, seen: Set<unknown>): string {
+  if (error instanceof AggregateError) {
+    return formatAggregateError(error, seen);
+  }
   if (error instanceof Error) {
     return error.message;
   }
@@ -45,6 +70,10 @@ export function errorMessage(error: unknown): string {
     // Fall through for circular or BigInt-bearing objects.
   }
   return Object.prototype.toString.call(error);
+}
+
+export function errorMessage(error: unknown): string {
+  return formatErrorMessage(error, new Set());
 }
 
 export const EDITING_TOOL_NAMES = ["apply_patch", "replace_text", "write_files"] as const;
