@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import {
   chmod,
   lstat,
@@ -12,8 +13,171 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
+import { promisify } from "node:util";
 import { verifyHistoryTree } from "../scripts/eval/history.ts";
+
+const exec = promisify(execFile);
+
+// Use real child processes with stable Git responses, including in shallow CI checkouts.
+async function withHistoryGit(context: TestContext, stub: string, script: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "pi-history-git-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  await writeFile(
+    join(bin, "git"),
+    `#!/usr/bin/env node
+const [command, , ref] = process.argv.slice(3);
+const path = "src/tool-results.ts";
+${stub}
+if (command === "ls-tree") process.stdout.write("100644 blob fixture\\t" + path + "\\0");
+else if (command === "show") process.stdout.write("fixture\\n");
+else process.exitCode = 2;
+`,
+    { mode: 0o700 },
+  );
+  const { stdout } = await exec(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { historyTasks } from "./scripts/eval/history.ts";
+const task = historyTasks[0];
+${script}
+`,
+    ],
+    {
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        TMPDIR: root,
+        GIT_CONFIG_GLOBAL: join(root, "global"),
+        GIT_CONFIG_NOSYSTEM: "0",
+      },
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    },
+  );
+  return stdout;
+}
+
+nodeTest(
+  "history Git ignores external config and reads blobs beyond the default exec buffer",
+  async (context) => {
+    const bytes = await withHistoryGit(
+      context,
+      `
+const assert = require("node:assert/strict");
+assert.equal(process.env.GIT_CONFIG_GLOBAL, require("node:os").devNull);
+assert.equal(process.env.GIT_CONFIG_NOSYSTEM, "1");
+if (command === "show") {
+  process.stdout.write("x".repeat(1024 * 1024 + 1));
+  return;
+}
+`,
+      `
+const workspace = await task.createWorkspace();
+try {
+  process.stdout.write(String((await readFile(join(workspace.workdir, "src/tool-results.ts"))).length));
+} finally {
+  await workspace.clean();
+}
+`,
+    );
+    assert.equal(bytes, String(1024 * 1024 + 1));
+  },
+);
+
+nodeTest(
+  "history retries rejected source and target loads with the same signal",
+  async (context) => {
+    const passed = await withHistoryGit(
+      context,
+      `
+if (command === "ls-tree") {
+  const marker = require("node:path").join(process.env.TMPDIR, ref.endsWith("^") ? "source" : "target");
+  try {
+    require("node:fs").writeFileSync(marker, "", { flag: "wx" });
+    process.exit(23);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+}
+`,
+      `
+const { signal } = new AbortController();
+await assert.rejects(task.createWorkspace(signal), { code: 23 });
+const workspace = await task.createWorkspace(signal);
+try {
+  await assert.rejects(task.verify(workspace.workdir, undefined, signal), { code: 23 });
+  process.stdout.write(String((await task.verify(workspace.workdir, undefined, signal)).passed));
+} finally {
+  await workspace.clean();
+}
+`,
+    );
+    assert.equal(passed, "true");
+  },
+);
+
+nodeTest(
+  "aborting history verification stops its Git load without cancelling another caller",
+  async (context) => {
+    const status = await withHistoryGit(
+      context,
+      `
+if (command === "ls-tree" && !ref.endsWith("^")) {
+  const marker = require("node:path").join(process.env.TMPDIR, "blocked");
+  try {
+    require("node:fs").writeFileSync(marker, "", { flag: "wx" });
+    setTimeout(() => process.exit(24), 3000);
+    return;
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+}
+`,
+      `
+import { access } from "node:fs/promises";
+import { setTimeout } from "node:timers/promises";
+const workspace = await task.createWorkspace();
+try {
+  const controller = new AbortController();
+  const stopped = assert.rejects(task.verify(workspace.workdir, undefined, controller.signal), { name: "AbortError" });
+  const marker = join(process.env.TMPDIR, "blocked");
+  const deadline = Date.now() + 2000;
+  while (!await access(marker).then(() => true, () => false)) {
+    assert.ok(Date.now() < deadline, "Git did not reach the target tree load");
+    await setTimeout(20);
+  }
+  const concurrent = task.verify(workspace.workdir);
+  controller.abort();
+  await stopped;
+  process.stdout.write(JSON.stringify([(await concurrent).passed, (await task.verify(workspace.workdir)).passed]));
+} finally {
+  await workspace.clean();
+}
+`,
+    );
+    assert.deepEqual(JSON.parse(status), [true, true]);
+  },
+);
+
+nodeTest(
+  "a cancelled history oracle rejects rather than classifying files as unreadable",
+  async () => {
+    const reason = new Error("cancelled");
+    await assert.rejects(
+      verifyHistoryTree(".", new Map(), new Map(), AbortSignal.abort(reason)),
+      (error: unknown) => error === reason,
+    );
+  },
+);
 
 nodeTest(
   "only declared creations use Git executability instead of exact permissions",

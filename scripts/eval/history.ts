@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import type { Stats } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { promisify } from "node:util";
 import { isMissingPathError } from "../../src/fs/errors.ts";
@@ -27,11 +27,18 @@ interface Entry {
 type Tree = ReadonlyMap<string, Entry>;
 
 const exec = promisify(execFile);
-async function git(args: readonly string[]): Promise<Buffer> {
+async function git(args: readonly string[], signal?: AbortSignal): Promise<Buffer> {
+  signal?.throwIfAborted();
   const { stdout } = await exec("git", ["--no-replace-objects", ...args], {
     cwd: resolve(import.meta.dirname, "../.."),
-    env: withoutGitRepositoryOverrides(process.env),
+    env: withoutGitRepositoryOverrides({
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: devNull,
+    }),
     encoding: "buffer",
+    maxBuffer: 16 * 1024 * 1024,
+    ...(signal === undefined ? {} : { signal }),
   });
   return stdout;
 }
@@ -40,10 +47,11 @@ async function git(args: readonly string[]): Promise<Buffer> {
 async function treeAt(
   ref: string,
   paths: readonly string[],
+  signal?: AbortSignal,
   creates: readonly string[] = [],
 ): Promise<Tree> {
   const tree = new Map<string, Entry>([[".", { mode: 0o700 }]]);
-  const listing = await git(["ls-tree", "-z", ref, "--", ...paths]);
+  const listing = await git(["ls-tree", "-z", ref, "--", ...paths], signal);
   for (const line of listing.toString().split("\0")) {
     if (line === "") {
       continue;
@@ -57,26 +65,29 @@ async function treeAt(
     }
     tree.set(path, {
       mode: Number.parseInt(mode, 8),
-      bytes: await git(["show", `${ref}:${path}`]),
+      bytes: await git(["show", `${ref}:${path}`], signal),
       created: creates.includes(path),
     });
   }
   return tree;
 }
 
-async function workspace(tree: Tree): Promise<TaskWorkspace> {
+async function workspace(tree: Tree, signal?: AbortSignal): Promise<TaskWorkspace> {
+  signal?.throwIfAborted();
   const workdir = await mkdtemp(join(tmpdir(), "pi-apply-edits-history-"));
   const clean = async (): Promise<void> => rm(workdir, { recursive: true, force: true });
   try {
     for (const [path, { mode, bytes }] of tree) {
+      signal?.throwIfAborted();
       const file = join(workdir, path);
       if (bytes === undefined) {
         await mkdir(file, { recursive: true });
       } else {
-        await writeFile(file, bytes);
+        await writeFile(file, bytes, signal === undefined ? {} : { signal });
       }
       await chmod(file, mode);
     }
+    signal?.throwIfAborted();
     return { workdir, clean };
   } catch (error) {
     await clean();
@@ -88,7 +99,8 @@ async function difference(
   file: string,
   entry: Entry,
   stat: Stats,
-  createdDirectory = false,
+  createdDirectory: boolean,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   if (entry.bytes === undefined ? !stat.isDirectory() : !stat.isFile()) {
     return entry.bytes === undefined ? "expected directory" : "expected regular file";
@@ -115,7 +127,7 @@ async function difference(
   if (stat.size !== entry.bytes.length) {
     return `${stat.size} bytes, expected ${entry.bytes.length}`;
   }
-  const actual = await readFile(file);
+  const actual = await readFile(file, signal === undefined ? {} : { signal });
   const expected = entry.bytes;
   if (!actual.equals(expected)) {
     return `content differs at byte ${expected.findIndex((byte, index) => byte !== actual[index])}`;
@@ -127,6 +139,7 @@ export async function verifyHistoryTree(
   workdir: string,
   before: Tree,
   after: Tree,
+  signal?: AbortSignal,
 ): Promise<TaskVerification> {
   const unexpectedFiles: string[] = [];
   const missingEdits: string[] = [];
@@ -158,12 +171,14 @@ export async function verifyHistoryTree(
         await visit(posix.join(path, name));
       }
     } catch (error) {
+      signal?.throwIfAborted();
       if (!isMissingPathError(error)) {
         mismatch(path, "unreadable");
       }
     }
   }
   async function visit(path: string): Promise<void> {
+    signal?.throwIfAborted();
     const entry = after.get(path);
     const file = join(workdir, path);
     if (entry === undefined) {
@@ -181,7 +196,7 @@ export async function verifyHistoryTree(
       const prior = before.get(path);
       const createdDirectory =
         entry.bytes === undefined && (prior === undefined || prior.bytes !== undefined);
-      const reason = await difference(file, entry, stat, createdDirectory);
+      const reason = await difference(file, entry, stat, createdDirectory, signal);
       if (reason !== undefined) {
         mismatch(path, reason);
       }
@@ -191,10 +206,12 @@ export async function verifyHistoryTree(
         }
       }
     } catch (error) {
+      signal?.throwIfAborted();
       mismatch(path, isMissingPathError(error) ? "missing" : "unreadable");
     }
   }
   await visit(".");
+  signal?.throwIfAborted();
   for (const path of unseen) {
     mismatch(path, "missing");
   }
@@ -208,21 +225,39 @@ export async function verifyHistoryTree(
   };
 }
 
+function cacheTree(load: (signal?: AbortSignal) => Promise<Tree>) {
+  let tree: Tree | undefined;
+  // A cancelled load must not cancel callers with a different signal or poison retries.
+  const pending = new Map<AbortSignal | undefined, Promise<Tree>>();
+  return async (signal?: AbortSignal): Promise<Tree> => {
+    signal?.throwIfAborted();
+    if (tree !== undefined) {
+      return tree;
+    }
+    let loading = pending.get(signal);
+    if (loading === undefined) {
+      loading = load(signal)
+        .then((loaded) => {
+          tree = loaded;
+          return loaded;
+        })
+        .finally(() => pending.delete(signal));
+      pending.set(signal, loading);
+    }
+    return loading;
+  };
+}
+
 function historyTask({ id, commit, paths, creates, prompt }: Revision): EvalTask {
-  let source: Promise<Tree> | undefined;
-  let target: Promise<Tree> | undefined;
-  function before(): Promise<Tree> {
-    source ??= treeAt(`${commit}^`, paths);
-    return source;
-  }
+  const before = cacheTree((signal) => treeAt(`${commit}^`, paths, signal));
+  const after = cacheTree((signal) => treeAt(commit, paths, signal, creates));
   return {
     id,
     prompt: `${prompt}\nThis is a partial source snapshot. Edit only the specified files. Preserve all unrelated bytes, file modes and existing spacing. Use LF, a final newline, two-space indentation and the surrounding style. Do not install, run tests, or generate artifacts.`,
-    createWorkspace: async () => workspace(await before()),
-    async verify(workdir) {
-      const original = await before();
-      target ??= treeAt(commit, paths, creates);
-      return verifyHistoryTree(workdir, original, await target);
+    createWorkspace: async (signal) => workspace(await before(signal), signal),
+    async verify(workdir, _timeoutMs, signal) {
+      const original = await before(signal);
+      return verifyHistoryTree(workdir, original, await after(signal), signal);
     },
   };
 }

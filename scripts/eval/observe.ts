@@ -6,6 +6,7 @@ import {
   readdirSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   writeFileSync,
 } from "node:fs";
 import { join, sep } from "node:path";
@@ -15,56 +16,49 @@ import { isCode, isMissingPathError } from "../../src/fs/errors.ts";
 import { isMutationAttempt, pinnedTools } from "./environment.ts";
 import type { Observation } from "./types.ts";
 
-function hashEntry(
-  digest: ReturnType<typeof createHash>,
-  path: string,
-  visit: (dir: string) => void,
-): void {
-  try {
-    const stat = lstatSync(path);
-    if (stat.isDirectory()) {
-      digest.update(JSON.stringify([path, stat.mode]));
-      visit(path);
-      return;
-    }
-    if (stat.isFile()) {
-      const content = readFileSync(path);
-      digest.update(JSON.stringify([path, stat.mode]));
-      digest.update(hash("sha256", content));
-      return;
-    }
-    if (stat.isSymbolicLink()) {
-      const target = readlinkSync(path);
-      digest.update(JSON.stringify([path, stat.mode]));
-      digest.update(target);
-      return;
-    }
-    digest.update(JSON.stringify([path, stat.mode]));
-  } catch (error: unknown) {
-    if (!isMissingPathError(error)) {
-      throw error;
-    }
-  }
-}
-
 // A shell command can mutate the fixture without looking like a conventional shell edit.
 export function fingerprint(root: string): string {
   const digest = createHash("sha256");
-  function visit(dir: string): void {
-    let entries: string[];
+  function visit(path: string): void {
+    let mode: number | undefined;
+    let entries: string[] | undefined;
     try {
-      entries = readdirSync(dir).sort((a, b) => a.localeCompare(b));
+      const stat = lstatSync(path);
+      mode = stat.mode;
+      if (stat.isDirectory()) {
+        entries = readdirSync(path).sort((a, b) => a.localeCompare(b));
+        digest.update(JSON.stringify([path, mode]));
+      } else if (stat.isFile()) {
+        digest.update(JSON.stringify([path, mode, "file", hash("sha256", readFileSync(path))]));
+      } else if (stat.isSymbolicLink()) {
+        const target = readlinkSync(path, { encoding: "buffer" });
+        digest.update(JSON.stringify([path, mode, "symlink", target.toString("base64")]));
+      } else {
+        digest.update(JSON.stringify([path, mode]));
+      }
     } catch (error: unknown) {
       if (isMissingPathError(error)) {
         return;
       }
+      if (isCode(error, "EACCES") || isCode(error, "EPERM")) {
+        digest.update(
+          JSON.stringify([
+            path,
+            mode ?? null,
+            "unreadable",
+            isCode(error, "EACCES") ? "EACCES" : "EPERM",
+          ]),
+        );
+        return;
+      }
       throw error;
     }
-    for (const name of entries) {
-      if (name === ".git") {
-        continue;
+    if (entries !== undefined) {
+      for (const name of entries) {
+        if (path !== root || name !== ".git") {
+          visit(join(path, name));
+        }
       }
-      hashEntry(digest, join(dir, name), visit);
     }
   }
   visit(root);
@@ -218,6 +212,8 @@ export default function observe(pi: ExtensionAPI): void {
       firstMutationShell,
       firstMutationTurn,
     };
-    writeFileSync(join(out, "observation.json"), JSON.stringify(observation));
+    const temporary = join(out, "observation.json.tmp");
+    writeFileSync(temporary, JSON.stringify(observation));
+    renameSync(temporary, join(out, "observation.json"));
   });
 }

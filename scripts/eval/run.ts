@@ -33,6 +33,7 @@ interface RunContext {
   readonly signal?: AbortSignal | undefined;
   readonly workspaces: Set<TaskWorkspace>;
   readonly observations: Set<string>;
+  readonly children: Set<ChildProcess>;
 }
 
 interface Invocation {
@@ -175,6 +176,7 @@ function invokePi(
   observation: string,
   context: RunContext,
 ): Promise<Invocation> {
+  context.signal?.throwIfAborted();
   const start = performance.now();
   const metrics = new PiMetrics(cwd);
   const child = spawn(executable, piArgs(cell, thinking), {
@@ -188,6 +190,7 @@ function invokePi(
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
   });
+  context.children.add(child);
   let launchError: string | undefined;
   let timedOut = false;
   let interrupted = false;
@@ -221,6 +224,7 @@ function invokePi(
       launchError = error.message;
     });
     child.once("close", (code, signal) => {
+      context.children.delete(child);
       clearTimeout(timer);
       clearTimeout(killTimer);
       context.signal?.removeEventListener("abort", abort);
@@ -368,21 +372,29 @@ async function runCell(
     const workdir = await realpath(workspace.workdir);
     stage = "Pi execution";
     if (interrupted()) {
+      throw new Error("Interrupted.");
+    }
+    dir = await mkdtemp(join(tmpdir(), "pi-eval-observe-"));
+    context.observations.add(dir);
+    const observation = await realpath(dir);
+    if (interrupted()) {
+      throw new Error("Interrupted.");
+    }
+    result = {
+      ...result,
+      ...(await invokePi(cell, executable, workdir, thinking, timeoutMs, observation, context)),
+    };
+    if (!interrupted()) {
+      result = await verifyAndObserve(
+        cell,
+        workdir,
+        observation,
+        result,
+        timeoutMs,
+        context.signal,
+      );
+    } else if (result.processError === undefined) {
       result = failedCell(result, "Pi execution", new Error("Interrupted."));
-    } else {
-      const created = await mkdtemp(join(tmpdir(), "pi-eval-observe-"));
-      dir = await realpath(created);
-      context.observations.add(dir);
-      const piResult = {
-        ...result,
-        ...(await invokePi(cell, executable, workdir, thinking, timeoutMs, dir, context)),
-      };
-      result = piResult;
-      if (!interrupted()) {
-        result = await verifyAndObserve(cell, workdir, dir, piResult, timeoutMs, context.signal);
-      } else if (result.processError === undefined) {
-        result = failedCell(result, "Pi execution", new Error("Interrupted."));
-      }
     }
   } catch (error: unknown) {
     result = failedCell(result, stage, error);
@@ -467,7 +479,14 @@ export async function runMatrix(
     signal: options.signal,
     workspaces: new Set(),
     observations: new Set(),
+    children: new Set(),
   };
+  const stopChildren = (): void => {
+    for (const child of context.children) {
+      forceKill(child);
+    }
+  };
+  process.on("exit", stopChildren);
   try {
     const queue = plan.entries();
     const results: (RunResult | undefined)[] = [];
@@ -488,5 +507,6 @@ export async function runMatrix(
     for (const workspace of context.workspaces) {
       await workspace.clean().catch(() => undefined);
     }
+    process.off("exit", stopChildren);
   }
 }

@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { isRecord } from "../../src/editing/contracts.ts";
+import { normalizeStructuredArray } from "../../src/editing/schemas.ts";
 import { isMutationAttempt } from "./environment.ts";
 import type { RunMetrics } from "./types.ts";
 
@@ -22,13 +23,13 @@ const errorPatterns: ReadonlyArray<readonly [string, RegExp]> = [
   ["missing-file", /missing file|does not exist|no such file|\bENOENT\b/iu],
   [
     "conflict",
-    /now exists|existing target|already exists|changed on disk|changed since|overlap|same file/iu,
+    /now exists|existing target|already exists|changed (?:on disk|since|before|during)|appeared before|overlap|same file/iu,
   ],
   ["tool-not-found", /\btool\b[^.\n]*\bnot found\b|unknown tool|no such tool/iu],
   ["missing-match", /could not find|not found|no (?:exact )?match/iu],
   [
     "invalid-input",
-    /invalid|must (?:not |be|contain)|malformed|required|unexpected|\bNUL bytes?\b|\bU\+FEFF\b|\bBOM\b|line[- ]break/iu,
+    /invalid|must (?:not |be|contain)|malformed|required|unexpected|cannot be combined with|\bNUL bytes?\b|\bU\+FEFF\b|\bBOM\b|line[- ]break/iu,
   ],
   ["permission", /permission|denied|\b(?:EPERM|EACCES)\b/iu],
 ];
@@ -100,22 +101,67 @@ function metricPath(cwd: string, target: string): string {
   return resolve(cwd, trimmed);
 }
 
+function metricPaths(cwd: string, targets: readonly unknown[]): readonly string[] {
+  return targets.flatMap((target) =>
+    typeof target === "string" && target.trim() !== "" ? [metricPath(cwd, target)] : [],
+  );
+}
+
 function editTargets(args: Event | undefined, cwd: string): readonly string[] {
   if (args === undefined) {
     return [];
   }
-  const files: readonly unknown[] = Array.isArray(args.files) ? args.files : [args];
-  const paths = files.flatMap((file) =>
-    isRecord(file) && typeof file.path === "string" ? [file.path] : [],
+  const patch = args.input ?? args.patch;
+  if (typeof patch === "string") {
+    return metricPaths(cwd, patchTargets(patch));
+  }
+  const files = normalizeStructuredArray(args.files, isRecord) ?? [args];
+  return metricPaths(
+    cwd,
+    files.map((file) => (isRecord(file) ? file.path : undefined)),
   );
-  const targets = typeof args.input === "string" ? patchTargets(args.input) : paths;
-  return targets.map((target) => metricPath(cwd, target));
 }
 
-const echoOrPrintfPattern =
-  /(?:^|[;&|\n(])\s*(?:printf|echo)\b((?:"[^"]*"|'[^']*'|[^\n;&|)]|(?<=[<>])&|&(?=>)|(?<=>)\|)+)/gu;
-const teePattern =
-  /(?:^|[;&|\n(])\s*tee\b((?:"[^"]*"|'[^']*'|[^\n;&|)]|(?<=[<>])&|&(?=>)|(?<=>)\|)+)/gu;
+const shellRedirectPairs = new Set([">&", ">|", "<&", "&>"]);
+
+function* shellSegments(command: string): Generator<string> {
+  let quote: string | undefined;
+  let start = 0;
+  let wordStart = true;
+  for (let index = 0; index < command.length; index++) {
+    const char = command.charAt(index);
+    if (char === "\\" && quote !== "'") {
+      index++;
+      if (command.charAt(index) !== "\n") {
+        wordStart = false;
+      }
+    } else if (quote !== undefined) {
+      if (char === quote) {
+        quote = undefined;
+      }
+    } else if (char === "#" && wordStart) {
+      yield command.slice(start, index);
+      index = command.indexOf("\n", index);
+      if (index === -1) {
+        return;
+      }
+      start = index + 1;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+      wordStart = false;
+    } else if (shellRedirectPairs.has(command.slice(index, index + 2))) {
+      index++; // Part of a redirection, not a command boundary.
+      wordStart = true;
+    } else if (/[;&|\n()]/u.test(char)) {
+      yield command.slice(start, index);
+      start = index + 1;
+      wordStart = true;
+    } else {
+      wordStart = /[ \t<>]/u.test(char);
+    }
+  }
+  yield command.slice(start);
+}
 
 function isDevNull(token: string): boolean {
   const unquoted =
@@ -127,7 +173,9 @@ function isDevNull(token: string): boolean {
 
 function tokenizeCommandTail(tail: string): readonly string[] {
   return (
-    tail.match(/"[^"]*"|'[^']*'|&>>?|\d*>&|\d*<&|\d*(?:<<<|<<-|<<|>>|>\||[<>])|[^\s<>&]+/gu) ?? []
+    tail.match(
+      /&>>?|\d*(?:>&|<&|<<<|<<-|<<|>>|>\||[<>])|(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s<>&"'\\])+/gu,
+    ) ?? []
   );
 }
 
@@ -189,41 +237,67 @@ function teeWritesFile(tokens: readonly string[]): boolean {
   return false;
 }
 
-function hasEchoOrPrintfWrite(command: string): boolean {
-  for (const match of command.matchAll(echoOrPrintfPattern)) {
-    if (hasRedirectWrite(tokenizeCommandTail(match[1] ?? ""))) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function hasTeeWrite(command: string): boolean {
-  for (const match of command.matchAll(teePattern)) {
-    if (teeWritesFile(tokenizeCommandTail(match[1] ?? ""))) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /** Recognizes common shell edit fallbacks without treating reads or test commands as edits. */
 function isBashEdit(command: string): boolean {
-  const inplace =
-    /(?:^|[;&|\n(])\s*(?:sed\b[^\n;&|]*\s(?:--in-place\b|-[a-z]*i\w*)|perl\b[^\n;&|]*\s-[a-z]*i\w*)/iu;
-  const fileCommands = /(?:^|[;&|\n(])\s*(?:rm|mv|cp)\s/u;
-  const heredoc = /(?:^|[;&|\n(])\s*cat\b(?=[^\n]*<<)[^\n]*>{1,2}\s*[^\s&|;]/u;
-  const runtime = /(?:^|[;&|\n(])\s*(?:python(?:[23](?:\.\d+)?)?|node)\s/u;
   const writes =
     /\b(?:write_text|write_bytes|writeFile(?:Sync)?|appendFile(?:Sync)?|rename(?:Sync)?|unlink(?:Sync)?|createWriteStream)\s*\(|\bopen\s*\([^\n]*,\s*["'][wax][+bt]*["']/u;
-  return (
-    inplace.test(command) ||
-    fileCommands.test(command) ||
-    heredoc.test(command) ||
-    hasEchoOrPrintfWrite(command) ||
-    hasTeeWrite(command) ||
-    (runtime.test(command) && writes.test(command))
-  );
+  for (const segment of shellSegments(command)) {
+    const [, name, tail] = /^\s*([^\s<>&]+)([\s\S]*)$/u.exec(segment) ?? [];
+    if (name === undefined || tail === undefined || tail === "") {
+      continue;
+    }
+    switch (name) {
+      case "rm":
+      case "mv":
+      case "cp":
+        return true;
+      case "sed":
+      case "perl": {
+        const inPlace = name === "sed" ? /^(?:-[a-zEH]*i|--in-place(?:=|$))/u : /^-[a-zSTUWX]*i/u;
+        if (tokenizeCommandTail(tail).some((token) => inPlace.test(token))) {
+          return true;
+        }
+        break;
+      }
+      case "cat": {
+        const tokens = tokenizeCommandTail(tail);
+        if (tokens.some((token) => /^\d*(?:<<-?|<<<)$/u.test(token)) && hasRedirectWrite(tokens)) {
+          return true;
+        }
+        break;
+      }
+      case "echo":
+      case "printf":
+        if (hasRedirectWrite(tokenizeCommandTail(tail))) {
+          return true;
+        }
+        break;
+      case "tee":
+        if (teeWritesFile(tokenizeCommandTail(tail))) {
+          return true;
+        }
+        break;
+      default:
+        if (/^(?:python(?:[23](?:\.\d+)?)?|node)$/u.test(name) && writes.test(tail)) {
+          return true;
+        }
+    }
+  }
+  return false;
+}
+
+function usageTokens(usage: Event | undefined): number {
+  const reported = number(usage?.totalTokens);
+  return reported > 0
+    ? reported
+    : number(usage?.input) +
+        number(usage?.output) +
+        number(usage?.cacheRead) +
+        number(usage?.cacheWrite);
+}
+
+function usageCost(usage: Event | undefined): number {
+  return isRecord(usage?.cost) ? number(usage.cost.total) : 0;
 }
 
 function assistantError(message: Event): string | undefined {
@@ -254,7 +328,7 @@ export class PiMetrics {
   #assistantMessages = 0;
   #assistantErrors = 0;
   #missingUsage = 0;
-  #streamUsage: unknown;
+  #streamUsage: Event | undefined;
   #awaitingAssistant = false;
   #cacheWriteTokens = 0;
   #firstTryEditCalls = 0;
@@ -332,7 +406,9 @@ export class PiMetrics {
         this.#closeTurn();
         break;
       case "message_update":
-        this.#streamUsage = event.usage;
+        if (isRecord(event.usage)) {
+          this.#streamUsage = event.usage;
+        }
         break;
       case "message_end":
         this.#recordMessage(event.message);
@@ -350,9 +426,9 @@ export class PiMetrics {
     if (this.#awaitingAssistant) {
       this.#missingUsage++;
       this.#recordUsage(this.#streamUsage);
-      this.#streamUsage = undefined;
       this.#awaitingAssistant = false;
     }
+    this.#streamUsage = undefined;
     for (const edit of this.#activeEdits.values()) {
       this.#unfinishedEdits++;
       this.#recordEditFailure(edit, undefined);
@@ -386,32 +462,24 @@ export class PiMetrics {
     if (this.#assistantError !== undefined) {
       this.#assistantErrors++;
     }
-    if (this.#recordUsage(message.usage) === 0) {
+    const usage = isRecord(message.usage) ? message.usage : undefined;
+    if (usageTokens(usage) === 0) {
       this.#missingUsage++;
-      this.#recordUsage(this.#streamUsage);
+      const cost = usageCost(usage);
+      this.#recordUsage(this.#streamUsage, cost > 0 ? cost : usageCost(this.#streamUsage));
+    } else {
+      this.#recordUsage(usage);
     }
     this.#streamUsage = undefined;
   }
 
-  #recordUsage(usage: unknown): number {
-    if (!isRecord(usage)) {
-      return 0;
-    }
-    this.#inputTokens += number(usage.input);
-    this.#outputTokens += number(usage.output);
-    this.#cacheReadTokens += number(usage.cacheRead);
-    this.#cacheWriteTokens += number(usage.cacheWrite);
-    const reported = number(usage.totalTokens);
-    const total =
-      reported > 0
-        ? reported
-        : number(usage.input) +
-          number(usage.output) +
-          number(usage.cacheRead) +
-          number(usage.cacheWrite);
-    this.#totalTokens += total;
-    this.#costUsd += isRecord(usage.cost) ? number(usage.cost.total) : 0;
-    return total;
+  #recordUsage(usage: Event | undefined, cost = usageCost(usage)): void {
+    this.#inputTokens += number(usage?.input);
+    this.#outputTokens += number(usage?.output);
+    this.#cacheReadTokens += number(usage?.cacheRead);
+    this.#cacheWriteTokens += number(usage?.cacheWrite);
+    this.#totalTokens += usageTokens(usage);
+    this.#costUsd += cost;
   }
 
   #startTool(event: Event): void {
@@ -533,12 +601,7 @@ function receiptFiles(result: unknown): readonly unknown[] | undefined {
 const succeededStatuses = new Set(["applied", "unchanged"]);
 
 function entryPaths(entry: Event, cwd: string): readonly string[] {
-  if (typeof entry.path !== "string") {
-    return [];
-  }
-  return typeof entry.moveTo === "string"
-    ? [metricPath(cwd, entry.path), metricPath(cwd, entry.moveTo)]
-    : [metricPath(cwd, entry.path)];
+  return metricPaths(cwd, [entry.path, entry.moveTo]);
 }
 
 function receiptTargetOutcomes(result: unknown, cwd: string): ReceiptTargetOutcomes | undefined {
