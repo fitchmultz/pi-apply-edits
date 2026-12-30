@@ -1,6 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
 import type { ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters, type Component, type Text } from "@earendil-works/pi-tui";
+import type { Component, Text } from "@earendil-works/pi-tui";
 import type { Static, TSchema } from "typebox";
 import {
   applyPatchToFiles,
@@ -22,7 +22,12 @@ import {
   writeFilesSchema,
 } from "./editing/schemas.ts";
 import { bindPatchPaths, readPatch, PATCH_GRAMMAR } from "./patch/parser.ts";
-import { displayToolPath, editingResultRenderer, updateText } from "./tool-rendering.ts";
+import {
+  displayToolPath,
+  editingResultRenderer,
+  sanitizeTerminalText,
+  updateText,
+} from "./tool-rendering.ts";
 import { receiptSchema, toolResult } from "./tool-results.ts";
 
 export { EDITING_TOOL_NAMES } from "./editing/contracts.ts";
@@ -53,12 +58,25 @@ export interface EditingCallTracker {
   readonly clear: () => void;
 }
 
+const MAX_FALLBACK_ADMISSIONS = 64;
+
+interface FallbackAdmission {
+  readonly key: string;
+  readonly cwd: string;
+  readonly ownerId: string | undefined;
+  readonly siblingIds: Set<string>;
+}
+
 interface TrackerState {
   pendingIds: WeakMap<object, string[]>;
   readonly pendingRawIds: Map<string, string[]>;
   readonly rawById: Map<string, string>;
   readonly objById: Map<string, WeakRef<object>>;
   readonly callCwds: Map<string, string>;
+  readonly fallbackCwds: Map<string, FallbackAdmission[]>;
+  readonly fallbackOrder: FallbackAdmission[];
+  readonly fallbacksById: Map<string, Set<FallbackAdmission>>;
+  readonly fallbackByOwnerId: Map<string, FallbackAdmission>;
 }
 
 interface CwdAdmission {
@@ -78,10 +96,24 @@ export function createEditingCallTracker(): EditingCallTracker {
     rawById: new Map(),
     objById: new Map(),
     callCwds: new Map(),
+    fallbackCwds: new Map(),
+    fallbackOrder: [],
+    fallbacksById: new Map(),
+    fallbackByOwnerId: new Map(),
   };
-  const { pendingRawIds, rawById, objById, callCwds } = state;
+  const {
+    pendingRawIds,
+    rawById,
+    objById,
+    callCwds,
+    fallbackCwds,
+    fallbackOrder,
+    fallbacksById,
+    fallbackByOwnerId,
+  } = state;
   const tracker: EditingCallTracker = {
     start(toolCallId, rawArgs) {
+      tracker.end(toolCallId);
       if (typeof rawArgs === "string") {
         const queue = pendingRawIds.get(rawArgs) ?? [];
         queue.push(toolCallId);
@@ -96,6 +128,8 @@ export function createEditingCallTracker(): EditingCallTracker {
     },
     end(toolCallId) {
       callCwds.delete(toolCallId);
+      fallbackByOwnerId.delete(toolCallId);
+      releaseFallbackSibling(state, toolCallId);
       const raw = rawById.get(toolCallId);
       if (raw !== undefined) {
         rawById.delete(toolCallId);
@@ -113,6 +147,10 @@ export function createEditingCallTracker(): EditingCallTracker {
       rawById.clear();
       objById.clear();
       callCwds.clear();
+      fallbackCwds.clear();
+      fallbackOrder.length = 0;
+      fallbacksById.clear();
+      fallbackByOwnerId.clear();
     },
   };
   trackerStates.set(tracker, state);
@@ -136,14 +174,18 @@ function removePendingId<Key>(
   }
 }
 
-function shiftPendingId(state: TrackerState | undefined, raw: unknown): string | undefined {
+function shiftPendingId(
+  state: TrackerState | undefined,
+  raw: unknown,
+): { readonly id: string | undefined; readonly siblingIds: readonly string[] | undefined } {
   if (state === undefined || !(typeof raw === "string" || isRecord(raw))) {
-    return undefined;
+    return { id: undefined, siblingIds: undefined };
   }
   const queue = typeof raw === "string" ? state.pendingRawIds.get(raw) : state.pendingIds.get(raw);
   if (queue === undefined) {
-    return undefined;
+    return { id: undefined, siblingIds: undefined };
   }
+  const siblingIds = queue.length > 1 ? [...queue] : undefined;
   const id = queue.shift();
   if (id !== undefined) {
     if (typeof raw === "string") {
@@ -159,7 +201,120 @@ function shiftPendingId(state: TrackerState | undefined, raw: unknown): string |
       state.pendingIds.delete(raw);
     }
   }
-  return id;
+  return { id, siblingIds };
+}
+
+function serializePrepared(value: object): string | undefined {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function removeFallbackEntry(state: TrackerState, entry: FallbackAdmission): void {
+  const bucket = state.fallbackCwds.get(entry.key);
+  if (bucket !== undefined) {
+    const index = bucket.indexOf(entry);
+    if (index !== -1) {
+      bucket.splice(index, 1);
+    }
+    if (bucket.length === 0) {
+      state.fallbackCwds.delete(entry.key);
+    }
+  }
+  const orderIndex = state.fallbackOrder.indexOf(entry);
+  if (orderIndex !== -1) {
+    state.fallbackOrder.splice(orderIndex, 1);
+  }
+  if (entry.ownerId !== undefined && state.fallbackByOwnerId.get(entry.ownerId) === entry) {
+    state.fallbackByOwnerId.delete(entry.ownerId);
+  }
+  for (const siblingId of entry.siblingIds) {
+    const set = state.fallbacksById.get(siblingId);
+    if (set !== undefined) {
+      set.delete(entry);
+      if (set.size === 0) {
+        state.fallbacksById.delete(siblingId);
+      }
+    }
+  }
+  entry.siblingIds.clear();
+}
+
+function releaseFallbackSibling(state: TrackerState, toolCallId: string): void {
+  const entries = state.fallbacksById.get(toolCallId);
+  if (entries === undefined) {
+    return;
+  }
+  state.fallbacksById.delete(toolCallId);
+  for (const entry of entries) {
+    entry.siblingIds.delete(toolCallId);
+    if (entry.siblingIds.size === 0) {
+      removeFallbackEntry(state, entry);
+    }
+  }
+}
+
+function recordFallbackAdmission(
+  state: TrackerState,
+  prepared: object,
+  cwd: string,
+  ownerId: string | undefined,
+  siblingIds: readonly string[],
+): FallbackAdmission | undefined {
+  const key = serializePrepared(prepared);
+  if (key === undefined) {
+    return undefined;
+  }
+  const entry: FallbackAdmission = { key, cwd, ownerId, siblingIds: new Set(siblingIds) };
+  const bucket = state.fallbackCwds.get(key) ?? [];
+  bucket.push(entry);
+  state.fallbackCwds.set(key, bucket);
+  state.fallbackOrder.push(entry);
+  if (ownerId !== undefined) {
+    state.fallbackByOwnerId.set(ownerId, entry);
+  }
+  for (const siblingId of entry.siblingIds) {
+    const set = state.fallbacksById.get(siblingId) ?? new Set();
+    set.add(entry);
+    state.fallbacksById.set(siblingId, set);
+  }
+  while (state.fallbackOrder.length > MAX_FALLBACK_ADMISSIONS) {
+    const evicted = state.fallbackOrder.shift();
+    if (evicted !== undefined) {
+      removeFallbackEntry(state, evicted);
+    }
+  }
+  return entry;
+}
+
+function discardFallbackByOwnerId(state: TrackerState, id: string): void {
+  const entry = state.fallbackByOwnerId.get(id);
+  if (entry !== undefined) {
+    removeFallbackEntry(state, entry);
+  }
+}
+
+function consumeFallbackAdmission(
+  state: TrackerState,
+  id: string,
+  params: object,
+): string | undefined {
+  if (state.fallbackCwds.size === 0 || !state.fallbacksById.has(id)) {
+    return undefined;
+  }
+  const key = serializePrepared(params);
+  if (key === undefined) {
+    return undefined;
+  }
+  const bucket = state.fallbackCwds.get(key);
+  const entry = bucket?.find((candidate) => candidate.siblingIds.has(id));
+  if (entry === undefined) {
+    return undefined;
+  }
+  removeFallbackEntry(state, entry);
+  return entry.cwd;
 }
 
 function createCwdAdmission(
@@ -167,10 +322,11 @@ function createCwdAdmission(
   tracker: EditingCallTracker | undefined,
 ): CwdAdmission {
   const admittedCwds = new WeakMap<object, string>();
+  const fallbackByPrepared = new WeakMap<object, FallbackAdmission>();
   const state = tracker === undefined ? undefined : trackerStates.get(tracker);
   return {
     prepare(raw, build) {
-      const toolCallId = shiftPendingId(state, raw);
+      const { id: toolCallId, siblingIds } = shiftPendingId(state, raw);
       let resolvedCwd: string | undefined;
       const prepared = build(() => {
         resolvedCwd ??= getCwd?.();
@@ -181,6 +337,18 @@ function createCwdAdmission(
         if (toolCallId !== undefined) {
           state?.callCwds.set(toolCallId, resolvedCwd);
         }
+        if (siblingIds !== undefined && state !== undefined) {
+          const entry = recordFallbackAdmission(
+            state,
+            prepared,
+            resolvedCwd,
+            toolCallId,
+            siblingIds,
+          );
+          if (entry !== undefined) {
+            fallbackByPrepared.set(prepared, entry);
+          }
+        }
       }
       return prepared;
     },
@@ -188,9 +356,27 @@ function createCwdAdmission(
       const tracked = state?.callCwds.get(id);
       if (tracked !== undefined) {
         state?.callCwds.delete(id);
+        if (state !== undefined) {
+          discardFallbackByOwnerId(state, id);
+        }
         return tracked;
       }
-      return admittedCwds.get(params) ?? getCwd?.(ctx) ?? ctx.cwd;
+      const admitted = admittedCwds.get(params);
+      if (admitted !== undefined) {
+        const entry = fallbackByPrepared.get(params);
+        if (entry !== undefined && state !== undefined) {
+          fallbackByPrepared.delete(params);
+          removeFallbackEntry(state, entry);
+        }
+        return admitted;
+      }
+      if (state !== undefined) {
+        const fallback = consumeFallbackAdmission(state, id, params);
+        if (fallback !== undefined) {
+          return fallback;
+        }
+      }
+      return getCwd?.(ctx) ?? ctx.cwd;
     },
   };
 }
@@ -289,9 +475,9 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
           const operations = readPatch(rawArgs.input).operations;
           if (operations.length > 0) {
             const shown = operations.slice(0, 3).map((operation) => {
-              const source = replaceControlCharacters(displayToolPath(operation.path, context.cwd));
+              const source = sanitizeTerminalText(displayToolPath(operation.path, context.cwd));
               if (operation.kind === "update" && operation.moveTo !== undefined) {
-                const destination = replaceControlCharacters(
+                const destination = sanitizeTerminalText(
                   displayToolPath(operation.moveTo, context.cwd),
                 );
                 return `${source} → ${destination}`;
@@ -308,7 +494,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
       }
       const previewPrefix =
         isRecord(rawArgs) && previewRequested(rawArgs.preview) ? "preview; " : "";
-      const color = parsed || context.argsComplete ? "accent" : "muted";
+      const color = parsed ? "accent" : "muted";
       return updateText(
         context.lastComponent,
         theme.fg("toolTitle", theme.bold("apply_patch ")) +
@@ -410,17 +596,21 @@ function bindFilePaths<File extends { path: string }>(
 function structuredCallLabel(
   args: unknown,
   cwd: string,
+  argsComplete: boolean,
 ): {
   readonly label: string;
   readonly hasPaths: boolean;
 } {
   if (!isRecord(args)) {
-    return { label: "", hasPaths: false };
+    return { label: argsComplete ? "" : "…", hasPaths: false };
   }
   const files = normalizeStructuredArray(args.files, isRecord) ?? [];
-  const previewPrefix = previewRequested(args.preview) ? "preview; " : "";
+  const preview = previewRequested(args.preview);
   if (files.length === 0) {
-    return { label: previewPrefix, hasPaths: false };
+    if (argsComplete) {
+      return { label: preview ? "preview" : "", hasPaths: false };
+    }
+    return { label: preview ? "preview; …" : "…", hasPaths: false };
   }
   let hasPaths = false;
   const paths = files
@@ -428,12 +618,13 @@ function structuredCallLabel(
     .map((file) => {
       if (isRecord(file) && typeof file.path === "string" && file.path.length > 0) {
         hasPaths = true;
-        return replaceControlCharacters(displayToolPath(file.path, cwd));
+        return sanitizeTerminalText(displayToolPath(file.path, cwd));
       }
       return "…";
     })
     .join(", ");
   const overflow = files.length > 3 ? `, … ${files.length - 3} more` : "";
+  const previewPrefix = preview ? "preview; " : "";
   return { label: `${previewPrefix}${paths}${overflow}`, hasPaths };
 }
 
@@ -447,14 +638,11 @@ function renderStructuredCall(
     readonly cwd: string;
   },
 ): Text {
-  const title = theme.fg("toolTitle", theme.bold(`${toolName} `));
-  const { label, hasPaths } = structuredCallLabel(args, context.cwd);
-  if (!hasPaths) {
-    const fallback = context.argsComplete || label.endsWith("…") ? label : `${label}…`;
-    return updateText(
-      context.lastComponent,
-      fallback.length > 0 ? `${title}${theme.fg("muted", fallback)}` : title,
-    );
+  const { label, hasPaths } = structuredCallLabel(args, context.cwd, context.argsComplete);
+  if (label.length === 0) {
+    return updateText(context.lastComponent, theme.fg("toolTitle", theme.bold(toolName)));
   }
-  return updateText(context.lastComponent, `${title}${theme.fg("accent", label)}`);
+  const title = theme.fg("toolTitle", theme.bold(`${toolName} `));
+  const color = hasPaths ? "accent" : "muted";
+  return updateText(context.lastComponent, `${title}${theme.fg(color, label)}`);
 }
