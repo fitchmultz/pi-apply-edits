@@ -25,8 +25,12 @@ export interface TaskVerification {
 export interface EvalTask {
   readonly id: string;
   readonly prompt: string;
-  readonly createWorkspace: () => Promise<TaskWorkspace>;
-  readonly verify: (workdir: string, timeoutMs?: number) => Promise<TaskVerification>;
+  readonly createWorkspace: (signal?: AbortSignal) => Promise<TaskWorkspace>;
+  readonly verify: (
+    workdir: string,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ) => Promise<TaskVerification>;
 }
 
 export interface EvalCell {

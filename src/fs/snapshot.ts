@@ -1,5 +1,5 @@
 import { constants, type BigIntStats } from "node:fs";
-import { access, lstat, open, readlink, stat } from "node:fs/promises";
+import { access, lstat, open, readdir, readlink, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { assertFileAddress, nativeRealpath, operationPath } from "../native-path.ts";
 import { assertEntryDeletePathBudget, assertPlannedPathBudget } from "../path-budget.ts";
@@ -12,12 +12,7 @@ import type {
 import { assertDirectoryWritableForPublish } from "./planning.ts";
 import { assertPublicationFilesystem } from "./volume-support.ts";
 import { isCode } from "./errors.ts";
-import {
-  lstatIfExists,
-  sameIdentity,
-  sameLinkedSnapshot,
-  sameSnapshotStats,
-} from "./observation.ts";
+import { sameIdentity, sameLinkedSnapshot, sameSnapshotStats } from "./observation.ts";
 import {
   assertNoLinuxCapabilities,
   readPreservableAndroidMetadata,
@@ -25,6 +20,34 @@ import {
 } from "./platform.ts";
 
 const androidMetadataBySnapshot = new WeakMap<FileSnapshot, string>();
+
+function isFileAccessError(error: unknown): boolean {
+  return isCode(error, "ENOTDIR") || isCode(error, "EACCES") || isCode(error, "EPERM");
+}
+
+function isSnapshotPathError(error: unknown): boolean {
+  return isFileAccessError(error) || isCode(error, "ENOENT") || isCode(error, "ELOOP");
+}
+
+export function filePathAccessError(
+  path: string,
+  requireWritable: boolean,
+  cause: unknown,
+): Error | undefined {
+  if (isCode(cause, "ELOOP")) {
+    return new Error(
+      `Cannot read ${path}: a symbolic-link loop was detected. No changes were written.`,
+      { cause },
+    );
+  }
+  if (!isFileAccessError(cause)) {
+    return;
+  }
+  const message = isCode(cause, "ENOTDIR")
+    ? `Cannot access ${path}: a parent path is not a directory`
+    : `File must be readable${requireWritable ? " and writable" : ""}: ${path}`;
+  return new Error(`${message}. No changes were written.`, { cause });
+}
 
 export function androidMetadataForSnapshot(snapshot: ReadonlyFileSnapshot): string | undefined {
   return androidMetadataBySnapshot.get(snapshot);
@@ -38,13 +61,32 @@ export async function captureEntrySnapshot(
   const inputPath = operationPath(path);
   assertFileAddress(inputPath);
   assertPlannedPathBudget(inputPath, [inputPath]);
-  const inputStats = await lstatIfExists(inputPath);
+  const inputStats = await readInputStats(inputPath, requireWritable);
   if (!inputStats) {
     return;
   }
   if (!inputStats.isFile() && !inputStats.isSymbolicLink()) {
     throw new Error(`Entry is not a regular file or symbolic link: ${inputPath}`);
   }
+  const entry = await readEntry(inputPath, inputStats).catch((error: unknown) => {
+    const accessError = filePathAccessError(inputPath, requireWritable, error);
+    if (accessError !== undefined) {
+      throw accessError;
+    }
+    if (isCode(error, "ENOENT") || isCode(error, "EINVAL")) {
+      throw new Error(`Entry changed while reading ${inputPath}`, { cause: error });
+    }
+    throw error;
+  });
+  if (requireWritable) {
+    assertEntryDeletePathBudget(entry.actualPath, inputPath);
+    await assertDirectoryWritableForPublish(entry.parentPath, inputPath);
+  }
+  await assertEntryCurrent(entry);
+  return entry;
+}
+
+async function readEntry(inputPath: string, inputStats: BigIntStats): Promise<EntrySnapshot> {
   const parentPath = await nativeRealpath(dirname(inputPath));
   const parentStats = await stat(parentPath, { bigint: true });
   const candidate = join(parentPath, basename(inputPath));
@@ -53,17 +95,15 @@ export async function captureEntrySnapshot(
     throw new Error(`Entry changed while reading ${inputPath}`);
   }
   const symbolicLink = candidateStats.isSymbolicLink();
-  const actualPath = symbolicLink ? candidate : await nativeRealpath(candidate);
+  const actualPath = symbolicLink
+    ? await storedSymlinkPath(candidate, candidateStats)
+    : await nativeRealpath(candidate);
   const stats =
     actualPath === candidate ? candidateStats : await lstat(actualPath, { bigint: true });
   if (!sameSnapshotStats(inputStats, stats)) {
     throw new Error(`Entry changed while reading ${inputPath}`);
   }
-  if (requireWritable) {
-    assertEntryDeletePathBudget(actualPath, inputPath);
-    await assertDirectoryWritableForPublish(parentPath, inputPath);
-  }
-  const entry: EntrySnapshot = {
+  return {
     inputPath,
     actualPath,
     stats,
@@ -72,29 +112,77 @@ export async function captureEntrySnapshot(
     symbolicLink,
     ...(symbolicLink ? { linkTarget: await readlink(actualPath, { encoding: "buffer" }) } : {}),
   };
-  await assertEntryCurrent(entry);
-  return entry;
+}
+
+/** Find the name the directory stores without resolving the final symbolic link. */
+async function storedSymlinkPath(candidate: string, expected: BigIntStats): Promise<string> {
+  const parent = dirname(candidate);
+  const name = basename(candidate);
+  const entries = await readdir(parent, { withFileTypes: true }).catch(() => undefined);
+  if (!entries || entries.some((entry) => entry.name === name)) {
+    return candidate;
+  }
+  let storedPath: string | undefined;
+  for (const entry of entries) {
+    // Unknown directory entry types also need lstat to distinguish links from other entries.
+    if (
+      !entry.isSymbolicLink() &&
+      (entry.isFile() ||
+        entry.isDirectory() ||
+        entry.isFIFO() ||
+        entry.isSocket() ||
+        entry.isBlockDevice() ||
+        entry.isCharacterDevice())
+    ) {
+      continue;
+    }
+    const path = join(parent, entry.name);
+    const stats = await lstat(path, { bigint: true }).catch(() => undefined);
+    if (stats && sameIdentity(expected, stats)) {
+      // An inode can have multiple names. Don't pick a different hard link by iteration order.
+      if (storedPath !== undefined) {
+        return candidate;
+      }
+      storedPath = path;
+    }
+  }
+  return storedPath ?? candidate;
 }
 
 export async function assertEntryParentCurrent(entry: ReadonlyEntrySnapshot): Promise<void> {
-  const parent = await stat(entry.parentPath, { bigint: true });
-  if (
-    !sameIdentity(entry.parentStats, parent) ||
-    (await nativeRealpath(dirname(entry.inputPath))) !== entry.parentPath
-  ) {
-    throw new Error(`Entry parent changed before commit: ${entry.inputPath}`);
+  const message = `Entry parent changed before commit: ${entry.inputPath}`;
+  const parent = await stat(entry.parentPath, { bigint: true }).catch((error: unknown) => {
+    throw new Error(message, { cause: error });
+  });
+  if (!sameIdentity(entry.parentStats, parent)) {
+    throw new Error(message);
+  }
+  const actualParent = await nativeRealpath(dirname(entry.inputPath)).catch((error: unknown) => {
+    throw new Error(message, { cause: error });
+  });
+  if (actualParent !== entry.parentPath) {
+    throw new Error(message);
   }
 }
 
 export async function assertEntryCurrent(entry: ReadonlyEntrySnapshot): Promise<void> {
   await assertEntryParentCurrent(entry);
-  const current = await lstat(entry.actualPath, { bigint: true });
-  if (
-    !sameSnapshotStats(entry.stats, current) ||
-    (entry.linkTarget &&
-      !(await readlink(entry.actualPath, { encoding: "buffer" })).equals(entry.linkTarget))
-  ) {
-    throw new Error(`Entry changed before commit: ${entry.inputPath}. No changes were written.`);
+  const message = `Entry changed before commit: ${entry.inputPath}. No changes were written.`;
+  const current = await lstat(entry.actualPath, { bigint: true }).catch((error: unknown) => {
+    throw new Error(message, { cause: error });
+  });
+  if (!sameSnapshotStats(entry.stats, current)) {
+    throw new Error(message);
+  }
+  if (entry.linkTarget) {
+    const target = await readlink(entry.actualPath, { encoding: "buffer" }).catch(
+      (error: unknown) => {
+        throw new Error(message, { cause: error });
+      },
+    );
+    if (!target.equals(entry.linkTarget)) {
+      throw new Error(message);
+    }
   }
 }
 
@@ -103,52 +191,98 @@ export async function captureSnapshot(
   requireWritable = true,
 ): Promise<FileSnapshot | undefined> {
   assertFileAddress(inputPath);
-  const inputStats = await readInputStats(inputPath);
-  if (!inputStats) {
-    return;
-  }
-  const symbolicLink = inputStats.isSymbolicLink();
-  let actualPath: string;
-  try {
-    actualPath = await nativeRealpath(inputPath);
-  } catch (error) {
-    if (symbolicLink && isCode(error, "ENOENT")) {
-      throw new Error(`Refusing to edit dangling symbolic link: ${inputPath}`, { cause: error });
-    }
-    throw error;
-  }
-  const observed = await stat(actualPath, { bigint: true });
-  if (!observed.isFile()) {
-    throw new Error(`Target is not a regular file: ${inputPath}`);
-  }
   for (let attempt = 0; attempt < 2; attempt++) {
-    const state = await tryReadSnapshot(actualPath, inputPath, requireWritable);
-    if (state) {
-      return {
-        inputPath,
-        actualPath,
-        inputStats,
-        stats: state.stats,
-        bytes: state.bytes,
-        symbolicLink,
-      };
+    const inputStats = await readInputStats(inputPath, requireWritable);
+    if (!inputStats) {
+      if (attempt === 0) {
+        return;
+      }
+      break;
+    }
+    const snapshot = await tryCaptureSnapshot(inputPath, inputStats, requireWritable);
+    if (snapshot) {
+      return snapshot;
     }
   }
   throw new Error(`File changed while it was being read: ${inputPath}. Re-read and retry.`);
 }
 
-async function readInputStats(inputPath: string): Promise<BigIntStats | undefined> {
+async function readInputStats(
+  inputPath: string,
+  requireWritable: boolean,
+): Promise<BigIntStats | undefined> {
   try {
     return await lstat(inputPath, { bigint: true });
   } catch (error) {
     if (isCode(error, "ENOENT")) {
       return;
     }
-    if (isCode(error, "ENOTDIR")) {
-      throw new Error(
-        `Cannot access ${inputPath}: a parent path is not a directory. No changes were written.`,
-        { cause: error },
-      );
+    const accessError = filePathAccessError(inputPath, requireWritable, error);
+    if (accessError !== undefined) {
+      throw accessError;
+    }
+    throw error;
+  }
+}
+
+async function tryCaptureSnapshot(
+  inputPath: string,
+  inputStats: BigIntStats,
+  requireWritable: boolean,
+): Promise<FileSnapshot | undefined> {
+  const symbolicLink = inputStats.isSymbolicLink();
+  try {
+    const actualPath = await nativeRealpath(inputPath).catch((error: unknown) => {
+      if (symbolicLink && isCode(error, "ENOENT")) {
+        throw new Error(`Refusing to edit dangling symbolic link: ${inputPath}`, { cause: error });
+      }
+      throw error;
+    });
+    if (!(await stat(actualPath, { bigint: true })).isFile()) {
+      throw new Error(`Target is not a regular file: ${inputPath}`);
+    }
+    const state = await tryReadSnapshot(actualPath, inputPath, requireWritable);
+    if (!state) {
+      return;
+    }
+    const currentInput = await lstat(inputPath, { bigint: true });
+    if (symbolicLink) {
+      if (
+        !sameIdentity(inputStats, currentInput) ||
+        (await nativeRealpath(inputPath)) !== actualPath
+      ) {
+        return;
+      }
+    } else if (
+      !sameSnapshotStats(inputStats, state.stats) ||
+      !sameSnapshotStats(currentInput, state.stats)
+    ) {
+      return;
+    }
+    if (actualPath !== inputPath) {
+      const currentTarget = await lstat(actualPath, { bigint: true });
+      if (!sameSnapshotStats(currentTarget, state.stats)) {
+        return;
+      }
+    }
+    return {
+      inputPath,
+      actualPath,
+      inputStats,
+      stats: state.stats,
+      bytes: state.bytes,
+      symbolicLink,
+    };
+  } catch (error) {
+    const accessError = filePathAccessError(inputPath, requireWritable, error);
+    if (accessError !== undefined) {
+      throw accessError;
+    }
+    if (isCode(error, "ENOENT")) {
+      const message = symbolicLink
+        ? `Symbolic-link target changed while reading ${inputPath}`
+        : `File changed while it was being read: ${inputPath}`;
+      throw new Error(`${message}. Re-read and retry.`, { cause: error });
     }
     throw error;
   }
@@ -166,14 +300,7 @@ async function tryReadSnapshot(
       throw new Error(`Target is not a regular file: ${inputPath}`);
     }
     if (requireWritable) {
-      try {
-        await access(actualPath, constants.R_OK | constants.W_OK);
-      } catch (error) {
-        throw new Error(
-          `File must be readable and writable: ${inputPath}. No changes were written.`,
-          { cause: error },
-        );
-      }
+      await access(actualPath, constants.R_OK | constants.W_OK);
     }
     const bytes = await handle.readFile();
     const after = await handle.stat({ bigint: true });
@@ -231,18 +358,17 @@ export async function assertSnapshotCurrent(snapshot: ReadonlyFileSnapshot): Pro
       `File path changed before commit: ${snapshot.inputPath}. No changes were written.`,
     );
   }
-  if (snapshot.symbolicLink && (await nativeRealpath(snapshot.inputPath)) !== snapshot.actualPath) {
-    throw new Error(
-      `Symbolic-link target changed before commit: ${snapshot.inputPath}. No changes were written.`,
-    );
-  }
-  const handle = await open(snapshot.actualPath, constants.O_RDONLY | constants.O_NONBLOCK);
+  await assertSnapshotLinkTargetCurrent(snapshot);
+  const message = `File changed before commit: ${snapshot.inputPath}. No changes were written.`;
+  const handle = await open(snapshot.actualPath, constants.O_RDONLY | constants.O_NONBLOCK).catch(
+    (error: unknown) => {
+      throw new Error(message, { cause: error });
+    },
+  );
   try {
     const before = await handle.stat({ bigint: true });
     if (!sameSnapshotStats(snapshot.stats, before)) {
-      throw new Error(
-        `File changed before commit: ${snapshot.inputPath}. No changes were written.`,
-      );
+      throw new Error(message);
     }
     const currentBytes = await handle.readFile();
     const after = await handle.stat({ bigint: true });
@@ -251,17 +377,15 @@ export async function assertSnapshotCurrent(snapshot: ReadonlyFileSnapshot): Pro
         `File content changed before commit: ${snapshot.inputPath}. No changes were written.`,
       );
     }
-    const pathAfter = await lstat(snapshot.actualPath, { bigint: true }).catch(() => undefined);
-    if (
-      !pathAfter ||
-      pathAfter.isSymbolicLink() ||
-      !pathAfter.isFile() ||
-      !sameSnapshotStats(after, pathAfter)
-    ) {
-      throw new Error(
-        `File changed before commit: ${snapshot.inputPath}. No changes were written.`,
-      );
+    const pathAfter = await lstat(snapshot.actualPath, { bigint: true });
+    if (pathAfter.isSymbolicLink() || !pathAfter.isFile() || !sameSnapshotStats(after, pathAfter)) {
+      throw new Error(message);
     }
+  } catch (error) {
+    if (isSnapshotPathError(error)) {
+      throw new Error(message, { cause: error });
+    }
+    throw error;
   } finally {
     await handle.close();
   }
@@ -286,10 +410,19 @@ async function assertLinkedInputCurrent(snapshot: ReadonlyFileSnapshot): Promise
       `File path changed before commit: ${snapshot.inputPath}. No changes were written.`,
     );
   }
-  if (snapshot.symbolicLink && (await nativeRealpath(snapshot.inputPath)) !== snapshot.actualPath) {
-    throw new Error(
-      `Symbolic-link target changed before commit: ${snapshot.inputPath}. No changes were written.`,
-    );
+  await assertSnapshotLinkTargetCurrent(snapshot);
+}
+
+async function assertSnapshotLinkTargetCurrent(snapshot: ReadonlyFileSnapshot): Promise<void> {
+  if (!snapshot.symbolicLink) {
+    return;
+  }
+  const message = `Symbolic-link target changed before commit: ${snapshot.inputPath}. No changes were written.`;
+  const actualPath = await nativeRealpath(snapshot.inputPath).catch((error: unknown) => {
+    throw new Error(message, { cause: error });
+  });
+  if (actualPath !== snapshot.actualPath) {
+    throw new Error(message);
   }
 }
 
@@ -310,16 +443,22 @@ async function assertLinkedActualCurrent(
       `File path changed before commit: ${snapshot.inputPath}. No changes were written.`,
     );
   }
-  const handle = await open(snapshot.actualPath, constants.O_RDONLY | constants.O_NONBLOCK);
+  const message = `File changed before commit: ${snapshot.inputPath}. No changes were written.`;
+  const handle = await open(snapshot.actualPath, constants.O_RDONLY | constants.O_NONBLOCK).catch(
+    (error: unknown) => {
+      if (isSnapshotPathError(error)) {
+        throw new Error(message, { cause: error });
+      }
+      throw error;
+    },
+  );
   try {
     const before = await handle.stat({ bigint: true });
     const handleMatches = linkedBaseline
       ? sameSnapshotStats(linkedBaseline, before)
       : sameLinkedSnapshot(snapshot.stats, before);
     if (!handleMatches) {
-      throw new Error(
-        `File changed before commit: ${snapshot.inputPath}. No changes were written.`,
-      );
+      throw new Error(message);
     }
     const bytes = await handle.readFile();
     const after = await handle.stat({ bigint: true });

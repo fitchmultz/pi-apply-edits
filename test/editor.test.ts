@@ -257,6 +257,94 @@ nodeTest(
 );
 
 nodeTest(
+  "pure respelling reports same-inode interference after rename as uncertain, not success",
+  { skip: !caseInsensitiveTmp && "requires a case-insensitive temporary directory" },
+  async (t) => {
+    const cwd = await fixture(t);
+    const source = join(cwd, "readme.md");
+    const target = join(cwd, "README.md");
+    await writeFile(source, "old\n", { mode: 0o644 });
+    const originalRename = nodeFs.promises.rename;
+    await withRacingEditing(
+      (mock) => {
+        mock.method(
+          nodeFs.promises,
+          "rename",
+          async (...args: Readonly<Parameters<typeof originalRename>>) => {
+            await originalRename(...args);
+            if (String(args[0]) === source && String(args[1]) === target) {
+              await chmod(target, 0o600);
+            }
+          },
+        );
+      },
+      async (module) => {
+        const result = await module.applyPatchToFiles(
+          patch("*** Update File: readme.md\n*** Move to: README.md"),
+          cwd,
+        );
+        assert.match(result.details.error ?? "", /Move destination could not be verified/);
+        assert.deepEqual(result.details.modifiedFiles, []);
+        assert.equal(result.details.files[0]?.status, "uncertain");
+        assert.ok(result.summary.includes(`Uncertain paths: ${source}, ${target}`), result.summary);
+      },
+    );
+  },
+);
+
+nodeTest(
+  "content respelling preserves replacement warnings when the subsequent rename fails",
+  { skip: !caseInsensitiveTmp && "requires a case-insensitive temporary directory" },
+  async (t) => {
+    const cwd = await fixture(t);
+    const source = join(cwd, "readme.md");
+    const target = join(cwd, "README.md");
+    await writeFile(source, "old\n");
+    const originalRename = nodeFs.promises.rename;
+    const originalUnlink = nodeFs.promises.unlink;
+    let recoveryWarningForced = false;
+    await withRacingEditing(
+      (mock) => {
+        mock.method(
+          nodeFs.promises,
+          "unlink",
+          async (...args: Readonly<Parameters<typeof originalUnlink>>) => {
+            if (!recoveryWarningForced && basename(String(args[0])) === "entry") {
+              recoveryWarningForced = true;
+              throw Object.assign(new Error("forced recovery cleanup error"), { code: "EIO" });
+            }
+            return originalUnlink(...args);
+          },
+        );
+        mock.method(
+          nodeFs.promises,
+          "rename",
+          async (...args: Readonly<Parameters<typeof originalRename>>) => {
+            if (String(args[0]) === source && String(args[1]) === target) {
+              throw Object.assign(new Error("forced respelling rename error"), { code: "EIO" });
+            }
+            return originalRename(...args);
+          },
+        );
+      },
+      async (module) => {
+        const result = await module.applyPatchToFiles(
+          patch("*** Update File: readme.md\n*** Move to: README.md\n@@\n-old\n+requested"),
+          cwd,
+        );
+        assert.match(result.details.error ?? "", /forced respelling rename error/);
+        assert.deepEqual(result.details.modifiedFiles, [source]);
+        assert.match(
+          result.details.files[0]?.warnings.join("\n") ?? "",
+          /forced recovery cleanup error/,
+        );
+      },
+    );
+    assert.equal(await readFile(source, "utf8"), "requested\n");
+  },
+);
+
+nodeTest(
   "a case-only move in an unreadable directory is refused before writing",
   {
     skip: caseInsensitiveTmp
@@ -372,10 +460,12 @@ nodeTest("a failed move reports the source size used to match its chunks", async
   const source = join(cwd, "source");
   await writeFile(source, "x\n");
   const open = nodeFs.promises.open;
+  let mutated = false;
   await withRacingEditing(
     (mock) => {
       mock.method(nodeFs.promises, "open", async (...args: Readonly<Parameters<typeof open>>) => {
-        if (args[0] === source) {
+        if (!mutated && args[0] === source) {
+          mutated = true;
           await writeFile(source, "x\nx\n");
         }
         return open(...args);

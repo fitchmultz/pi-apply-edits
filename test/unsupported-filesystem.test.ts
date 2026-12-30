@@ -1,9 +1,23 @@
 import assert from "node:assert/strict";
 import nodeFs from "node:fs";
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { mock, test as nodeTest, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -21,10 +35,17 @@ import {
   runWithUnsupportedFilesystemHandler,
   supportsExistingFileReplacement,
 } from "../src/file-system.ts";
+import type { assertAndroidPublicationSupport } from "../src/fs/platform.ts";
+import type { assertPublicationFilesystem } from "../src/fs/volume-support.ts";
 import { EDITING_TOOL_NAMES } from "../src/tools.ts";
+
+type LinkArgs = Parameters<typeof link>;
+type RenameArgs = Parameters<typeof rename>;
+type StatArgs = Parameters<typeof lstat>;
 
 // This process models a filesystem without hard links, such as FAT or exFAT. Filesystems are
 // probed once per process, so every probe here observes the refusal.
+const nativeLink = link;
 mock.method(nodeFs.promises, "link", async () => {
   throw Object.assign(new Error("operation not supported"), { code: "ENOTSUP" });
 });
@@ -46,6 +67,46 @@ const refusal = (path: string) =>
   new RegExp(
     `^files\\[0\\]: Cannot publish .*${path}: the filesystem at .* does not support hard links, which verified publication requires\\. No changes were written\\.`,
   );
+
+function isVolumeProbe(value: unknown): value is {
+  readonly assertPublicationFilesystem: typeof assertPublicationFilesystem;
+} {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "assertPublicationFilesystem" in value &&
+    typeof value.assertPublicationFilesystem === "function"
+  );
+}
+
+async function freshVolumeProbe(id: string) {
+  const url = new URL("../src/fs/volume-support.ts", import.meta.url);
+  url.search = id;
+  const loaded: unknown = await import(url.href);
+  assert(isVolumeProbe(loaded));
+  return loaded.assertPublicationFilesystem;
+}
+
+function isAndroidProbe(value: unknown): value is {
+  readonly assertAndroidPublicationSupport: typeof assertAndroidPublicationSupport;
+} {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "assertAndroidPublicationSupport" in value &&
+    typeof value.assertAndroidPublicationSupport === "function"
+  );
+}
+
+async function withFsMocks(t: TestContext, run: () => Promise<void>): Promise<void> {
+  syncBuiltinESMExports();
+  try {
+    await run();
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+}
 
 nodeTest(
   "a filesystem without hard links refuses edits and moves before staging and keeps creates",
@@ -326,5 +387,262 @@ nodeTest(
       ...EDITING_TOOL_NAMES,
       "write",
     ]);
+  },
+);
+nodeTest(
+  "Android mv probe reports capability failures but not interruption or cleanup errors",
+  { skip: process.platform !== "darwin" && process.platform !== "linux" },
+  async (t) => {
+    const cwd = await fixture(t);
+    const bin = join(cwd, "bin");
+    const probeDirectory = join(cwd, "probe");
+    await mkdir(bin);
+    await mkdir(probeDirectory);
+    for (const tool of ["cp", "getfacl", "getfattr"]) {
+      await writeFile(join(bin, tool), '#!/bin/sh\nprintf "%s\\n" "GNU coreutils 9.5"\n', {
+        mode: 0o755,
+      });
+    }
+    await writeFile(
+      join(bin, "mv"),
+      `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\\n' 'GNU coreutils 9.5'
+  exit 0
+fi
+if [ "$LC_MESSAGES:$LC_CTYPE:$LC_ALL" != "C:C.UTF-8:" ]; then
+  printf '%s\\n' "Unexpected mv locale: $LC_MESSAGES:$LC_CTYPE:$LC_ALL" >&2
+  exit 2
+fi
+if [ -n "$PI_TEST_MV_DIAGNOSTIC" ]; then
+  printf 'mv: cannot exchange files: %s\\n' "$PI_TEST_MV_DIAGNOSTIC" >&2
+  exit 1
+fi
+case "$PI_TEST_MV_SCENARIO" in
+  killed)
+    kill -KILL "$$"
+    ;;
+  working)
+    case "$1" in
+      --exchange)
+        /bin/mv -- "$3" "$3.swap" && /bin/mv -- "$4" "$3" && /bin/mv -- "$3.swap" "$4"
+        ;;
+      --no-clobber)
+        if [ ! -e "$4" ]; then /bin/mv -- "$3" "$4"; fi
+        ;;
+    esac
+    ;;
+  *)
+    /bin/rm -- "$3"
+    ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    t.mock.property(process, "platform", "android");
+    t.mock.property(process, "env", {
+      ...process.env,
+      PREFIX: cwd,
+      LC_ALL: "C.UTF-8",
+      LC_MESSAGES: "fr_FR.UTF-8",
+      PI_TEST_MV_DIAGNOSTIC: "",
+      PI_TEST_MV_SCENARIO: "",
+    });
+    const url = new URL("../src/fs/platform.ts?android-failures", import.meta.url);
+    const loaded: unknown = await import(url.href);
+    assert(isAndroidProbe(loaded));
+    const listener = t.mock.fn();
+    const verify = () =>
+      runWithUnsupportedFilesystemHandler(listener, () =>
+        loaded.assertAndroidPublicationSupport(probeDirectory, "publication"),
+      );
+    for (const diagnostic of [
+      "Permission denied",
+      "Operation not permitted",
+      "No space left on device",
+      "Input/output error",
+      "Disk quota exceeded",
+      "Cannot allocate memory",
+    ]) {
+      process.env.PI_TEST_MV_DIAGNOSTIC = diagnostic;
+      await assert.rejects(verify, (error: unknown) => {
+        assert(error instanceof Error);
+        assert.match(error.message, /Atomic replacement.*unavailable.*No changes were written/s);
+        assert(error.message.includes(diagnostic));
+        return true;
+      });
+      assert.equal(listener.mock.callCount(), 0);
+      assert.deepEqual(await readdir(probeDirectory), []);
+    }
+    delete process.env.PI_TEST_MV_DIAGNOSTIC;
+    process.env.PI_TEST_MV_SCENARIO = "killed";
+    await assert.rejects(verify, (error: unknown) => {
+      assert(error instanceof Error);
+      const cause = error.cause;
+      assert(cause instanceof Error && "signal" in cause);
+      assert.equal(cause.signal, "SIGKILL");
+      return true;
+    });
+    assert.equal(listener.mock.callCount(), 0);
+    assert.deepEqual(await readdir(probeDirectory), []);
+
+    process.env.PI_TEST_MV_SCENARIO = "working";
+    const originalRm = rm;
+    const busy = Object.assign(new Error("probe directory is busy"), { code: "EBUSY" });
+    let busyDirectory = "";
+    const cleanup = t.mock.method(
+      nodeFs.promises,
+      "rm",
+      async (...[path, options]: Parameters<typeof rm>) => {
+        if (typeof path === "string" && dirname(path) === probeDirectory) {
+          busyDirectory = path;
+          throw busy;
+        }
+        await originalRm(path, options);
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(verify, {
+        message: /Atomic replacement.*unavailable.*probe directory is busy/u,
+        cause: busy,
+      });
+    } finally {
+      cleanup.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(listener.mock.callCount(), 0);
+    assert.deepEqual((await readdir(busyDirectory)).sort(), ["left", "right", "target"]);
+    await originalRm(busyDirectory, { recursive: true, force: true });
+
+    delete process.env.PI_TEST_MV_SCENARIO;
+    await assert.rejects(
+      verify,
+      /Atomic replacement.*unavailable.*ENOENT.*left.*No changes were written/s,
+    );
+    assert.equal(listener.mock.callCount(), 1);
+    assert.deepEqual(await readdir(probeDirectory), []);
+  },
+);
+
+nodeTest(
+  "volume probe cleans recovery links and replacements when their first verification lstat fails",
+  { skip },
+  async (t) => {
+    for (const step of ["link", "rename"] as const) {
+      await t.test(step, async (subtest) => {
+        const cwd = await fixture(subtest);
+        const nativeLstat = lstat;
+        const nativeRename = rename;
+        const probe = await freshVolumeProbe(`cleanup-${step}`);
+        let interrupted = false;
+        let unreadable: StatArgs[0] | undefined;
+        const failure = Object.assign(new Error("probe verification interrupted"), { code: "EIO" });
+        subtest.mock.method(nodeFs.promises, "link", async (...[source, target]: LinkArgs) => {
+          await nativeLink(source, target);
+          if (step === "link") {
+            unreadable = target;
+          }
+        });
+        subtest.mock.method(nodeFs.promises, "rename", async (...[source, target]: RenameArgs) => {
+          await nativeRename(source, target);
+          if (step === "rename" && typeof target === "string" && dirname(target) === cwd) {
+            unreadable = target;
+          }
+        });
+        subtest.mock.method(nodeFs.promises, "lstat", async (...[path, options]: StatArgs) => {
+          if (!interrupted && path === unreadable) {
+            interrupted = true;
+            throw failure;
+          }
+          return nativeLstat(path, options);
+        });
+        await withFsMocks(subtest, async () => {
+          await assert.rejects(
+            probe(cwd, "publication", false),
+            /Could not check the filesystem.*probe verification interrupted/u,
+          );
+          assert.deepEqual(await readdir(cwd), ["code.py"]);
+          await probe(cwd, "publication", true);
+          assert.deepEqual(await readdir(cwd), ["code.py"]);
+        });
+      });
+    }
+  },
+);
+
+nodeTest(
+  "create preflight rejects incoherent rename identity and link counts on no-link filesystems",
+  { skip },
+  async (t) => {
+    for (const mutation of ["identity", "link count"] as const) {
+      await t.test(mutation, async (subtest) => {
+        const cwd = await fixture(subtest);
+        const nativeLstat = lstat;
+        const nativeRename = rename;
+        const probe = await freshVolumeProbe(`bad-rename-${mutation}`);
+        let published: string | undefined;
+        subtest.mock.method(nodeFs.promises, "rename", async (...[source, target]: RenameArgs) => {
+          if (typeof target === "string" && dirname(target) === cwd) {
+            published = target;
+            if (mutation === "identity") {
+              await copyFile(source, target);
+              await unlink(source);
+              return;
+            }
+          }
+          await nativeRename(source, target);
+        });
+        subtest.mock.method(nodeFs.promises, "lstat", async (...[path, options]: StatArgs) => {
+          const info = await nativeLstat(path, options);
+          if (mutation === "link count" && path === published) {
+            published = undefined;
+            Object.assign(info, { nlink: 2n });
+          }
+          return info;
+        });
+        const listener = subtest.mock.fn();
+        await withFsMocks(subtest, async () => {
+          await assert.rejects(
+            runWithUnsupportedFilesystemHandler(listener, () => probe(cwd, "create target", false)),
+            /does not keep file identity and link counts consistent across a rename/,
+          );
+        });
+        assert.equal(listener.mock.callCount(), 1);
+        assert.deepEqual(await readdir(cwd), ["code.py"]);
+        assert.equal(await readFile(join(cwd, "code.py"), "utf8"), "print('hello')\n");
+      });
+    }
+  },
+);
+
+nodeTest(
+  "volume cache key failures keep context and notify on capability errors",
+  { skip },
+  async (t) => {
+    const cwd = await fixture(t);
+    const nativeStat = stat;
+    const probe = await freshVolumeProbe("cache-key");
+    const listener = t.mock.fn();
+    const failure = Object.assign(new Error("mount stat unsupported"), { code: "ENOSYS" });
+    t.mock.method(nodeFs.promises, "stat", async (...[path, options]: StatArgs) => {
+      if (path === cwd) {
+        throw failure;
+      }
+      return nativeStat(path, options);
+    });
+    await withFsMocks(t, async () => {
+      await assert.rejects(
+        runWithUnsupportedFilesystemHandler(listener, () => probe(cwd, "publication", false)),
+        {
+          message:
+            `Could not check the filesystem at ${cwd} before publishing publication: ` +
+            "mount stat unsupported. No changes were written.",
+          cause: failure,
+        },
+      );
+    });
+    assert.equal(listener.mock.callCount(), 1);
+    assert.deepEqual(await readdir(cwd), ["code.py"]);
   },
 );

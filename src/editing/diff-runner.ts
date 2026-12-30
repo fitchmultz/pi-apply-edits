@@ -53,6 +53,10 @@ class DiffWorker {
     return this.closing;
   }
 
+  pendingCount(): number {
+    return this.pending.length;
+  }
+
   async run(input: DiffInput): Promise<BoundedPatch> {
     if (this.stopped) {
       return computeDiff(input);
@@ -117,6 +121,15 @@ function closeWorkers(): Promise<void> {
   return shutdown;
 }
 
+function chooseSlot(): number {
+  const firstPending = workers[0]?.pendingCount() ?? 0;
+  const secondPending = workers[1]?.pendingCount() ?? 0;
+  if (firstPending !== secondPending) {
+    return firstPending < secondPending ? 0 : 1;
+  }
+  return next++ % 2;
+}
+
 export class BatchDiffs {
   private active = false;
   private activation = 0;
@@ -133,10 +146,9 @@ export class BatchDiffs {
     slot: number,
     activation: number,
   ): Promise<BoundedPatch> {
-    const worker = await acquireSlotWorker(
-      slot,
-      () => this.active && this.activation === activation,
-    );
+    const worker =
+      workers[slot] ??
+      (await acquireSlotWorker(slot, () => this.active && this.activation === activation));
     if (worker === undefined || !this.active || this.activation !== activation) {
       return computeDiff(input);
     }
@@ -148,7 +160,7 @@ export class BatchDiffs {
     if (typeof precheck !== "number") {
       return precheck;
     }
-    if (precheck < 1000 && bytes < 64 * 1024) {
+    if (precheck < 1000) {
       return computeDiff(input);
     }
     this.activate();
@@ -159,7 +171,7 @@ export class BatchDiffs {
       if (!this.active || this.activation !== activation) {
         return computeDiff(input);
       }
-      const slot = next++ % 2;
+      const slot = chooseSlot();
       return await this.runInSlot(input, slot, activation);
     } catch {
       // Hosts that prohibit worker creation still get the same bounded receipt.

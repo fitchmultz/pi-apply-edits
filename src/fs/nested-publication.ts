@@ -30,6 +30,9 @@ import {
   assertPreparedFileCurrent,
   readStableFile,
   sameIdentity,
+  sameLinkedSnapshot,
+  samePreservedMetadata,
+  samePublishedState,
   syncDirectory,
 } from "./observation.ts";
 import {
@@ -40,6 +43,7 @@ import {
   TraversalDirectories,
 } from "./planning.ts";
 import { clonePrivateFile, replacementSupportInfo } from "./platform.ts";
+import { androidMetadataForSnapshot } from "./snapshot.ts";
 
 async function discardOwnedCandidate(
   path: string,
@@ -373,7 +377,7 @@ class NestedPublication {
           : await publishMoveDestination(plan, candidate, this.signal, this.directories);
     } catch (error) {
       if (move.snapshot) {
-        await this.refreshStagedReplacement(source, relative, stats, entry.bytes);
+        await this.refreshStagedReplacement(source, relative, stats, entry.bytes, "failed");
       }
       throw error;
     }
@@ -383,7 +387,13 @@ class NestedPublication {
     const target = join(this.prepared.publishRoot, relative);
     this.evidence.recordPublished(target, [target, move.entry.actualPath]);
     if (move.snapshot) {
-      const refreshed = await this.refreshStagedReplacement(source, relative, stats, entry.bytes);
+      const refreshed = await this.refreshStagedReplacement(
+        source,
+        relative,
+        stats,
+        entry.bytes,
+        "published",
+      );
       if (!refreshed) {
         throw new Error(`Staged create file changed during publication: ${source}.`);
       }
@@ -395,10 +405,15 @@ class NestedPublication {
     relative: string,
     identity: BigIntStats,
     bytes: Buffer,
+    outcome: "published" | "failed",
   ): Promise<boolean> {
     try {
       const staged = await readStableFile(source);
-      if (!sameIdentity(staged.stats, identity) || !staged.bytes.equals(bytes)) {
+      const unchanged = samePublishedState(identity, staged.stats);
+      const android = process.platform === "android";
+      const linked = !android && sameLinkedSnapshot(identity, staged.stats);
+      const expected = outcome === "published" && !android ? linked : unchanged || linked;
+      if (!expected || !staged.bytes.equals(bytes)) {
         return false;
       }
       this.stagedAfterPublish.set(relative, staged.stats);
@@ -419,7 +434,9 @@ class NestedPublication {
       !current.isDirectory() ||
       current.isSymbolicLink() ||
       !recorded ||
-      !sameIdentity(recorded, current)
+      !sameIdentity(recorded, current) ||
+      !samePreservedMetadata(recorded, current) ||
+      recorded.nlink !== current.nlink
     ) {
       throw new Error(`Staged create directory changed during publication: ${parentPath}.`);
     }
@@ -428,8 +445,7 @@ class NestedPublication {
   }
 
   // Android publishes by atomic no-clobber rename, so a private copy keeps the staged file in
-  // place. After a failure, the copy is removed only while its path still names the created file;
-  // a published copy was renamed away, so the identity-guarded unlink leaves it alone.
+  // place. Preserve the copy as evidence if publication is uncertain.
   private async publishPrivateCopy(
     plan: ReadonlyEntryMovePlan,
     staged: MoveCandidate,
@@ -454,10 +470,18 @@ class NestedPublication {
           },
         },
         this.signal,
+        staged.replacement ? androidMetadataForSnapshot(staged.replacement.snapshot) : undefined,
       );
       const stats = await lstat(path, { bigint: true });
       if (!sameIdentity(created, stats)) {
         throw new PrivateEntryChangedError(`Atomic move candidate changed identity: ${path}`);
+      }
+      if (
+        !stats.isFile() ||
+        stats.nlink !== 1n ||
+        (staged.replacement && !samePreservedMetadata(staged.replacement.snapshot.stats, stats))
+      ) {
+        throw new Error(`Atomic move candidate changed metadata or type: ${path}`);
       }
       return await publishMoveDestination(
         plan,
@@ -466,7 +490,10 @@ class NestedPublication {
         this.directories,
       );
     } catch (error) {
-      if (owned.identity) {
+      const uncertain =
+        error instanceof PublicationError &&
+        error.uncertainFiles.includes(plan.destination.targetPath);
+      if (owned.identity && !uncertain) {
         await discardOwnedCandidate(path, owned.identity, error);
       }
       throw error;
@@ -479,7 +506,11 @@ class NestedPublication {
       kind: "revalidate",
       identities: this.stagedAfterPublish,
     });
-    const ancestorMode = (await stat(this.prepared.firstPlan.ancestorPath, { bigint: true })).mode;
+    const { ancestorPath, ancestorDev, ancestorIno } = this.prepared.firstPlan;
+    const ancestor = await stat(ancestorPath, { bigint: true });
+    if (!ancestor.isDirectory() || ancestor.dev !== ancestorDev || ancestor.ino !== ancestorIno) {
+      throw new Error(`Create parent changed during publication: ${ancestorPath}.`);
+    }
     const modes = new Map<string, bigint>();
     for (const [path, stats] of [...this.directories].sort(
       ([left], [right]) => left.length - right.length,
@@ -490,7 +521,7 @@ class NestedPublication {
       if (!staged) {
         throw new Error(`Missing staged directory metadata for ${path}.`);
       }
-      const parentMode = modes.get(dirname(path)) ?? ancestorMode;
+      const parentMode = modes.get(dirname(path)) ?? ancestor.mode;
       const mode = (staged.mode & 0o777n) | (parentMode & 0o2000n);
       // Restore parent modes before descendants so setgid inheritance follows the intended tree.
       await chmodOwnedDirectory(path, stats, Number(mode));

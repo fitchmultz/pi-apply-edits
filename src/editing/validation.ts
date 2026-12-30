@@ -47,6 +47,10 @@ function validateWrite(input: Extract<MutationInput, { readonly kind: "write" }>
   optionalBoolean(input.preserveFormatting, "preserveFormatting");
 }
 function validateMutation(input: MutationInput): void {
+  const raw: unknown = input;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("File mutation input must be an object");
+  }
   validatePath(input.path);
   switch (input.kind) {
     case "edit":

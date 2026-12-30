@@ -14,6 +14,10 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
+import { pathToFileURL } from "node:url";
+import { build as esbuild } from "esbuild";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   buildFacet,
   discoverPlugins,
@@ -87,6 +91,12 @@ import {
   sliceParsedDiff,
   visibleFileWarnings,
 } from "../roam/card-words.ts";
+import type {
+  DiffGutter as DiffGutterComponent,
+  effectiveShownLines as EffectiveShownLinesFn,
+  mergeDiffColors as MergeDiffColorsFn,
+  sideShown as SideShownFn,
+} from "../roam/cards.tsx";
 import {
   APPLY_EDITS_TOOLS,
   ApplyEditsSwitches,
@@ -3436,5 +3446,764 @@ nodeTest(
     assert.equal(slicedRemove.line, undefined);
     assert.equal(slicedAdd.newIndex, 1);
     assert.equal(slicedAdd.line, 21);
+  },
+);
+
+interface CompiledCardsModule {
+  readonly DiffGutter: typeof DiffGutterComponent;
+  readonly effectiveShownLines: typeof EffectiveShownLinesFn;
+  readonly sideShown: typeof SideShownFn;
+  readonly mergeDiffColors: typeof MergeDiffColorsFn;
+}
+
+function isCompiledCardsModule(value: unknown): value is CompiledCardsModule {
+  return (
+    isRecord(value) &&
+    typeof value.DiffGutter === "function" &&
+    typeof value.effectiveShownLines === "function" &&
+    typeof value.sideShown === "function" &&
+    typeof value.mergeDiffColors === "function"
+  );
+}
+
+async function loadCompiledCardsModule(t: nodeTest.TestContext): Promise<CompiledCardsModule> {
+  const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-cards-test-")));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+
+  const externalMap = new Map<string, string>([
+    ["react", import.meta.resolve("react")],
+    ["react/jsx-runtime", import.meta.resolve("react/jsx-runtime")],
+    ["@earendil-works/elanor-react", import.meta.resolve("@earendil-works/elanor-react")],
+    ["@earendil-works/pi-roam/v1", import.meta.resolve("@earendil-works/pi-roam/v1")],
+  ]);
+  const outFile = join(scratch, "cards.mjs");
+  await esbuild({
+    entryPoints: [join(REPO_ROOT, "roam", "cards.tsx")],
+    outfile: outFile,
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    jsx: "automatic",
+    absWorkingDir: REPO_ROOT,
+    plugins: [
+      {
+        name: "roam-cards-test-shims",
+        setup(pluginBuild) {
+          const cssFilter = new RegExp("\\.module\\.css$");
+          const anyFilter = new RegExp(".*");
+          const filesFilter = new RegExp("^@earendil-works/pi-roam/v1/web/files$");
+          const webFilter = new RegExp("^@earendil-works/pi-roam/v1/web$");
+          const externalFilter = new RegExp(
+            "^(?:react(?:/jsx-runtime)?|@earendil-works/(?:elanor-react|pi-roam/v1))$",
+          );
+          pluginBuild.onResolve({ filter: cssFilter }, (args) => ({
+            path: args.path,
+            namespace: "css-stub",
+          }));
+          pluginBuild.onLoad({ filter: anyFilter, namespace: "css-stub" }, () => ({
+            contents:
+              "export default new Proxy({}, { get: (_target, prop) => typeof prop === 'string' ? prop : '' });",
+            loader: "js",
+          }));
+          pluginBuild.onResolve({ filter: filesFilter }, (args) => ({
+            path: args.path,
+            namespace: "files-stub",
+          }));
+          pluginBuild.onLoad({ filter: anyFilter, namespace: "files-stub" }, () => ({
+            contents: [
+              "export function FileLinks({ children }) { return children; }",
+              "export function useFileLink() { return () => {}; }",
+            ].join("\n"),
+            loader: "js",
+          }));
+          pluginBuild.onResolve({ filter: webFilter }, (args) => ({
+            path: args.path,
+            namespace: "web-stub",
+          }));
+          pluginBuild.onLoad({ filter: anyFilter, namespace: "web-stub" }, () => ({
+            contents: [
+              "export function useMessages(catalog) {",
+              "  return { t: (key, ...params) => catalog.render(catalog.message(key, ...params)) };",
+              "}",
+              "export function codeLanguage() { return undefined; }",
+              "export function useCodeColors() { return { from: 0, lines: [] }; }",
+              "export function CodeLines({ lines, line }) {",
+              "  return lines.map((content, index) => (line ? line(index, content) : content));",
+              "}",
+              "export function ExpandLessIcon() { return null; }",
+              "export function ExpandMoreIcon() { return null; }",
+            ].join("\n"),
+            loader: "js",
+          }));
+          pluginBuild.onResolve({ filter: externalFilter }, (args) => ({
+            path: externalMap.get(args.path) ?? args.path,
+            external: true,
+          }));
+        },
+      },
+    ],
+  });
+
+  const loaded: unknown = await import(pathToFileURL(outFile).href);
+  if (!isCompiledCardsModule(loaded)) {
+    throw new Error("Compiled roam/cards.tsx did not export expected test symbols");
+  }
+  return loaded;
+}
+
+nodeTest(
+  "DiffGutter wraps sign+pad and lineNumber inside one inline span within lineLink button (#089)",
+  async (t) => {
+    const { DiffGutter } = await loadCompiledCardsModule(t);
+
+    const contextMarkup = renderToStaticMarkup(
+      createElement(DiffGutter, {
+        sign: " ",
+        line: 7,
+        oldLine: 7,
+        lineWidth: 2,
+        file: "src/a.ts",
+        linkLines: true,
+      }),
+    );
+    assert.equal(
+      contextMarkup,
+      '<span class="gutter"><button aria-label="Open line 7" class="lineLink" data-apply-edits-line="7" type="button"><span>  <span class="lineNumber">7</span></span></button></span>',
+    );
+
+    const addedMarkup = renderToStaticMarkup(
+      createElement(DiffGutter, {
+        sign: "+",
+        line: 12,
+        oldLine: undefined,
+        lineWidth: 2,
+        file: "src/a.ts",
+        linkLines: true,
+      }),
+    );
+    assert.equal(
+      addedMarkup,
+      '<span class="gutter"><button aria-label="Open line 12" class="lineLink" data-apply-edits-line="12" type="button"><span>+<span class="lineNumber">12</span></span></button></span>',
+    );
+  },
+);
+
+nodeTest(
+  "FileDiffBlock effectiveShown clamping resolves stale scrolled shown range to from: 0 when collapsed to 12 lines (#090)",
+  async (t) => {
+    const { effectiveShownLines, sideShown, mergeDiffColors } = await loadCompiledCardsModule(t);
+
+    const rawLines = ["@@ -1,100 +1,100 @@"];
+    for (let index = 1; index <= 100; index++) {
+      rawLines.push(`+const line${index} = ${index};`);
+    }
+    const parsed = parseUnifiedDiff(rawLines);
+    const collapsed = sliceParsedDiff(parsed, 12);
+    const staleShown = { from: 64, to: 128 };
+
+    assert.equal(effectiveShownLines(staleShown, collapsed.lines.length), undefined);
+    assert.equal(effectiveShownLines({ from: 12, to: 64 }, collapsed.lines.length), undefined);
+    assert.deepEqual(effectiveShownLines({ from: 0, to: 64 }, collapsed.lines.length), {
+      from: 0,
+      to: 64,
+    });
+    assert.deepEqual(effectiveShownLines(staleShown, parsed.lines.length), staleShown);
+
+    const effective = effectiveShownLines(staleShown, collapsed.lines.length);
+    assert.equal(sideShown(collapsed, "oldIndex", effective), undefined);
+    assert.equal(sideShown(collapsed, "newIndex", effective), undefined);
+
+    const oldColors = { from: 0, lines: [] };
+    const newColors = {
+      from: 0,
+      lines: collapsed.newText.split("\n").map((text) => [{ content: text }]),
+    };
+    const merged = mergeDiffColors(collapsed, oldColors, newColors, staleShown);
+    assert.equal(merged.from, 0);
+    assert.equal(merged.lines.length, 12);
+    assert.deepEqual(merged.lines[0], [{ content: "@@ -1,100 +1,100 @@" }]);
+    assert.deepEqual(merged.lines[1], [{ content: "const line1 = 1;" }]);
+  },
+);
+
+nodeTest(
+  "callErrorText surfaces parsed.error on cancelled batches with committed, failed, or uncertain files while hiding clean cancellations (#091)",
+  () => {
+    const words = createEditingCardWords("apply_patch");
+    const description = words.description;
+    if (description === undefined) {
+      throw new Error("Expected description callback for apply_patch");
+    }
+
+    const cancelledCommitted = makeToolCall(
+      "apply_patch",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** Update File: src/b.ts\n@@\n-3\n+4\n*** End Patch",
+      },
+      {
+        status: "cancelled",
+        details: {
+          preview: false,
+          modifiedFiles: ["src/a.ts"],
+          error: "Canceled after updating src/a.ts",
+          files: [
+            { path: "src/a.ts", operation: "patch", status: "applied", preview: false },
+            { path: "src/b.ts", operation: "patch", status: "unattempted", preview: false },
+          ],
+        },
+      },
+    );
+    assert.equal(
+      callErrorText(cancelledCommitted, parseBatchDetails(cancelledCommitted.details)),
+      "Canceled after updating src/a.ts",
+    );
+    assert.equal(
+      description(cancelledCommitted),
+      "Partial failure (1 file verified): Canceled after updating src/a.ts",
+    );
+
+    const cancelledUncertain = makeToolCall(
+      "apply_patch",
+      { input: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** End Patch" },
+      {
+        status: "cancelled",
+        details: {
+          preview: false,
+          modifiedFiles: [],
+          error: "Publish interrupted; inspect src/a.ts",
+          files: [{ path: "src/a.ts", operation: "patch", status: "uncertain", preview: false }],
+        },
+      },
+    );
+    assert.equal(
+      callErrorText(cancelledUncertain, parseBatchDetails(cancelledUncertain.details)),
+      "Publish interrupted; inspect src/a.ts",
+    );
+    assert.equal(description(cancelledUncertain), "Publish interrupted; inspect src/a.ts");
+
+    const cancelledFailed = makeToolCall(
+      "apply_patch",
+      { input: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** End Patch" },
+      {
+        status: "cancelled",
+        details: {
+          preview: false,
+          modifiedFiles: [],
+          error: "Failed before cancellation",
+          files: [{ path: "src/a.ts", operation: "patch", status: "failed", preview: false }],
+        },
+      },
+    );
+    assert.equal(
+      callErrorText(cancelledFailed, parseBatchDetails(cancelledFailed.details)),
+      "Failed before cancellation",
+    );
+    assert.equal(description(cancelledFailed), "Failed before cancellation");
+
+    const cancelledCommittedWithoutError = makeToolCall(
+      "apply_patch",
+      { input: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** End Patch" },
+      {
+        status: "cancelled",
+        output: "Updated 1 file: src/a.ts.",
+        details: {
+          preview: false,
+          modifiedFiles: ["src/a.ts"],
+          files: [{ path: "src/a.ts", operation: "patch", status: "applied", preview: false }],
+        },
+      },
+    );
+    assert.equal(
+      callErrorText(
+        cancelledCommittedWithoutError,
+        parseBatchDetails(cancelledCommittedWithoutError.details),
+      ),
+      undefined,
+    );
+
+    const cancelledCleanUnchanged = makeToolCall(
+      "apply_patch",
+      { input: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** End Patch" },
+      {
+        status: "cancelled",
+        details: {
+          preview: false,
+          modifiedFiles: [],
+          error: "should stay hidden on clean cancel",
+          files: [{ path: "src/a.ts", operation: "patch", status: "unchanged", preview: false }],
+        },
+      },
+    );
+    assert.equal(
+      callErrorText(cancelledCleanUnchanged, parseBatchDetails(cancelledCleanUnchanged.details)),
+      undefined,
+    );
+  },
+);
+
+nodeTest(
+  "stripSurfacedWarnings preserves filenames containing ' Warning: ', deduplicates multi-file warnings, and extractTargetInfo falls back to args when subject is null (#092)",
+  () => {
+    const replaceWords = createEditingCardWords("replace_text");
+    const patchWords = createEditingCardWords("apply_patch");
+    const writeWords = createEditingCardWords("write_files");
+    const replaceDescription = replaceWords.description;
+    const replaceDescribe = replaceWords.describe;
+    const patchDescribe = patchWords.describe;
+    const writeDescribe = writeWords.describe;
+    if (
+      replaceDescription === undefined ||
+      replaceDescribe === undefined ||
+      patchDescribe === undefined ||
+      writeDescribe === undefined
+    ) {
+      throw new Error("Expected card word callbacks");
+    }
+
+    const trickyPath = "notes Warning: draft.txt";
+    const trickyWarning = `edits[0] in ${trickyPath} made no change: oldText and newText are identical.`;
+    const trickyCall = makeToolCall(
+      "replace_text",
+      {
+        files: [{ path: trickyPath, edits: [{ oldText: "a", newText: "b" }] }],
+      },
+      {
+        output: `Updated 1 file (+1/-1): ${trickyPath}. Warning: ${trickyWarning}`,
+        details: {
+          preview: false,
+          modifiedFiles: [trickyPath],
+          files: [
+            {
+              path: trickyPath,
+              operation: "edit",
+              status: "applied",
+              preview: false,
+              warnings: [trickyWarning],
+            },
+          ],
+        },
+        diagnostics: [{ severity: "warn", code: "edit_warning", message: trickyWarning }],
+      },
+    );
+    assert.equal(replaceDescription(trickyCall), `Updated 1 file (+1/-1): ${trickyPath}.`);
+
+    const unslicedPathCall = makeToolCall(
+      "replace_text",
+      {
+        files: [{ path: trickyPath, edits: [{ oldText: "a", newText: "b" }] }],
+      },
+      {
+        output: `Updated 1 file (+1/-1): ${trickyPath}.`,
+        details: {
+          preview: false,
+          modifiedFiles: [trickyPath],
+          files: [
+            {
+              path: trickyPath,
+              operation: "edit",
+              status: "applied",
+              preview: false,
+              warnings: ["Separate surfaced warning."],
+            },
+          ],
+        },
+        diagnostics: [
+          { severity: "warn", code: "edit_warning", message: "Separate surfaced warning." },
+        ],
+      },
+    );
+    assert.equal(replaceDescription(unslicedPathCall), `Updated 1 file (+1/-1): ${trickyPath}.`);
+
+    const prefixCollisionPath = "notes Warning: warn a.txt";
+    const prefixCollisionCall = makeToolCall(
+      "replace_text",
+      {
+        files: [{ path: prefixCollisionPath, edits: [{ oldText: "a", newText: "b" }] }],
+      },
+      {
+        output: `Updated 1 file (+1/-1): ${prefixCollisionPath}. Warning: warn a.`,
+        details: {
+          preview: false,
+          modifiedFiles: [prefixCollisionPath],
+          files: [
+            {
+              path: prefixCollisionPath,
+              operation: "edit",
+              status: "applied",
+              preview: false,
+              warnings: ["warn a"],
+            },
+          ],
+        },
+        diagnostics: [{ severity: "warn", code: "edit_warning", message: "warn a" }],
+      },
+    );
+    assert.equal(
+      replaceDescription(prefixCollisionCall),
+      `Updated 1 file (+1/-1): ${prefixCollisionPath}.`,
+    );
+
+    const prefixCollisionWithoutTrailingWarning = makeToolCall(
+      "replace_text",
+      {
+        files: [{ path: prefixCollisionPath, edits: [{ oldText: "a", newText: "b" }] }],
+      },
+      {
+        output: `Updated 1 file (+1/-1): ${prefixCollisionPath}.`,
+        details: {
+          preview: false,
+          modifiedFiles: [prefixCollisionPath],
+          files: [
+            {
+              path: prefixCollisionPath,
+              operation: "edit",
+              status: "applied",
+              preview: false,
+              warnings: ["warn a"],
+            },
+          ],
+        },
+        diagnostics: [{ severity: "warn", code: "edit_warning", message: "warn a" }],
+      },
+    );
+    assert.equal(
+      replaceDescription(prefixCollisionWithoutTrailingWarning),
+      `Updated 1 file (+1/-1): ${prefixCollisionPath}.`,
+    );
+
+    const multiWarnCall = makeToolCall(
+      "replace_text",
+      {
+        files: [
+          { path: "src/a.ts", edits: [{ oldText: "a", newText: "b" }] },
+          { path: "src/b.ts", edits: [{ oldText: "c", newText: "d" }] },
+        ],
+      },
+      {
+        output:
+          "Updated 2 files (+2/-2): src/a.ts, src/b.ts. Warning: Shared warning. Second file warning.",
+        details: {
+          preview: false,
+          modifiedFiles: ["src/a.ts", "src/b.ts"],
+          files: [
+            {
+              path: "src/a.ts",
+              operation: "edit",
+              status: "applied",
+              preview: false,
+              warnings: ["Shared warning"],
+            },
+            {
+              path: "src/b.ts",
+              operation: "edit",
+              status: "applied",
+              preview: false,
+              warnings: ["Shared warning", "Second file warning"],
+            },
+          ],
+        },
+        diagnostics: [
+          { severity: "warn", code: "edit_warning", message: "Shared warning" },
+          { severity: "warn", code: "edit_warning", message: "Second file warning" },
+        ],
+      },
+    );
+    assert.equal(replaceDescription(multiWarnCall), "Updated 2 files (+2/-2): src/a.ts, src/b.ts.");
+
+    const nullSubjectSingle = makeToolCall(
+      "replace_text",
+      { files: [{ path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }] }] },
+      { subject: null },
+    );
+    const nullSubjectSingleLabel = replaceDescribe(nullSubjectSingle);
+    assert.equal(nullSubjectSingleLabel.verb.key, "cardEdited");
+    assert.equal(nullSubjectSingleLabel.object, "app.ts");
+
+    const nullSubjectMulti = makeToolCall(
+      "apply_patch",
+      {
+        input:
+          "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Update File: src/b.ts\n@@\n-c\n+d\n*** End Patch",
+      },
+      { subject: null },
+    );
+    const nullSubjectMultiLabel = patchDescribe(nullSubjectMulti);
+    assert.equal(nullSubjectMultiLabel.verb.key, "cardPatchedFiles");
+    assert.deepEqual(nullSubjectMultiLabel.verb.params, [2]);
+
+    const nullSubjectPreview = makeToolCall(
+      "write_files",
+      { files: [{ path: "src/new.ts", content: "hi", mode: "create" }], preview: true },
+      { subject: null },
+    );
+    const nullSubjectPreviewLabel = writeDescribe(nullSubjectPreview);
+    assert.equal(nullSubjectPreviewLabel.verb.key, "cardPreviewedWrite");
+    assert.equal(nullSubjectPreviewLabel.object, "new.ts");
+  },
+);
+
+nodeTest(
+  "cards.module.css places .toggle touch target rules in the joint touch/narrow media query with no width-only duplicate (#093a)",
+  async () => {
+    const css = await readFile(join(REPO_ROOT, "roam", "cards.module.css"), "utf8");
+    assert.equal(/@media\s*\(\s*width\s*<\s*48rem\s*\)\s*\{/u.test(css), false);
+
+    const jointMatch =
+      /@media\s*\(\s*width\s*<\s*48rem\s*\),\s*\(\s*pointer:\s*coarse\s*\),\s*\(\s*hover:\s*none\s*\)\s*\{([\s\S]*?)\n\}/u.exec(
+        css,
+      );
+    if (jointMatch === null) {
+      throw new Error("Expected joint touch/narrow media block in roam/cards.module.css");
+    }
+    const jointBody = jointMatch[1] ?? "";
+    assert.match(
+      jointBody,
+      /\.toggle\s*\{[^}]*min-block-size:\s*var\(--semantic-dimension-size-x-large\);[^}]*margin-block-end:\s*0;/u,
+    );
+    assert.match(jointBody, /\.toggle::after\s*\{[^}]*inset-block:\s*0;/u);
+  },
+);
+
+nodeTest(
+  "roam worker thingHarness refuses to offer tools on grant skew when held.granted lacks 'use' even while ref still grants 'use' (#093b)",
+  async (t) => {
+    const { server } = await createApplyEditsWorld(t);
+    const workdir = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-skew-")));
+    t.after(() => rm(workdir, { recursive: true, force: true }));
+
+    const sessionId = ids.session("s-grant-skew");
+    const workspace = await server.workspace(sessionId);
+    const thing = await server.thingIn(workspace, "Apply Edits", { disabled: [] });
+
+    const worker = await server.worker(sessionId);
+    const entry = worker
+      .contributions(ThingHarnessParts)
+      .flatMap(({ value }) => value)
+      .find(
+        (item): item is typeof item & { readonly part: NonNullable<typeof item.part> } =>
+          item.kind === ApplyEditsToolsKind.name && item.part !== undefined,
+      );
+    if (entry === undefined) {
+      throw new Error("Expected Apply Edits worker harness part");
+    }
+    const originalPart = entry.part;
+    let capturedPartWhenSkewed: HarnessPart | undefined;
+    let capturedRefStillHadUse = false;
+    let capturedPriorWriteTool: HarnessTool | undefined;
+
+    t.mock.method(
+      entry,
+      "part",
+      (things: Parameters<typeof originalPart>[0], objects: Parameters<typeof originalPart>[1]) => {
+        const normalPart = originalPart(things, objects);
+        capturedPriorWriteTool = normalPart.tools?.find((tool) => tool.name === "write_files");
+        const first = things[0];
+        capturedRefStillHadUse = first !== undefined && withTicks(first.ref, "use") !== undefined;
+        capturedPartWhenSkewed = originalPart(
+          things.map((item) => ({ ...item, granted: new Set<string>() })),
+          objects,
+        );
+        return normalPart;
+      },
+    );
+
+    await server.giving({ session: sessionId, workspace }, [thing], async () => undefined);
+
+    assert.equal(capturedRefStillHadUse, true);
+    assert.deepEqual(capturedPartWhenSkewed, {});
+    if (capturedPriorWriteTool === undefined) {
+      throw new Error("Expected prior write_files tool captured before grant skew");
+    }
+    const staleAttempt = await invokeRoamTool(
+      capturedPriorWriteTool,
+      { files: [{ path: "skewed.txt", content: "blocked", mode: "create" }] },
+      new NodeExecutionEnv({ cwd: workdir }),
+    );
+    assert.equal(staleAttempt.ok, false);
+    assert.equal(isChordError(staleAttempt.error), true);
+    if (!isChordError(staleAttempt.error)) {
+      throw new Error("Expected ChordError after grant skew invalidated active thing");
+    }
+    assert.equal(staleAttempt.error.code, "forbidden");
+    assert.equal(
+      staleAttempt.error.message,
+      "apply-edits: write_files is no longer available here",
+    );
+    await assert.rejects(lstat(join(workdir, "skewed.txt")), { code: "ENOENT" });
+  },
+);
+
+nodeTest(
+  "parseUnifiedDiff skips multi-file headers and git extended headers, preserves headerless body ---/+++ lines, and treats in-hunk blank lines as context (#094)",
+  () => {
+    const multiFileGitDiff = [
+      "diff --git a/first.md b/first.md",
+      "index 1111111..2222222 100644",
+      "--- a/first.md",
+      "+++ b/first.md",
+      "@@ -1,2 +1,2 @@",
+      "--- rule one",
+      "+++ rule two",
+      " keep",
+      "diff --git a/second.md b/second-renamed.md",
+      "old mode 100644",
+      "new mode 100755",
+      "similarity index 95%",
+      "rename from second.md",
+      "rename to second-renamed.md",
+      "index 3333333..4444444",
+      "--- a/second.md",
+      "+++ b/second-renamed.md",
+      "@@ -5 +5 @@",
+      "--- inner remove",
+      "+++ inner add",
+      "diff --git a/new.txt b/new.txt",
+      "new file mode 100644",
+      "index 0000000..5555555",
+      "--- /dev/null",
+      "+++ b/new.txt",
+      "@@ -0,0 +1,1 @@",
+      "+created",
+      "diff --git a/deleted.txt b/deleted.txt",
+      "deleted file mode 100644",
+      "index 6666666..0000000",
+      "--- a/deleted.txt",
+      "+++ /dev/null",
+      "@@ -1,1 +0,0 @@",
+      "-gone",
+      "diff --git a/copied.txt b/copied-dest.txt",
+      "dissimilarity index 80%",
+      "copy from copied.txt",
+      "copy to copied-dest.txt",
+      "index 7777777..8888888 100644",
+      "--- a/copied.txt",
+      "+++ b/copied-dest.txt",
+      "@@ -1,1 +1,1 @@",
+      "-src",
+      "+dst",
+    ];
+    const parsedMulti = parseUnifiedDiff(multiFileGitDiff);
+    assert.deepEqual(
+      parsedMulti.lines.map((entry) => ({
+        kind: entry.kind,
+        sign: entry.sign,
+        code: entry.code,
+        oldLine: entry.oldLine,
+        line: entry.line,
+      })),
+      [
+        { kind: "hunk", sign: "", code: "@@ -1,2 +1,2 @@", oldLine: undefined, line: undefined },
+        { kind: "remove", sign: "-", code: "-- rule one", oldLine: 1, line: undefined },
+        { kind: "add", sign: "+", code: "++ rule two", oldLine: undefined, line: 1 },
+        { kind: "same", sign: " ", code: "keep", oldLine: 2, line: 2 },
+        { kind: "hunk", sign: "", code: "@@ -5 +5 @@", oldLine: undefined, line: undefined },
+        { kind: "remove", sign: "-", code: "-- inner remove", oldLine: 5, line: undefined },
+        { kind: "add", sign: "+", code: "++ inner add", oldLine: undefined, line: 5 },
+        { kind: "hunk", sign: "", code: "@@ -0,0 +1,1 @@", oldLine: undefined, line: undefined },
+        { kind: "add", sign: "+", code: "created", oldLine: undefined, line: 1 },
+        { kind: "hunk", sign: "", code: "@@ -1,1 +0,0 @@", oldLine: undefined, line: undefined },
+        { kind: "remove", sign: "-", code: "gone", oldLine: 1, line: undefined },
+        { kind: "hunk", sign: "", code: "@@ -1,1 +1,1 @@", oldLine: undefined, line: undefined },
+        { kind: "remove", sign: "-", code: "src", oldLine: 1, line: undefined },
+        { kind: "add", sign: "+", code: "dst", oldLine: undefined, line: 1 },
+      ],
+    );
+
+    const multiWithoutGitHeaders = [
+      "--- a/one.ts",
+      "+++ b/one.ts",
+      "@@ -1,1 +1,1 @@",
+      "-a",
+      "+b",
+      "--- a/two.ts",
+      "+++ b/two.ts",
+      "@@ -1,1 +1,1 @@",
+      "-c",
+      "+d",
+    ];
+    const parsedMultiPlain = parseUnifiedDiff(multiWithoutGitHeaders);
+    assert.deepEqual(
+      parsedMultiPlain.lines.map((entry) => ({ kind: entry.kind, code: entry.code })),
+      [
+        { kind: "hunk", code: "@@ -1,1 +1,1 @@" },
+        { kind: "remove", code: "a" },
+        { kind: "add", code: "b" },
+        { kind: "hunk", code: "@@ -1,1 +1,1 @@" },
+        { kind: "remove", code: "c" },
+        { kind: "add", code: "d" },
+      ],
+    );
+
+    const headerlessBody = [
+      "--- a/doc.md",
+      "+++ b/doc.md",
+      " intro",
+      "--- markdown divider",
+      "+++ markdown heading",
+    ];
+    const parsedHeaderless = parseUnifiedDiff(headerlessBody);
+    assert.deepEqual(
+      parsedHeaderless.lines.map((entry) => ({
+        kind: entry.kind,
+        sign: entry.sign,
+        code: entry.code,
+      })),
+      [
+        { kind: "same", sign: " ", code: "intro" },
+        { kind: "remove", sign: "-", code: "-- markdown divider" },
+        { kind: "add", sign: "+", code: "++ markdown heading" },
+      ],
+    );
+
+    const blankContextDiff = [
+      "",
+      "--- a/foo.ts",
+      "+++ b/foo.ts",
+      "@@ -10,4 +10,4 @@",
+      " const a = 1;",
+      "",
+      "-const b = 2;",
+      "+const b = 3;",
+      " const c = 4;",
+      "",
+    ];
+    const parsedBlank = parseUnifiedDiff(blankContextDiff);
+    assert.deepEqual(parsedBlank.lines[0], {
+      kind: "same",
+      sign: "",
+      code: "",
+      line: undefined,
+      oldLine: undefined,
+      oldIndex: undefined,
+      newIndex: undefined,
+      plain: true,
+    });
+    assert.deepEqual(parsedBlank.lines[3], {
+      kind: "same",
+      sign: " ",
+      code: "",
+      line: 11,
+      oldLine: 11,
+      oldIndex: 1,
+      newIndex: 1,
+      plain: false,
+    });
+    assert.equal(parsedBlank.lines[4]?.oldLine, 12);
+    assert.equal(parsedBlank.lines[5]?.line, 12);
+    assert.equal(parsedBlank.lines[6]?.oldLine, 13);
+    assert.equal(parsedBlank.lines[6].line, 13);
+    assert.deepEqual(parsedBlank.lines[7], {
+      kind: "same",
+      sign: "",
+      code: "",
+      line: undefined,
+      oldLine: undefined,
+      oldIndex: undefined,
+      newIndex: undefined,
+      plain: true,
+    });
+    assert.equal(parsedBlank.oldText, "const a = 1;\n\nconst b = 2;\nconst c = 4;");
+    assert.equal(parsedBlank.newText, "const a = 1;\n\nconst b = 3;\nconst c = 4;");
   },
 );

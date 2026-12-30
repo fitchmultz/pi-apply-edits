@@ -3,7 +3,8 @@ import { failedExecution } from "../editing/receipts.ts";
 import {
   editingGuideline,
   formatEditingReceipt,
-  normalizePatchArguments,
+  preparePatchArguments,
+  previewRequested,
   type EditingDiagnostic,
   type StructuredBatchDetails,
   type StructuredReceipt,
@@ -96,6 +97,14 @@ export function ownsToolInExtensions<TTool extends { readonly name: string }>(
   return lastProvider !== undefined && isOwn(lastProvider);
 }
 
+function readRawPreview(args: unknown): boolean {
+  try {
+    return isRecord(args) && previewRequested(args.preview);
+  } catch {
+    return false;
+  }
+}
+
 export async function runEnvToolExecution<TEnv extends EnvExecutionEnv>(
   toolName: EditingToolName,
   args: unknown,
@@ -114,17 +123,11 @@ export async function runEnvToolExecution<TEnv extends EnvExecutionEnv>(
   let execution: EditingExecution;
   switch (toolName) {
     case "apply_patch": {
-      const rawPreview = isRecord(args) && args.preview === true;
       try {
-        const normalized = normalizePatchArguments(args);
-        const preview = isRecord(normalized) && normalized.preview === true;
-        if (!isRecord(normalized) || typeof normalized.input !== "string") {
-          execution = failedExecution(new Error("input must be a patch string"), preview);
-          break;
-        }
-        execution = await applyPatchInEnv(env, normalized.input, preview, options);
+        const prepared = preparePatchArguments(args);
+        execution = await applyPatchInEnv(env, prepared.input, prepared.preview === true, options);
       } catch (error) {
-        execution = failedExecution(error, rawPreview);
+        execution = failedExecution(error, readRawPreview(args));
       }
       break;
     }

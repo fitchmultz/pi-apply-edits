@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { assertCreatePathBudget } from "../path-budget.ts";
 import { displayPathFor } from "../native-path.ts";
 import type {
+  FileState,
   ReadonlyNewFilePlan,
   ReadonlyNewFilePublishHooks,
   ReplacementSupport,
@@ -25,7 +26,8 @@ import { publishExclusiveCreate } from "./exclusive-create.ts";
 import {
   assertPreparedFileCurrent,
   readStableRegularEntry,
-  sameIdentity,
+  sameLinkedSnapshot,
+  samePublishedState,
   sameSnapshotStats,
   syncDirectory,
 } from "./observation.ts";
@@ -236,6 +238,8 @@ class SingleCreation {
     const state = await this.readPublishedTarget();
     const temporary = await lstat(this.temporary, { bigint: true });
     if (
+      this.temporaryStats === undefined ||
+      !sameLinkedSnapshot(this.temporaryStats, state.stats) ||
       !temporary.isFile() ||
       temporary.isSymbolicLink() ||
       !sameSnapshotStats(state.stats, temporary) ||
@@ -243,27 +247,44 @@ class SingleCreation {
     ) {
       throw new Error(`Created file changed during publication: ${this.plan.targetPath}.`);
     }
-    await this.verifyParent(state.stats);
+    await this.verifyParent(state);
     this.publication = { kind: "verified" };
   }
 
   private async verifyPublication(identity: BigIntStats): Promise<void> {
     const state = await this.readPublishedTarget();
-    if (!sameIdentity(identity, state.stats) || !state.bytes.equals(this.bytes)) {
+    if (!samePublishedState(identity, state.stats) || !state.bytes.equals(this.bytes)) {
       throw new Error(`Created file changed during publication: ${this.plan.targetPath}.`);
     }
-    await this.verifyParent(state.stats);
+    await this.verifyParent(state);
     this.publication = { kind: "verified" };
   }
 
-  private async readPublishedTarget(): Promise<{
-    readonly stats: BigIntStats;
-    readonly bytes: Buffer;
-  }> {
+  private async readPublishedTarget(): Promise<FileState> {
     try {
       return await readStableRegularEntry(this.plan.targetPath);
     } catch (error) {
       this.sourceCleanup = "finished";
+      if (this.temporaryIdentity === undefined) {
+        let directoryCleanup = "";
+        const directoryStats = this.temporaryDirectoryStats;
+        if (directoryStats) {
+          this.temporaryDirectoryStats = undefined;
+          try {
+            await rmdirOwnedPath(
+              this.temporaryDirectory,
+              directoryStats,
+              "Temporary create directory",
+            );
+          } catch (cleanupError) {
+            directoryCleanup = ` Temporary directory remains at ${this.temporaryDirectory}: ${errorMessage(cleanupError)}.`;
+          }
+        }
+        throw new Error(
+          `Create publication could not be verified at ${this.plan.targetPath}. Commit status is uncertain; nothing was rolled back. Inspect ${this.plan.targetPath} and its new location if a parent directory moved.${directoryCleanup} Cause: ${errorMessage(error)}`,
+          { cause: error },
+        );
+      }
       throw new Error(
         `Create publication could not be verified at ${this.plan.targetPath}. Commit status is uncertain; nothing was rolled back. Inspect ${this.plan.targetPath} and the temporary source ${this.temporary}, and their new locations if a parent directory moved. Cause: ${errorMessage(error)}`,
         { cause: error },
@@ -271,12 +292,17 @@ class SingleCreation {
     }
   }
 
-  private async verifyParent(stats: BigIntStats): Promise<void> {
+  private async verifyParent(state: FileState): Promise<void> {
     try {
       await assertNewFilePlanCurrent(this.plan);
     } catch (parentError) {
       try {
-        const outcome = await unlinkOwnedPath(this.plan.targetPath, stats, "Escaped create file");
+        const outcome = await unlinkOwnedPath(
+          this.plan.targetPath,
+          state.stats,
+          "Escaped create file",
+          state,
+        );
         if (outcome.kind !== "unlinked") {
           throw new Error(
             `Created file location changed before cleanup: ${this.plan.targetPath}.`,
@@ -333,6 +359,12 @@ class SingleCreation {
       // Descriptor-close failure must not replace the publication and identity-cleanup outcome.
     });
     if (this.sourceCleanup !== "pending") {
+      if (failure !== undefined && this.warnings.length > 0) {
+        throw this.receipt(
+          `${errorMessage(failure)} Cleanup was incomplete: ${this.warnings.join("; ")}`,
+          failure,
+        );
+      }
       return;
     }
     await this.cleanupUnpublishedSource("failed");

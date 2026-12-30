@@ -9,8 +9,12 @@ export interface TextLine {
 }
 const UTF8_BOM = new Uint8Array([0xef, 0xbb, 0xbf]);
 const UTF8_ENCODER = new TextEncoder();
+const UTF8_CHUNK_CODE_UNITS = 16 * 1024;
+// Even when every code unit encodes to three bytes, the chunk fits in one call.
+const UTF8_SCRATCH = new Uint8Array(3 * UTF8_CHUNK_CODE_UNITS);
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const UNICODE_SPACES = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g;
+const LONG_OCCURRENCE_NEEDLE = 256;
 export function splitLines(text: string): TextLine[] {
   const lines: TextLine[] = [];
   let start = 0;
@@ -43,7 +47,7 @@ export function splitLines(text: string): TextLine[] {
 }
 /** APFS-faithful case folding for respelling checks and mutation queue keys. */
 export function foldName(name: string): string {
-  return Array.from(name.normalize("NFC"))
+  return Array.from(name.normalize("NFD"))
     .map((character) => {
       // APFS distinguishes dotless i; both sharp-S spellings fold to ss.
       if (character === "ı") {
@@ -69,6 +73,9 @@ export function normalizeTypography(text: string): string {
 /** Strip only matching spaces so content such as U+FEFF is never silently deleted. */
 export function normalizeLine(line: string): string {
   return normalizeTypography(line).replace(/[ \t]+$/, "");
+}
+export function trimStartSpacesAndTabs(line: string): string {
+  return line.replace(/^[ \t]+/, "");
 }
 export function isBlankLine(line: string): boolean {
   return /^[ \t]*$/.test(normalizeTypography(line));
@@ -119,11 +126,54 @@ export function findOccurrences(
     if (index < 0) {
       break;
     }
+    const previous = from - 1;
     offsets.push(index);
     // Overlapping matches must remain visible to uniqueness and overlap checks.
     from = index + 1;
+    if (
+      search.length >= LONG_OCCURRENCE_NEEDLE &&
+      previous >= 0 &&
+      index - previous < search.length &&
+      offsets.length < limit &&
+      from <= content.length - search.length
+    ) {
+      // Native searches are fast until they repeatedly compare mostly the same long match.
+      appendOverlappingOccurrences(content, search, index + search.length, limit, offsets);
+      break;
+    }
   }
   return offsets;
+}
+function appendOverlappingOccurrences(
+  content: string,
+  search: string,
+  from: number,
+  limit: number,
+  offsets: number[],
+): void {
+  const prefix = new Uint32Array(search.length);
+  let matched = 0;
+  for (let i = 1; i < search.length; i++) {
+    const code = search.charCodeAt(i);
+    while (matched > 0 && code !== search.charCodeAt(matched)) {
+      matched = prefix[matched - 1] ?? 0;
+    }
+    matched += Number(code === search.charCodeAt(matched));
+    prefix[i] = matched;
+  }
+  // Continue from the last complete match, retaining the suffix that can start the next match.
+  matched = prefix[search.length - 1] ?? 0;
+  for (let i = from; i < content.length && offsets.length < limit; i++) {
+    const code = content.charCodeAt(i);
+    while (matched > 0 && code !== search.charCodeAt(matched)) {
+      matched = prefix[matched - 1] ?? 0;
+    }
+    matched += Number(code === search.charCodeAt(matched));
+    if (matched === search.length) {
+      offsets.push(i + 1 - matched);
+      matched = prefix[matched - 1] ?? 0;
+    }
+  }
 }
 export function lineNumbersAt(content: string, offsets: readonly number[]): number[] {
   const lines: number[] = [];
@@ -237,7 +287,20 @@ export function encodeUtf8(text: string): Uint8Array {
   return UTF8_ENCODER.encode(text);
 }
 export function utf8ByteLength(text: string): number {
-  return UTF8_ENCODER.encode(text).byteLength;
+  let bytes = 0;
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(start + UTF8_CHUNK_CODE_UNITS, text.length);
+    if (end < text.length) {
+      const code = text.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        end--;
+      }
+    }
+    bytes += UTF8_ENCODER.encodeInto(text.slice(start, end), UTF8_SCRATCH).written;
+    start = end;
+  }
+  return bytes;
 }
 export function decodeText(
   bytes: Uint8Array,

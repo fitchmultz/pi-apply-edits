@@ -35,6 +35,7 @@ class EntryDeletion {
   private readonly retained: string;
   private directoryStats: BigIntStats | undefined;
   private stage: DeletionStage = { kind: "not-started" };
+  private parentSynced = false;
   private readonly warnings: string[] = [];
 
   constructor(
@@ -62,11 +63,25 @@ class EntryDeletion {
         error,
       );
     }
+    if (this.stage.kind === "deletion-verified" && !this.parentSynced) {
+      await this.syncParent();
+    }
     await this.cleanup(failure);
     if (failure) {
       throw failure;
     }
     return this.warnings;
+  }
+
+  private async syncParent(): Promise<void> {
+    if (this.parentSynced) {
+      return;
+    }
+    this.parentSynced = true;
+    const warning = await syncDirectory(this.entry.parentPath, this.hooks?.deferParentSync);
+    if (warning !== undefined) {
+      this.warnings.push(warning);
+    }
   }
 
   private async commit(): Promise<void> {
@@ -98,10 +113,7 @@ class EntryDeletion {
         `Deleted entry is no longer at ${this.retained}; cleanup could not be verified.`,
       );
     }
-    const warning = await syncDirectory(this.entry.parentPath, this.hooks?.deferParentSync);
-    if (warning !== undefined) {
-      this.warnings.push(warning);
-    }
+    await this.syncParent();
   }
 
   private async cleanup(failure?: {

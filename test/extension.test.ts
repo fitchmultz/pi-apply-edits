@@ -3,8 +3,8 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import os, { homedir, tmpdir } from "node:os";
+import { join, parse, sep } from "node:path";
 import { test as nodeTest } from "node:test";
 import { promisify } from "node:util";
 import {
@@ -19,6 +19,7 @@ import {
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { TSchema } from "typebox";
 import { createEditingCallTracker, createEditingTools, EDITING_TOOL_NAMES } from "../src/tools.ts";
+import { displayToolPath } from "../src/tool-rendering.ts";
 import { toolResult } from "../src/tool-results.ts";
 import {
   maySupportExistingFileReplacement,
@@ -298,6 +299,50 @@ nodeTest(
 );
 
 nodeTest(
+  "same-turn writer reactivation blocks only Pi writers while owned editing tools are active",
+  { skip: !maySupportExistingFileReplacement() },
+  async (t) => {
+    const fixture = await harness(t);
+    const runner = fixture.session.extensionRunner;
+    const { cwd } = runner.createContext();
+    await emitBeforeAgentStart(runner.emitBeforeAgentStart.bind(runner), cwd);
+    assert.deepEqual(fixture.state.active, ["read", ...EDITING_TOOL_NAMES]);
+
+    // A later peer can re-enable the writers after our before_agent_start handler has run.
+    fixture.state.active = ["read", "edit", "write", ...EDITING_TOOL_NAMES];
+    const callWriter = (toolName: string) =>
+      runner.emitToolCall({ type: "tool_call", toolCallId: toolName, toolName, input: {} });
+    for (const name of ["edit", "write"]) {
+      const result = await callWriter(name);
+      assert.equal(result?.block, true);
+      assert.match(result.reason ?? "", /Apply Edits/);
+    }
+    fixture.sources.set("write", {
+      path: "remote",
+      source: "remote",
+      scope: "temporary",
+      origin: "top-level",
+    });
+    assert.equal(await callWriter("write"), undefined);
+    fixture.state.active = ["read", "edit", "write"];
+    assert.equal(await callWriter("edit"), undefined);
+
+    const flagged = await harness(t, undefined, true);
+    const flaggedRunner = flagged.session.extensionRunner;
+    await flaggedRunner.emit({ type: "session_start", reason: "new" });
+    assert.equal(
+      await flaggedRunner.emitToolCall({
+        type: "tool_call",
+        toolName: "edit",
+        toolCallId: "flagged",
+        input: {},
+      }),
+      undefined,
+    );
+  },
+);
+
+nodeTest(
   "preparation expands leading ~, binds literal paths, and leaves optional-null validation to the host",
   () => {
     const [apply, , write] = createEditingTools(() => "/root");
@@ -325,7 +370,6 @@ nodeTest(
     });
     assert.equal(raw.files[0]?.path, "~");
     assert.throws(() => prepareWrite({ path: "x", content: "y" }), /files must be an array/);
-    assert.throws(() => prepareApply({ input: "not a patch" }), /patch/i);
   },
 );
 
@@ -396,6 +440,20 @@ nodeTest(
       () => prepareReplace({ files: [{ path: "bad", edits: "not json" }] }),
       /files\[0\]: edits must be an array/,
     );
+    assert.throws(
+      () =>
+        prepareReplace({
+          files: ["ok", ""].map((path) => ({ path, edits: [{ oldText: "a", newText: "b" }] })),
+        }),
+      /files\[1\]: path must be a non-empty string/,
+    );
+    assert.throws(
+      () =>
+        prepareWrite({
+          files: ["ok", ""].map((path) => ({ path, content: "text", mode: "create" })),
+        }),
+      /files\[1\]: path must be a non-empty string/,
+    );
   },
 );
 
@@ -417,6 +475,43 @@ nodeTest("nested patch forms bind once and reject ambiguous or mistyped input", 
   }
   assert.deepEqual(prepare({ patch: input, preview: undefined }), canonical);
 });
+
+nodeTest(
+  "malformed patch content reaches execution and returns a structured receipt",
+  async (t) => {
+    const { session } = await harness(t);
+    const ctx = session.extensionRunner.createToolContext("invalid-patch", undefined);
+    const input = "*** Begin Patch\n*** Add File: untouched\n+new\n";
+    const [apply] = createEditingTools(() => ctx.cwd);
+    assert(apply.prepareArguments);
+    const prepared = apply.prepareArguments({ input, preview: true });
+    assert.deepEqual(prepared, { input, preview: true });
+    assert.deepEqual(apply.getLocalEditTargets(prepared), { paths: [], preview: true });
+    const result = await apply.execute("invalid-patch", prepared, undefined, undefined, ctx);
+    assert.equal(result.isError, true);
+    assert.match(result.details?.error ?? "", /End Patch/);
+    assert.partialDeepStrictEqual(result.details, { files: [], modifiedFiles: [], preview: true });
+    assert.partialDeepStrictEqual(result.structuredContent, {
+      error: result.details?.error,
+      files: [],
+      modifiedFiles: [],
+      preview: true,
+    });
+    await assert.rejects(readFile(join(ctx.cwd, "untouched")), { code: "ENOENT" });
+
+    const [noCwd] = createEditingTools(() => {
+      throw new Error("cwd unavailable");
+    });
+    assert(noCwd.prepareArguments);
+    assert.throws(() => noCwd.prepareArguments?.({ input }), /cwd unavailable/);
+    const [relativeCwd] = createEditingTools(() => "invalid-cwd");
+    assert(relativeCwd.prepareArguments);
+    assert.throws(
+      () => relativeCwd.prepareArguments?.({ input: patch("untouched") }),
+      /cwd must be absolute/,
+    );
+  },
+);
 
 nodeTest("preview coercion protects writes even without host validation", async (t) => {
   const { session } = await harness(t);
@@ -468,6 +563,41 @@ nodeTest("raw-string apply_patch keeps its admission cwd across change_dir", asy
   assert.equal(await readFile(join(other, "target"), "utf8"), "before\n");
 });
 
+for (const lifecycle of ["end", "clear"] as const) {
+  nodeTest(`object-keyed calls do not keep abandoned admissions after ${lifecycle}`, async (t) => {
+    const { session } = await harness(t);
+    const ctx = session.extensionRunner.createToolContext("current", undefined);
+    const other = join(ctx.cwd, "other");
+    await mkdir(other);
+    let cwd = ctx.cwd;
+    const getCwd = t.mock.fn(() => cwd);
+    const tracker = createEditingCallTracker();
+    const [, , write] = createEditingTools(getCwd, tracker);
+    assert(write.prepareArguments);
+    const raw = {
+      files: [{ path: "target", mode: "create" as const, content: "before switch\n" }],
+    };
+    tracker.start("abandoned", raw);
+    if (lifecycle === "end") {
+      tracker.end("abandoned");
+    } else {
+      tracker.clear();
+    }
+    tracker.start("current", raw);
+    const prepared = write.prepareArguments(raw);
+    assert.equal(prepared.files[0]?.path, join(ctx.cwd, "target"));
+    cwd = other;
+    // Validation may clone arguments, and an approval hook may redirect the path.
+    const redirected = { files: raw.files };
+    const result = await write.execute("current", redirected, undefined, undefined, ctx);
+    assert.equal(getCwd.mock.callCount(), 1);
+    assert.equal(result.details?.error, undefined);
+    assert.deepEqual(result.details?.modifiedFiles, [join(ctx.cwd, "target")]);
+    assert.equal(await readFile(join(ctx.cwd, "target"), "utf8"), "before switch\n");
+    await assert.rejects(readFile(join(other, "target")), { code: "ENOENT" });
+  });
+}
+
 nodeTest("local edit targets follow prepared paths and preview flags after approval hooks", () => {
   let cwd = "/work";
   const [apply, replace, write] = createEditingTools(() => cwd);
@@ -510,7 +640,10 @@ nodeTest("local edit targets follow prepared paths and preview flags after appro
     paths: [join(homedir(), "note"), "/work/literal name "],
     preview: true,
   });
-  assert.throws(() => apply.getLocalEditTargets({ input: "malformed" }), /patch/i);
+  assert.deepEqual(apply.getLocalEditTargets({ input: "malformed" }), {
+    paths: [],
+    preview: false,
+  });
 });
 
 nodeTest(
@@ -522,7 +655,7 @@ nodeTest(
     assert(apply.prepareArguments && apply.renderCall && apply.renderResult);
     const path = join(ctx.cwd, "parsed");
     const input = `*** Begin Patch\n*** Add File: parsed\n+${"word ".repeat(15000)}\n*** End Patch`;
-    const scans = t.mock.method(String.prototype, "matchAll");
+    const validations = t.mock.method(String.prototype, "isWellFormed");
     const prepared = apply.prepareArguments({ input, preview: true });
     assert.equal(prepared.input, input.replace("File: parsed", `File: ${path}`));
     assert.deepEqual(apply.getLocalEditTargets(prepared), { paths: [path], preview: true });
@@ -540,7 +673,8 @@ nodeTest(
     assert(!header.render(200).join("").includes(ctx.cwd));
     assert.equal(apply.renderCall(prepared, theme, { ...context, lastComponent: header }), header);
     assert.equal(
-      scans.mock.calls.filter((call) => call.this === input || call.this === prepared.input).length,
+      validations.mock.calls.filter((call) => call.this === input || call.this === prepared.input)
+        .length,
       1,
     );
     assert.deepEqual(
@@ -632,6 +766,16 @@ nodeTest("details and structuredContent omit undefined fields at every level", (
   for (const value of [result.details, result.structuredContent]) {
     assert.deepEqual(value, JSON.parse(JSON.stringify(value)));
   }
+});
+
+nodeTest("blank tool text falls back to the structured failure summary", () => {
+  const result = toolResult({
+    summary: " \t\n",
+    details: { error: "Nothing was written", modifiedFiles: [], files: [] },
+  });
+  assert.equal(result.isError, true);
+  assert.match(result.structuredContent.summary, /verified committed paths/);
+  assert.deepEqual(result.content, [{ type: "text", text: result.structuredContent.summary }]);
 });
 
 nodeTest(
@@ -1475,6 +1619,103 @@ nodeTest("a collapsed card has no expand hint when expanding shows nothing more"
 });
 
 nodeTest(
+  "failed cards explain an empty result using the receipt error or a fallback",
+  async (t) => {
+    const { tools, session } = await harness(t);
+    const replace = tools.get("replace_text");
+    assert(replace);
+    initTheme("dark", false);
+    const { theme } = session.extensionRunner.getUIContext();
+    const cwd = session.extensionRunner.createContext().cwd;
+    for (const { details, isError, expected } of [
+      {
+        details: { error: "Refused by the filesystem\r\n" },
+        isError: false,
+        expected: "Refused by the filesystem",
+      },
+      { details: { error: " \t" }, isError: false, expected: "Editing failed" },
+      { details: {}, isError: true, expected: "Editing failed" },
+    ]) {
+      assert.equal(
+        resultCard(replace, { content: [], details, isError }, { expanded: true, theme, cwd }),
+        `✗ ${expected}`,
+      );
+    }
+  },
+);
+
+nodeTest("cards omit trailing blank rows without offering to expand", async (t) => {
+  const { tools, session } = await harness(t);
+  const replace = tools.get("replace_text");
+  assert(replace);
+  initTheme("dark", false);
+  const { theme } = session.extensionRunner.getUIContext();
+  const cwd = session.extensionRunner.createContext().cwd;
+  const content = [{ type: "text" as const, text: "Updated the file\r\n\n" }];
+  const view = { expanded: false, theme, cwd };
+  assert.equal(resultCard(replace, { content, details: {} }, view), "✓ Updated the file");
+  assert.equal(
+    resultCard(replace, { content, details: {} }, { ...view, expanded: true }),
+    "✓ Updated the file",
+  );
+});
+
+nodeTest("cards show a planned diff heading only when the diff renders", async (t) => {
+  const { tools, session } = await harness(t);
+  const replace = tools.get("replace_text");
+  assert(replace);
+  initTheme("dark", false);
+  const { theme } = session.extensionRunner.getUIContext();
+  const cwd = session.extensionRunner.createContext().cwd;
+  for (const { diff, expected } of [
+    { diff: "\r\n\n", expected: "" },
+    {
+      diff: "@@ -1 +1 @@\n-old\n+new\n",
+      expected: "\nPlanned diff (not verified applied):\n@@ -1 +1 @@\n-old\n+new",
+    },
+  ]) {
+    assert.equal(
+      resultCard(
+        replace,
+        {
+          content: [{ type: "text", text: "Write refused" }],
+          details: {
+            error: "Write refused",
+            files: [{ path: "file", operation: "edit", status: "failed", diff }],
+          },
+        },
+        { expanded: true, theme, cwd },
+      ),
+      `✗ Write refused\nfile (edit; failed)${expected}`,
+    );
+  }
+});
+
+nodeTest("tool labels only abbreviate paths under an absolute non-root home", (t) => {
+  const homePath = join(tmpdir(), "home");
+  const cwd = join(tmpdir(), "elsewhere");
+  const child = join(homePath, "file");
+  let home = "";
+  const mocked = t.mock.method(os, "homedir", () => home);
+  syncBuiltinESMExports();
+  try {
+    const { root } = parse(homePath);
+    for (home of ["", "relative/home", root, `${root}${sep}`]) {
+      assert.equal(displayToolPath(child, cwd), child);
+    }
+    for (home of [homePath, `${homePath}${sep}`, `${homePath}${sep.repeat(2)}`]) {
+      assert.equal(displayToolPath(homePath, cwd), "~");
+      assert.equal(displayToolPath(child, cwd), `~${sep}file`);
+      const neighbor = `${homePath}-other${sep}file`;
+      assert.equal(displayToolPath(neighbor, cwd), neighbor);
+    }
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+nodeTest(
   "renderers sanitize control characters and survive streaming or partial details",
   async (t) => {
     const { tools, session } = await harness(t);
@@ -1761,6 +2002,101 @@ nodeTest("reload restores built-ins and re-suppresses the next session", async (
 });
 
 nodeTest(
+  "changing to keep-builtins restores suppressed and late custom writers and clears intent",
+  { skip: !maySupportExistingFileReplacement() },
+  async (t) => {
+    const fixture = await harness(t);
+    const { sessionManager, extensionRunner: runner } = fixture.session;
+    await runner.emit({ type: "session_start", reason: "new" });
+    assert.deepEqual(fixture.state.active, ["read", ...EDITING_TOOL_NAMES]);
+    fixture.sources.set("write", {
+      path: "remote",
+      source: "remote",
+      scope: "temporary",
+      origin: "top-level",
+    });
+    const previous = process.env.PI_APPLY_EDITS_KEEP_BUILTINS;
+    process.env.PI_APPLY_EDITS_KEEP_BUILTINS = "true";
+    try {
+      const { cwd } = runner.createContext();
+      await emitBeforeAgentStart(runner.emitBeforeAgentStart.bind(runner), cwd);
+      assert.deepEqual(fixture.state.active, ["read", ...EDITING_TOOL_NAMES, "edit", "write"]);
+      assert.partialDeepStrictEqual(sessionManager.getBranch().at(-1), {
+        type: "custom",
+        customType: "apply-edits-suppressed-writers",
+        data: { names: [] },
+      });
+    } finally {
+      if (previous === undefined) {
+        delete process.env.PI_APPLY_EDITS_KEEP_BUILTINS;
+      } else {
+        process.env.PI_APPLY_EDITS_KEEP_BUILTINS = previous;
+      }
+    }
+  },
+);
+
+nodeTest(
+  "reload preserves a peer's read-only selection after built-in writer suppression",
+  { skip: !maySupportExistingFileReplacement() },
+  async (t) => {
+    const fixture = await harness(t);
+    const { sessionManager, extensionRunner: runner } = fixture.session;
+    await runner.emit({ type: "session_start", reason: "new" });
+    assert.deepEqual(fixture.state.active, ["read", ...EDITING_TOOL_NAMES]);
+    fixture.state.active = ["read"];
+    await runner.emit({ type: "session_shutdown", reason: "reload" });
+    assert.deepEqual(fixture.state.active, ["read"]);
+    assert.partialDeepStrictEqual(sessionManager.getBranch().at(-1), {
+      type: "custom",
+      customType: "apply-edits-suppressed-writers",
+      data: { names: ["edit", "write"] },
+    });
+  },
+);
+
+nodeTest(
+  "a failed suppression entry append is retried once bound and then deduplicated",
+  { skip: !maySupportExistingFileReplacement() },
+  async (t) => {
+    const fixture = await harness(t);
+    const { sessionManager, extensionRunner: runner } = fixture.session;
+    const originalAppend = sessionManager.appendCustomEntry.bind(sessionManager);
+    let fail = true;
+    const append = t.mock.method(
+      sessionManager,
+      "appendCustomEntry",
+      (type: string, data: unknown) => {
+        if (fail) {
+          throw new Error("session writer unavailable");
+        }
+        return originalAppend(type, data);
+      },
+    );
+    await runner.emit({ type: "session_start", reason: "new" });
+    assert.deepEqual(fixture.state.active, ["read", ...EDITING_TOOL_NAMES]);
+    const entry = ["apply-edits-suppressed-writers", { names: ["edit", "write"] }];
+    assert.deepEqual(
+      append.mock.calls.map((call) => call.arguments),
+      [entry],
+    );
+    const { cwd } = runner.createContext();
+    fail = false;
+    await emitBeforeAgentStart(runner.emitBeforeAgentStart.bind(runner), cwd);
+    await emitBeforeAgentStart(runner.emitBeforeAgentStart.bind(runner), cwd);
+    assert.deepEqual(
+      append.mock.calls.map((call) => call.arguments),
+      [entry, entry],
+    );
+    assert.partialDeepStrictEqual(sessionManager.getBranch().at(-1), {
+      type: "custom",
+      customType: "apply-edits-suppressed-writers",
+      data: { names: ["edit", "write"] },
+    });
+  },
+);
+
+nodeTest(
   "suppressed writers branch scan defers images and propagates traversal errors without retry",
   async (t) => {
     const deferred = await harness(t, ["read", ...EDITING_TOOL_NAMES]);
@@ -1989,6 +2325,11 @@ nodeTest(
         ctx,
       );
       const firstAfterFail = first.getActive();
+      const writerCalls = await Promise.all(
+        (first.handlers.get("tool_call") ?? []).map((handler) =>
+          handler({ type: "tool_call", toolName: "write", input: {} }, ctx),
+        ),
+      );
 
       // A cached refusal belongs to the second session only when it runs its own edit.
       const secondAfterFirstFail = second.getActive();
@@ -2004,6 +2345,7 @@ nodeTest(
         firstAfterStart,
         firstIsError: firstResult.isError === true,
         firstAfterFail,
+        restoredWriterAllowed: writerCalls.length === 1 && writerCalls[0] === undefined,
         secondAfterStart,
         secondAfterFirstFail,
         secondIsError: secondResult.isError === true,
@@ -2016,6 +2358,7 @@ nodeTest(
       firstAfterStart: ["read", ...EDITING_TOOL_NAMES],
       firstIsError: true,
       firstAfterFail: ["read", ...EDITING_TOOL_NAMES, "edit", "write"],
+      restoredWriterAllowed: true,
       secondAfterStart: ["read", ...EDITING_TOOL_NAMES],
       secondAfterFirstFail: ["read", ...EDITING_TOOL_NAMES],
       secondIsError: true,

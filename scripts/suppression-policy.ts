@@ -79,10 +79,11 @@ export function checkSuppressions(path: string, source: string): readonly Policy
   const uses = new Map<AuthorizedSite, number>();
   let operations: ReturnType<typeof collectOperations> | undefined;
   for (const comment of parsed.comments) {
-    const line = source.slice(0, comment.start).split("\n").length;
-    for (const text of comment.value
-      .split("\n")
-      .map((value) => value.trim().replace(/^\*\s*/u, ""))) {
+    const startLine = source.slice(0, comment.start).split("\n").length;
+    const offset = comment.type === "Block" ? comment.end : comment.start;
+    for (const [index, rawLine] of comment.value.split("\n").entries()) {
+      const line = startLine + index;
+      const text = rawLine.trim().replace(/^\*\s*/u, "");
       const compiler = compilerSuppressionError(path, text.replace(/^[*/]+\s*/u, ""));
       if (compiler !== undefined) {
         findings.push({ path, line, message: compiler });
@@ -91,7 +92,7 @@ export function checkSuppressions(path: string, source: string): readonly Policy
         continue;
       }
       operations ??= collectOperations(source, parsed.program);
-      const site = authorizedSite(path, exceptionSite(operations, source, comment.start), text);
+      const site = authorizedSite(path, exceptionSite(operations, source, offset), text);
       if (site === undefined) {
         findings.push({
           path,

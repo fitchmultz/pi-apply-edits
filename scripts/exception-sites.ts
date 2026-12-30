@@ -78,7 +78,11 @@ export function exceptionSite(
   source: string,
   offset: number,
 ): string | undefined {
-  const start = source.indexOf("\n", offset) + 1;
+  const nextLine = source.indexOf("\n", offset);
+  if (nextLine < 0) {
+    return undefined;
+  }
+  const start = nextLine + 1;
   const newline = source.indexOf("\n", start);
   const end = newline < 0 ? source.length : newline;
   const { owners, calls, variants } = operations;

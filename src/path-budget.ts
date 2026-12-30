@@ -136,6 +136,7 @@ export function assertEntryMovePathBudget(
     sourceProbe,
     shapedCleanupEntry(sourceProbe),
     destination.targetPath,
+    ...destination.traversalDirectories,
     destinationProbe,
     shapedCleanupEntry(destinationProbe),
   ]);

@@ -4,6 +4,7 @@ import {
   PublicationError,
   diffTotals,
   errorMessage,
+  isRecord,
   required,
   type ReadonlyAppliedEditDetail,
   type ReadonlyApplyEditsDetails as ApplyEditsDetails,
@@ -31,9 +32,15 @@ export interface ReceiptPlan {
 
 export class BatchPublicationError extends Error {
   readonly details: ApplyEditsBatchDetails;
-  constructor(message: string, details: ApplyEditsBatchDetails) {
+  readonly partiallyCommittedMoves: ReadonlySet<number>;
+  constructor(
+    message: string,
+    details: ApplyEditsBatchDetails,
+    partiallyCommittedMoves: ReadonlySet<number> = new Set(),
+  ) {
     super(message);
     this.details = details;
+    this.partiallyCommittedMoves = partiallyCommittedMoves;
   }
 }
 export type ReceiptEvidence = Omit<FileReceipt, "status" | "editsApplied">;
@@ -111,12 +118,16 @@ function resolveReceiptPath(
   if (typeof input !== "string" || input.length === 0) {
     throw new Error("path must be a non-empty string");
   }
-  return resolvePath === undefined ? resolvePatchPath(input, cwd) : resolvePath(input, cwd);
+  const resolved =
+    resolvePath === undefined ? resolvePatchPath(input, cwd) : resolvePath(input, cwd);
+  // An invalid decoded file URL is reported using its original, encoded spelling.
+  return isValidPathText(resolved) ? resolved : input;
 }
 async function receiptContent(
   plan: ReceiptPlan,
   oldText: string,
   newText: string,
+  newPath: string | undefined,
   diffs: DiffExecutor,
 ): Promise<BoundedPatch & Required<Pick<ApplyEditsDetails, "bytesBefore" | "bytesAfter">>> {
   if (plan.skipDiff === true) {
@@ -131,7 +142,7 @@ async function receiptContent(
     bytesBefore: plan.bytesBefore,
     bytesAfter: plan.bytesAfter,
     ...(await diffs.patch(
-      { path: plan.displayPath, oldText, newText },
+      { path: plan.displayPath, oldText, newText, ...(newPath === undefined ? {} : { newPath }) },
       plan.bytesBefore + plan.bytesAfter,
     )),
   };
@@ -161,6 +172,12 @@ function receiptForPlan(
 export function targetedEditCount(edits: unknown): number {
   return Array.isArray(edits) ? edits.length : 0;
 }
+function isValidPathText(path: unknown): boolean {
+  return typeof path === "string" && path.length > 0 && !path.includes("\0") && path.isWellFormed();
+}
+export function isReceiptPath(path: unknown): path is string {
+  return isValidPathText(path);
+}
 function unreachedMutation(input: MutationInput): UnreachedFile {
   switch (input.kind) {
     case "delete":
@@ -175,7 +192,7 @@ function unreachedMutation(input: MutationInput): UnreachedFile {
       return {
         path: input.path,
         operation: input.patch.moveTo === undefined ? "patch" : "move",
-        ...(input.patch.moveTo === undefined ? {} : { moveTo: input.patch.moveTo }),
+        ...(isReceiptPath(input.patch.moveTo) ? { moveTo: input.patch.moveTo } : {}),
         editsRequested: Math.max(1, input.patch.chunks.length),
       };
     case "write":
@@ -187,9 +204,16 @@ function unreachedMutation(input: MutationInput): UnreachedFile {
   }
 }
 export function unreachedMutations(inputs: readonly MutationInput[]): UnreachedFile[] {
-  return inputs
-    .filter((input) => typeof input.path === "string" && input.path.length > 0)
-    .map(unreachedMutation);
+  const files: UnreachedFile[] = [];
+  for (const mutation of inputs) {
+    if (!isRecord(mutation)) {
+      continue;
+    }
+    if (isValidPathText(mutation.path)) {
+      files.push(unreachedMutation(mutation));
+    }
+  }
+  return files;
 }
 function emptyReceipt(
   input: UnreachedFile,
@@ -257,10 +281,13 @@ export function failedExecution(
           ...(preview ? { preview: true } : {}),
           error: message,
         };
-  // Planning and publication failures can wrap one another. Report corrections only once,
-  // when the final receipt distinguishes committed files from plans that never ran.
+  // Report corrections only once, when the final receipt knows which content was committed.
+  const partiallyCommittedMoves =
+    error instanceof BatchPublicationError ? error.partiallyCommittedMoves : undefined;
   const corrections = correctionSummary(
-    details.files.filter((file) => file.status === "applied"),
+    details.files.filter(
+      (file, index) => file.status === "applied" || partiallyCommittedMoves?.has(index) === true,
+    ),
     cwd,
     windows,
   );
@@ -367,6 +394,7 @@ export class BatchReceipts {
   private readonly files: FileProgress[];
   /** One evidence owner per committed path; an uncertain report overrides an earlier verified one. */
   private readonly paths = new Map<string, "verified" | "uncertain">();
+  private readonly partiallyCommittedMoves = new Set<number>();
   private readonly cwd: string;
   private readonly preview: boolean;
   private readonly windows: boolean | undefined;
@@ -393,7 +421,11 @@ export class BatchReceipts {
     };
   }
   failure(message: string): BatchPublicationError {
-    return new BatchPublicationError(message, { ...this.snapshot(), error: message });
+    return new BatchPublicationError(
+      message,
+      { ...this.snapshot(), error: message },
+      new Set(this.partiallyCommittedMoves),
+    );
   }
   fail(indices: readonly number[]): void {
     for (const index of indices) {
@@ -421,7 +453,11 @@ export class BatchReceipts {
     diffs: DiffExecutor,
   ): Promise<ReceiptEvidence> {
     const { editsRequested } = required(this.files[index]).evidence;
-    const content = await receiptContent(plan, oldText, newText, diffs);
+    const newPath =
+      plan.moveTo === undefined
+        ? undefined
+        : displayRelativePath(plan.moveTo, this.cwd, this.windows);
+    const content = await receiptContent(plan, oldText, newText, newPath, diffs);
     return receiptForPlan(plan, this.preview, editsRequested, content);
   }
   plan(index: number, evidence: ReceiptEvidence): void {
@@ -455,10 +491,16 @@ export class BatchReceipts {
       .map((file) => file.index);
   }
   warnings(index: number, warnings: readonly string[]): void {
+    if (warnings.length === 0) {
+      return;
+    }
     const file = required(this.files[index]);
     this.files[index] = {
       ...file,
-      evidence: { ...file.evidence, warnings: [...file.evidence.warnings, ...warnings] },
+      evidence: {
+        ...file.evidence,
+        warnings: [...new Set([...file.evidence.warnings, ...warnings])],
+      },
     };
   }
   complete(index: number, plan: ReceiptPlan): void {
@@ -488,7 +530,7 @@ export class BatchReceipts {
       if (this.hasCompleted(index)) {
         continue;
       }
-      const { committedPaths: paths } = required(plans.get(index));
+      const { committedPaths: paths, operation } = required(plans.get(index));
       if (paths.some((path) => this.paths.get(path) === "uncertain")) {
         this.files[index] = {
           stage: "failed",
@@ -499,6 +541,13 @@ export class BatchReceipts {
         this.recordCompleted(index, "applied");
       } else {
         this.fail([index]);
+      }
+      if (
+        operation === "move" &&
+        !this.hasCompleted(index) &&
+        paths.some((path) => this.paths.get(path) === "verified")
+      ) {
+        this.partiallyCommittedMoves.add(index);
       }
     }
     return uncertain;
@@ -524,9 +573,7 @@ export class BatchReceipts {
   ): BatchPublicationError {
     const uncertain = this.recordPublicationFailure(error, group, plans);
     const completed = this.completedIndices();
-    const failed = [...plans.keys()]
-      .filter((item) => this.files[item]?.stage === "failed")
-      .toSorted((a, b) => a - b);
+    const failed = this.files.flatMap((file, item) => (file.stage === "failed" ? [item] : []));
     const names = (indices: readonly number[]): string =>
       indices.length > 0
         ? indices

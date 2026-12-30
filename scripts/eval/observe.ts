@@ -10,29 +10,61 @@ import {
 } from "node:fs";
 import { join, sep } from "node:path";
 import { getPackageDir, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { EDITING_TOOL_NAMES } from "../../src/editing/contracts.ts";
+import { EDITING_TOOL_NAMES, isRecord } from "../../src/editing/contracts.ts";
+import { isCode, isMissingPathError } from "../../src/fs/errors.ts";
 import { isMutationAttempt, pinnedTools } from "./environment.ts";
 import type { Observation } from "./types.ts";
 
+function hashEntry(
+  digest: ReturnType<typeof createHash>,
+  path: string,
+  visit: (dir: string) => void,
+): void {
+  try {
+    const stat = lstatSync(path);
+    if (stat.isDirectory()) {
+      digest.update(JSON.stringify([path, stat.mode]));
+      visit(path);
+      return;
+    }
+    if (stat.isFile()) {
+      const content = readFileSync(path);
+      digest.update(JSON.stringify([path, stat.mode]));
+      digest.update(hash("sha256", content));
+      return;
+    }
+    if (stat.isSymbolicLink()) {
+      const target = readlinkSync(path);
+      digest.update(JSON.stringify([path, stat.mode]));
+      digest.update(target);
+      return;
+    }
+    digest.update(JSON.stringify([path, stat.mode]));
+  } catch (error: unknown) {
+    if (!isMissingPathError(error)) {
+      throw error;
+    }
+  }
+}
+
 // A shell command can mutate the fixture without looking like a conventional shell edit.
-function fingerprint(root: string): string {
+export function fingerprint(root: string): string {
   const digest = createHash("sha256");
   function visit(dir: string): void {
-    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name),
-    )) {
-      if (entry.name === ".git") {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).sort((a, b) => a.localeCompare(b));
+    } catch (error: unknown) {
+      if (isMissingPathError(error)) {
+        return;
+      }
+      throw error;
+    }
+    for (const name of entries) {
+      if (name === ".git") {
         continue;
       }
-      const path = join(dir, entry.name);
-      digest.update(JSON.stringify([path, lstatSync(path).mode]));
-      if (entry.isDirectory()) {
-        visit(path);
-      } else if (entry.isFile()) {
-        digest.update(hash("sha256", readFileSync(path)));
-      } else if (entry.isSymbolicLink()) {
-        digest.update(readlinkSync(path));
-      }
+      hashEntry(digest, join(dir, name), visit);
     }
   }
   visit(root);
@@ -43,17 +75,60 @@ function matchesTools(active: readonly string[]): boolean {
   return active.length === pinnedTools.length && pinnedTools.every((name) => active.includes(name));
 }
 
-function matchesExtension(pi: ExtensionAPI, extension: string): boolean {
+function canonicalPath(path: unknown): string | undefined {
+  if (typeof path !== "string" || path.length === 0) {
+    return undefined;
+  }
+  try {
+    return realpathSync(path);
+  } catch (error: unknown) {
+    if (isMissingPathError(error) || isCode(error, "EINVAL")) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+export function matchesExtension(
+  pi: Pick<ExtensionAPI, "getAllTools">,
+  extension: string,
+): boolean {
+  const selected = canonicalPath(extension);
+  if (selected === undefined) {
+    return false;
+  }
   const tools = pi.getAllTools();
-  const selected = realpathSync(extension);
   return EDITING_TOOL_NAMES.every((name) => {
     const tool = tools.find((item) => item.name === name);
     if (tool === undefined) {
       return false;
     }
-    const source = realpathSync(tool.sourceInfo.path);
-    return source === selected || source.startsWith(selected + sep);
+    const sourceInfo: unknown = tool.sourceInfo;
+    const source = isRecord(sourceInfo) ? canonicalPath(sourceInfo.path) : undefined;
+    return source !== undefined && (source === selected || source.startsWith(selected + sep));
   });
+}
+
+export function resolveTurnShell(
+  changedShells: readonly ReadonlySet<string>[],
+  executedEditors: ReadonlySet<string>,
+  pendingEditors: ReadonlySet<string>,
+  hostReportsDuration: boolean,
+): Observation["firstMutationShell"] {
+  let shell: Observation["firstMutationShell"] = "none";
+  for (const overlaps of changedShells) {
+    // Pi preflights parallel calls together. A changed tree alone cannot
+    // distinguish a concurrent editor publication from the shell's work,
+    // unless the overlapping editor call never executed.
+    const overlappedExecuted = hostReportsDuration
+      ? [...overlaps].some((id) => executedEditors.has(id) || pendingEditors.has(id))
+      : overlaps.size > 0;
+    if (!overlappedExecuted) {
+      return "bypass";
+    }
+    shell = "unattributed";
+  }
+  return shell;
 }
 
 // Pi awaits turn_end before the next request. Reading streamed stdout in the parent
@@ -71,46 +146,53 @@ export default function observe(pi: ExtensionAPI): void {
   let unattributedTurns = 0;
   let firstMutationShell: Observation["firstMutationShell"] = "none";
   let firstMutationTurn: number | null = null;
+  let hostReportsDuration = false;
   let edit = false;
-  let shell: Observation["firstMutationShell"] = "none";
   const editors = new Set<string>();
-  const shells = new Map<string, { before: string; overlaps: boolean }>();
+  const executedEditors = new Set<string>();
+  const shells = new Map<string, { before: string; overlaps: Set<string> }>();
+  const changedShells: ReadonlySet<string>[] = [];
   let toolsMatch = true;
   let extensionMatch = true;
   pi.on("turn_start", () => {
     turn++;
     edit = false;
-    shell = "none";
     editors.clear();
+    executedEditors.clear();
     shells.clear();
+    changedShells.length = 0;
   });
   pi.on("tool_execution_start", ({ toolCallId, toolName, args }) => {
     if (toolName === "bash") {
-      shells.set(toolCallId, { before: fingerprint(root), overlaps: editors.size > 0 });
+      shells.set(toolCallId, { before: fingerprint(root), overlaps: new Set(editors) });
     }
     if (isMutationAttempt(toolName, args)) {
       edit = true;
       editors.add(toolCallId);
       for (const pending of shells.values()) {
-        pending.overlaps = true;
+        pending.overlaps.add(toolCallId);
       }
     }
   });
-  pi.on("tool_execution_end", ({ toolCallId }) => {
-    editors.delete(toolCallId);
+  pi.on("tool_execution_end", ({ toolCallId, durationMs }) => {
+    if (typeof durationMs === "number") {
+      hostReportsDuration = true;
+    }
+    if (editors.delete(toolCallId) && typeof durationMs === "number") {
+      executedEditors.add(toolCallId);
+    }
     const pending = shells.get(toolCallId);
     if (pending !== undefined) {
       shells.delete(toolCallId);
-      if (pending.before !== fingerprint(root) && shell !== "bypass") {
-        // Pi preflights parallel calls together. A changed tree alone cannot
-        // distinguish a concurrent editor publication from the shell's work.
-        shell = pending.overlaps ? "unattributed" : "bypass";
+      if (pending.before !== fingerprint(root)) {
+        changedShells.push(pending.overlaps);
       }
     }
   });
   pi.on("turn_end", (_event, ctx) => {
     toolsMatch &&= matchesTools(pi.getActiveTools());
     extensionMatch &&= matchesExtension(pi, extension);
+    const shell = resolveTurnShell(changedShells, executedEditors, editors, hostReportsDuration);
     if (shell === "bypass") {
       bypassTurns++;
     } else if (shell === "unattributed") {

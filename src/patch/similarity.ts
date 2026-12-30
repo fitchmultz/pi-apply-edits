@@ -95,16 +95,23 @@ function workForWindow(search: WindowSearch, start: number): number {
   return Math.max(1, work);
 }
 
+interface ScoredWindowResult {
+  readonly best: ScoredWindow | undefined;
+  readonly allScored: boolean;
+}
+
 function bestScoredWindow(
   search: WindowSearch,
   starts: Iterable<number>,
   budget: number,
-): ScoredWindow | undefined {
+): ScoredWindowResult {
   let remaining = budget;
   let best: ScoredWindow | undefined;
+  let allScored = true;
   for (const start of starts) {
     const work = workForWindow(search, start);
     if (work > remaining) {
+      allScored = false;
       continue;
     }
     remaining -= work;
@@ -113,13 +120,39 @@ function bestScoredWindow(
       best = { start, score };
     }
   }
-  return best;
+  return { best, allScored };
 }
 
 function* scopedStarts(scopeStart: number, total: number, count: number): IterableIterator<number> {
   for (const offset of sampleWindowStarts(total, count)) {
     yield scopeStart + offset;
   }
+}
+
+function scopedLineChars(source: readonly string[], start: number): number {
+  let chars = 0;
+  for (let index = start; index < source.length; index++) {
+    chars += source[index]?.length ?? 0;
+  }
+  return chars;
+}
+
+function exhaustiveBestWindow(
+  source: readonly string[],
+  wanted: string,
+  scopeStart: number,
+  length: number,
+  total: number,
+): ScoredWindow | undefined {
+  const score = windowScorer(wanted, source.slice(scopeStart), length);
+  let best: ScoredWindow | undefined;
+  for (let offset = 0; offset < total; offset++) {
+    const value = score(offset, best?.score ?? 0);
+    if (value >= MIN_SIMILARITY && (best === undefined || value > best.score)) {
+      best = { start: scopeStart + offset, score: value };
+    }
+  }
+  return best;
 }
 
 export function closestPatchWindow(
@@ -133,15 +166,14 @@ export function closestPatchWindow(
   }
   const length = Math.min(pattern.length, source.length - scope.start);
   const total = source.length - scope.start - length + 1;
-  // Each scoped character is in at most `length` windows. Count one unit per line too.
-  const exhaustiveWork = scope.scopedChars * pattern.length + total * length;
+  const scopedChars = scopedLineChars(source, scope.start);
+  // ASCII multi-line windows use the linear rolling scorer; other windows re-score per start.
+  const usesSlidingScorer = length > 1 && wanted.length >= 2 && !/[^\x00-\x7f]/.test(wanted);
+  const exhaustiveWork = usesSlidingScorer
+    ? scopedChars + total
+    : scopedChars * length + total * length;
   if (exhaustiveWork <= EDIT_DIAGNOSTIC_WORK) {
-    const score = windowScorer(wanted, source.slice(scope.start), length);
-    const best = bestScoredWindow(
-      { source, length, score: (start, cutoff) => score(start - scope.start, cutoff) },
-      scopedStarts(scope.start, total, total),
-      EDIT_DIAGNOSTIC_WORK,
-    );
+    const best = exhaustiveBestWindow(source, wanted, scope.start, length, total);
     return best === undefined ? undefined : { ...best, sampled: false };
   }
 
@@ -161,14 +193,16 @@ export function closestPatchWindow(
     topVotedStarts(votes, scope.start, anchors.size),
     budget,
   );
-  if (anchored !== undefined) {
-    return { ...anchored, sampled: true };
+  if (anchored.best !== undefined) {
+    return { ...anchored.best, sampled: true };
   }
   const samples = Math.min(
     total,
     MAX_CANDIDATES,
     Math.floor(budget / Math.max(wanted.length, length)),
   );
-  const best = bestScoredWindow(search, scopedStarts(scope.start, total, samples), budget);
-  return best === undefined ? undefined : { ...best, sampled: true };
+  const fallback = bestScoredWindow(search, scopedStarts(scope.start, total, samples), budget);
+  return fallback.best === undefined
+    ? undefined
+    : { ...fallback.best, sampled: !(samples === total && fallback.allScored) };
 }

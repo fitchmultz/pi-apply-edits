@@ -1,4 +1,27 @@
-const HUNK_HEADER = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/u;
+const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u;
+
+const GIT_EXTENDED_HEADER_PREFIXES = [
+  "diff --git ",
+  "index ",
+  "new file mode ",
+  "deleted file mode ",
+  "similarity index ",
+  "dissimilarity index ",
+  "rename from ",
+  "rename to ",
+  "copy from ",
+  "copy to ",
+  "old mode ",
+  "new mode ",
+] as const;
+
+function isFileHeader(raw: string): boolean {
+  return raw.startsWith("--- ") || raw.startsWith("+++ ");
+}
+
+function isGitExtendedHeader(raw: string): boolean {
+  return GIT_EXTENDED_HEADER_PREFIXES.some((prefix) => raw.startsWith(prefix));
+}
 
 export interface ParsedDiffLine {
   readonly kind: "add" | "remove" | "same" | "hunk";
@@ -31,10 +54,22 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
   const contents: string[] = [];
   const oldLines: string[] = [];
   const newLines: string[] = [];
-  const state: { inHunk: boolean; oldLine: number | undefined; newLine: number | undefined } = {
+  const state: {
+    inHunk: boolean;
+    seenHunk: boolean;
+    headerlessBody: boolean;
+    oldLine: number | undefined;
+    newLine: number | undefined;
+    oldRemaining: number | undefined;
+    newRemaining: number | undefined;
+  } = {
     inHunk: false,
+    seenHunk: false,
+    headerlessBody: false,
     oldLine: undefined,
     newLine: undefined,
+    oldRemaining: undefined,
+    newRemaining: undefined,
   };
 
   const pushLine = (entry: ParsedDiffLine): void => {
@@ -42,14 +77,38 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
     contents.push(entry.code);
   };
 
+  const finishIfCountedHunkComplete = (): void => {
+    if (
+      state.inHunk &&
+      state.oldRemaining !== undefined &&
+      state.newRemaining !== undefined &&
+      state.oldRemaining <= 0 &&
+      state.newRemaining <= 0
+    ) {
+      state.inHunk = false;
+    }
+  };
+
+  const markBodyStarted = (): void => {
+    if (!state.seenHunk) {
+      state.headerlessBody = true;
+    }
+  };
+
   const pushHunk = (raw: string, match: RegExpExecArray | null): void => {
     state.inHunk = true;
+    state.seenHunk = true;
+    state.headerlessBody = false;
     if (match === null) {
       state.oldLine = undefined;
       state.newLine = undefined;
+      state.oldRemaining = undefined;
+      state.newRemaining = undefined;
     } else {
       state.oldLine = Number.parseInt(match[1] ?? "1", 10);
-      state.newLine = Number.parseInt(match[2] ?? "1", 10);
+      state.oldRemaining = match[2] === undefined ? 1 : Number.parseInt(match[2], 10);
+      state.newLine = Number.parseInt(match[3] ?? "1", 10);
+      state.newRemaining = match[4] === undefined ? 1 : Number.parseInt(match[4], 10);
     }
     pushLine({
       kind: "hunk",
@@ -61,9 +120,11 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
       newIndex: undefined,
       plain: true,
     });
+    finishIfCountedHunkComplete();
   };
 
   const pushAdd = (raw: string): void => {
+    markBodyStarted();
     const code = raw.slice(1);
     const newIndex = newLines.length;
     newLines.push(code);
@@ -80,9 +141,14 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
     if (state.newLine !== undefined) {
       state.newLine = state.newLine + 1;
     }
+    if (state.newRemaining !== undefined && state.newRemaining > 0) {
+      state.newRemaining = state.newRemaining - 1;
+    }
+    finishIfCountedHunkComplete();
   };
 
   const pushRemove = (raw: string): void => {
+    markBodyStarted();
     const code = raw.slice(1);
     const oldIndex = oldLines.length;
     oldLines.push(code);
@@ -99,9 +165,14 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
     if (state.oldLine !== undefined) {
       state.oldLine = state.oldLine + 1;
     }
+    if (state.oldRemaining !== undefined && state.oldRemaining > 0) {
+      state.oldRemaining = state.oldRemaining - 1;
+    }
+    finishIfCountedHunkComplete();
   };
 
   const pushContext = (raw: string): void => {
+    markBodyStarted();
     const code = raw.slice(1);
     const oldIndex = oldLines.length;
     const newIndex = newLines.length;
@@ -123,10 +194,21 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
     if (state.oldLine !== undefined) {
       state.oldLine = state.oldLine + 1;
     }
+    if (state.newRemaining !== undefined && state.newRemaining > 0) {
+      state.newRemaining = state.newRemaining - 1;
+    }
+    if (state.oldRemaining !== undefined && state.oldRemaining > 0) {
+      state.oldRemaining = state.oldRemaining - 1;
+    }
+    finishIfCountedHunkComplete();
   };
 
   for (const raw of rawLines) {
-    if (!state.inHunk && (raw.startsWith("--- ") || raw.startsWith("+++ "))) {
+    if (!state.headerlessBody && raw.startsWith("diff --git ")) {
+      state.inHunk = false;
+      continue;
+    }
+    if (!state.inHunk && !state.headerlessBody && (isFileHeader(raw) || isGitExtendedHeader(raw))) {
       continue;
     }
     const hunkMatch = HUNK_HEADER.exec(raw);
@@ -146,7 +228,7 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
       pushRemove(raw);
       continue;
     }
-    if (raw.startsWith(" ")) {
+    if (raw.startsWith(" ") || (state.inHunk && raw === "")) {
       pushContext(raw);
       continue;
     }

@@ -132,3 +132,69 @@ nodeTest(
     assert.match((await verify()).behaviorError ?? "", /new\.ts: expected regular file/u);
   },
 );
+
+nodeTest(
+  "history verification allows non-022 umasks on newly created directories while enforcing existing directory modes",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-history-newdir-"));
+    t.after(async () => rm(dir, { recursive: true, force: true }));
+    const root = { mode: 0o700 };
+    const createdFile = { mode: 0o644, bytes: Buffer.from("new\n"), created: true };
+    const before = new Map([[".", root]]);
+    const after = new Map<string, typeof root | typeof createdFile>([
+      [".", root],
+      ["added", { mode: 0o755 }],
+      ["added/file.ts", createdFile],
+    ]);
+    await mkdir(join(dir, "added"));
+    await writeFile(join(dir, "added/file.ts"), createdFile.bytes);
+    await chmod(join(dir, "added/file.ts"), 0o644);
+    for (const mode of [0o775, 0o750, 0o700, 0o755]) {
+      await chmod(join(dir, "added"), mode);
+      const result = await verifyHistoryTree(dir, before, after);
+      assert.equal(result.passed, true, `mode ${mode.toString(8)}`);
+    }
+    await chmod(join(dir, "added"), 0o555);
+    const nonWritable = await verifyHistoryTree(dir, before, after);
+    await chmod(join(dir, "added"), 0o755);
+    assert.equal(nonWritable.passed, false);
+    assert.match(nonWritable.behaviorError ?? "", /added: mode 555, expected owner rwx/u);
+  },
+);
+
+nodeTest(
+  "history verification allows empty leftover directories after deleting the last file while scanning for unexpected entries",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-history-leftover-"));
+    t.after(async () => rm(dir, { recursive: true, force: true }));
+    const root = { mode: 0o700 };
+    const oldFile = { mode: 0o644, bytes: Buffer.from("old\n") };
+    const before = new Map<string, typeof root | typeof oldFile>([
+      [".", root],
+      ["gone", { mode: 0o755 }],
+      ["gone/nested", { mode: 0o755 }],
+      ["gone/nested/removed.ts", oldFile],
+    ]);
+    const after = new Map([[".", root]]);
+    await mkdir(join(dir, "gone/nested"), { recursive: true });
+
+    // Empty leftover directories from before are accepted.
+    const emptyLeftover = await verifyHistoryTree(dir, before, after);
+    assert.equal(emptyLeftover.passed, true, emptyLeftover.behaviorError);
+
+    // An unexpected file inside the leftover directory is still caught.
+    await writeFile(join(dir, "gone/nested/stray.txt"), "oops\n");
+    const withStray = await verifyHistoryTree(dir, before, after);
+    assert.equal(withStray.passed, false);
+    assert.deepEqual(withStray.unexpectedFiles, ["gone/nested/stray.txt"]);
+    assert.deepEqual(withStray.missingEdits, []);
+
+    // A deleted file that was not actually removed is still reported as a missing edit.
+    await rm(join(dir, "gone/nested/stray.txt"));
+    await writeFile(join(dir, "gone/nested/removed.ts"), oldFile.bytes);
+    const notRemoved = await verifyHistoryTree(dir, before, after);
+    assert.equal(notRemoved.passed, false);
+    assert.deepEqual(notRemoved.missingEdits, ["gone/nested/removed.ts"]);
+    assert.deepEqual(notRemoved.unexpectedFiles, []);
+  },
+);

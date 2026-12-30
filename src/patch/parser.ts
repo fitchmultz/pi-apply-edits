@@ -2,6 +2,7 @@
 // Copyright 2025 OpenAI. Apache-2.0; see LICENSE-codex.
 // Source: rust-v0.155.1, 4e21628f9ec9ee656650cd2b62ef92225725b5ac.
 // This port retains strict envelopes, literal paths and byte-preserving reconstruction.
+import { truncateUtf8 } from "../editing/text.ts";
 import {
   MAX_CHUNKS,
   MAX_FILES,
@@ -14,13 +15,14 @@ import {
 } from "./source.ts";
 
 const DRIVE_ROOT = /^[A-Za-z]:[\\/]/u;
+const EXTENDED_UNC_ROOT = /^(?:\\\\|\/\/)\?[\\/]UNC[\\/][^\\/]+[\\/][^\\/]+(?:[\\/]|$)/iu;
 const UNC_ROOT = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/u;
 
 export function windowsRootLength(path: string): number {
   if (DRIVE_ROOT.test(path)) {
     return 3;
   }
-  const unc = UNC_ROOT.exec(path);
+  const unc = EXTENDED_UNC_ROOT.exec(path) ?? UNC_ROOT.exec(path);
   return unc?.[0].length ?? (path.startsWith("\\") || path.startsWith("/") ? 1 : 0);
 }
 
@@ -44,7 +46,7 @@ function isHomePath(path: string, windows: boolean): boolean {
 /** Pure lexical path join matching `operationPath`; leaves `~`/`~/` unexpanded without a resolver. */
 export function resolvePatchPath(input: string, cwd: string): string {
   const windows = isWindowsPathStyle(cwd);
-  if (isHomePath(input, windows)) {
+  if (isHomePath(input, windows) || (windows && /^[A-Za-z]:(?![\\/])/u.test(input))) {
     return input;
   }
   if (isAbsolutePath(input, windows)) {
@@ -55,23 +57,49 @@ export function resolvePatchPath(input: string, cwd: string): string {
   return `${prefix}${input}`;
 }
 
+function displayBase(cwd: string, windows: boolean): string {
+  if (windows && /^[A-Za-z]:$/u.test(cwd)) {
+    return "";
+  }
+  const normalizedCwd = windows ? cwd.replaceAll("\\", "/") : cwd;
+  if (normalizedCwd === "//") {
+    return normalizedCwd;
+  }
+  // A drive or slash-only root needs its separator; a UNC share doesn't.
+  const rootEnd =
+    windows && DRIVE_ROOT.test(normalizedCwd) ? 3 : Number(normalizedCwd.startsWith("/"));
+  let baseEnd = normalizedCwd.length;
+  while (baseEnd > rootEnd && normalizedCwd[baseEnd - 1] === "/") {
+    baseEnd--;
+  }
+  return normalizedCwd.slice(0, baseEnd);
+}
+
 /** Pure portable display relativizer matching `displayPathFor` on POSIX and Windows. */
 export function displayRelativePath(
   path: string,
   cwd: string,
   windows = isWindowsPathStyle(cwd),
 ): string {
-  const base = windows ? cwd.replaceAll("\\", "/") : cwd;
-  const prefix = base.endsWith("/") ? base : `${base}/`;
+  const base = displayBase(cwd, windows);
+  if (base.length === 0 || (!windows && base === "/" && path.startsWith("//"))) {
+    return path;
+  }
+  const prefix = path.slice(0, base.length);
   const matches = windows
-    ? path.slice(0, prefix.length).replaceAll("\\", "/").toLowerCase() === prefix.toLowerCase()
-    : path.startsWith(prefix);
+    ? prefix.replaceAll("\\", "/").toLowerCase() === base.toLowerCase()
+    : prefix === base;
   if (!matches) {
     return path;
   }
-  const display = path.slice(prefix.length);
+  const suffix = path.slice(base.length);
+  const separators = windows ? /^[\\/]+/u : /^\/+/u;
+  const display = suffix.replace(separators, "");
   if (display.length === 0) {
     return ".";
+  }
+  if (display === suffix && !base.endsWith("/")) {
+    return path;
   }
   if (isHomePath(display, windows)) {
     return display.startsWith("~\\") ? `.\\${display}` : `./${display}`;
@@ -255,10 +283,17 @@ class PatchParser {
   private readUpdate(): PatchOperation {
     const headerIndex = this.#index;
     const path = this.readPath("*** Update File: ");
-    const moveTo =
-      this.#lines.at(this.#index)?.text.startsWith("*** Move to: ") === true
-        ? this.readPath("*** Move to: ")
-        : undefined;
+    const next = this.#lines.at(this.#index)?.text;
+    let moveTo: string | undefined;
+    if (next?.startsWith("*** Move to:") === true) {
+      if (next === "*** Move to:") {
+        this.fail("path must be non-empty");
+      }
+      if (!next.startsWith("*** Move to: ")) {
+        this.fail("'*** Move to:' must be followed by a space and destination path");
+      }
+      moveTo = this.readPath("*** Move to: ");
+    }
     const chunks: PatchChunk[] = [];
     while (this.hasBody()) {
       if (chunks.length >= MAX_CHUNKS) {
@@ -338,7 +373,11 @@ class PatchParser {
 }
 
 function foundLine(text: string | undefined): string {
-  return text === undefined ? "end of patch" : JSON.stringify(text);
+  if (text === undefined) {
+    return "end of patch";
+  }
+  const excerpt = truncateUtf8(text, 256);
+  return JSON.stringify(excerpt.truncated ? `${excerpt.text}...` : excerpt.text);
 }
 
 function unexpectedContentAfterEnd(text: string | undefined): string {
@@ -384,38 +423,51 @@ export function bindPatchPaths(
     throw new Error("cwd must be absolute");
   }
   const resolver = resolvePath ?? resolvePatchPath;
-  const names = new Map<string, string>();
   const parts: string[] = [];
+  const paths: PathSpan[] = [];
+  let changed = false;
   let cursor = 0;
   let shift = 0;
-  const paths = parsed.paths.map((span) => {
+  for (const span of parsed.paths) {
     if (input.slice(span.start, span.end) !== span.text) {
       throw new Error(
         "Patch path offsets changed after parsing; refusing to bind a different path",
       );
     }
     const path = isAbsolutePath(span.path, windows) ? span.path : resolver(span.path, cwd);
+    validateText(path, "Patch path");
+    if (path.length === 0) {
+      throw new Error("Patch path must be non-empty");
+    }
     if (/[\r\n]/.test(path)) {
       throw new Error("Patch path contains a line break after working-directory binding");
     }
     const start = span.start + shift;
     if (path !== span.path) {
-      names.set(span.path, path);
+      changed = true;
       parts.push(input.slice(cursor, span.start), path);
       cursor = span.end;
       shift += path.length - span.text.length;
     }
-    return { start, end: start + path.length, path, text: path };
-  });
-  if (names.size === 0) {
+    paths.push({ start, end: start + path.length, path, text: path });
+  }
+  if (!changed) {
     return input;
   }
   parts.push(input.slice(cursor));
   const result = parts.join("");
+  let spanIndex = 0;
+  const takePath = (): string => {
+    const span = paths[spanIndex++];
+    if (span === undefined) {
+      throw new Error("Patch operation has no matching path span");
+    }
+    return span.path;
+  };
   const operations = parsed.operations.map((operation) => {
-    const path = names.get(operation.path) ?? operation.path;
+    const path = takePath();
     if (operation.kind === "update" && operation.moveTo !== undefined) {
-      return { ...operation, path, moveTo: names.get(operation.moveTo) ?? operation.moveTo };
+      return { ...operation, path, moveTo: takePath() };
     }
     return { ...operation, path };
   });

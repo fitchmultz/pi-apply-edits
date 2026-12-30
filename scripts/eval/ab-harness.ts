@@ -135,6 +135,9 @@ function selectTasks(raw: string | undefined): readonly EvalTask[] {
 }
 
 function configureArm(name: ArmName, extensionPath: string, entries: readonly string[]): EvalArm {
+  if (extensionPath.trim() === "") {
+    throw new Error(`--${name} must be a nonempty path.`);
+  }
   const env = Object.fromEntries(
     entries.map((entry) => {
       const equals = entry.indexOf("=");
@@ -174,7 +177,11 @@ function makePlan(
   );
 }
 
-async function dryRun(plan: readonly PlannedCell[], tasks: readonly EvalTask[]): Promise<void> {
+async function dryRun(
+  plan: readonly PlannedCell[],
+  tasks: readonly EvalTask[],
+  timeoutMs: number,
+): Promise<void> {
   process.stdout.write(`Planned ${plan.length} Pi runs (no model calls):\n`);
   for (const { arm, model, task, runIndex } of plan) {
     process.stdout.write(`  ${arm}\t${model}\t${task}\t${runIndex}\n`);
@@ -182,7 +189,7 @@ async function dryRun(plan: readonly PlannedCell[], tasks: readonly EvalTask[]):
   for (const task of tasks) {
     const workspace = await task.createWorkspace();
     try {
-      const initial = await task.verify(workspace.workdir);
+      const initial = await task.verify(workspace.workdir, timeoutMs);
       if (initial.passed || initial.behaviorPassed || initial.unexpectedFiles.length > 0) {
         throw new Error(`Unedited fixture failed dry-run validation: ${task.id}.`);
       }
@@ -264,7 +271,7 @@ async function main(): Promise<void> {
   await Promise.all(arms.map((arm) => access(arm.extensionPath)));
   const plan = makePlan(arms, models, tasks, repeats);
   if (values["dry-run"]) {
-    await dryRun(plan, tasks);
+    await dryRun(plan, tasks, timeoutMs);
     return;
   }
   const startedAt = new Date().toISOString();

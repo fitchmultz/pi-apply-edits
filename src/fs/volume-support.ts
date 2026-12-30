@@ -45,7 +45,9 @@ export async function assertPublicationFilesystem(
 }
 
 async function volumeSupport(directory: string, label: string): Promise<VolumeSupport> {
-  const key = await volumeCacheKey(directory);
+  const key = await volumeCacheKey(directory).catch((error: unknown) => {
+    throw volumeCheckError(directory, label, error);
+  });
   const cached = volumes.get(key);
   if (cached !== undefined) {
     return cached;
@@ -53,16 +55,20 @@ async function volumeSupport(directory: string, label: string): Promise<VolumeSu
   const probe = probeVolume(directory).catch((error: unknown) => {
     // A failed probe says nothing about the filesystem, so the next publication probes again.
     volumes.delete(key);
-    if (hasCapabilityCause(error)) {
-      notifyUnsupportedFilesystem();
-    }
-    throw new Error(
-      `Could not check the filesystem at ${directory} before publishing ${label}: ${errorMessage(error)}. No changes were written.`,
-      { cause: error },
-    );
+    throw volumeCheckError(directory, label, error);
   });
   volumes.set(key, probe);
   return probe;
+}
+
+function volumeCheckError(directory: string, label: string, error: unknown): Error {
+  if (hasCapabilityCause(error)) {
+    notifyUnsupportedFilesystem();
+  }
+  return new Error(
+    `Could not check the filesystem at ${directory} before publishing ${label}: ${errorMessage(error)}. No changes were written.`,
+    { cause: error },
+  );
 }
 
 function hasCapabilityCause(error: unknown): boolean {
@@ -135,37 +141,44 @@ async function observeVolume(
     return { incoherent: "changes a new file's identity while it is written", links: false };
   }
   const recovery = temporaryPath(source);
+  let links = true;
   try {
     await link(source, recovery);
+    owned.set(recovery, original.created);
   } catch (error) {
-    if (fallbackAllowed(error)) {
-      return { links: false };
+    if (!fallbackAllowed(error)) {
+      throw error;
     }
-    throw error;
+    links = false;
   }
-  const linked = await lstat(recovery, { bigint: true });
-  owned.set(recovery, linked);
+  let linked: BigIntStats | undefined;
+  if (links) {
+    linked = await lstat(recovery, { bigint: true });
+    owned.set(recovery, linked);
+  }
   const replacementPath = temporaryPath(source);
   const replacement = await createProbeFile(replacementPath, owned);
   await rename(replacementPath, source);
+  owned.set(source, replacement.created);
   owned.delete(replacementPath);
-  const [published, retained] = await Promise.all([
-    lstat(source, { bigint: true }),
-    lstat(recovery, { bigint: true }),
-  ]);
+  const published = await lstat(source, { bigint: true });
   owned.set(source, published);
-  owned.set(recovery, retained);
+  let retained: BigIntStats | undefined;
+  if (links) {
+    retained = await lstat(recovery, { bigint: true });
+    owned.set(recovery, retained);
+  }
   if (
-    !sameIdentity(original.created, linked) ||
-    linked.nlink !== 2n ||
+    !replacement.stable ||
     !sameIdentity(replacement.created, published) ||
-    !sameIdentity(original.created, retained) ||
-    retained.nlink !== 1n
+    published.nlink !== 1n ||
+    (linked !== undefined && (!sameIdentity(original.created, linked) || linked.nlink !== 2n)) ||
+    (retained !== undefined && (!sameIdentity(original.created, retained) || retained.nlink !== 1n))
   ) {
     return {
       incoherent: "does not keep file identity and link counts consistent across a rename",
-      links: true,
+      links,
     };
   }
-  return { links: true };
+  return { links };
 }

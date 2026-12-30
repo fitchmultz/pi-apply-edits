@@ -1,5 +1,5 @@
 import type { BigIntStats } from "node:fs";
-import { lstat, mkdir, readlink, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readlink, symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { assertEntryMovePathBudget, assertPlannedPathBudget } from "../path-budget.ts";
 import { operationPath } from "../native-path.ts";
@@ -24,7 +24,6 @@ import {
   assertPreparedFileCurrent,
   lstatIfExists,
   readStableRegularEntry,
-  sameIdentity,
   sameLinkedSnapshot,
   samePublishedState,
   sameSnapshotStats,
@@ -113,6 +112,46 @@ async function assertNoClobberMoveSupport(
   await assertPublicationFilesystem(destination.ancestorPath, destination.inputPath, true);
 }
 
+async function createProbeEntry(
+  probe: string,
+  probeSymlink: boolean,
+  state: { created: boolean },
+): Promise<BigIntStats> {
+  if (probeSymlink) {
+    await symlink("missing-probe-target", probe);
+    state.created = true;
+    return lstat(probe, { bigint: true });
+  }
+  const handle = await open(probe, "wx", 0o600);
+  state.created = true;
+  try {
+    return await handle.stat({ bigint: true });
+  } finally {
+    await handle.close().catch(() => {
+      // Probe descriptor close failure must not mask stat or probe cleanup outcomes.
+    });
+  }
+}
+
+async function cleanupProbePaths(
+  target: string,
+  probe: string,
+  probeStats: BigIntStats,
+): Promise<string[]> {
+  const cleanupErrors: string[] = [];
+  try {
+    await unlinkOwnedPath(target, probeStats, "Move probe link");
+  } catch (error) {
+    cleanupErrors.push(errorMessage(error));
+  }
+  try {
+    await unlinkOwnedPath(probe, probeStats, "Move probe source");
+  } catch (error) {
+    cleanupErrors.push(errorMessage(error));
+  }
+  return cleanupErrors;
+}
+
 async function probeEntryLink(
   entry: ReadonlyEntrySnapshot,
   ancestorPath: string,
@@ -122,13 +161,11 @@ async function probeEntryLink(
   const probeSymlink = entry.symbolicLink && process.platform !== "win32";
   const probe = temporaryPath(entry.actualPath);
   const target = temporaryPath(join(ancestorPath, "probe"));
-  if (probeSymlink) {
-    await symlink("missing-probe-target", probe);
-  } else {
-    await writeFile(probe, "", { flag: "wx", mode: 0o600 });
-  }
-  const probeStats = await lstat(probe, { bigint: true });
+  const probeState = { created: false };
+  let probeStats: BigIntStats | undefined;
+  let probeFailure: Error | undefined;
   try {
+    probeStats = await createProbeEntry(probe, probeSymlink, probeState);
     const linked = await linkEntry(probe, target, probeSymlink);
     if (linked.kind === "uncertain") {
       throw linked.error;
@@ -140,20 +177,34 @@ async function probeEntryLink(
       lstat(probe, { bigint: true }),
       lstat(target, { bigint: true }),
     ]);
-    if (!sameIdentity(before, after)) {
+    if (!sameLinkedSnapshot(probeStats, before) || !sameLinkedSnapshot(probeStats, after)) {
       throw new Error("The filesystem did not preserve the source entry");
     }
   } catch (error) {
-    throw new Error(
-      `No-clobber moves are unavailable for ${label}: ${errorMessage(error)}. No changes were written.`,
+    const outcome =
+      probeState.created && probeStats === undefined
+        ? `Probe identity could not be verified; an unverified probe entry may remain at ${probe}.`
+        : "No changes were written.";
+    probeFailure = new Error(
+      `No-clobber moves are unavailable for ${label}: ${errorMessage(error)}. ${outcome}`,
       { cause: error },
     );
-  } finally {
-    try {
-      await unlinkOwnedPath(target, probeStats, "Move probe link");
-    } finally {
-      await unlinkOwnedPath(probe, probeStats, "Move probe source");
+  }
+  const cleanupErrors =
+    probeStats === undefined ? [] : await cleanupProbePaths(target, probe, probeStats);
+  if (probeFailure !== undefined) {
+    if (cleanupErrors.length > 0) {
+      throw new Error(
+        `${probeFailure.message} Probe cleanup was incomplete: ${cleanupErrors.join("; ")}`,
+        { cause: probeFailure.cause },
+      );
     }
+    throw probeFailure;
+  }
+  if (cleanupErrors.length > 0) {
+    throw new Error(
+      `No-clobber move probe cleanup failed for ${label}: ${cleanupErrors.join("; ")}. No changes were written.`,
+    );
   }
 }
 
@@ -235,6 +286,7 @@ class DestinationMove {
 
   async run(): Promise<string[]> {
     try {
+      throwIfAborted(this.signal);
       await assertPublicationFilesystem(
         this.plan.destination.ancestorPath,
         this.plan.destination.inputPath,
@@ -250,6 +302,8 @@ class DestinationMove {
       await this.publish();
       await this.verifyDestination();
       await this.verifyReservedDirectories();
+      this.modified.push(this.plan.destination.targetPath);
+      this.stage = { kind: "destination-verified" };
       return await this.finishSource();
     } catch (error) {
       if (this.stage.kind === "not-started") {
@@ -281,6 +335,7 @@ class DestinationMove {
 
   private async validate(): Promise<void> {
     assertMoveSnapshot(this.plan.entry, this.candidate.replacement?.snapshot);
+    await assertDirectoryWritableForPublish(this.plan.entry.parentPath, this.plan.entry.inputPath);
     await this.validateCandidate();
     await assertNewFilePlanCurrent(this.plan.destination);
   }
@@ -334,8 +389,6 @@ class DestinationMove {
     }
     this.destinationStats = published;
     await assertNewFilePlanCurrent(destination);
-    this.modified.push(destination.targetPath);
-    this.stage = { kind: "destination-verified" };
   }
 
   private async verifyReservedDirectories(): Promise<void> {
@@ -350,6 +403,42 @@ class DestinationMove {
     }
   }
 
+  private async rollbackAtomicEntry(stats: BigIntStats): Promise<void> {
+    const { entry, destination } = this.plan;
+    await assertEntryParentCurrent(entry);
+    const currentDestination = await lstatIfExists(destination.targetPath);
+    if (
+      !currentDestination ||
+      !samePublishedState(stats, currentDestination) ||
+      (entry.linkTarget &&
+        !(await readlink(destination.targetPath, { encoding: "buffer" })).equals(entry.linkTarget))
+    ) {
+      throw new Error(`Move destination changed before rollback: ${destination.targetPath}`);
+    }
+    const restored = await movePreparedFileNoReplace(
+      destination.targetPath,
+      entry.actualPath,
+      currentDestination,
+    );
+    if (restored.kind === "uncertain") {
+      throw restored.error;
+    }
+    if (restored.kind === "not-published") {
+      throw restored.cause ?? new Error("Atomic move rollback was not published");
+    }
+    await assertEntryParentCurrent(entry);
+    const restoredEntry = await lstatIfExists(entry.actualPath);
+    if (
+      !restoredEntry ||
+      !samePublishedState(stats, restoredEntry) ||
+      (entry.linkTarget &&
+        !(await readlink(entry.actualPath, { encoding: "buffer" })).equals(entry.linkTarget)) ||
+      (await lstatIfExists(destination.targetPath)) !== undefined
+    ) {
+      throw new Error(`Move rollback could not be verified: ${entry.actualPath}`);
+    }
+  }
+
   private async rollbackDestination(failure: unknown): Promise<void> {
     const stats = this.destinationStats;
     if (!stats) {
@@ -359,23 +448,7 @@ class DestinationMove {
     }
     try {
       if (usesAtomicMove(this.publication) && !this.candidate.replacement) {
-        const currentDestination = await lstatIfExists(this.plan.destination.targetPath);
-        if (!currentDestination || !sameIdentity(currentDestination, stats)) {
-          throw new Error(
-            `Move destination changed before rollback: ${this.plan.destination.targetPath}`,
-          );
-        }
-        const restored = await movePreparedFileNoReplace(
-          this.plan.destination.targetPath,
-          this.plan.entry.actualPath,
-          stats,
-        );
-        if (restored.kind === "uncertain") {
-          throw restored.error;
-        }
-        if (restored.kind === "not-published") {
-          throw restored.cause ?? new Error("Atomic move rollback was not published");
-        }
+        await this.rollbackAtomicEntry(stats);
       } else {
         const outcome = await unlinkOwnedPath(
           this.plan.destination.targetPath,
@@ -388,7 +461,6 @@ class DestinationMove {
           );
         }
       }
-      this.modified.length = 0;
       this.stage = { kind: "not-started" };
     } catch (cleanupError) {
       throw new Error(
@@ -400,11 +472,19 @@ class DestinationMove {
 
   private async finishSource(): Promise<string[]> {
     const { entry, destination } = this.plan;
-    const warnings =
-      usesAtomicMove(this.publication) && !this.candidate.replacement
-        ? await this.finishAtomicSource()
-        : await this.removeLinkedSource();
-    for (const directory of new Set([entry.parentPath, dirname(destination.targetPath)])) {
+    const atomicEntry = usesAtomicMove(this.publication) && !this.candidate.replacement;
+    const warnings = atomicEntry
+      ? await this.finishAtomicSource()
+      : await this.removeLinkedSource();
+    const destinationParent = dirname(destination.targetPath);
+    const directories = new Set<string>();
+    if (atomicEntry) {
+      directories.add(entry.parentPath);
+      directories.add(destinationParent);
+    } else if (destinationParent !== entry.parentPath) {
+      directories.add(destinationParent);
+    }
+    for (const directory of directories) {
       // Source and destination cleanup durability follows completed source removal.
       const warning = await syncDirectory(directory, this.candidate.hooks?.deferParentSync);
       if (warning !== undefined) {
@@ -576,27 +656,77 @@ class ReplacementMove {
     return this.warnings;
   }
 
+  private candidateMovedOut(failure: unknown): boolean {
+    if (movePublication(this.plan.respelling, this.replacement) !== "atomic-replacement") {
+      return false;
+    }
+    if (failure === undefined) {
+      return true;
+    }
+    return (
+      failure instanceof PublicationError &&
+      (failure.modifiedFiles.length > 0 || failure.uncertainFiles.length > 0)
+    );
+  }
+
+  private async cleanupCandidate(
+    movedOut: boolean,
+  ): Promise<{ readonly issue?: string; readonly blockedDirectory: boolean }> {
+    if (!this.candidateIdentity || movedOut) {
+      return { blockedDirectory: false };
+    }
+    try {
+      const outcome = await unlinkOwnedPath(
+        this.candidate,
+        this.candidateIdentity,
+        "Prepared move file",
+      );
+      if (outcome.kind !== "unlinked") {
+        return {
+          issue: `Prepared move file is no longer at ${this.candidate}; its location is uncertain and its content may remain elsewhere`,
+          blockedDirectory: false,
+        };
+      }
+      return { blockedDirectory: false };
+    } catch (error) {
+      return {
+        issue: `Move staging cleanup was incomplete at ${this.directory}: ${errorMessage(error)}`,
+        blockedDirectory: true,
+      };
+    }
+  }
+
   private async cleanup(failure?: unknown): Promise<void> {
     if (!this.directoryStats) {
       return;
     }
-    try {
-      if (this.candidateIdentity) {
-        await unlinkOwnedPath(this.candidate, this.candidateIdentity, "Prepared move file");
-      }
-      await rmdirOwnedPath(this.directory, this.directoryStats, "Move staging directory");
-    } catch (error) {
-      const message = `Move staging cleanup was incomplete at ${this.directory}: ${errorMessage(error)}`;
-      if (failure !== undefined) {
-        const outcome = failure instanceof PublicationError ? failure : undefined;
-        throw new PublicationError(
-          `${errorMessage(failure)} ${message}`,
-          outcome?.modifiedFiles,
-          outcome?.uncertainFiles,
-          failure,
+    const issues: string[] = [];
+    const candidate = await this.cleanupCandidate(this.candidateMovedOut(failure));
+    if (candidate.issue !== undefined) {
+      issues.push(candidate.issue);
+    }
+    if (!candidate.blockedDirectory) {
+      try {
+        await rmdirOwnedPath(this.directory, this.directoryStats, "Move staging directory");
+      } catch (error) {
+        issues.push(
+          `Move staging cleanup was incomplete at ${this.directory}: ${errorMessage(error)}`,
         );
       }
-      this.warnings.push(message);
     }
+    if (issues.length === 0) {
+      return;
+    }
+    const message = issues.join("; ");
+    if (failure !== undefined) {
+      const outcome = failure instanceof PublicationError ? failure : undefined;
+      throw new PublicationError(
+        `${errorMessage(failure)} ${message}`,
+        outcome?.modifiedFiles,
+        outcome?.uncertainFiles,
+        failure,
+      );
+    }
+    this.warnings.push(message);
   }
 }

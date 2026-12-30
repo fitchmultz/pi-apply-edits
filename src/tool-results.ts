@@ -15,7 +15,9 @@ export function toolResult(result: EditingExecution): {
     truncatePreview: truncateHead,
     maxPreviewBytes: DEFAULT_MAX_BYTES,
   });
-  const content: { type: "text"; text: string }[] = [{ type: "text", text }];
+  const content: { type: "text"; text: string }[] = [
+    { type: "text", text: text.trim().length === 0 ? structuredReceipt.summary : text },
+  ];
   if (previewDiff !== undefined) {
     content.push({ type: "text", text: previewDiff });
   }

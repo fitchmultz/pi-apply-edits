@@ -13,10 +13,191 @@ import {
   type TargetedEdit,
 } from "../src/apply-edits.ts";
 import { matchExcerpt } from "../src/editing/ambiguity.ts";
-import { FUZZY_CONTENT_LINES } from "../src/editing/contracts.ts";
+import { FUZZY_CONTENT_LINES, FUZZY_PATTERN_BYTES } from "../src/editing/contracts.ts";
+import { CorrectionLines } from "../src/editing/correction-lines.ts";
 import { missingEditMessage } from "../src/editing/diagnostics.ts";
+import { prepareIndentLine } from "../src/editing/indentation.ts";
+import { MatchingDocument, toReplacement } from "../src/editing/matching.ts";
+import { normalizeForSimilarity } from "../src/editing/similarity.ts";
+import { findOccurrences, foldName, isBlankLine, utf8ByteLength } from "../src/editing/text.ts";
 
 import { execFile, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
+
+nodeTest("APFS name folding orders combining marks before expanding Greek iota", () => {
+  assert.equal(foldName("ᾳ\u030A.md"), foldName("α\u030Aι.md"));
+  assert.equal(foldName("A\u030A.MD"), "å.md");
+  assert.equal(foldName("StraẞE"), foldName("straße"));
+  assert.notEqual(foldName("ı.md"), foldName("I.md"));
+});
+
+nodeTest("Ogham space matches ordinary spaces and counts as a blank line", () => {
+  assert.equal(isBlankLine("\t\u1680 \u1680"), true);
+  assert.equal(isBlankLine("\t\u1680x"), false);
+  const result = applyTargetedEdits(
+    "keep\nleft\u1680right\n\u1680\t\nkeep\n",
+    [{ oldText: "left right\n \n", newText: "both\n" }],
+    "ogham.txt",
+  );
+  assert.equal(result.matches[0]?.strategy, "normalized");
+  assert.equal(result.text, "keep\nboth\nkeep\n");
+});
+
+nodeTest("UTF-8 byte counting reuses a scratch buffer without splitting surrogate pairs", (t) => {
+  const boundary = "a".repeat(16 * 1024 - 1);
+  const inputs = [
+    "",
+    `${boundary}😀é漢`,
+    `${boundary}\uD800${boundary}\uDFFFz\uD800`,
+    "é漢😀\uDFFF\uD800Z".repeat(10_000),
+  ];
+  const encoder = new TextEncoder();
+  const expected = inputs.map((value) => encoder.encode(value).byteLength);
+  const encodeInto = t.mock.method(TextEncoder.prototype, "encodeInto");
+  const lengths = inputs.map(utf8ByteLength);
+  const calls = encodeInto.mock.calls;
+  encodeInto.mock.restore();
+
+  assert.deepEqual(lengths, expected);
+  assert.ok(calls.length > inputs.length);
+  const scratch = calls[0]?.arguments[1];
+  assert.ok(
+    calls.every(
+      ({ arguments: [chunk, dest] }) => chunk.length <= boundary.length + 1 && scratch === dest,
+    ),
+  );
+});
+
+nodeTest("occurrence scanning agrees with native search for overlaps and limits", () => {
+  const fragment = "😀ab";
+  const needle = fragment.repeat(90);
+  const fixtures = [
+    ["", "a"],
+    ["aaaaaa", "aaa"],
+    ["x😀😀😀", "😀😀"],
+    [`${fragment.repeat(96)}😀ax${fragment.repeat(100)}`, needle],
+  ] as const;
+  const limits = [0, 1, 2, 3, 7, Number.POSITIVE_INFINITY];
+  const results = fixtures.map(([content, search]) => {
+    const expected: number[] = [];
+    for (
+      let index = content.indexOf(search);
+      index >= 0;
+      index = content.indexOf(search, index + 1)
+    ) {
+      expected.push(index);
+    }
+    return {
+      actual: limits.map((limit) => findOccurrences(content, search, limit)),
+      expected: limits.map((limit) => expected.slice(0, limit)),
+    };
+  });
+  assert.deepEqual(
+    results.map(({ actual }) => actual),
+    results.map(({ expected }) => expected),
+  );
+  assert.deepEqual(findOccurrences("not empty", ""), []);
+});
+
+nodeTest("long dense overlaps do not repeatedly rescan the whole needle", (t) => {
+  const content = "a".repeat(1_000_000);
+  const needle = "a".repeat(500_000);
+  const nativeSearch = t.mock.method(String.prototype, "indexOf");
+  const offsets = findOccurrences(content, needle);
+  const searches = nativeSearch.mock.callCount();
+  nativeSearch.mock.restore();
+
+  assert.equal(offsets.length, 500_001);
+  assert.ok(offsets.every((offset, index) => offset === index));
+  assert.ok(searches <= 2, `Repeated the long native search ${searches} times`);
+});
+
+nodeTest("similarity collapses Unicode next-line whitespace and preserves literal U+FEFF", () => {
+  assert.equal(normalizeForSimilarity("\u0085one\u0085\t two\u0085"), "one two");
+  assert.equal(
+    normalizeForSimilarity(" \uFEFFone\u0085\uFEFFtwo\uFEFF\t"),
+    "\uFEFFone \uFEFFtwo\uFEFF",
+  );
+  assert.equal(normalizeForSimilarity(" already\t  plain "), "already plain");
+  assert.equal(normalizeForSimilarity("already plain"), "already plain");
+});
+
+nodeTest("cached line preparation preserves normalization and literal indentation widths", () => {
+  const bodies = ["", " \t ", "\u00a0\t", "\t “quoted” \t", " \t \u00a0body\t ", "\uFEFF\t "];
+  const expected = [
+    { normalized: "", indent: { body: "", width: -1 } },
+    { normalized: "", indent: { body: "", width: -1 } },
+    { normalized: "", indent: { body: "", width: -1 } },
+    { normalized: '\t "quoted"', indent: { body: '"quoted"', width: 5 } },
+    { normalized: " \t  body", indent: { body: " body", width: 5 } },
+    { normalized: "\uFEFF", indent: { body: "\uFEFF", width: 0 } },
+  ];
+  const lines = new CorrectionLines(`${bodies.join("\n")}\n`);
+  assert.deepEqual(
+    bodies.map((_, index) => lines.at(index)),
+    expected,
+  );
+  assert.deepEqual(
+    bodies.map(prepareIndentLine),
+    expected.map(({ indent }) => indent),
+  );
+});
+
+nodeTest("corrected probe keys preserve leading literals through scans and updates", () => {
+  const lines = new CorrectionLines("\uFEFFtoken\n token\n\vtoken\n\ftoken\n");
+  const candidates = (key: string) => lines.candidates({ literal: "token", key, offset: 0 }, 0, 3);
+  assert.deepEqual(candidates("token"), [1]);
+  assert.deepEqual(candidates("\uFEFFtoken"), [0]);
+  assert.deepEqual(candidates("\vtoken"), [2]);
+  assert.deepEqual(candidates("\ftoken"), [3]);
+  const updated = lines.update(" token\n token\n\vtoken\n\ftoken\n", [
+    toReplacement({ start: 0, end: 1, text: " ", line: 1 }),
+  ]);
+  assert.equal(updated, lines);
+  assert.deepEqual(candidates("\uFEFFtoken"), []);
+  assert.deepEqual(candidates("token"), [0, 1]);
+
+  const corrected = applyTargetedEdits(
+    "keep\n\uFEFF“quoted”\nkeep\n",
+    [{ oldText: '\uFEFF"quoted"', newText: "updated" }],
+    "internal-feff.txt",
+  );
+  assert.equal(corrected.matches[0]?.strategy, "normalized");
+  assert.equal(corrected.text, "keep\nupdated\nkeep\n");
+});
+
+nodeTest("oversized misses skip correction work but oversized exact anchors still work", (t) => {
+  const ascii = "x".repeat(FUZZY_PATTERN_BYTES + 1);
+  const multibyte = "漢".repeat(Math.floor(FUZZY_PATTERN_BYTES / 3) + 1);
+  let replacementReads = 0;
+  const search = {
+    oldText: ascii,
+    get newText() {
+      replacementReads++;
+      return "replacement\n";
+    },
+    applyAll: false,
+    maxResultLength: Number.MAX_SAFE_INTEGER,
+  };
+  const encode = t.mock.method(TextEncoder.prototype, "encode");
+  const encodeInto = t.mock.method(TextEncoder.prototype, "encodeInto");
+  const missed = new MatchingDocument("keep\n").find(search);
+  const encodingCalls = encode.mock.callCount() + encodeInto.mock.callCount();
+  encode.mock.restore();
+  encodeInto.mock.restore();
+
+  const skipped = { strategy: "missing", correctionSkipped: true };
+  assert.deepEqual(missed, skipped);
+  assert.equal(encodingCalls, 0);
+  assert.equal(replacementReads, 0);
+  assert.deepEqual(new MatchingDocument("keep\n").find({ ...search, oldText: multibyte }), skipped);
+  const exact = applyTargetedEdits(
+    `keep\n${ascii}\n`,
+    [{ oldText: ascii, newText: "replacement" }],
+    "large.txt",
+  );
+  assert.equal(exact.matches[0]?.strategy, "exact");
+  assert.equal(exact.text, "keep\nreplacement\n");
+});
 
 nodeTest("ordered edits see prior replacements", () => {
   const result = applyTargetedEdits(
@@ -685,6 +866,66 @@ nodeTest("ambiguous normalized matches fail without choosing one", () => {
   );
 });
 
+for (const [first, second] of [
+  ["  “old”", "        “old”"],
+  ["        “old”", "  “old”"],
+] as const) {
+  const brokenLine = first.length < second.length ? 2 : 4;
+  nodeTest(
+    `ambiguous correction reports both locations when line ${brokenLine} cannot be reindented`,
+    () => {
+      const edits = [{ oldText: '      "old"', newText: "\tnew" }];
+      const original = `first marker\n${first}\nsecond marker\n${second}\n`;
+      const message = errorMessageOf(() => applyTargetedEdits(original, edits, "ambiguous.txt"));
+      assert.match(message, /matched 2 locations.*\(lines 2, 4\)/);
+      assert.match(message, new RegExp(`Line ${brokenLine}: cannot reindent newText`));
+      assert.doesNotMatch(message, new RegExp(`newText for line ${brokenLine}:`));
+      assert.throws(
+        () => applyTargetedEdits("marker\n  “old”\n", edits, "unique.txt"),
+        /Cannot preserve tab indentation/,
+      );
+    },
+  );
+}
+
+nodeTest("replace-all skips reindentation for discarded overlapping windows", () => {
+  const result = applyTargetedEdits(
+    "    “old”\n    “old”\n\t“old”\n\t“old”\n",
+    [{ oldText: '"old"\n"old"\n', newText: "new\n", all: true }],
+    "overlap.txt",
+  );
+  assert.equal(result.text, "    new\n\tnew\n");
+  const match = result.matches[0];
+  assert.ok(match);
+  assert.deepEqual(match.lines, [1, 3]);
+  assert.equal(match.strategy, "indent-normalized");
+});
+
+nodeTest("5,000 ambiguous corrections stay bounded with a large replacement", () => {
+  const moduleUrl = new URL("../src/editing/targeted.ts", import.meta.url).href;
+  const program = `
+    import { applyTargetedEdits } from ${JSON.stringify(moduleUrl)};
+    try {
+      applyTargetedEdits(
+        "  old\\n".repeat(5_000),
+        [{ oldText: "old\\t", newText: "new\\n".repeat(10_000) }],
+        "ambiguous.txt",
+      );
+    } catch (error) {
+      process.stdout.write(error.message + "\\n");
+    }
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--max-old-space-size=48", "--input-type=module", "--eval", program],
+    { encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024 },
+  );
+
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  assert.match(result.stdout, /matched 5000 locations/);
+  assert.match(result.stdout, /4996 more matches not shown/);
+});
+
 const longDiagnosticBlock = Array.from(
   { length: 15 },
   (_, index) => `const label_${index} = "${"abcdefgh".repeat(19)}";`,
@@ -988,6 +1229,24 @@ for (const fixture of [
       insert: "after",
     }),
     expected: "first = target!\nsecond = target\n",
+  },
+  {
+    name: "keeps mixed-EOL insert-after retries byte-faithful",
+    original: "one\r\nfirst\r\nlast\ntwo\r\nfirst\r\nlast\n",
+    initial: {
+      oldText: "first\r\nlast\n",
+      newText: "added\n",
+      insert: "after",
+    } satisfies TargetedEdit,
+    guidance: /Use a retry string as oldText with insert: "after" without changing newText/,
+    label: "Retry for line 2: ",
+    anchor: "one\r\nfirst\r\nlast\n",
+    retry: (anchor: string): TargetedEdit => ({
+      oldText: anchor,
+      newText: "added\n",
+      insert: "after",
+    }),
+    expected: "one\r\nfirst\r\nlast\nadded\ntwo\r\nfirst\r\nlast\n",
   },
 ]) {
   nodeTest(`ambiguous text retry: ${fixture.name}`, async () => {
@@ -2406,6 +2665,21 @@ nodeTest("explicitly mixed replacement line endings stay byte-faithful on exact 
   );
   assert.equal(uniform.text, "a\r\nb\r\n\r\n");
 });
+
+for (const [strategy, oldText] of [
+  ["exact", "first\r\nsecond\n"],
+  ["normalized", "first\nsecond \t\n"],
+] as const) {
+  nodeTest(`${strategy} insert-after uses the final anchor line's ending`, () => {
+    const result = applyTargetedEdits(
+      "first\r\nsecond\nkeep\r\n",
+      [{ oldText, newText: "added\nlines\n", insert: "after" }],
+      "mixed.txt",
+    );
+    assert.equal(result.matches[0]?.strategy, strategy);
+    assert.equal(result.text, "first\r\nsecond\nadded\nlines\nkeep\r\n");
+  });
+}
 
 nodeTest("endText ordering errors keep ordered state before the final no-writes suffix", () => {
   const reversed = errorMessageOf(() =>

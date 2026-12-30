@@ -13,9 +13,12 @@ interface EditAttempt {
 const errorPatterns: ReadonlyArray<readonly [string, RegExp]> = [
   [
     "ambiguity",
-    /ambiguous|not unique|matched \d+ locations\b|matches at lines|multiple matches|matches exactly once/iu,
+    /ambiguous|not unique|matched (?:more than )?[\d,]+ locations\b|matches at lines|multiple matches|matches exactly once/iu,
   ],
-  ["budget", /budget|too (?:large|many)|exceeds? (?:the )?(?:maximum|limit)|token limit/iu],
+  [
+    "budget",
+    /budget|too (?:large|many)|exceeds? (?:(?:the )?[^\n.]*\b(?:maximum|limits?)|its size limit)|token limit|would expand (?:the )?(?:file|result) by more than|beyond the supported|\bPATH_MAX\b|maximum path length|cannot contain more than [\d,]+ (?:entries|file operations|chunks)/iu,
+  ],
   ["missing-file", /missing file|does not exist|no such file|\bENOENT\b/iu],
   [
     "conflict",
@@ -23,7 +26,10 @@ const errorPatterns: ReadonlyArray<readonly [string, RegExp]> = [
   ],
   ["tool-not-found", /\btool\b[^.\n]*\bnot found\b|unknown tool|no such tool/iu],
   ["missing-match", /could not find|not found|no (?:exact )?match/iu],
-  ["invalid-input", /invalid|must (?:be|contain)|malformed|required|unexpected/iu],
+  [
+    "invalid-input",
+    /invalid|must (?:not |be|contain)|malformed|required|unexpected|\bNUL bytes?\b|\bU\+FEFF\b|\bBOM\b|line[- ]break/iu,
+  ],
   ["permission", /permission|denied|\b(?:EPERM|EACCES)\b/iu],
 ];
 
@@ -106,6 +112,101 @@ function editTargets(args: Event | undefined, cwd: string): readonly string[] {
   return targets.map((target) => metricPath(cwd, target));
 }
 
+const echoOrPrintfPattern =
+  /(?:^|[;&|\n(])\s*(?:printf|echo)\b((?:"[^"]*"|'[^']*'|[^\n;&|)]|(?<=[<>])&|&(?=>)|(?<=>)\|)+)/gu;
+const teePattern =
+  /(?:^|[;&|\n(])\s*tee\b((?:"[^"]*"|'[^']*'|[^\n;&|)]|(?<=[<>])&|&(?=>)|(?<=>)\|)+)/gu;
+
+function isDevNull(token: string): boolean {
+  const unquoted =
+    (token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'"))
+      ? token.slice(1, -1)
+      : token;
+  return unquoted === "/dev/null";
+}
+
+function tokenizeCommandTail(tail: string): readonly string[] {
+  return (
+    tail.match(/"[^"]*"|'[^']*'|&>>?|\d*>&|\d*<&|\d*(?:<<<|<<-|<<|>>|>\||[<>])|[^\s<>&]+/gu) ?? []
+  );
+}
+
+function redirectOutcome(
+  tokens: readonly string[],
+  index: number,
+): { readonly nextIndex: number; readonly writes: boolean } | undefined {
+  const token = tokens[index] ?? "";
+  if (/^\d*(?:<<<|<<-|<<|<&|<)$/u.test(token) || /^\d+>&$/u.test(token)) {
+    return { nextIndex: index + 1, writes: false };
+  }
+  if (token === ">&") {
+    const target = tokens[index + 1];
+    return {
+      nextIndex: index + 1,
+      writes: target !== undefined && !/^(?:\d+|-)$/u.test(target) && !isDevNull(target),
+    };
+  }
+  if (/^(?:&>>?|\d*(?:>>|>\||>))$/u.test(token)) {
+    const target = tokens[index + 1];
+    return { nextIndex: index + 1, writes: target !== undefined && !isDevNull(target) };
+  }
+  return undefined;
+}
+
+function hasRedirectWrite(tokens: readonly string[]): boolean {
+  for (let index = 0; index < tokens.length; index++) {
+    const redirect = redirectOutcome(tokens, index);
+    if (redirect !== undefined) {
+      if (redirect.writes) {
+        return true;
+      }
+      index = redirect.nextIndex;
+    }
+  }
+  return false;
+}
+
+function teeWritesFile(tokens: readonly string[]): boolean {
+  let afterDoubleDash = false;
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index] ?? "";
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    const redirect = redirectOutcome(tokens, index);
+    if (redirect !== undefined) {
+      if (redirect.writes) {
+        return true;
+      }
+      index = redirect.nextIndex;
+      continue;
+    }
+    if ((afterDoubleDash || !token.startsWith("-")) && !isDevNull(token)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasEchoOrPrintfWrite(command: string): boolean {
+  for (const match of command.matchAll(echoOrPrintfPattern)) {
+    if (hasRedirectWrite(tokenizeCommandTail(match[1] ?? ""))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasTeeWrite(command: string): boolean {
+  for (const match of command.matchAll(teePattern)) {
+    if (teeWritesFile(tokenizeCommandTail(match[1] ?? ""))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Recognizes common shell edit fallbacks without treating reads or test commands as edits. */
 function isBashEdit(command: string): boolean {
   const inplace =
@@ -119,6 +220,8 @@ function isBashEdit(command: string): boolean {
     inplace.test(command) ||
     fileCommands.test(command) ||
     heredoc.test(command) ||
+    hasEchoOrPrintfWrite(command) ||
+    hasTeeWrite(command) ||
     (runtime.test(command) && writes.test(command))
   );
 }

@@ -23,7 +23,12 @@ import {
   type SourceLine,
 } from "./source.ts";
 
-import { chunkFailure, UNIFIED_DIFF_ANCHOR, type ChunkError } from "./diagnostics.ts";
+import {
+  chunkFailure,
+  trimWhitespace,
+  UNIFIED_DIFF_ANCHOR,
+  type ChunkError,
+} from "./diagnostics.ts";
 import {
   SequencePlanner,
   chunkCursorDelta,
@@ -106,7 +111,7 @@ function contextRetry(
       spec: { pattern: retryContext, delta: chunkCursorDelta(retryLines) },
     };
   }
-  return recoveredAnchor
+  return recoveredAnchor || !retryLines.some((line) => line.kind === "add")
     ? { kind: "none" }
     : { kind: "empty-addition", placement: additionPlacement(chunk, previousAnchor) };
 }
@@ -227,7 +232,7 @@ class PatchUpdater {
   ): AnchorPlanResult {
     const scope = this.scope("anchor", false, chunkNumber, minStart);
     const numeric = UNIFIED_DIFF_ANCHOR.exec(anchor);
-    const trailing = numeric?.[1]?.trim() ?? "";
+    const trailing = trimWhitespace(numeric?.[1] ?? "");
     const literal = this.#matcher.findCandidates([anchor], scope);
     if (literal !== undefined) {
       return {
@@ -410,9 +415,6 @@ class PatchUpdater {
       case "none":
         return { kind: "error", message: this.#matcher.missing(primary.pattern, scope) };
       case "empty-addition":
-        if (!retryLines.some((line) => line.kind === "add")) {
-          return { kind: "error", message: this.#matcher.missing(primary.pattern, scope) };
-        }
         return {
           kind: "matched",
           step: {

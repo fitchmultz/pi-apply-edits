@@ -52,7 +52,7 @@ const lintProfiles: Readonly<Record<string, unknown>> = {
 // Oxlint accepts unqualified plugin names and ESLint-compatible prefixes. An
 // alias can replace the required options even when its severity is still error.
 function canonicalRule(rule: string): string {
-  const slash = rule.indexOf("/");
+  const slash = rule.lastIndexOf("/");
   if (slash < 0) {
     return rule;
   }
@@ -61,7 +61,11 @@ function canonicalRule(rule: string): string {
   if (plugin.startsWith("eslint-plugin-")) {
     plugin = plugin.slice("eslint-plugin-".length);
   }
-  if (plugin === "typescript-eslint" || plugin === "@typescript-eslint") {
+  if (
+    plugin === "typescript-eslint" ||
+    plugin === "@typescript-eslint" ||
+    plugin === "@typescript-eslint/eslint-plugin"
+  ) {
     plugin = "typescript";
   }
   return `${plugin}/${name}`;
@@ -131,7 +135,7 @@ export function checkQualityConfig(files: readonly string[]): readonly PolicyFin
       });
     }
     if (
-      /(?:^|\/)(?:ts|js)config(?:\.[^/]+)?\.json$/u.test(path) &&
+      /(?:^|\/)(?:ts|js)config(?:\.[^/]+)?\.jsonc?$/u.test(path) &&
       !["tsconfig.json", "tsconfig.build.json"].includes(path)
     ) {
       findings.push({

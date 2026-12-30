@@ -206,6 +206,17 @@ function containsPoint(feasible: readonly Interval[], point: number): boolean {
   return feasible.some((interval) => point >= interval.lo && point <= interval.hi);
 }
 
+function lastFeasibleStart(feasible: readonly Interval[], delta: number): number {
+  const last = feasible.at(-1);
+  return last === undefined ? -1 : last.hi - delta;
+}
+
+function hasFallbackTier(step: PlannedStep): boolean {
+  return step.kind === "anchor"
+    ? step.fallback.kind !== "none"
+    : step.transition.kind === "match" && step.transition.retry.kind !== "none";
+}
+
 function maxFeasibleHit(
   indices: readonly number[],
   delta: number,
@@ -272,24 +283,12 @@ export class SequencePlanner {
   }
 
   prune(initialSteps: readonly PlannedStep[]): PlannedStep[] {
-    if (initialSteps.length <= 1 || !this.hasAmbiguousContextStep(initialSteps)) {
-      return [...initialSteps];
-    }
     return this.pruneBackward(initialSteps, false);
   }
 
   /** Best-effort pruning before reporting errors alongside missing chunks (never throws). */
   pruneBestEffort(initialSteps: readonly PlannedStep[]): PlannedStep[] {
-    if (initialSteps.length <= 1 || !this.hasAmbiguousContextStep(initialSteps)) {
-      return [...initialSteps];
-    }
     return this.pruneBackward(initialSteps, true);
-  }
-
-  private hasAmbiguousContextStep(steps: readonly PlannedStep[]): boolean {
-    return steps.some(
-      (step) => step.kind === "context" && !step.pinnedToAnchor && step.indices.length > 1,
-    );
   }
 
   private findForStep(
@@ -318,7 +317,11 @@ export class SequencePlanner {
     readonly ranges: Interval[];
   }): number {
     let cursor = input.start;
-    while (cursor <= input.clampEnd) {
+    // A fallback needs the primary tier's last hit even when the hit itself isn't feasible.
+    const limit = hasFallbackTier(input.step)
+      ? input.clampEnd
+      : Math.min(input.clampEnd, lastFeasibleStart(input.feasible, input.spec.delta));
+    while (cursor <= limit) {
       const found = this.findForStep(input.step, input.spec.pattern, cursor, input.numericHeader);
       if (found === undefined) {
         break;
@@ -451,6 +454,12 @@ export class SequencePlanner {
     readonly ranges: Interval[];
   }): number {
     let cursor = input.start;
+    if (
+      !hasFallbackTier(input.step) &&
+      cursor > lastFeasibleStart(input.feasible, input.primary.delta)
+    ) {
+      return cursor;
+    }
     const exact = this.findForStep(input.step, input.primary.pattern, cursor, false);
     if (exact !== undefined) {
       const end = exact.indices.at(-1) ?? exact.indices[0];
@@ -558,10 +567,19 @@ export class SequencePlanner {
 
   private pruneBackward(steps: readonly PlannedStep[], bestEffort: boolean): PlannedStep[] {
     const next = [...steps];
+    if (next.length <= 1) {
+      return next;
+    }
+    const firstAmbiguous = next.findIndex(
+      (step) => step.kind === "context" && !step.pinnedToAnchor && step.indices.length > 1,
+    );
+    if (firstAmbiguous === -1) {
+      return next;
+    }
     let feasible: readonly Interval[] = [{ lo: 0, hi: this.#host.lineCount }];
     let recoveredChunkNumber: number | undefined;
     let recoveredFeasible: readonly Interval[] | undefined;
-    for (let index = next.length - 1; index >= 0; index--) {
+    for (let index = next.length - 1; index >= firstAmbiguous; index--) {
       const step = next[index];
       if (step === undefined) {
         continue;
@@ -574,13 +592,14 @@ export class SequencePlanner {
       if (narrowed !== undefined) {
         next[index] = narrowed;
       }
-      if (index > 0) {
-        const anchorFallback =
-          step.kind === "anchor" && recoveredFeasible !== undefined ? recoveredFeasible : feasible;
-        const prior = this.preimageOfStep(step, feasible, anchorFallback);
-        recoveredFeasible = this.nextRecoveredFeasible(step, feasible, recoveredFeasible);
-        feasible = bestEffort && prior.length === 0 ? [{ lo: 0, hi: this.#host.lineCount }] : prior;
+      if (index === firstAmbiguous) {
+        break;
       }
+      const anchorFallback =
+        step.kind === "anchor" && recoveredFeasible !== undefined ? recoveredFeasible : feasible;
+      const prior = this.preimageOfStep(step, feasible, anchorFallback);
+      recoveredFeasible = this.nextRecoveredFeasible(step, feasible, recoveredFeasible);
+      feasible = bestEffort && prior.length === 0 ? [{ lo: 0, hi: this.#host.lineCount }] : prior;
     }
     return next;
   }

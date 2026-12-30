@@ -42,6 +42,32 @@ function runtimeSource(path: string): boolean {
 const SPREAD_ARRAY_METHODS = new Set(["push", "unshift"]);
 const SPREAD_MATH_METHODS = new Set(["min", "max"]);
 
+function unwrapTransparent(node: Expression): Expression {
+  let current = node;
+  while (
+    current.type === "ParenthesizedExpression" ||
+    current.type === "ChainExpression" ||
+    current.type === "TSAsExpression" ||
+    current.type === "TSSatisfiesExpression" ||
+    current.type === "TSNonNullExpression" ||
+    current.type === "TSTypeAssertion"
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function staticStringValue(node: Expression): string | undefined {
+  const value = unwrapTransparent(node);
+  if (value.type === "Literal" && typeof value.value === "string") {
+    return value.value;
+  }
+  if (value.type === "TemplateLiteral" && value.expressions.length === 0) {
+    return value.quasis[0]?.value.cooked ?? undefined;
+  }
+  return undefined;
+}
+
 function staticMemberName(callee: Expression): string | undefined {
   if (callee.type !== "MemberExpression") {
     return undefined;
@@ -49,28 +75,34 @@ function staticMemberName(callee: Expression): string | undefined {
   if (!callee.computed) {
     return callee.property.type === "Identifier" ? callee.property.name : undefined;
   }
-  if (callee.property.type === "Literal" && typeof callee.property.value === "string") {
-    return callee.property.value;
+  return staticStringValue(callee.property);
+}
+
+function isMathObject(node: Expression): boolean {
+  const target = unwrapTransparent(node);
+  if (target.type === "Identifier" && target.name === "Math") {
+    return true;
   }
-  if (callee.property.type === "TemplateLiteral" && callee.property.expressions.length === 0) {
-    return callee.property.quasis[0]?.value.cooked ?? undefined;
+  if (target.type !== "MemberExpression" || staticMemberName(target) !== "Math") {
+    return false;
   }
-  return undefined;
+  const owner = unwrapTransparent(target.object);
+  return owner.type === "Identifier" && owner.name === "globalThis";
 }
 
 function isUnboundedSpreadTarget(callee: Expression): boolean {
-  const name = staticMemberName(callee);
-  if (callee.type !== "MemberExpression" || name === undefined) {
+  let target = unwrapTransparent(callee);
+  if (target.type === "MemberExpression" && staticMemberName(target) === "call") {
+    target = unwrapTransparent(target.object);
+  }
+  const name = staticMemberName(target);
+  if (target.type !== "MemberExpression" || name === undefined) {
     return false;
   }
   if (SPREAD_ARRAY_METHODS.has(name)) {
     return true;
   }
-  return (
-    SPREAD_MATH_METHODS.has(name) &&
-    callee.object.type === "Identifier" &&
-    callee.object.name === "Math"
-  );
+  return SPREAD_MATH_METHODS.has(name) && isMathObject(target.object);
 }
 
 export function checkSourceProfiles(path: string, source: string): readonly PolicyFinding[] {
@@ -105,8 +137,9 @@ export function checkSourceProfiles(path: string, source: string): readonly Poli
       inspect(node.source.value, node.start);
     },
     ImportExpression(node) {
-      if (node.source.type === "Literal" && typeof node.source.value === "string") {
-        inspect(node.source.value, node.start);
+      const specifier = staticStringValue(node.source);
+      if (specifier !== undefined) {
+        inspect(specifier, node.start);
       }
     },
     CallExpression(node) {

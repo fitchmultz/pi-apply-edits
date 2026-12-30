@@ -715,10 +715,7 @@ function extractTargetFromSubject(subject: Readonly<Record<string, unknown>>): T
 }
 
 function extractTargetInfo(tool: ApplyEditsTool, call: CardCall): TargetInfo {
-  if (call.subject !== undefined) {
-    if (call.subject === null) {
-      return { paths: [], count: 0, preview: false, pathTail: undefined };
-    }
+  if (call.subject !== undefined && call.subject !== null) {
     return extractTargetFromSubject(call.subject);
   }
   if (call.args.kind !== "object") {
@@ -744,26 +741,48 @@ function firstNonEmptyLine(text: string): string | undefined {
   return undefined;
 }
 
+function formatWarningSentence(warning: string): string {
+  const trimmed = warning.trim();
+  return /[.!?]$/u.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 function stripSurfacedWarnings(
   line: string,
   warnings: readonly string[],
   diagnostics: ToolCall["diagnostics"],
 ): string {
+  if (warnings.length === 0 || diagnostics.length === 0) {
+    return line;
+  }
   const surfaced = new Set(
     diagnostics.filter((item) => item.severity === "warn").map((item) => item.message),
   );
   if (!warnings.some((warning) => surfaced.has(warning))) {
     return line;
   }
-  const warningStart = line.lastIndexOf(" Warning: ");
-  return warningStart === -1 ? line : line.slice(0, warningStart).trimEnd();
+  const displayed = warnings.slice(0, 4);
+  const suffix = warnings.length > 4 ? ` … ${warnings.length - 4} more` : "";
+  const exactBlock = ` Warning: ${displayed.map(formatWarningSentence).join(" ")}${suffix}`;
+  if (line.endsWith(exactBlock)) {
+    return line.slice(0, -exactBlock.length).trimEnd();
+  }
+  const rawBlock = ` Warning: ${displayed.map((warning) => warning.trim()).join(" ")}${suffix}`;
+  if (line.endsWith(rawBlock)) {
+    return line.slice(0, -rawBlock.length).trimEnd();
+  }
+  return line;
 }
 
 export function callErrorText(
   call: ToolCall,
   parsed: ParsedBatchDetails | undefined,
 ): string | undefined {
-  if (call.status === "cancelled") {
+  if (
+    call.status === "cancelled" &&
+    (parsed === undefined ||
+      (parsed.modifiedFiles.length === 0 &&
+        !parsed.files.some((file) => file.status === "uncertain" || file.status === "failed")))
+  ) {
     return undefined;
   }
   if (parsed?.error !== undefined) {
@@ -812,32 +831,22 @@ function buildLabel(tool: ApplyEditsTool, call: CardCall, running: boolean): Lab
 }
 
 function parsedSingleTargetPath(parsed: ParsedBatchDetails): string | undefined {
-  if (parsed.files.length !== 1) {
-    return undefined;
-  }
-  const only = parsed.files[0];
-  if (only === undefined) {
-    return undefined;
-  }
-  return filePathRules(only).primaryPath;
+  const only = parsed.files.length === 1 ? parsed.files[0] : undefined;
+  return only === undefined ? undefined : filePathRules(only).primaryPath;
 }
 
 function requestedSingleTargetPath(requested: RequestedBatch): string | undefined {
-  if (requested.files.length !== 1) {
-    return undefined;
-  }
-  const only = requested.files[0];
-  if (only === undefined) {
-    return undefined;
-  }
-  return filePathRules({
-    path: only.path,
-    operation: only.operation,
-    status: undefined,
-    preview: requested.preview,
-    moveTo: only.moveTo,
-    requested: true,
-  }).primaryPath;
+  const only = requested.files.length === 1 ? requested.files[0] : undefined;
+  return only === undefined
+    ? undefined
+    : filePathRules({
+        path: only.path,
+        operation: only.operation,
+        status: undefined,
+        preview: requested.preview,
+        moveTo: only.moveTo,
+        requested: true,
+      }).primaryPath;
 }
 
 function targetSinglePath(target: TargetInfo): string | undefined {
@@ -976,11 +985,8 @@ function batchDescription(
 ): string | undefined {
   const outputLine = firstNonEmptyLine(output);
   if (outputLine !== undefined) {
-    const only = parsed.files.length === 1 ? parsed.files[0] : undefined;
-    const described =
-      only === undefined
-        ? outputLine
-        : stripSurfacedWarnings(outputLine, only.warnings, diagnostics);
+    const warnings = [...new Set(parsed.files.flatMap((file) => file.warnings))];
+    const described = stripSurfacedWarnings(outputLine, warnings, diagnostics);
     return replaceDisplayPaths(described, parsed, displayPaths);
   }
   return parsed.files.length === 0
@@ -989,13 +995,7 @@ function batchDescription(
 }
 
 function requestedDescription(requested: RequestedBatch): string | undefined {
-  if (requested.files.length === 1) {
-    const only = requested.files[0];
-    if (only !== undefined) {
-      return fileTargetLabel(only);
-    }
-  }
-  return requested.files.length > 1 ? requested.files.map(fileTargetLabel).join(", ") : undefined;
+  return requested.files.length === 0 ? undefined : requested.files.map(fileTargetLabel).join(", ");
 }
 
 function targetDescription(target: TargetInfo, output: string): string | undefined {
@@ -1005,13 +1005,7 @@ function targetDescription(target: TargetInfo, output: string): string | undefin
       return `${from} -> ${to}`;
     }
   }
-  if (target.paths.length === 1) {
-    return target.paths[0];
-  }
-  if (target.paths.length > 1) {
-    return target.paths.join(", ");
-  }
-  return firstNonEmptyLine(output);
+  return target.paths.length > 0 ? target.paths.join(", ") : firstNonEmptyLine(output);
 }
 
 function buildDescription(tool: ApplyEditsTool, call: ToolCall): string | undefined {
