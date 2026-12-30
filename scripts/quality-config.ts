@@ -68,6 +68,9 @@ function canonicalRule(rule: string): string {
   ) {
     plugin = "typescript";
   }
+  if (plugin === "import-x") {
+    plugin = "import";
+  }
   return `${plugin}/${name}`;
 }
 

@@ -96,6 +96,10 @@ nodeTest("profile policy canonicalizes Oxlint plugin aliases", () => {
     "eslint-plugin-eslint/array-callback-return",
     "@typescript-eslint/prefer-promise-reject-errors",
     "@typescript-eslint/eslint-plugin/prefer-promise-reject-errors",
+    "import-x/no-cycle",
+    "eslint-plugin-import-x/no-cycle",
+    "import-x/no-duplicates",
+    "eslint-plugin-import-x/no-self-import",
   ]) {
     const rules = { ...config.rules, [rule]: "error" };
     const findings = checkLintProfiles(JSON.stringify({ ...config, rules }));
@@ -337,6 +341,18 @@ for (const source of [
   "export function f(a: number[]) { return (globalThis as typeof globalThis).Math.min(...a); }",
   "export function f(a: number[]) { return globalThis.Math.max.call(null, ...a); }",
   "export function f(a: number[]) { return (Math.min as typeof Math.min).call(null, ...a); }",
+  "export function f(a: number[], b: number[]) { a.push.apply(a, b); }",
+  'export function f(a: number[], b: number[]) { a.push["apply"](a, b); }',
+  "export function f(a: number[], b: number[]) { Array.prototype.unshift.apply(a, b); }",
+  "export function f(a: number[]) { return Math.max.apply(null, a); }",
+  "export function f(a: number[]) { return globalThis.Math.min.apply(null, a); }",
+  "export function f(a: number[], b: number[]) { Reflect.apply(a.push, a, b); }",
+  "export function f(a: number[], b: number[]) { Reflect.apply(Array.prototype.unshift, a, b); }",
+  "export function f(a: number[]) { return Reflect.apply(Math.max, null, a); }",
+  "export function f(a: number[]) { return globalThis.Reflect.apply(globalThis.Math.min, null, a); }",
+  "export function f(a: number[]) { return Reflect.apply(...([Math.max, null, a] as const)); }",
+  "export function f(a: number[], b: number[]) { Reflect.apply(...[a.push, a, b]); }",
+  "export function f(a: number[]) { return Reflect.apply(...[Math.max], null, a); }",
 ]) {
   nodeTest(`runtime source forbids call-stack argument spreads: ${source}`, () => {
     assert.deepEqual(checkSourceProfiles("test/probe.ts", source), []);
@@ -350,6 +366,22 @@ for (const source of [
     }
   });
 }
+
+nodeTest("runtime source allows non-target and shadowed Reflect.apply calls", () => {
+  for (const source of [
+    "export function f(doc: { apply(x: number): void }, x: number) { doc.apply(x); }",
+    "export function f(fn: (x: number) => number, x: number) { return Reflect.apply(fn, null, [x]); }",
+    "export function f(fn: (x: number) => number, a: number[]) { return Reflect.apply(...([fn, null, a] as const)); }",
+    "export function f(a: number[]) { const Reflect = { apply: (_fn: unknown, _ctx: unknown, _args: unknown) => 0 }; return Reflect.apply(Math.max, null, a); }",
+    "export function f(Reflect: { apply(fn: unknown, ctx: unknown, args: unknown): number }, a: number[]) { return Reflect.apply(Math.max, null, a); }",
+    'import { Reflect } from "./custom-reflect.ts"; export function f(a: number[]) { return Reflect.apply(Math.max, null, a); }',
+  ]) {
+    assert.deepEqual(checkSourceProfiles("src/probe.ts", source), [], source);
+  }
+  const mixedScope =
+    "export function f(a: number[]) { { const Reflect = { apply: () => 0 }; Reflect.apply(Math.max, null, a); } return Reflect.apply(Math.max, null, a); }";
+  assert.equal(checkSourceProfiles("src/probe.ts", mixedScope).length, 1);
+});
 
 nodeTest(
   "runtime source forbids call-stack argument spreads through angle-bracket assertion",
@@ -478,6 +510,18 @@ nodeTest("lintDirective requires non-whitespace text in QX descriptions", () => 
   );
   assert.deepEqual(
     lintDirective("oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Valid."),
+    { rule: "node-test/no-conditional-assertions", id: "QX-003" },
+  );
+  assert.deepEqual(
+    lintDirective(
+      "oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Valid.\n",
+    ),
+    { rule: "node-test/no-conditional-assertions", id: "QX-003" },
+  );
+  assert.deepEqual(
+    lintDirective(
+      "oxlint-disable-next-line\nnode-test/no-conditional-assertions -- QX-003: Valid.",
+    ),
     { rule: "node-test/no-conditional-assertions", id: "QX-003" },
   );
   const path = "test/entry-queue.test.ts";

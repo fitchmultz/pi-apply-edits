@@ -1,7 +1,9 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { promiseHandlerCallbacks } from "./node-test-promises.ts";
 import {
   assertionCall,
+  exitsRegion,
   type AssertionContext,
   type CallEvidence,
   type RawCallEvent,
@@ -182,8 +184,10 @@ function resolvedCallbacks(
     return undefined;
   }
   return evidence.kind !== "consumed" &&
-    collection.promiseSources.some((target) => returnsPromise(target, flows))
-    ? [...event.callbacks.values()]
+    collection.promiseSources.some((source) =>
+      returnsPromise(source.target, flows, source.callbacks),
+    )
+    ? promiseHandlerCallbacks(collection.promiseMethod, event.callbacks)
     : collection.promiseCallbacks;
 }
 
@@ -198,22 +202,24 @@ function normalizeCatches(
     (settles && (evidence.kind === "consumed" || asynchronousCall(event, flows))) ||
     handlers.some((target) => {
       const handler = flows.find((candidate) => candidate.start === target);
-      return handler === undefined || handler.returns.length > 0 || handler.throws.length === 0;
+      return (
+        handler === undefined ||
+        handler.generator === true ||
+        handler.returns.length > 0 ||
+        handler.throws.length === 0
+      );
     }) ||
     catches.some((start) => {
       const region = flow.regions.find((candidate) => candidate.start === start);
       return (
         region === undefined ||
         region.exits.length > 0 ||
-        flow.returnSites.some((site) => site.offset >= region.start && site.offset <= region.end)
+        flow.returnSites.some((site) => exitsRegion(region, site))
       );
     }) ||
     finalizers.some((start) => {
       const region = flow.regions.find((candidate) => candidate.start === start);
-      return (
-        region === undefined ||
-        flow.returnSites.some((site) => site.offset >= region.start && site.offset <= region.end)
-      );
+      return region === undefined || flow.returnSites.some((site) => exitsRegion(region, site));
     });
   return {
     ...call,

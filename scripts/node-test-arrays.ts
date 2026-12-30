@@ -150,6 +150,7 @@ const transparentExpressions = new Set([
   "TSSatisfiesExpression",
   "TSNonNullExpression",
   "TSTypeAssertion",
+  "ChainExpression",
 ]);
 
 function referenceSafe(
@@ -216,7 +217,7 @@ function aggregateArgument(
 ): boolean {
   return (
     resolved.binding.kind === "native" &&
-    /^\.(?:all|allSettled|any|race|resolve)$/u.test(resolved.suffix) &&
+    /^\.(?:all|allSettled|any|race)$/u.test(resolved.suffix) &&
     argument !== undefined &&
     reference !== undefined &&
     reference[0] >= argument[0] &&
@@ -262,19 +263,53 @@ function staticMemberName(member: AstNode): string | undefined {
   return member.property.type === "Identifier" ? member.property.name : undefined;
 }
 
+function isPatternTarget(node: AstNode | undefined, member: AstNode): boolean {
+  if (node === undefined) {
+    return false;
+  }
+  if (
+    node.type === "ArrayPattern" ||
+    node.type === "ObjectPattern" ||
+    node.type === "RestElement"
+  ) {
+    return true;
+  }
+  if (node.type === "Property") {
+    return containsRange(node.value, member);
+  }
+  return node.type === "AssignmentPattern" && containsRange(node.left, member);
+}
+
+function assignmentTarget(chain: readonly AstNode[], member: AstNode): boolean {
+  let index = chain.length - 2;
+  while (index >= 0 && isPatternTarget(chain[index], member)) {
+    index -= 1;
+  }
+  if (index < 0) {
+    return false;
+  }
+  const target = chain[index];
+  if (target === undefined) {
+    return false;
+  }
+  return (
+    (target.type === "AssignmentExpression" && containsRange(target.left, member)) ||
+    ((target.type === "ForOfStatement" || target.type === "ForInStatement") &&
+      containsRange(target.left, member))
+  );
+}
+
 function memberReferenceSafe(chain: readonly AstNode[], member: AstNode): boolean {
   const next = chain.at(-2);
   if (next === undefined) {
     return true;
   }
   if (
-    (next.type === "AssignmentExpression" && containsRange(next.left, member)) ||
+    assignmentTarget(chain, member) ||
     (next.type === "UpdateExpression" && containsRange(next.argument, member)) ||
     (next.type === "UnaryExpression" &&
       next.operator === "delete" &&
-      containsRange(next.argument, member)) ||
-    ((next.type === "ForOfStatement" || next.type === "ForInStatement") &&
-      containsRange(next.left, member))
+      containsRange(next.argument, member))
   ) {
     return false;
   }

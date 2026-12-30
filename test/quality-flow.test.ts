@@ -747,6 +747,84 @@ const cases = [
     expected: [[missing, 3]],
   },
   {
+    name: "named strict import async assertion cannot launder swallowed rejection",
+    body: 'import { strict } from "node:assert"; test("empty", async () => { const assertion = strict.rejects(Promise.resolve()); await assertion.catch(() => {}); });',
+    expected: [
+      [missing, 3],
+      [conditional, 3],
+    ],
+  },
+  {
+    name: "chained strict async assertion cannot launder swallowed rejection",
+    body: 'import loose from "node:assert"; test("empty", async () => { const assertion = loose.strict.strict.rejects(Promise.resolve()); await assertion.catch(() => {}); });',
+    expected: [
+      [missing, 3],
+      [conditional, 3],
+    ],
+  },
+  {
+    name: "globalThis.Promise allSettled cannot hide failed assertion",
+    body: 'test("empty", async () => { await globalThis.Promise.allSettled([assert.rejects(Promise.resolve())]); });',
+    expected: [
+      [missing, 3],
+      [conditional, 3],
+    ],
+  },
+  {
+    name: "aliased globalThis.Promise allSettled cannot hide failed assertion",
+    body: 'test("empty", async () => { const P = globalThis.Promise; await P.allSettled([assert.rejects(Promise.resolve())]); });',
+    expected: [
+      [missing, 3],
+      [conditional, 3],
+    ],
+  },
+  {
+    name: "globalThis.Promise all retains parallel assertion ownership",
+    body: 'test("parallel", async () => { await globalThis.Promise.all([1, 2].map(async (value) => { await globalThis.Promise.resolve(); assert.equal(value > 0, true); })); });',
+    expected: [],
+  },
+  {
+    name: "shadowed globalThis.Promise cannot own parallel callbacks",
+    body: 'const globalThis = { Promise: { all: async (_values: readonly unknown[]): Promise<void> => { console.log("not awaited"); } } }; test("parallel", async () => { await globalThis.Promise.all([1].map((value) => { assert.equal(value, 1); })); });',
+    expected: [[missing, 3]],
+  },
+  {
+    name: "generator rejection handler swallows assertion failure",
+    body: 'test("empty", async () => { await assert.rejects(Promise.resolve()).catch(function* (error: unknown) { throw error; }); });',
+    expected: [
+      [missing, 3],
+      [conditional, 3],
+    ],
+  },
+  {
+    name: "async generator rejection handler swallows assertion failure",
+    body: 'test("empty", async () => { await assert.rejects(Promise.resolve()).catch(async function* (error: unknown) { throw error; }); });',
+    expected: [
+      [missing, 3],
+      [conditional, 3],
+    ],
+  },
+  {
+    name: "callback-returning Promise helper owns conditional then handler",
+    body: 'function invoke<T>(run: () => T): T { return run(); } test("payload", async () => { assert.equal(process.argv.length > 0, true); await invoke(() => Promise.resolve()).then(() => { if (process.env.MAYBE !== undefined) { assert.fail("unchecked payload"); } }); });',
+    expected: [[conditional, 3]],
+  },
+  {
+    name: "callback-returning Promise helper owns second then rejection handler",
+    body: 'function invoke<T>(run: () => T): T { return run(); } test("payload", async () => { assert.equal(process.argv.length > 0, true); await invoke(() => Promise.resolve()).then(() => {}, () => { if (process.env.MAYBE !== undefined) { assert.fail("unchecked payload"); } }); });',
+    expected: [[conditional, 3]],
+  },
+  {
+    name: "callback-returning Promise helper ignores non-handler trailing arguments",
+    body: 'function invoke<T>(run: () => T): T { return run(); } test("payload", async () => { assert.equal(process.argv.length > 0, true); const p = invoke(() => Promise.resolve()) as unknown as { catch(a: () => void, b: () => void): Promise<void>; finally(a: () => void, b: () => void): Promise<void>; then(a: () => void, b: () => void, c: () => void): Promise<void> }; await p.catch(() => {}, () => { if (process.env.MAYBE !== undefined) { assert.fail("unused catch arg"); } }); await p.finally(() => {}, () => { if (process.env.MAYBE !== undefined) { assert.fail("unused finally arg"); } }); await p.then(() => {}, () => {}, () => { if (process.env.MAYBE !== undefined) { assert.fail("unused then arg"); } }); });',
+    expected: [],
+  },
+  {
+    name: "lexically shadowed undefined cannot prove === guard",
+    body: 'test("shadowed-undefined", () => { const undefined = Number.NaN; const value = Number.NaN; assert.strictEqual(value, undefined); if (value === undefined) { assert.fail("unreachable"); } });',
+    expected: [[conditional, 3]],
+  },
+  {
     name: "named export specifier array is not trusted as a nonempty literal",
     body: 'const rows = [1, 2]; export { rows }; test("table", () => { for (const row of rows) { assert.equal(row > 0, true); } });',
     expected: [[missing, 3]],
@@ -795,6 +873,29 @@ const exceptionCases = [
     name: "exhaustive arms",
     body: 'test("variants", () => { if (process.env.MODE === "left") {\n// Exhaustive variants validate both payloads and cannot skip their assertions.\n// oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.\nassert.equal(1, 1);\n} else {\n// Exhaustive variants validate both payloads and cannot skip their assertions.\n// oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.\nassert.equal(2, 2);\n} });',
     expected: [],
+  },
+  {
+    name: "multiline block directive cannot bypass valid-exceptions",
+    body: 'test("optional", () => { assert.equal(1, 1); if (process.env.MAYBE !== undefined) {\n/* oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants.\n */\nassert.equal(2, 2);\n} });',
+    expected: [["node-test(valid-exceptions)", 6]],
+  },
+  {
+    name: "leading-newline multiline block directive cannot bypass valid-exceptions",
+    body: 'test("optional", () => { assert.equal(1, 1); if (process.env.MAYBE !== undefined) {\n/*\noxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants.\n*/\nassert.equal(2, 2);\n} });',
+    expected: [["node-test(valid-exceptions)", 7]],
+  },
+  {
+    name: "newline between directive and rule inside block comment cannot bypass valid-exceptions",
+    body: 'test("optional", () => { assert.equal(1, 1); if (process.env.MAYBE !== undefined) {\n/* oxlint-disable-next-line\n   node-test/no-conditional-assertions -- QX-003: Exhaustive variants. */\nassert.equal(2, 2);\n} });',
+    expected: [["node-test(valid-exceptions)", 6]],
+  },
+  {
+    name: "star-prefixed multiline wrapped directive inside block comment cannot bypass valid-exceptions",
+    body: 'test("optional", () => { assert.equal(1, 1); if (process.env.MAYBE !== undefined) {\n/*\n * oxlint-disable-next-line\n * node-test/no-conditional-assertions -- QX-003: Exhaustive variants.\n */\nassert.equal(2, 2);\n} });',
+    expected: [
+      [conditional, 8],
+      ["node-test(valid-exceptions)", 8],
+    ],
   },
   {
     name: "unconditional assertion does not make empty variant exhaustive",
