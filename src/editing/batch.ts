@@ -320,7 +320,9 @@ class EditingBatch {
       const outcomes = await Promise.all(
         window.map((file, offset) => this.resolveFile(file, start + offset)),
       );
-      resolved.push(...outcomes);
+      for (const outcome of outcomes) {
+        resolved.push(outcome);
+      }
     }
     throwIfAborted(this.options.signal);
     const targets = resolved.flatMap((item) =>
