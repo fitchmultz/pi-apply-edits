@@ -54,7 +54,7 @@ ${script}
     {
       env: {
         ...process.env,
-        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        PATH: `${bin}:${process.env["PATH"] ?? ""}`,
         TMPDIR: root,
         GIT_CONFIG_GLOBAL: join(root, "global"),
         GIT_CONFIG_NOSYSTEM: "0",

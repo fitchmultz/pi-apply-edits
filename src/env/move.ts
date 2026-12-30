@@ -15,7 +15,7 @@ import {
   type EnvExecutionEnv,
 } from "./types.ts";
 
-type MovePlan = Extract<EnvPlannedMutation, { readonly operation: "move" }>;
+export type MovePlan = Extract<EnvPlannedMutation, { readonly operation: "move" }>;
 type EnvListDirResult = Awaited<ReturnType<NonNullable<EnvExecutionEnv["listDir"]>>>;
 
 export type TouchDirectories = (

@@ -16,7 +16,7 @@ const editTools = new Set(["edit", "write", ...EDITING_TOOL_NAMES]);
 export function isMutationAttempt(toolName: string, args: unknown): boolean {
   return (
     editTools.has(toolName) &&
-    !(previewableEditTools.has(toolName) && isRecord(args) && previewRequested(args.preview))
+    !(previewableEditTools.has(toolName) && isRecord(args) && previewRequested(args["preview"]))
   );
 }
 

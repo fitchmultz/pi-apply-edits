@@ -121,7 +121,7 @@ async function requireTestFailure(
     try {
       await runFixtureTests(copy, fixture, run);
     } catch (error: unknown) {
-      if (signal?.aborted !== true && isRecord(error) && error.code === 1) {
+      if (signal?.aborted !== true && isRecord(error) && error["code"] === 1) {
         return;
       }
       throw error;

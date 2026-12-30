@@ -11,6 +11,8 @@ export const cFlags = [
   "-Wpedantic",
   "-Wswitch-enum",
   "-Wformat=2",
+  "-Wmissing-prototypes",
+  "-Wundef",
   "-Wconversion",
   "-Wsign-conversion",
   "-Wshadow",
@@ -32,7 +34,7 @@ export function nativeDigest(...inputs) {
 
 /** @returns {string} A compiler that supports the C23 syntax used by the fixtures. */
 export function cCompiler() {
-  const compiler = [process.env.CC, "clang", "cc", "gcc"].find(
+  const compiler = [process.env["CC"], "clang", "cc", "gcc"].find(
     (cc) =>
       cc !== undefined &&
       spawnSync(cc, ["-std=c23", "-x", "c", "-fsyntax-only", "-"], {

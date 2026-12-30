@@ -440,20 +440,21 @@ async function withEnvMutationLocks<T>(
 ): Promise<T> {
   const signal = context?.abortSignal;
   throwIfEnvAborted(signal);
+  const envId = env.id;
   const ordered = orderLockKeys(pathKeys, needsCreateLock);
-  const { freshKeys, claimTargets } = planLockKeys(frame, env.id, ordered);
+  const { freshKeys, claimTargets } = planLockKeys(frame, envId, ordered);
   if (freshKeys.length === 0 && claimTargets.length === 0) {
     return fn(false);
   }
-  const scope = getScope(env.id);
+  const scope = getScope(envId);
   const freshPrevious = pendingTails(scope.pending, freshKeys);
   if (freshPrevious.length > 0) {
-    assertAcquireAllowed(frame, env.id);
+    assertAcquireAllowed(frame, envId);
   }
   const claimPrevious = claimTargets.flatMap((target) => {
     const pending = pendingTails(target.map, target.keys);
     if (pending.length > 0) {
-      assertAcquireAllowed(frame, env.id, target.frame);
+      assertAcquireAllowed(frame, envId, target.frame);
     }
     return pending;
   });
@@ -472,20 +473,22 @@ async function withEnvMutationLocks<T>(
   );
   claimSlots(scope, freshKeys, claimTargets, tail);
   const cleanup = (): void => {
-    releaseSlots(env.id, scope, freshKeys, claimTargets, tail, release);
+    releaseSlots(envId, scope, freshKeys, claimTargets, tail, release);
   };
   try {
     await waitForGateOrAbort(gate, signal);
   } catch (error) {
     // Keep this waiter's slot occupied until prior writers finish so later waiters cannot bypass them.
-    void gate.then(cleanup, cleanup);
+    gate.then(cleanup, cleanup).catch((cleanupError: unknown) => {
+      console.error("Failed to release an aborted file lock", cleanupError);
+    });
     throw error;
   }
   const claimedKeys = claimedKeyList(claimTargets);
   const untrackOwned =
-    freshKeys.length === 0 ? () => undefined : addOwnedKeys(frame, env.id, freshKeys);
+    freshKeys.length === 0 ? () => undefined : addOwnedKeys(frame, envId, freshKeys);
   const untrackClaims =
-    claimedKeys.length === 0 ? () => undefined : addHeldClaims(frame, env.id, claimedKeys);
+    claimedKeys.length === 0 ? () => undefined : addHeldClaims(frame, envId, claimedKeys);
   frame.claimTargets = claimTargets;
   let retainFrame = false;
   try {
@@ -500,7 +503,7 @@ async function withEnvMutationLocks<T>(
     untrackOwned();
     untrackClaims();
     try {
-      await drainFrameClaims(frame, env.id);
+      await drainFrameClaims(frame, envId);
     } finally {
       frame.claimTargets = [];
       cleanup();

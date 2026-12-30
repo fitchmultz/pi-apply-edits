@@ -205,7 +205,8 @@ function shiftPendingId(
 }
 
 function canonicalizePreparedValue(value: unknown, active: WeakSet<object>): unknown {
-  if (typeof value !== "object" || value === null) {
+  const array = Array.isArray(value);
+  if (!array && !isRecord(value)) {
     return value;
   }
   if (active.has(value)) {
@@ -213,12 +214,12 @@ function canonicalizePreparedValue(value: unknown, active: WeakSet<object>): unk
   }
   active.add(value);
   try {
-    if (Array.isArray(value)) {
+    if (array) {
       return value.map((item) => canonicalizePreparedValue(item, active));
     }
     const normalized: Record<string, unknown> = {};
     for (const key of Object.keys(value).sort()) {
-      const entry: unknown = Reflect.get(value, key);
+      const entry = value[key];
       if (entry !== null && entry !== undefined) {
         normalized[key] = canonicalizePreparedValue(entry, active);
       }
@@ -496,8 +497,8 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
       let rawArgs: unknown = args;
       try {
         rawArgs = normalizePatchArguments(args);
-        if (isRecord(rawArgs) && typeof rawArgs.input === "string") {
-          const operations = readPatch(rawArgs.input).operations;
+        if (isRecord(rawArgs) && typeof rawArgs["input"] === "string") {
+          const operations = readPatch(rawArgs["input"]).operations;
           if (operations.length > 0) {
             const shown = operations.slice(0, 3).map((operation) => {
               const source = sanitizeTerminalText(displayToolPath(operation.path, context.cwd));
@@ -518,7 +519,7 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
         // Streaming input can be incomplete.
       }
       const previewPrefix =
-        isRecord(rawArgs) && previewRequested(rawArgs.preview) ? "preview; " : "";
+        isRecord(rawArgs) && previewRequested(rawArgs["preview"]) ? "preview; " : "";
       const color = parsed ? "accent" : "muted";
       return updateText(
         context.lastComponent,
@@ -629,8 +630,8 @@ function structuredCallLabel(
   if (!isRecord(args)) {
     return { label: argsComplete ? "" : "…", hasPaths: false };
   }
-  const files = normalizeStructuredArray(args.files, isRecord) ?? [];
-  const preview = previewRequested(args.preview);
+  const files = normalizeStructuredArray(args["files"], isRecord) ?? [];
+  const preview = previewRequested(args["preview"]);
   if (files.length === 0) {
     if (argsComplete) {
       return { label: preview ? "preview" : "", hasPaths: false };
@@ -641,9 +642,9 @@ function structuredCallLabel(
   const paths = files
     .slice(0, 3)
     .map((file) => {
-      if (isRecord(file) && typeof file.path === "string" && file.path.length > 0) {
+      if (isRecord(file) && typeof file["path"] === "string" && file["path"].length > 0) {
         hasPaths = true;
-        return sanitizeTerminalText(displayToolPath(file.path, cwd));
+        return sanitizeTerminalText(displayToolPath(file["path"], cwd));
       }
       return "…";
     })

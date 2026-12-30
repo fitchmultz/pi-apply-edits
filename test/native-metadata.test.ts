@@ -961,7 +961,7 @@ for (const withoutPrefix of [false, true]) {
         const before = await Promise.all(paths.map(metadata));
         const env = { ...process.env };
         if (withoutPrefix) {
-          delete env.PREFIX;
+          delete env["PREFIX"];
         }
         const child = spawnSync(
           process.execPath,
@@ -1018,8 +1018,8 @@ nodeTest(
     await inTemporaryDirectory(async (directory) => {
       const path = join(directory, "file.txt");
       await writeFile(path, "before\n");
-      const prefix = process.env.PREFIX;
-      delete process.env.PREFIX;
+      const prefix = process.env["PREFIX"];
+      delete process.env["PREFIX"];
       try {
         await withRacingEditing(
           (mock) => {
@@ -1052,7 +1052,7 @@ nodeTest(
         );
       } finally {
         if (prefix !== undefined) {
-          process.env.PREFIX = prefix;
+          process.env["PREFIX"] = prefix;
         }
       }
     });

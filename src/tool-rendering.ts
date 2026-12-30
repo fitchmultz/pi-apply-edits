@@ -59,28 +59,29 @@ function fileWarnings(value: unknown): string[] {
 
 function normalizeCollapsedFile(file: Readonly<Record<string, unknown>>): SummaryFile {
   return {
-    status: typeof file.status === "string" ? file.status : "unknown",
-    addedLines: lineCount(file.addedLines),
-    deletedLines: lineCount(file.deletedLines),
-    preview: file.preview === true ? true : undefined,
+    status: typeof file["status"] === "string" ? file["status"] : "unknown",
+    addedLines: lineCount(file["addedLines"]),
+    deletedLines: lineCount(file["deletedLines"]),
+    preview: file["preview"] === true ? true : undefined,
     hasWarnings:
-      Array.isArray(file.warnings) &&
-      file.warnings.some((warning: unknown) => typeof warning === "string"),
+      Array.isArray(file["warnings"]) &&
+      file["warnings"].some((warning: unknown) => typeof warning === "string"),
   };
 }
 
 function normalizeRenderedFile(file: Readonly<Record<string, unknown>>): RenderedFile {
-  const warnings = fileWarnings(file.warnings);
-  const diff = file.diff;
+  const warnings = fileWarnings(file["warnings"]);
+  const diff = file["diff"];
   return {
-    path: typeof file.path === "string" && file.path.length > 0 ? file.path : "unknown path",
-    moveTo: typeof file.moveTo === "string" ? file.moveTo : undefined,
-    operation: typeof file.operation === "string" ? file.operation : "edit",
-    status: typeof file.status === "string" ? file.status : "unknown",
+    path:
+      typeof file["path"] === "string" && file["path"].length > 0 ? file["path"] : "unknown path",
+    moveTo: typeof file["moveTo"] === "string" ? file["moveTo"] : undefined,
+    operation: typeof file["operation"] === "string" ? file["operation"] : "edit",
+    status: typeof file["status"] === "string" ? file["status"] : "unknown",
     diff: typeof diff === "string" ? diff : "",
-    addedLines: lineCount(file.addedLines),
-    deletedLines: lineCount(file.deletedLines),
-    preview: file.preview === true ? true : undefined,
+    addedLines: lineCount(file["addedLines"]),
+    deletedLines: lineCount(file["deletedLines"]),
+    preview: file["preview"] === true ? true : undefined,
     hasWarnings: warnings.length > 0,
     warnings,
   };
@@ -90,13 +91,13 @@ function cardReceipt(details: unknown): CardReceipt {
   if (!isRecord(details)) {
     return { files: [], preview: undefined, error: undefined };
   }
-  const files = Array.isArray(details.files)
-    ? details.files.filter(isRecord).map(normalizeRenderedFile)
+  const files = Array.isArray(details["files"])
+    ? details["files"].filter(isRecord).map(normalizeRenderedFile)
     : [];
   return {
     files,
-    preview: details.preview === true ? true : undefined,
-    error: typeof details.error === "string" ? details.error : undefined,
+    preview: details["preview"] === true ? true : undefined,
+    error: typeof details["error"] === "string" ? details["error"] : undefined,
   };
 }
 
@@ -104,13 +105,13 @@ function collapsedCardReceipt(details: unknown): CollapsedCardReceipt {
   if (!isRecord(details)) {
     return { files: [], preview: undefined, error: undefined };
   }
-  const files = Array.isArray(details.files)
-    ? details.files.filter(isRecord).map(normalizeCollapsedFile)
+  const files = Array.isArray(details["files"])
+    ? details["files"].filter(isRecord).map(normalizeCollapsedFile)
     : [];
   return {
     files,
-    preview: details.preview === true ? true : undefined,
-    error: typeof details.error === "string" ? details.error : undefined,
+    preview: details["preview"] === true ? true : undefined,
+    error: typeof details["error"] === "string" ? details["error"] : undefined,
   };
 }
 
@@ -300,8 +301,8 @@ function extractTextMessage(content: unknown): string {
     return "";
   }
   for (const item of content) {
-    if (isRecord(item) && item.type === "text" && typeof item.text === "string") {
-      const sanitized = sanitizeMultiline(item.text);
+    if (isRecord(item) && item["type"] === "text" && typeof item["text"] === "string") {
+      const sanitized = sanitizeMultiline(item["text"]);
       if (sanitized.trim().length > 0) {
         return sanitized;
       }

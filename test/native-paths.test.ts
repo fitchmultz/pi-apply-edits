@@ -144,35 +144,36 @@ nodeTest(
   },
 );
 
-for (const operation of ["delete", "move"] as const) {
-  nodeTest(
-    `${operation} traverses parents natively but preserves final symlink entry semantics`,
-    async (t) => {
-      const cwd = await fixture(t);
-      await symlink("target", join(cwd, "actual", "entry"));
-      await symlink("target", join(cwd, "entry"));
-      const source = "link/../entry";
-      const patch =
-        operation === "delete"
-          ? `*** Delete File: ${source}`
-          : `*** Update File: ${source}\n*** Move to: link/../moved`;
-      const result = await applyPatchToFiles(`*** Begin Patch\n${patch}\n*** End Patch`, cwd);
-      assert.equal(result.details.error, undefined, result.summary);
-      await assert.rejects(lstat(join(cwd, "actual", "entry")), /ENOENT/);
-      assert.equal(await readlink(join(cwd, "entry")), "target");
-      assert.equal(await readFile(join(cwd, "actual", "target"), "utf8"), "native\n");
-      if (operation === "move") {
-        // Exhaustive native entry variants preserve the moved symlink or forbid a delete-only destination.
-        // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-        assert.equal(await readlink(join(cwd, "actual", "moved")), "target");
-      } else {
-        // Exhaustive native entry variants must not create a destination during deletion.
-        // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-        await assert.rejects(lstat(join(cwd, "actual", "moved")), /ENOENT/);
-      }
-    },
-  );
+async function runNativeEntryTraversal(t: nodeTest.TestContext, patch: string): Promise<string> {
+  const cwd = await fixture(t);
+  await symlink("target", join(cwd, "actual", "entry"));
+  await symlink("target", join(cwd, "entry"));
+  const result = await applyPatchToFiles(`*** Begin Patch\n${patch}\n*** End Patch`, cwd);
+  assert.equal(result.details.error, undefined, result.summary);
+  await assert.rejects(lstat(join(cwd, "actual", "entry")), /ENOENT/);
+  assert.equal(await readlink(join(cwd, "entry")), "target");
+  assert.equal(await readFile(join(cwd, "actual", "target"), "utf8"), "native\n");
+  return cwd;
 }
+
+nodeTest(
+  "delete traverses parents natively but preserves final symlink entry semantics",
+  async (t) => {
+    const cwd = await runNativeEntryTraversal(t, "*** Delete File: link/../entry");
+    await assert.rejects(lstat(join(cwd, "actual", "moved")), /ENOENT/);
+  },
+);
+
+nodeTest(
+  "move traverses parents natively but preserves final symlink entry semantics",
+  async (t) => {
+    const cwd = await runNativeEntryTraversal(
+      t,
+      "*** Update File: link/../entry\n*** Move to: link/../moved",
+    );
+    assert.equal(await readlink(join(cwd, "actual", "moved")), "target");
+  },
+);
 
 nodeTest(
   "public physical lock holds a native-addressed batch through callback completion",
@@ -481,13 +482,13 @@ nodeTest(
   async (t) => {
     const cwd = await fixture(t);
     const home = await realpath(await mkdtemp(join(tmpdir(), "pi-tilde-home-")));
-    const previousHome = process.env.HOME;
-    process.env.HOME = home;
+    const previousHome = process.env["HOME"];
+    process.env["HOME"] = home;
     t.after(async () => {
       if (previousHome === undefined) {
-        delete process.env.HOME;
+        delete process.env["HOME"];
       } else {
-        process.env.HOME = previousHome;
+        process.env["HOME"] = previousHome;
       }
       await rm(home, { recursive: true, force: true });
     });

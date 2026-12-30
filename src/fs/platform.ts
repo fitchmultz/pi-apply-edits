@@ -157,10 +157,10 @@ async function detectLinuxReplacementSupport(): Promise<ReplacementSupport> {
 }
 
 function androidToolDirectories(): readonly string[] {
-  const prefix = process.env.PREFIX;
+  const prefix = process.env["PREFIX"];
   const nodeBin = dirname(process.execPath);
   if (prefix === undefined || prefix.length === 0) {
-    const path = process.env.PATH?.split(delimiter).filter((directory) => directory.length > 0);
+    const path = process.env["PATH"]?.split(delimiter).filter((directory) => directory.length > 0);
     return [nodeBin, ...(path ?? [])];
   }
   return [join(prefix, "bin"), nodeBin];
@@ -229,7 +229,7 @@ async function androidMove(
   ) {
     return;
   }
-  const allLocale = process.env.LC_ALL;
+  const allLocale = process.env["LC_ALL"];
   await execText(
     support.mv,
     [operation === "exchange" ? "--exchange" : "--no-clobber", "--", source, target],
@@ -238,7 +238,7 @@ async function androidMove(
       ...process.env,
       LC_ALL: undefined,
       LC_CTYPE:
-        allLocale === undefined || allLocale.length === 0 ? process.env.LC_CTYPE : allLocale,
+        allLocale === undefined || allLocale.length === 0 ? process.env["LC_CTYPE"] : allLocale,
       LC_MESSAGES: "C",
     },
   );

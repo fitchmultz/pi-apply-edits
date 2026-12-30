@@ -17,10 +17,11 @@ if (import.meta.main) {
   }
   const { values } = parseArgs({ options: { out: { type: "string" } } });
   execFileSync(
-    "cc",
+    process.env["CC"] ?? "cc",
     [
       ...cFlags,
       "-O2",
+      "-fvisibility=hidden",
       "-bundle",
       "-undefined",
       "dynamic_lookup",

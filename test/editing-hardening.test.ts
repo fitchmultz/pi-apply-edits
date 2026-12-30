@@ -32,7 +32,8 @@ import {
 } from "../src/editing/schemas.ts";
 import { applyTargetedEdits } from "../src/editing/targeted.ts";
 import { validateBatch } from "../src/editing/validation.ts";
-import { applyPatchUpdate, parsePatch } from "../src/patch.ts";
+import { parsePatch } from "../src/patch/parser.ts";
+import { applyPatchUpdate } from "../src/patch/update.ts";
 import { inTemporaryDirectory } from "./editing-support.ts";
 import { withRacingEditing } from "./racing.ts";
 

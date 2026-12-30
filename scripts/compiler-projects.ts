@@ -54,15 +54,25 @@ export function compilerProject(path: string): CompilerProject {
     "noImplicitOverride",
     "noUncheckedIndexedAccess",
     "exactOptionalPropertyTypes",
+    "noPropertyAccessFromIndexSignature",
     "noUncheckedSideEffectImports",
     "forceConsistentCasingInFileNames",
+    "verbatimModuleSyntax",
+    "erasableSyntaxOnly",
   ]) {
     if (configuration.compilerOptions[option] !== true) {
       throw new Error(`${path} must retain ${option}: true (standard section 4.2)`);
     }
   }
-  if (configuration.compilerOptions.noCheck !== false) {
-    throw new Error(`${path} must retain noCheck: false`);
+  for (const option of [
+    "allowUnusedLabels",
+    "allowUnreachableCode",
+    "isolatedDeclarations",
+    "noCheck",
+  ]) {
+    if (configuration.compilerOptions[option] !== false) {
+      throw new Error(`${path} must retain ${option}: false (standard section 4.2)`);
+    }
   }
   for (const option of [
     "alwaysStrict",
@@ -88,8 +98,8 @@ export function compilerProject(path: string): CompilerProject {
   return {
     files,
     checkJs:
-      configuration.compilerOptions.checkJs === true &&
-      configuration.compilerOptions.allowJs === true,
-    skipLibCheck: configuration.compilerOptions.skipLibCheck === true,
+      configuration.compilerOptions["checkJs"] === true &&
+      configuration.compilerOptions["allowJs"] === true,
+    skipLibCheck: configuration.compilerOptions["skipLibCheck"] === true,
   };
 }

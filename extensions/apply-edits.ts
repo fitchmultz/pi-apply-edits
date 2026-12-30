@@ -158,11 +158,15 @@ export default function editingExtension(pi: ExtensionAPI): void {
         continue;
       }
       const details = message.details;
-      if (!isRecord(details) || details.preview === true || !Array.isArray(details.modifiedFiles)) {
+      if (
+        !isRecord(details) ||
+        details["preview"] === true ||
+        !Array.isArray(details["modifiedFiles"])
+      ) {
         continue;
       }
       // Partial-error receipts still contain completed mutations.
-      for (const path of details.modifiedFiles) {
+      for (const path of details["modifiedFiles"]) {
         if (typeof path === "string" && isAbsolute(path)) {
           event.preparation.fileOps.edited.add(path);
         }
@@ -249,12 +253,12 @@ function readSuppressedWritersEntry(ctx: ExtensionContext): PersistedWriterState
       continue;
     }
     const data: unknown = entry.data;
-    if (!isRecord(data) || !Array.isArray(data.names)) {
+    if (!isRecord(data) || !Array.isArray(data["names"])) {
       return { names: [], restorePending: false };
     }
     return {
-      names: data.names.filter((name: unknown): name is string => typeof name === "string"),
-      restorePending: data.restorePending === true,
+      names: data["names"].filter((name: unknown): name is string => typeof name === "string"),
+      restorePending: data["restorePending"] === true,
     };
   }
   return { names: [], restorePending: false };
@@ -477,21 +481,51 @@ function directoryReply(result: unknown): string {
   if (!isRecord(result)) {
     throw new Error(invalid);
   }
-  if (result.error !== undefined) {
+  if (result["error"] !== undefined) {
     throw new Error(
-      typeof result.error === "string" && result.error.length > 0 ? result.error : invalid,
+      typeof result["error"] === "string" && result["error"].length > 0 ? result["error"] : invalid,
     );
   }
-  if (typeof result.cwd !== "string" || !isAbsolute(result.cwd) || result.cwd.includes("\0")) {
+  if (
+    typeof result["cwd"] !== "string" ||
+    !isAbsolute(result["cwd"]) ||
+    result["cwd"].includes("\0")
+  ) {
     throw new Error(invalid);
   }
-  return result.cwd;
+  return result["cwd"];
 }
 
 const DIRECTORY_OWNER_PACKAGE_NAMES = new Set([
   "pi-change-working-dir",
   "@fitchmultz/pi-change-working-dir",
 ]);
+
+function ownsDirectoryManifest(path: string): boolean {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if (error instanceof Error) {
+      return false;
+    }
+    throw error;
+  }
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return false;
+    }
+    throw error;
+  }
+  return (
+    isRecord(manifest) &&
+    typeof manifest["name"] === "string" &&
+    DIRECTORY_OWNER_PACKAGE_NAMES.has(manifest["name"])
+  );
+}
 
 function createDirectoryOwnerChecker(): (source: Readonly<SourceInfo>) => boolean {
   const manifestCache = new Map<string, boolean>();
@@ -513,17 +547,7 @@ function createDirectoryOwnerChecker(): (source: Readonly<SourceInfo>) => boolea
     for (const directory of candidates) {
       let owned = manifestCache.get(directory);
       if (owned === undefined) {
-        try {
-          const manifest: unknown = JSON.parse(
-            readFileSync(join(directory, "package.json"), "utf8"),
-          );
-          owned =
-            isRecord(manifest) &&
-            typeof manifest.name === "string" &&
-            DIRECTORY_OWNER_PACKAGE_NAMES.has(manifest.name);
-        } catch {
-          owned = false;
-        }
+        owned = ownsDirectoryManifest(join(directory, "package.json"));
         manifestCache.set(directory, owned);
       }
       if (owned) {
@@ -538,7 +562,7 @@ function keepBuiltins(pi: ExtensionAPI): boolean {
   return (
     pi.getFlag("apply-edits-with-builtins") === true ||
     new Set(["1", "true", "yes", "on"]).has(
-      (process.env.PI_APPLY_EDITS_KEEP_BUILTINS ?? "").trim().toLowerCase(),
+      (process.env["PI_APPLY_EDITS_KEEP_BUILTINS"] ?? "").trim().toLowerCase(),
     )
   );
 }

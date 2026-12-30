@@ -16,11 +16,11 @@ import {
   normalizeForSimilarity,
   windowScorer,
 } from "../src/editing/similarity.ts";
+import { receiptSchema } from "../src/editing/schemas.ts";
 import { normalizeTypography } from "../src/editing/text.ts";
-import { PATCH_GRAMMAR } from "../src/patch.ts";
+import { PATCH_GRAMMAR } from "../src/patch/parser.ts";
 import { closestPatchWindow } from "../src/patch/similarity.ts";
 import { createEditingTools } from "../src/tools.ts";
-import { receiptSchema } from "../src/tool-results.ts";
 
 async function fixture(t: TestContext, content: string) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-diagnostics-"));

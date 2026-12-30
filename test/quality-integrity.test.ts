@@ -32,13 +32,13 @@ const cases = [
     ],
   },
   {
-    name: "bulk exception bypass",
+    name: "bulk suppression",
     inputs: { "oxlint-suppressions.json": "{}" },
     expected: [
       {
         path: "oxlint-suppressions.json",
         line: 1,
-        message: "Bulk suppressions bypass operation-specific exception review",
+        message: "Bulk lint suppressions are forbidden",
       },
     ],
   },

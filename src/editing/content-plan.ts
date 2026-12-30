@@ -169,14 +169,14 @@ function unreachedInputs(files: unknown, fallback: "edit" | "rewrite"): Unreache
     if (file === undefined) {
       continue;
     }
-    const path = readUnreachedField(() => file.path);
+    const path = readUnreachedField(() => file["path"]);
     if (!isReceiptPath(path)) {
       continue;
     }
     evidence.push({
       path,
       operation:
-        fallback === "rewrite" && readUnreachedField(() => file.mode) === "create"
+        fallback === "rewrite" && readUnreachedField(() => file["mode"]) === "create"
           ? "create"
           : fallback,
       editsRequested:
@@ -203,15 +203,15 @@ function parseRawTargetedEdit(
   if (typeof oldText !== "string" || typeof newText !== "string") {
     throw new Error(message);
   }
-  const endText = rawEdit.endText;
+  const endText = rawEdit["endText"];
   if (endText !== undefined && typeof endText !== "string") {
     throw new Error(`files[${fileIndex}].edits[${editIndex}].endText must be a string`);
   }
-  const all = rawEdit.all;
+  const all = rawEdit["all"];
   if (all !== undefined && typeof all !== "boolean") {
     throw new Error(`files[${fileIndex}].edits[${editIndex}].all must be a boolean`);
   }
-  const insert = rawEdit.insert;
+  const insert = rawEdit["insert"];
   if (insert !== undefined && insert !== "before" && insert !== "after") {
     throw new Error(`files[${fileIndex}].edits[${editIndex}].insert must be "before" or "after"`);
   }
@@ -228,11 +228,11 @@ function replaceMutation(file: unknown, index: number): MutationInput {
   if (!isRecord(file)) {
     throw new Error(`files[${index}]: File mutation input must be an object`);
   }
-  const path = file.path;
+  const path = file["path"];
   if (typeof path !== "string") {
     throw new Error(`files[${index}]: path must be a non-empty string`);
   }
-  const rawEdits = file.edits;
+  const rawEdits = file["edits"];
   if (!Array.isArray(rawEdits)) {
     throw new Error(`files[${index}]: edits must be an array`);
   }
@@ -252,19 +252,19 @@ function writeMutation(file: unknown, index: number): MutationInput {
   if (!isRecord(file)) {
     throw new Error(`files[${index}]: File mutation input must be an object`);
   }
-  const path = file.path;
+  const path = file["path"];
   if (typeof path !== "string") {
     throw new Error(`files[${index}]: path must be a non-empty string`);
   }
-  const mode = file.mode;
+  const mode = file["mode"];
   if (mode !== "create" && mode !== "replace") {
     throw new Error(`files[${index}]: mode must be "create" or "replace"`);
   }
-  const content = file.content;
+  const content = file["content"];
   if (typeof content !== "string") {
     throw new Error(`files[${index}]: content must be a string`);
   }
-  const preserveFormatting = file.preserveFormatting;
+  const preserveFormatting = file["preserveFormatting"];
   if (preserveFormatting !== undefined && typeof preserveFormatting !== "boolean") {
     throw new Error(`files[${index}]: preserveFormatting must be a boolean`);
   }
@@ -306,12 +306,12 @@ export function parseBatchFiles(
       throw new Error("files must be an array");
     }
     try {
-      preview = preparePreview({ preview: raw.preview }).preview === true;
+      preview = preparePreview({ preview: raw["preview"] }).preview === true;
     } catch (error) {
-      rawFiles = readUnreachedField(() => raw.files);
+      rawFiles = readUnreachedField(() => raw["files"]);
       throw error;
     }
-    rawFiles = raw.files;
+    rawFiles = raw["files"];
     if (!Array.isArray(rawFiles)) {
       throw new Error("files must be an array");
     }

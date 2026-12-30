@@ -683,7 +683,7 @@ nodeTest(
           pi.events.on("pi-change-working-dir:resolve-execution-cwd", (data) => {
             assert(isRecord(data));
             const request = data;
-            if (request.sessionManager === manager) {
+            if (request["sessionManager"] === manager) {
               Object.assign(request, { result: { cwd: virtualCwd } });
             }
           });
@@ -724,16 +724,16 @@ nodeTest(
     session.subscribe((event) => {
       if (event.type === "tool_execution_update") {
         const result: unknown = event.partialResult;
-        if (!isRecord(result) || !Array.isArray(result.content)) {
+        if (!isRecord(result) || !Array.isArray(result["content"])) {
           throw new Error("Tool update fixture requires a result with content");
         }
         updates.push(
-          result.content
+          result["content"]
             .map((item: unknown) => {
-              if (!isRecord(item) || typeof item.text !== "string") {
+              if (!isRecord(item) || typeof item["text"] !== "string") {
                 throw new Error("Tool update fixture requires text content");
               }
-              return item.text;
+              return item["text"];
             })
             .join(""),
         );
@@ -919,340 +919,369 @@ nodeTest(
   },
 );
 
-for (const bind of [true, false]) {
-  nodeTest(
-    `execution directory is bound before policy in ${bind ? "normal sessions" : "bare SDK prompts"}`,
-    { timeout: 30_000 },
-    async (t) => {
-      const root = await mkdtemp(join(tmpdir(), "pi-apply-edits-admission-"));
-      const cwd = join(root, "anchor");
-      const a = join(root, "a");
-      const b = join(root, "b");
-      const agentDir = join(root, "agent");
-      const sessions: AgentSession[] = [];
-      t.after(async () => {
-        for (const owned of sessions) {
-          owned.dispose();
-        }
-        await rm(root, { recursive: true, force: true });
-      });
-      const network = t.mock.method(globalThis, "fetch", async () => {
-        throw new Error("No network allowed");
-      });
-      const processCwd = process.cwd();
-      await Promise.all(
-        [cwd, a, b].map(async (dir) => {
-          await mkdir(dir);
-          await writeFile(join(dir, "same.txt"), "before\n");
-        }),
-      );
-      const runtime = await offlineRuntime(root);
-      const model = runtime.getModel("offline-test", "scripted");
-      assert(model);
-      const settings = SettingsManager.inMemory({
-        compaction: { enabled: false },
-        retry: { enabled: false },
-      });
-      const manager = SessionManager.inMemory(cwd);
-      let ownerReply: unknown = { cwd: a };
-      const ownerQueries: unknown[] = [];
-      const seen = new Map<string, WriteFilesParameters>();
-      const entered: { promise: Promise<void>; resolve: () => void } = Promise.withResolvers();
-      const release: { promise: Promise<void>; resolve: () => void } = Promise.withResolvers();
-      t.after(() => release.resolve());
-      let starts = 0;
-      const errors: unknown[] = [];
-      const loader = new DefaultResourceLoader({
-        cwd,
-        agentDir,
-        settingsManager: settings,
-        noExtensions: true,
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-        noContextFiles: true,
-        extensionFactories: [
-          (pi) => {
-            // Load policy before the editor: admission cannot depend on hook ordering.
-            pi.on("session_start", () => {
-              starts++;
-            });
-            pi.on("tool_call", async (event) => {
-              if (!isToolCallEventType<"write_files", WriteFilesParameters>("write_files", event)) {
-                return;
-              }
-              seen.set(event.toolCallId, structuredClone(event.input));
-              if (event.toolCallId === "admitted") {
-                entered.resolve();
-                await release.promise;
-              }
-            });
-            pi.events.on("pi-change-working-dir:resolve-execution-cwd", (data) => {
-              assert(isRecord(data));
-              const request = data;
-              ownerQueries.push({ sessionManager: request.sessionManager, cwd: request.cwd });
-              if (request.sessionManager === manager) {
-                Object.assign(request, { result: ownerReply });
-              }
-            });
-          },
-          applyEditsExtension,
-        ],
-      });
-      await loader.reload({ resolveProjectTrust: async () => false });
-      assert.deepEqual(loader.getExtensions().errors, []);
-      const { session } = await createAgentSession({
-        cwd,
-        agentDir,
-        resourceLoader: loader,
-        modelRuntime: runtime,
-        model,
-        thinkingLevel: "off",
-        sessionManager: manager,
-        settingsManager: settings,
-      });
-      sessions.push(session);
-      const tool = session.getToolDefinition("write_files");
-      const prepare = tool?.prepareArguments;
-      assert(prepare);
-      const args = { files: [{ path: "same.txt", content: "after\n", mode: "replace" }] };
-      assert.throws(() => prepare(args), /not initialized/);
-      for (const invalid of [null, [], 42]) {
-        assert.throws(() => prepare(invalid), /files must be an array/);
-      }
-      if (bind) {
-        await session.bindExtensions({
-          mode: "print",
-          onError: (error) => {
-            errors.push(error);
-          },
-        });
-        // Exhaustive session-binding variants resolve the owner's directory or retain the uninitialized guard.
-        // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-        assert.partialDeepStrictEqual(prepare(args), { files: [{ path: join(a, "same.txt") }] });
-        ownerQueries.length = 0;
-      } else {
-        // Exhaustive session-binding variants must stay uninitialized before the first bare SDK prompt.
-        // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-        assert.throws(() => prepare(args), /not initialized/);
-      }
-      scriptCalls(session, [
-        [call("admitted", args)],
-        [
-          call("preview-batch", {
-            preview: true,
-            files: [
-              { path: "same.txt", content: "preview\n", mode: "replace" },
-              { path: "./~", content: "literal tilde\n", mode: "create" },
-            ],
-          }),
-        ],
-        [
-          call("apply-batch", {
-            files: [
-              { path: "same.txt", content: "B after\n", mode: "replace" },
-              { path: "@literal\u00a0file.txt", content: "literal path\n", mode: "create" },
-            ],
-          }),
-        ],
-      ]);
-      const running = session.prompt("Run the offline admission flow.");
-      await entered.promise;
-      assert.equal(seen.get("admitted")?.files[0]?.path, join(a, "same.txt"));
-      assert.equal(await readFile(join(a, "same.txt"), "utf8"), "before\n");
-      ownerReply = { cwd: b };
-      release.resolve();
-      await running;
-      await session.waitForIdle();
-      assert.equal(starts, bind ? 1 : 0);
-      const query = { sessionManager: manager, cwd };
-      assert.deepEqual(ownerQueries, [query, query, query]);
-      const previewInput = seen.get("preview-batch");
-      const appliedInput = seen.get("apply-batch");
-      assert(previewInput);
-      assert(appliedInput);
-      assert.equal(previewInput.files.at(0)?.path, join(b, "same.txt"));
-      assert.equal(previewInput.files.at(1)?.path, `${b}/./~`);
-      assert.equal(appliedInput.files.at(1)?.path, join(b, "@literal\u00a0file.txt"));
-      const results = session.messages.filter((message) => message.role === "toolResult");
-      assert.equal(results.length, 3);
-      for (const result of results) {
-        assert.equal(result.isError, false, contentText(result.content));
-      }
-      assert.equal(await readFile(join(cwd, "same.txt"), "utf8"), "before\n");
-      assert.equal(await readFile(join(a, "same.txt"), "utf8"), "after\n");
-      assert.equal(await readFile(join(b, "same.txt"), "utf8"), "B after\n");
-      assert.equal(await readFile(join(b, "@literal\u00a0file.txt"), "utf8"), "literal path\n");
-      await assert.rejects(readFile(join(b, "~")), /ENOENT/);
-      // Native preparation operates on a clone, not the model's transcript arguments.
-      assert.equal(args.files[0]?.path, "same.txt");
-      assert.equal(process.cwd(), processCwd);
-
-      ownerReply = { cwd: b, error: "Selected directory is unavailable" };
-      assert.throws(() => prepare(args), /Selected directory is unavailable/);
-      for (const invalid of [
-        null,
-        [],
-        {},
-        { cwd: "" },
-        { cwd: "relative" },
-        { cwd: 42 },
-        { cwd: `${b}\0` },
-        { cwd: b, error: false },
-      ]) {
-        ownerReply = invalid;
-        assert.throws(() => prepare(args), /invalid execution directory/);
-      }
-      ownerReply = undefined;
-      assert.partialDeepStrictEqual(prepare(args), { files: [{ path: join(cwd, "same.txt") }] });
-      ownerReply = { cwd: b };
-      if (!bind) {
-        await session.bindExtensions({
-          mode: "print",
-          onError: (error) => {
-            errors.push(error);
-          },
-        });
-      }
-      await session.reload();
-      assert.throws(() => prepare(args), /stale/);
-      const reloaded = session.getToolDefinition("write_files");
-      const prepareReloaded = reloaded?.prepareArguments;
-      assert(prepareReloaded);
-      assert.partialDeepStrictEqual(prepareReloaded(args), {
-        files: [{ path: join(b, "same.txt") }],
-      });
-      session.dispose();
-      assert.throws(() => prepareReloaded(args), /stale/);
-
-      assert.deepEqual(errors, []);
-      assert.equal(network.mock.callCount(), 0);
-    },
+async function setupExecutionDirectoryAdmission(t: nodeTest.TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "pi-apply-edits-admission-"));
+  const cwd = join(root, "anchor");
+  const a = join(root, "a");
+  const b = join(root, "b");
+  const agentDir = join(root, "agent");
+  const sessions: AgentSession[] = [];
+  t.after(async () => {
+    for (const owned of sessions) {
+      owned.dispose();
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  const network = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("No network allowed");
+  });
+  const processCwd = process.cwd();
+  await Promise.all(
+    [cwd, a, b].map(async (dir) => {
+      await mkdir(dir);
+      await writeFile(join(dir, "same.txt"), "before\n");
+    }),
   );
+  const runtime = await offlineRuntime(root);
+  const model = runtime.getModel("offline-test", "scripted");
+  assert(model);
+  const settings = SettingsManager.inMemory({
+    compaction: { enabled: false },
+    retry: { enabled: false },
+  });
+  const manager = SessionManager.inMemory(cwd);
+  let ownerReply: unknown = { cwd: a };
+  const ownerQueries: unknown[] = [];
+  const seen = new Map<string, WriteFilesParameters>();
+  const entered: { promise: Promise<void>; resolve: () => void } = Promise.withResolvers();
+  const release: { promise: Promise<void>; resolve: () => void } = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let starts = 0;
+  const errors: unknown[] = [];
+  const loader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    settingsManager: settings,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [
+      (pi) => {
+        // Load policy before the editor: admission cannot depend on hook ordering.
+        pi.on("session_start", () => {
+          starts++;
+        });
+        pi.on("tool_call", async (event) => {
+          if (!isToolCallEventType<"write_files", WriteFilesParameters>("write_files", event)) {
+            return;
+          }
+          seen.set(event.toolCallId, structuredClone(event.input));
+          if (event.toolCallId === "admitted") {
+            entered.resolve();
+            await release.promise;
+          }
+        });
+        pi.events.on("pi-change-working-dir:resolve-execution-cwd", (data) => {
+          assert(isRecord(data));
+          const request = data;
+          ownerQueries.push({ sessionManager: request["sessionManager"], cwd: request["cwd"] });
+          if (request["sessionManager"] === manager) {
+            Object.assign(request, { result: ownerReply });
+          }
+        });
+      },
+      applyEditsExtension,
+    ],
+  });
+  await loader.reload({ resolveProjectTrust: async () => false });
+  assert.deepEqual(loader.getExtensions().errors, []);
+  const { session } = await createAgentSession({
+    cwd,
+    agentDir,
+    resourceLoader: loader,
+    modelRuntime: runtime,
+    model,
+    thinkingLevel: "off",
+    sessionManager: manager,
+    settingsManager: settings,
+  });
+  sessions.push(session);
+  const tool = session.getToolDefinition("write_files");
+  const maybePrepare = tool?.prepareArguments;
+  assert(maybePrepare);
+  const prepare = maybePrepare;
+  const args = { files: [{ path: "same.txt", content: "after\n", mode: "replace" }] };
+  assert.throws(() => prepare(args), /not initialized/);
+  for (const invalid of [null, [], 42]) {
+    assert.throws(() => prepare(invalid), /files must be an array/);
+  }
+  async function complete(expectedStarts: number, bindBeforeReload: boolean): Promise<void> {
+    scriptCalls(session, [
+      [call("admitted", args)],
+      [
+        call("preview-batch", {
+          preview: true,
+          files: [
+            { path: "same.txt", content: "preview\n", mode: "replace" },
+            { path: "./~", content: "literal tilde\n", mode: "create" },
+          ],
+        }),
+      ],
+      [
+        call("apply-batch", {
+          files: [
+            { path: "same.txt", content: "B after\n", mode: "replace" },
+            { path: "@literal\u00a0file.txt", content: "literal path\n", mode: "create" },
+          ],
+        }),
+      ],
+    ]);
+    const running = session.prompt("Run the offline admission flow.");
+    await entered.promise;
+    assert.equal(seen.get("admitted")?.files[0]?.path, join(a, "same.txt"));
+    assert.equal(await readFile(join(a, "same.txt"), "utf8"), "before\n");
+    ownerReply = { cwd: b };
+    release.resolve();
+    await running;
+    await session.waitForIdle();
+    assert.equal(starts, expectedStarts);
+    const query = { sessionManager: manager, cwd };
+    assert.deepEqual(ownerQueries, [query, query, query]);
+    const previewInput = seen.get("preview-batch");
+    const appliedInput = seen.get("apply-batch");
+    assert(previewInput);
+    assert(appliedInput);
+    assert.equal(previewInput.files.at(0)?.path, join(b, "same.txt"));
+    assert.equal(previewInput.files.at(1)?.path, `${b}/./~`);
+    assert.equal(appliedInput.files.at(1)?.path, join(b, "@literal\u00a0file.txt"));
+    const results = session.messages.filter((message) => message.role === "toolResult");
+    assert.equal(results.length, 3);
+    for (const result of results) {
+      assert.equal(result.isError, false, contentText(result.content));
+    }
+    assert.equal(await readFile(join(cwd, "same.txt"), "utf8"), "before\n");
+    assert.equal(await readFile(join(a, "same.txt"), "utf8"), "after\n");
+    assert.equal(await readFile(join(b, "same.txt"), "utf8"), "B after\n");
+    assert.equal(await readFile(join(b, "@literal\u00a0file.txt"), "utf8"), "literal path\n");
+    await assert.rejects(readFile(join(b, "~")), /ENOENT/);
+    // Native preparation operates on a clone, not the model's transcript arguments.
+    assert.equal(args.files[0]?.path, "same.txt");
+    assert.equal(process.cwd(), processCwd);
+
+    ownerReply = { cwd: b, error: "Selected directory is unavailable" };
+    assert.throws(() => prepare(args), /Selected directory is unavailable/);
+    for (const invalid of [
+      null,
+      [],
+      {},
+      { cwd: "" },
+      { cwd: "relative" },
+      { cwd: 42 },
+      { cwd: `${b}\0` },
+      { cwd: b, error: false },
+    ]) {
+      ownerReply = invalid;
+      assert.throws(() => prepare(args), /invalid execution directory/);
+    }
+    ownerReply = undefined;
+    assert.partialDeepStrictEqual(prepare(args), { files: [{ path: join(cwd, "same.txt") }] });
+    ownerReply = { cwd: b };
+    if (bindBeforeReload) {
+      await session.bindExtensions({
+        mode: "print",
+        onError: (error) => {
+          errors.push(error);
+        },
+      });
+    }
+    await session.reload();
+    assert.throws(() => prepare(args), /stale/);
+    const reloaded = session.getToolDefinition("write_files");
+    const prepareReloaded = reloaded?.prepareArguments;
+    assert(prepareReloaded);
+    assert.partialDeepStrictEqual(prepareReloaded(args), {
+      files: [{ path: join(b, "same.txt") }],
+    });
+    session.dispose();
+    assert.throws(() => prepareReloaded(args), /stale/);
+
+    assert.deepEqual(errors, []);
+    assert.equal(network.mock.callCount(), 0);
+  }
+  return { a, args, errors, ownerQueries, prepare, session, complete };
 }
 
+nodeTest(
+  "execution directory is bound before policy in normal sessions",
+  { timeout: 30_000 },
+  async (t) => {
+    const fixture = await setupExecutionDirectoryAdmission(t);
+    await fixture.session.bindExtensions({
+      mode: "print",
+      onError: (error) => {
+        fixture.errors.push(error);
+      },
+    });
+    assert.partialDeepStrictEqual(fixture.prepare(fixture.args), {
+      files: [{ path: join(fixture.a, "same.txt") }],
+    });
+    fixture.ownerQueries.length = 0;
+    await fixture.complete(1, false);
+  },
+);
+
+nodeTest(
+  "execution directory is bound before policy in bare SDK prompts",
+  { timeout: 30_000 },
+  async (t) => {
+    const fixture = await setupExecutionDirectoryAdmission(t);
+    assert.throws(() => fixture.prepare(fixture.args), /not initialized/);
+    await fixture.complete(0, true);
+  },
+);
+
 // Exercise real SourceInfo from both package and direct-file loading, including tool exclusion.
-for (const scenario of [
-  "legacy",
-  "legacy-scoped",
-  "excluded",
-  "excluded-collision",
-  "direct",
-  "disabled",
-  "unrelated",
-] as const) {
-  nodeTest(`directory-owner provenance: ${scenario}`, { timeout: 30_000 }, async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "pi-apply-edits-owner-"));
-    const sessions: AgentSession[] = [];
-    t.after(async () => {
-      for (const owned of sessions) {
-        owned.dispose();
-      }
-      await rm(root, { recursive: true, force: true });
-    });
-    const network = t.mock.method(globalThis, "fetch", async () => {
-      throw new Error("No network allowed");
-    });
-    const agentDir = join(root, "agent");
-    // The unrelated fixture deliberately has the same directory basename and tool/command names.
-    const packageDir = join(root, "pi-change-working-dir");
-    await mkdir(packageDir);
-    await writeFile(join(root, "package.json"), JSON.stringify({ name: "pi-change-working-dir" }));
-    let fixtureName = "pi-change-working-dir";
-    if (scenario === "unrelated") {
-      fixtureName = "unrelated-fixture";
-    } else if (scenario === "legacy-scoped") {
-      fixtureName = "@fitchmultz/pi-change-working-dir";
+type DirectoryOwnerScenario =
+  | "legacy"
+  | "legacy-scoped"
+  | "excluded"
+  | "excluded-collision"
+  | "direct"
+  | "disabled"
+  | "unrelated";
+
+async function setupDirectoryOwnerProvenance(
+  t: nodeTest.TestContext,
+  scenario: DirectoryOwnerScenario,
+) {
+  const root = await mkdtemp(join(tmpdir(), "pi-apply-edits-owner-"));
+  const sessions: AgentSession[] = [];
+  t.after(async () => {
+    for (const owned of sessions) {
+      owned.dispose();
     }
-    await writeFile(
-      join(packageDir, "package.json"),
-      JSON.stringify({
-        name: fixtureName,
-        type: "module",
-        pi: { extensions: ["./index.ts"] },
-      }),
-    );
-    await writeFile(
-      join(packageDir, "index.ts"),
-      `export default pi => {
+    await rm(root, { recursive: true, force: true });
+  });
+  const network = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("No network allowed");
+  });
+  const agentDir = join(root, "agent");
+  // The unrelated fixture deliberately has the same directory basename and tool/command names.
+  const packageDir = join(root, "pi-change-working-dir");
+  await mkdir(packageDir);
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: "pi-change-working-dir" }));
+  let fixtureName = "pi-change-working-dir";
+  if (scenario === "unrelated") {
+    fixtureName = "unrelated-fixture";
+  } else if (scenario === "legacy-scoped") {
+    fixtureName = "@fitchmultz/pi-change-working-dir";
+  }
+  await writeFile(
+    join(packageDir, "package.json"),
+    JSON.stringify({
+      name: fixtureName,
+      type: "module",
+      pi: { extensions: ["./index.ts"] },
+    }),
+  );
+  await writeFile(
+    join(packageDir, "index.ts"),
+    `export default pi => {
       pi.registerTool({ name: "change_dir", label: "fixture", description: "fixture",
         parameters: { type: "object", properties: {} }, execute: async () => ({ content: [], details: {} }) });
       pi.registerCommand("cwd", { description: "fixture", handler: async () => {
         // This provenance fixture claims the command name without executing any operation.
       } });
     };`,
-    );
-    let packages: (string | { source: string; extensions: string[] })[] = [packageDir];
-    if (scenario === "direct") {
-      packages = [];
-    } else if (scenario === "disabled") {
-      packages = [{ source: packageDir, extensions: [] }];
-    }
-    const settings = SettingsManager.inMemory({ packages });
-    let api: ExtensionAPI | undefined;
-    const loader = new DefaultResourceLoader({
-      cwd: root,
-      agentDir,
-      settingsManager: settings,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      additionalExtensionPaths: scenario === "direct" ? [join(packageDir, "index.ts")] : [],
-      extensionFactories: [
-        (pi) => {
-          api = pi;
-          if (scenario === "excluded-collision") {
-            pi.registerCommand("cwd", {
-              handler: async () => {
-                // The fixture command only claims the name; it has no execution side effects.
-              },
-            });
-          }
-        },
-        applyEditsExtension,
-      ],
-    });
-    await loader.reload({ resolveProjectTrust: async () => false });
-    assert.deepEqual(loader.getExtensions().errors, []);
-    const { session } = await createAgentSession({
-      cwd: root,
-      agentDir,
-      resourceLoader: loader,
-      modelRuntime: await offlineRuntime(root),
-      settingsManager: settings,
-      sessionManager: SessionManager.inMemory(root),
-      ...(scenario.startsWith("excluded") ? { excludeTools: ["change_dir"] } : {}),
-    });
-    sessions.push(session);
-    await session.bindExtensions({ mode: "print", onError: (error) => assert.fail(error.error) });
-    assert(api);
-    const prepare = session.getToolDefinition("write_files")?.prepareArguments;
-    assert(prepare);
-    const args = { files: [{ path: "fixture.txt", content: "content", mode: "create" }] };
-    if (scenario === "disabled" || scenario === "unrelated") {
-      // Exhaustive provenance variants either prepare against the local root or reject a legacy directory owner.
-      // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-      assert.partialDeepStrictEqual(prepare(args), {
-        files: [{ path: join(root, "fixture.txt") }],
-      });
-      // Exhaustive provenance variants distinguish a disabled package from an unrelated command owner.
-      // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-      assert.equal(
-        api.getCommands().some((command) => command.name === "cwd"),
-        scenario === "unrelated",
-      );
-    } else {
-      // Exhaustive provenance variants reject every loaded legacy directory owner.
-      // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-      assert.throws(() => prepare(args), /Update pi-change-working-dir and restart Pi/);
-      // Exhaustive provenance variants retain the legacy command, including collision-qualified names.
-      // oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Exhaustive variants retain their assertions.
-      assert(api.getCommands().some((command) => /^cwd(?::\d+)?$/.test(command.name)));
-    }
+  );
+  let packages: (string | { source: string; extensions: string[] })[] = [packageDir];
+  if (scenario === "direct") {
+    packages = [];
+  } else if (scenario === "disabled") {
+    packages = [{ source: packageDir, extensions: [] }];
+  }
+  const settings = SettingsManager.inMemory({ packages });
+  let api: ExtensionAPI | undefined;
+  const loader = new DefaultResourceLoader({
+    cwd: root,
+    agentDir,
+    settingsManager: settings,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    additionalExtensionPaths: scenario === "direct" ? [join(packageDir, "index.ts")] : [],
+    extensionFactories: [
+      (pi) => {
+        api = pi;
+        if (scenario === "excluded-collision") {
+          pi.registerCommand("cwd", {
+            handler: async () => {
+              // The fixture command only claims the name; it has no execution side effects.
+            },
+          });
+        }
+      },
+      applyEditsExtension,
+    ],
+  });
+  await loader.reload({ resolveProjectTrust: async () => false });
+  assert.deepEqual(loader.getExtensions().errors, []);
+  const { session } = await createAgentSession({
+    cwd: root,
+    agentDir,
+    resourceLoader: loader,
+    modelRuntime: await offlineRuntime(root),
+    settingsManager: settings,
+    sessionManager: SessionManager.inMemory(root),
+    ...(scenario.startsWith("excluded") ? { excludeTools: ["change_dir"] } : {}),
+  });
+  sessions.push(session);
+  await session.bindExtensions({ mode: "print", onError: (error) => assert.fail(error.error) });
+  assert(api);
+  const prepare = session.getToolDefinition("write_files")?.prepareArguments;
+  assert(prepare);
+  const args = { files: [{ path: "fixture.txt", content: "content", mode: "create" }] };
+  return { root, api, prepare, args, network };
+}
+
+for (const scenario of [
+  "legacy",
+  "legacy-scoped",
+  "excluded",
+  "excluded-collision",
+  "direct",
+] as const) {
+  nodeTest(`directory-owner provenance: ${scenario}`, { timeout: 30_000 }, async (t) => {
+    const { api, prepare, args, network } = await setupDirectoryOwnerProvenance(t, scenario);
+    assert.throws(() => prepare(args), /Update pi-change-working-dir and restart Pi/);
+    assert(api.getCommands().some((command) => /^cwd(?::\d+)?$/.test(command.name)));
     assert.equal(
       api.getAllTools().some((tool) => tool.name === "change_dir"),
-      scenario !== "disabled" && !scenario.startsWith("excluded"),
+      !scenario.startsWith("excluded"),
+    );
+    assert.equal(network.mock.callCount(), 0);
+  });
+}
+
+for (const [scenario, hasCwdCommand, hasChangeDirTool] of [
+  ["disabled", false, false],
+  ["unrelated", true, true],
+] as const) {
+  nodeTest(`directory-owner provenance: ${scenario}`, { timeout: 30_000 }, async (t) => {
+    const { root, api, prepare, args, network } = await setupDirectoryOwnerProvenance(t, scenario);
+    assert.partialDeepStrictEqual(prepare(args), {
+      files: [{ path: join(root, "fixture.txt") }],
+    });
+    assert.equal(
+      api.getCommands().some((command) => command.name === "cwd"),
+      hasCwdCommand,
+    );
+    assert.equal(
+      api.getAllTools().some((tool) => tool.name === "change_dir"),
+      hasChangeDirTool,
     );
     assert.equal(network.mock.callCount(), 0);
   });
@@ -1268,14 +1297,14 @@ nodeTest(
     const outside = join(root, "outside");
     const home = join(root, "home");
     const agentDir = join(root, "agent");
-    const previousHome = process.env.HOME;
-    process.env.HOME = home;
+    const previousHome = process.env["HOME"];
+    process.env["HOME"] = home;
     const sessions: AgentSession[] = [];
     t.after(async () => {
       if (previousHome === undefined) {
-        delete process.env.HOME;
+        delete process.env["HOME"];
       } else {
-        process.env.HOME = previousHome;
+        process.env["HOME"] = previousHome;
       }
       for (const owned of sessions) {
         owned.dispose();
@@ -1336,12 +1365,12 @@ nodeTest(
         return;
       }
       const partial: unknown = event.partialResult;
-      if (!isRecord(partial) || !Array.isArray(partial.content)) {
+      if (!isRecord(partial) || !Array.isArray(partial["content"])) {
         return;
       }
-      const text = partial.content
+      const text = partial["content"]
         .flatMap((item: unknown) =>
-          isRecord(item) && typeof item.text === "string" ? [item.text] : [],
+          isRecord(item) && typeof item["text"] === "string" ? [item["text"]] : [],
         )
         .join("");
       const list = updatesByCall.get(event.toolCallId) ?? [];
@@ -1436,10 +1465,10 @@ nodeTest(
       }
     }
     for (const message of [subWrite, subReplace, subPatch]) {
-      assert(isRecord(message.details) && Array.isArray(message.details.files));
-      const firstFile: unknown = message.details.files[0];
-      assert(isRecord(firstFile) && typeof firstFile.diff === "string");
-      assert.match(firstFile.diff, /^--- hello\.ts\n\+\+\+ hello\.ts\n/);
+      assert(isRecord(message.details) && Array.isArray(message.details["files"]));
+      const firstFile: unknown = message.details["files"][0];
+      assert(isRecord(firstFile) && typeof firstFile["diff"] === "string");
+      assert.match(firstFile["diff"], /^--- hello\.ts\n\+\+\+ hello\.ts\n/);
     }
     assert.equal(subMissing.isError, true);
     assert.match(contentText(subMissing.content), /Cannot edit missing file missing\.ts\./);

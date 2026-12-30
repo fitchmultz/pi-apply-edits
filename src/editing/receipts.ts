@@ -190,8 +190,8 @@ function unreachedMutation(input: MutationInput): UnreachedFile | undefined {
     case "patch": {
       const patch: unknown = input.patch;
       const patchRecord = isRecord(patch) ? patch : undefined;
-      const moveTo = patchRecord?.moveTo;
-      const chunks = patchRecord?.chunks;
+      const moveTo = patchRecord?.["moveTo"];
+      const chunks = patchRecord?.["chunks"];
       return {
         path: input.path,
         operation: moveTo === undefined ? "patch" : "move",

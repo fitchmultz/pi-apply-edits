@@ -13,7 +13,7 @@ if (
 } else {
   // Pi installs Git packages without devDependencies. Keep build tools out of the live tree.
   await using prefix = await mkdtempDisposable(join(tmpdir(), "pi-apply-edits-"));
-  const npm = process.env.npm_execpath;
+  const npm = process.env["npm_execpath"];
   const args = [
     "install",
     "--prefix",
