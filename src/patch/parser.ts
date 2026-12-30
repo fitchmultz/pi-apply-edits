@@ -3,6 +3,7 @@
 // Source: rust-v0.155.1, 4e21628f9ec9ee656650cd2b62ef92225725b5ac.
 // This port retains strict envelopes, literal paths and byte-preserving reconstruction.
 import { truncateUtf8 } from "../editing/text.ts";
+import { trimWhitespace } from "./diagnostics.ts";
 import {
   MAX_CHUNKS,
   MAX_FILES,
@@ -15,20 +16,36 @@ import {
 } from "./source.ts";
 
 const DRIVE_ROOT = /^[A-Za-z]:[\\/]/u;
+const EXTENDED_PREFIX = /^(?:\\\\|\/\/)\?[\\/]/u;
 const EXTENDED_UNC_ROOT = /^(?:\\\\|\/\/)\?[\\/]UNC[\\/][^\\/]+[\\/][^\\/]+(?:[\\/]|$)/iu;
 const UNC_ROOT = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/u;
+const FILE_OPERATIONS = ["*** Add File:", "*** Delete File:", "*** Update File:"] as const;
 
-export function windowsRootLength(path: string): number {
+function windowsVolumeRootLength(path: string): number {
   if (DRIVE_ROOT.test(path)) {
     return 3;
   }
-  const unc = EXTENDED_UNC_ROOT.exec(path) ?? UNC_ROOT.exec(path);
-  return unc?.[0].length ?? (path.startsWith("\\") || path.startsWith("/") ? 1 : 0);
+  const extended = EXTENDED_PREFIX.exec(path)?.[0].length;
+  if (extended !== undefined) {
+    const volume = path.slice(extended);
+    if (/^UNC(?:[\\/]|$)/iu.test(volume)) {
+      return EXTENDED_UNC_ROOT.exec(path)?.[0].length ?? 0;
+    }
+    if (/^[A-Za-z]:/u.test(volume)) {
+      return DRIVE_ROOT.test(volume) ? extended + 3 : 0;
+    }
+  }
+  return UNC_ROOT.exec(path)?.[0].length ?? 0;
+}
+
+export function windowsRootLength(path: string): number {
+  const volume = windowsVolumeRootLength(path);
+  return volume > 0 ? volume : Number(path.startsWith("\\") || path.startsWith("/"));
 }
 
 export function isWindowsPathStyle(path: string): boolean {
   // A leading // is also valid POSIX syntax. Only infer unambiguous roots.
-  return DRIVE_ROOT.test(path) || (path.startsWith("\\\\") && UNC_ROOT.test(path));
+  return DRIVE_ROOT.test(path) || (path.startsWith("\\\\") && windowsVolumeRootLength(path) > 0);
 }
 
 /** Pure POSIX + Windows absolute-path check; Windows syntax only applies when `windows` is true. */
@@ -58,21 +75,53 @@ export function resolvePatchPath(input: string, cwd: string): string {
 }
 
 function displayBase(cwd: string, windows: boolean): string {
-  if (windows && /^[A-Za-z]:$/u.test(cwd)) {
-    return "";
-  }
   const normalizedCwd = windows ? cwd.replaceAll("\\", "/") : cwd;
   if (normalizedCwd === "//") {
     return normalizedCwd;
   }
   // A drive or slash-only root needs its separator; a UNC share doesn't.
-  const rootEnd =
-    windows && DRIVE_ROOT.test(normalizedCwd) ? 3 : Number(normalizedCwd.startsWith("/"));
+  const driveRoot = windows
+    ? /^(?:\/\/[?.]\/)?[A-Za-z]:(?:\/|$)/u.exec(normalizedCwd)?.[0]
+    : undefined;
+  if (driveRoot !== undefined && !driveRoot.endsWith("/")) {
+    return "";
+  }
+  const rootEnd = driveRoot?.length ?? Number(normalizedCwd.startsWith("/"));
   let baseEnd = normalizedCwd.length;
   while (baseEnd > rootEnd && normalizedCwd[baseEnd - 1] === "/") {
     baseEnd--;
   }
   return normalizedCwd.slice(0, baseEnd);
+}
+
+function windowsDisplayPrefix(path: string, base: string): number | undefined {
+  const normalized = path.replaceAll("\\", "/");
+  const rootEnd = windowsVolumeRootLength(normalized);
+  const rootLength = rootEnd - Number(normalized[rootEnd - 1] === "/");
+  const foldedBase = base.toLowerCase();
+  let end = base.length;
+  if (normalized.slice(0, end).toLowerCase() !== foldedBase) {
+    // Case conversion can expand characters. Align on separators, not folded offsets.
+    if (!normalized.toLowerCase().startsWith(foldedBase)) {
+      return undefined;
+    }
+    end = 0;
+    for (
+      let separator = base.indexOf("/");
+      separator !== -1;
+      separator = base.indexOf("/", separator + 1)
+    ) {
+      end = normalized.indexOf("/", end) + 1;
+    }
+    if (!base.endsWith("/")) {
+      const boundary = normalized.indexOf("/", end);
+      end = boundary === -1 ? normalized.length : boundary;
+    }
+    if (normalized.slice(0, end).toLowerCase() !== foldedBase) {
+      return undefined;
+    }
+  }
+  return end >= rootLength ? end : undefined;
 }
 
 /** Pure portable display relativizer matching `displayPathFor` on POSIX and Windows. */
@@ -85,14 +134,16 @@ export function displayRelativePath(
   if (base.length === 0 || (!windows && base === "/" && path.startsWith("//"))) {
     return path;
   }
-  const prefix = path.slice(0, base.length);
-  const matches = windows
-    ? prefix.replaceAll("\\", "/").toLowerCase() === base.toLowerCase()
-    : prefix === base;
-  if (!matches) {
+  let end: number | undefined;
+  if (windows) {
+    end = windowsDisplayPrefix(path, base);
+  } else if (path.startsWith(base)) {
+    end = base.length;
+  }
+  if (end === undefined) {
     return path;
   }
-  const suffix = path.slice(base.length);
+  const suffix = path.slice(end);
   const separators = windows ? /^[\\/]+/u : /^\/+/u;
   const display = suffix.replace(separators, "");
   if (display.length === 0) {
@@ -173,10 +224,7 @@ class PatchParser {
   parse(): ParsedPatch {
     const operations: PatchOperation[] = [];
     while (!this.atEndPatchLine()) {
-      if (operations.length >= MAX_FILES) {
-        this.fail(`patch cannot contain more than ${MAX_FILES} file operations`);
-      }
-      operations.push(this.readOperation());
+      operations.push(this.readOperation(operations.length));
     }
     if (operations.length === 0) {
       throw new Error("Patch must contain at least one file operation");
@@ -210,8 +258,15 @@ class PatchParser {
     return this.#index >= this.#lines.length - 1;
   }
 
-  private readPath(prefix: string): string {
+  private readPath(header: string, role = "path"): string {
     const line = this.current();
+    if (line.text === header) {
+      this.fail("path must be non-empty");
+    }
+    const prefix = `${header} `;
+    if (!line.text.startsWith(prefix)) {
+      this.fail(`'${header}' must be followed by a space and ${role}`);
+    }
     const path = line.text.slice(prefix.length);
     if (path.length === 0) {
       this.fail("path must be non-empty");
@@ -234,17 +289,23 @@ class PatchParser {
     return !text.startsWith("*** ") || text === "*** End of File";
   }
 
-  private readOperation(): PatchOperation {
+  private readOperation(count: number): PatchOperation {
     const headerIndex = this.#index;
     const header = this.current().text;
-    if (header.startsWith("*** Add File: ")) {
-      return this.readAdd();
-    }
-    if (header.startsWith("*** Delete File: ")) {
-      return { kind: "delete", path: this.readPath("*** Delete File: ") };
-    }
-    if (header.startsWith("*** Update File: ")) {
-      return this.readUpdate();
+    const operation = FILE_OPERATIONS.find((prefix) => header.startsWith(prefix));
+    if (operation !== undefined) {
+      const path = this.readPath(operation);
+      if (count >= MAX_FILES) {
+        this.failAt(headerIndex, `patch cannot contain more than ${MAX_FILES} file operations`);
+      }
+      switch (operation) {
+        case "*** Add File:":
+          return this.readAdd(path);
+        case "*** Delete File:":
+          return { kind: "delete", path };
+        case "*** Update File:":
+          return this.readUpdate(path, headerIndex);
+      }
     }
     if (header.startsWith("*** Move to:")) {
       return this.failAt(
@@ -264,8 +325,7 @@ class PatchParser {
     return this.failAt(headerIndex, "expected Add File, Delete File, or Update File header");
   }
 
-  private readAdd(): PatchOperation {
-    const path = this.readPath("*** Add File: ");
+  private readAdd(path: string): PatchOperation {
     const content: string[] = [];
     while (this.hasBody()) {
       const line = this.current();
@@ -280,19 +340,11 @@ class PatchParser {
     return { kind: "add", path, content: content.join("") };
   }
 
-  private readUpdate(): PatchOperation {
-    const headerIndex = this.#index;
-    const path = this.readPath("*** Update File: ");
+  private readUpdate(path: string, headerIndex: number): PatchOperation {
     const next = this.#lines.at(this.#index)?.text;
     let moveTo: string | undefined;
     if (next?.startsWith("*** Move to:") === true) {
-      if (next === "*** Move to:") {
-        this.fail("path must be non-empty");
-      }
-      if (!next.startsWith("*** Move to: ")) {
-        this.fail("'*** Move to:' must be followed by a space and destination path");
-      }
-      moveTo = this.readPath("*** Move to: ");
+      moveTo = this.readPath("*** Move to:", "destination path");
     }
     const chunks: PatchChunk[] = [];
     while (this.hasBody()) {
@@ -352,7 +404,7 @@ class PatchParser {
       return;
     }
     const anchor = text.slice(3);
-    if (anchor.trim().length === 0) {
+    if (trimWhitespace(anchor).length === 0) {
       this.fail("named @@ anchor must be non-empty");
     }
     return anchor;
@@ -416,12 +468,12 @@ export function bindPatchPaths(
   cwd: string,
   resolvePath?: (path: string, cwd: string) => string,
 ): string {
-  const parsed = readPatch(input);
   validateText(cwd, "cwd");
   const windows = isWindowsPathStyle(cwd);
   if (!isAbsolutePath(cwd, windows)) {
     throw new Error("cwd must be absolute");
   }
+  const parsed = readPatch(input);
   const resolver = resolvePath ?? resolvePatchPath;
   const parts: string[] = [];
   const paths: PathSpan[] = [];

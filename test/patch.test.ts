@@ -5,22 +5,27 @@ import { isAbsolute, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { pathToFileURL } from "node:url";
 import { applyPatchToFiles, resolveInputPath } from "../src/apply-edits.ts";
-import { FUZZY_CONTENT_LINES } from "../src/editing/contracts.ts";
+import { FUZZY_CONTENT_LINES, FUZZY_PATTERN_BYTES } from "../src/editing/contracts.ts";
 import { normalizeTypography } from "../src/editing/text.ts";
 import { applyPatchUpdate, bindPatchPaths, parsePatch, type PatchOperation } from "../src/patch.ts";
+import { ambiguousPatchChunk, missingPatchMessage } from "../src/patch/diagnostics.ts";
 import { PatchMatcher, type MatchScope } from "../src/patch/matching.ts";
 import {
   displayRelativePath,
+  isWindowsPathStyle,
   readPatch,
   resolvePatchPath,
   windowsRootLength,
 } from "../src/patch/parser.ts";
 import {
   SequencePlanner,
+  withoutFinalNewline,
+  type PlannedAnchorStep,
   type PlannedContextStep,
   type PlannedStep,
   type SequenceHost,
 } from "../src/patch/sequence.ts";
+import { closestPatchWindow } from "../src/patch/similarity.ts";
 import { splitLines, type SourceLine } from "../src/patch/source.ts";
 
 const wrap = (body: string) => `*** Begin Patch\n${body}\n*** End Patch`;
@@ -31,6 +36,286 @@ function update(body: string): Extract<PatchOperation, { kind: "update" }> {
   return operation;
 }
 const apply = (original: string, body: string) => applyPatchUpdate(original, update(body));
+
+nodeTest("named anchors distinguish literal FEFF from Unicode whitespace", () => {
+  assert.equal(apply("head\n\uFEFF\nold\n", "@@ \uFEFF\n-old\n+new").text, "head\n\uFEFF\nnew\n");
+  assert.throws(() => update("@@ \t\u0085\u2002\n-old\n+new"), /named @@ anchor must be non-empty/);
+});
+
+nodeTest("incomplete device paths are not mistaken for UNC volumes", () => {
+  for (const path of ["\\\\?\\UNC\\", "\\\\?\\UNC\\server", "//?/UNC/server", "\\\\?\\C:"]) {
+    assert.equal(windowsRootLength(path), 1, path);
+    assert.equal(isWindowsPathStyle(path), false, path);
+  }
+  const drive = "\\\\?\\C:\\";
+  assert.equal(windowsRootLength(`${drive}work`), drive.length);
+  assert.equal(isWindowsPathStyle(`${drive}work`), true);
+});
+
+nodeTest("display paths leave UNC volumes intact under a partial root", () => {
+  for (const [path, roots] of [
+    ["\\\\server\\share\\file", ["\\", "\\\\", "\\\\server", "//server/"]],
+    ["\\\\?\\UNC\\server\\share\\file", ["\\", "\\\\?", "\\\\?\\UNC", "\\\\?\\UNC\\server"]],
+  ] as const) {
+    for (const root of roots) {
+      assert.equal(displayRelativePath(path, root, true), path, root);
+    }
+    assert.equal(displayRelativePath(path, path.slice(0, -5), true), "file");
+  }
+});
+
+nodeTest("Windows display paths distinguish a device drive from its root directory", () => {
+  for (const [drive, separator] of [
+    ["\\\\?\\C:", "\\"],
+    ["//?/C:", "/"],
+    ["\\\\.\\C:", "\\"],
+    ["//./C:", "/"],
+  ] as const) {
+    const root = drive + separator;
+    const child = `${root}file`;
+    assert.deepEqual(
+      [
+        displayRelativePath(drive, root, true),
+        displayRelativePath(child, drive, true),
+        displayRelativePath(child, root, true),
+        displayRelativePath(root, root + separator, true),
+      ],
+      [drive, child, "file", "."],
+    );
+  }
+  assert.equal(displayRelativePath("\\\\?\\C:", "\\\\?\\C:\\"), "\\\\?\\C:");
+});
+
+nodeTest("Windows display prefixes preserve raw offsets when case conversion expands", () => {
+  assert.equal(displayRelativePath("C:\\İ\\Child", "c:/i\u0307"), "Child");
+  assert.equal(displayRelativePath("C:\\i\u0307\\Child", "c:/İ"), "Child");
+  assert.equal(displayRelativePath("C:\\i\u0307", "c:/İ"), ".");
+  assert.equal(displayRelativePath("C:\\İnew\\Child", "c:/i\u0307"), "C:\\İnew\\Child");
+  assert.equal(displayRelativePath("\\\\srv\\İ\\Child", "//srv/i\u0307", true), "Child");
+});
+
+nodeTest("file operation limit does not obscure malformed patch structure", () => {
+  const full = Array.from({ length: 64 }, (_, index) => `*** Delete File: file${index}`).join("\n");
+  assert.equal(parsePatch(wrap(full)).operations.length, 64);
+  assert.throws(() => parsePatch(wrap(`${full}\n*** End Patch`)), /content after earlier/);
+  assert.throws(
+    () => parsePatch(wrap(`${full}\n*** Move to: elsewhere`)),
+    /must immediately follow/,
+  );
+  assert.throws(
+    () => parsePatch(wrap(`${full}\n*** Add File: extra`)),
+    /more than 64 file operations/,
+  );
+});
+
+nodeTest("malformed operation paths name the empty path or missing separator", () => {
+  for (const kind of ["Add", "Delete", "Update"]) {
+    const header = `*** ${kind} File:`;
+    for (const suffix of ["", " "]) {
+      assert.throws(
+        () => parsePatch(wrap(header + suffix)),
+        /Invalid patch at line 2: path must be non-empty/,
+      );
+    }
+    for (const suffix of ["file", "\tfile"]) {
+      assert.throws(
+        () => parsePatch(wrap(header + suffix)),
+        /must be followed by a space and path/,
+      );
+    }
+  }
+});
+
+nodeTest("invalid working directories neither parse nor replace the cached patch view", () => {
+  const current = wrap("*** Add File: current");
+  const other = wrap("*** Add File: other");
+  const view = readPatch(current);
+  assert.throws(() => bindPatchPaths(other, "relative"), /cwd must be absolute/);
+  assert.equal(readPatch(current), view);
+  assert.throws(() => bindPatchPaths("malformed", "\0"), /cwd cannot contain NUL bytes/);
+});
+
+function matchScope(start: number, eof = false, scopedChars = 100): MatchScope {
+  return { kind: "context", chunk: 1, start, eof, scopedChars, precedingChars: start };
+}
+
+function observedLines(lines: readonly string[], read: (index: number) => void): readonly string[] {
+  return new Proxy(lines, {
+    get(target, key, receiver): unknown {
+      if (typeof key === "string" && /^\d+$/u.test(key)) {
+        read(Number(key));
+      }
+      return Reflect.get(target, key, receiver);
+    },
+  });
+}
+
+nodeTest("empty and too-long patterns never read source lines", () => {
+  const reads: number[] = [];
+  const matcher = new PatchMatcher(
+    observedLines(["a", "b"], (index) => reads.push(index)),
+    "",
+  );
+  for (const eof of [false, true]) {
+    assert.equal(matcher.findCandidates([], matchScope(0, eof)), undefined);
+    assert.equal(matcher.findCandidates(["a", "b"], matchScope(1, eof)), undefined);
+  }
+  assert.deepEqual(reads, []);
+});
+
+nodeTest("single-window context stops all matching passes at the first mismatch", () => {
+  for (const eof of [false, true]) {
+    const read: number[] = [];
+    const matcher = new PatchMatcher(
+      observedLines(["prefix", "different", "last"], (index) => read.push(index)),
+      "",
+    );
+    assert.equal(
+      matcher.findCandidates(["unmatched", "last"], matchScope(eof ? 0 : 1, eof)),
+      undefined,
+    );
+    assert.deepEqual([...new Set(read)], [1]);
+    assert.deepEqual(
+      matcher.findCandidates(["different ", "last"], matchScope(1, eof))?.indices,
+      [1],
+    );
+  }
+});
+
+nodeTest(
+  "EOF probes share cached answers only when their effective correction budgets agree",
+  () => {
+    const matcher = new PatchMatcher(["before", "tail "], "", () => 5);
+    const first = matcher.findCandidates(["tail"], matchScope(0, true, 2_000_000));
+    assert.deepEqual(first?.indices, [1]);
+    assert.equal(matcher.findCandidates(["tail"], matchScope(1, true, 5)), first);
+    assert.equal(matcher.findCandidates(["tail"], matchScope(1, true, 2_000_000)), undefined);
+  },
+);
+
+nodeTest(
+  "ASCII normalization shortcuts preserve punctuation, whitespace, and literal FEFF",
+  (t) => {
+    const whitespace = new PatchMatcher(["ending ", "other"], "").findCandidates(
+      ["ending"],
+      matchScope(0),
+    );
+    const typography = new PatchMatcher(["“quoted”"], "").findCandidates(
+      ['"quoted"'],
+      matchScope(0),
+    );
+    assert.equal(whitespace?.strategy, "whitespace");
+    assert.equal(typography?.strategy, "typography");
+    const replace = t.mock.method(String.prototype, "replace");
+    assert.equal(whitespace.normalize("plain ASCII"), "plain ASCII");
+    assert.equal(typography.normalize("\t plain ASCII \v"), "plain ASCII");
+    assert.equal(replace.mock.callCount(), 0);
+    replace.mock.restore();
+    assert.equal(whitespace.normalize("literal\uFEFF"), "literal\uFEFF");
+    assert.equal(typography.normalize(" \uFEFF“marked”\u0085"), '\uFEFF"marked"');
+  },
+);
+
+nodeTest("normalization near the end caches adjacent lines without filling earlier gaps", () => {
+  const reads: number[] = [];
+  const start = 10_000;
+  const lines = [...Array<string>(start).fill("unused"), "head ", "middle ", "tail "];
+  const matcher = new PatchMatcher(
+    observedLines(lines, (index) => reads.push(index)),
+    "",
+  );
+  assert.deepEqual(matcher.findCandidates(["middle"], matchScope(start + 1))?.indices, [start + 1]);
+  assert.deepEqual(matcher.findCandidates(["head", "middle"], matchScope(start))?.indices, [start]);
+  assert.equal(reads.filter((index) => index === start + 1).length, 3);
+  assert.ok(reads.every((index) => index >= start));
+});
+
+nodeTest("ordering diagnostics stop at the nearest earlier single-line match", () => {
+  const reads: number[] = [];
+  const matcher = new PatchMatcher(
+    observedLines(["older", "old", "middle", "old", "last"], (index) => reads.push(index)),
+    "",
+  );
+  const message = matcher.missing(["old"], { ...matchScope(4), chunk: 2 })();
+  assert.match(message, /matched earlier in the original file at line 4/);
+  assert.deepEqual(
+    reads.filter((index) => index < 4),
+    [3],
+  );
+});
+
+const wholeSimilarityScope = { start: 0, scopedChars: 0 };
+
+nodeTest("sampled searches with no distinctive lines skip vote buckets", (t) => {
+  const source = ["x".repeat(2_000_001), "similar text?", "similar text?"];
+  const counters = t.mock.method(globalThis, "Uint16Array");
+  assert.equal(
+    closestPatchWindow(source, ["similar text", "similar text"], wholeSimilarityScope)?.start,
+    1,
+  );
+  assert.equal(counters.mock.callCount(), 0);
+});
+
+nodeTest("overfull vote buckets select the earliest tied start", () => {
+  const source = ["x".repeat(2_000_001), ...Array<string>(160).fill("same line")];
+  assert.deepEqual(closestPatchWindow(source, ["same line"], wholeSimilarityScope), {
+    start: 1,
+    score: 1,
+    sampled: true,
+  });
+});
+
+nodeTest("anchor voting never normalizes source lines shorter than the smallest anchor", (t) => {
+  const source = ["x".repeat(2_000_001), "\u0085z", "distinct long target"];
+  const replace = t.mock.method(String.prototype, "replace");
+  const best = closestPatchWindow(source, ["distinct long target"], wholeSimilarityScope);
+  replace.mock.restore();
+  assert.equal(best?.start, 2);
+  assert.ok(!replace.mock.calls.some((call) => String(call.this) === "\u0085z"));
+});
+
+nodeTest("fallback scoring reaches the tail before heavy head windows exhaust its budget", () => {
+  const wanted = "a".repeat(40);
+  const near = `${wanted.slice(1)}?`;
+  const heavy = ["x".repeat(124_999), "x".repeat(125_000)];
+  const source = [...Array.from({ length: 11 }, () => heavy).flat(), near, near];
+  assert.equal(closestPatchWindow(source, [wanted, wanted], wholeSimilarityScope)?.start, 22);
+  const tied = ["x".repeat(2_000_001), near, near, "z", near, near];
+  assert.equal(closestPatchWindow(tied, [wanted, wanted], wholeSimilarityScope)?.start, 1);
+});
+
+nodeTest(
+  "fallback scoring skips voted misses but still reaches a better unvoted candidate",
+  (t) => {
+    const source = [
+      "distinct",
+      "z".repeat(500),
+      "x".repeat(2_000_001),
+      "distinc!",
+      "a".repeat(39) + "?",
+    ];
+    const slice = t.mock.fn(source.slice.bind(source));
+    source.slice = slice;
+    assert.equal(
+      closestPatchWindow(source, ["distinct", "a".repeat(40)], wholeSimilarityScope)?.start,
+      3,
+    );
+    assert.equal(slice.mock.calls.filter((call) => call.arguments[0] === 0).length, 1);
+  },
+);
+
+nodeTest("exhaustive scoring does not copy a whole source already scoped at zero", (t) => {
+  const source = ["first", "similar text?", "last"];
+  const slice = t.mock.fn(source.slice.bind(source));
+  source.slice = slice;
+  assert.equal(closestPatchWindow(source, ["similar text"], wholeSimilarityScope)?.start, 1);
+  assert.equal(slice.mock.callCount(), 0);
+  assert.equal(
+    closestPatchWindow(source, ["similar text"], { start: 1, scopedChars: 0 })?.start,
+    1,
+  );
+  assert.equal(slice.mock.callCount(), 1);
+});
 
 // These four input/patch/expected triples reproduce the selected official fixture
 // bytes, not output snapshots of this implementation. Copyright 2025 OpenAI,
@@ -1730,6 +2015,395 @@ function plannedContext(
     transition: { kind: "match", primary: { pattern: [line], delta: 1 }, retry: { kind: "none" } },
   };
 }
+
+nodeTest(
+  "repeated offset-zero insertions strip only the encoding BOM, not a later literal FEFF",
+  () => {
+    assert.deepEqual(apply("\uFEFFold\n", "+first\n \uFEFFold\n@@\n+\uFEFFliteral\n \uFEFFold"), {
+      text: "\uFEFFfirst\n\uFEFFliteral\nold\n",
+      matches: [
+        { line: 1, strategy: "exact" },
+        { line: 1, strategy: "exact" },
+      ],
+    });
+  },
+);
+
+nodeTest("ambiguity advice does not stack a named anchor after a discarded numeric header", () => {
+  assert.throws(
+    () => apply("repeat\nseparator\nrepeat\n", "@@ -1 +1 @@\n-repeat\n+new"),
+    /For line 3, use:\n@@ separator/,
+  );
+  assert.throws(
+    () => apply("head\nrepeat\nseparator\nrepeat\n", "@@ head\n-repeat\n+new"),
+    /For line 4, add after the existing @@ anchor:\n@@ separator/,
+  );
+});
+
+nodeTest("overflow replacement lines inherit the last available replaced line ending", () => {
+  assert.equal(
+    apply("first\r\nsecond\rtail\n", "-first\n-second\n+one\n+two\n+overflow").text,
+    "one\r\ntwo\roverflow\rtail\n",
+  );
+  assert.equal(
+    apply("first\r\nsecond\rtail", "-first\n-second\n-tail\n+one\n+two\n+three\n+overflow").text,
+    "one\r\ntwo\rthree\roverflow",
+  );
+});
+
+nodeTest("mixed failures build evidence only for the first four chunks in source order", (t) => {
+  const ambiguity = t.mock.method(PatchMatcher.prototype, "ambiguous");
+  const missing = [1, 2, 3, 4].map((index) => `@@\n-no match ${index}`).join("\n");
+  assert.throws(
+    () => apply("repeat\nmiddle\nrepeat\n", `${missing}\n@@\n-repeat`),
+    /1 additional chunk failure omitted/,
+  );
+  assert.equal(ambiguity.mock.callCount(), 0);
+  assert.throws(
+    () => apply("repeat\nmiddle\nrepeat\n", `@@\n-repeat\n${missing}`),
+    /Ambiguous context in chunk 1[\s\S]*1 additional chunk failure omitted/,
+  );
+  assert.equal(ambiguity.mock.callCount(), 1);
+});
+
+nodeTest("successful standalone chunks do not materialize their newline retry", (t) => {
+  const operation = update("-old\n+new\n ");
+  const chunk = operation.chunks[0];
+  assert(chunk);
+  const scans = t.mock.fn(chunk.lines.findLastIndex.bind(chunk.lines));
+  chunk.lines.findLastIndex = scans;
+  assert.equal(applyPatchUpdate("old\n\n", operation).text, "new\n\n");
+  assert.equal(scans.mock.callCount(), 0);
+  assert.equal(applyPatchUpdate("old\n", operation).text, "new\n");
+  assert.ok(scans.mock.callCount() > 0);
+});
+
+nodeTest("a matched context computes the cursor delta once before committing", () => {
+  const operation = update("-old\n+new\n trailing");
+  const chunk = operation.chunks[0];
+  assert(chunk);
+  let iterations = 0;
+  chunk.lines = new Proxy(chunk.lines, {
+    get(target, key, receiver): unknown {
+      if (key === Symbol.iterator) {
+        iterations++;
+      }
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  assert.equal(applyPatchUpdate("old\ntrailing\n", operation).text, "new\ntrailing\n");
+  assert.equal(iterations, 2, "one delta pass and one reconstruction pass");
+});
+
+nodeTest("multiple ambiguity hints reuse the original resolved contexts", (t) => {
+  const original = "head\nfirst\nseparator A\nfirst\nsecond\nseparator B\nsecond\n";
+  const set = t.mock.method(Map.prototype, "set");
+  assert.throws(
+    () => apply(original, "-head\n+HEADER\n@@\n-first\n+ONE\n@@\n-second\n+TWO"),
+    /Ambiguous context in chunk 2[\s\S]*Ambiguous context in chunk 3/,
+  );
+  set.mock.restore();
+  const contexts: unknown[] = [];
+  for (const call of set.mock.calls) {
+    const args: readonly unknown[] = call.arguments;
+    const [key, value] = args;
+    if (key === 1 && typeof value === "object" && value !== null && "transition" in value) {
+      contexts.push(value);
+    }
+  }
+  assert.ok(
+    contexts.length >= 2,
+    "the original and at least one replay report their resolved prefix",
+  );
+  assert.equal(new Set(contexts).size, contexts.length);
+});
+
+function plannedAnchor(
+  scope: MatchScope,
+  line: string,
+  indices: PlannedContextStep["indices"],
+  fallback: PlannedAnchorStep["fallback"] = { kind: "none" },
+): PlannedAnchorStep {
+  return {
+    ...plannedContext(scope, line, indices),
+    kind: "anchor",
+    delta: 1,
+    primaryPattern: [line],
+    fallback,
+  };
+}
+
+function sequenceFixture(lines: readonly string[], fuzzyStart = 0) {
+  const matcher = new PatchMatcher(lines, "");
+  const scope: SequenceHost["scope"] = (kind, eof, chunk, start) => ({
+    ...matchScope(start, eof),
+    kind,
+    chunk,
+  });
+  const planner = new SequencePlanner({
+    lineCount: lines.length,
+    matcher,
+    fuzzyTailStart: () => fuzzyStart,
+    scope,
+  });
+  return { matcher, scope, planner };
+}
+
+function plannedRetry(
+  step: PlannedContextStep,
+  primary: Extract<PlannedContextStep["transition"], { kind: "match" }>["primary"],
+  retry: Extract<PlannedContextStep["transition"], { kind: "match" }>["retry"],
+): PlannedContextStep {
+  return { ...step, transition: { kind: "match", primary, retry } };
+}
+
+nodeTest("best-effort feasibility resets stale numeric-anchor recovery at a broken suffix", () => {
+  const numeric = "-1 +1 @@";
+  const { scope, planner } = sequenceFixture([
+    "repeat",
+    numeric,
+    "fence",
+    "repeat",
+    "anchor",
+    "tail",
+  ]);
+  const repeated = plannedContext(scope("context", false, 1, 0), "repeat", [0, 3]);
+  const context = plannedContext(scope("context", false, 2, 5), "", [5]);
+  const steps: PlannedStep[] = [
+    repeated,
+    plannedAnchor(scope("anchor", false, 2, 1), numeric, [1], { kind: "discard-numeric" }),
+    plannedAnchor(scope("anchor", false, 2, 2), "anchor", [4]),
+    plannedRetry(
+      { ...context, delta: 0, pinnedToAnchor: true },
+      { pattern: [""], delta: 1 },
+      { kind: "empty-addition", placement: "pinned" },
+    ),
+    plannedContext(scope("context", false, 3, 2), "fence", [2]),
+  ];
+  assert.deepEqual(planner.pruneBestEffort(steps)[0]?.indices, [0, 3]);
+});
+
+nodeTest(
+  "an EOF primary with a newline retry is probed only once across the fuzzy boundary",
+  (t) => {
+    const { scope, planner, matcher } = sequenceFixture(["repeat", "filler", "repeat", "tail"], 2);
+    const repeated = plannedContext(scope("context", false, 1, 0), "repeat", [0, 2]);
+    const tail = plannedContext(scope("context", true, 2, 1), "tail", [3]);
+    const primary = { pattern: ["tail", ""], delta: 2 } as const;
+    const probe = t.mock.method(matcher, "findCandidates");
+    const steps = [
+      repeated,
+      plannedRetry(tail, primary, { kind: "pattern", spec: { pattern: ["tail"], delta: 1 } }),
+    ];
+    assert.deepEqual(planner.prune(steps)[0]?.indices, [0, 2]);
+    assert.equal(
+      probe.mock.calls.filter((call) => call.arguments[0] === primary.pattern).length,
+      1,
+    );
+  },
+);
+
+nodeTest("recovery does not re-probe context before an anchor with no fallback", (t) => {
+  const { scope, planner, matcher } = sequenceFixture([
+    "repeat",
+    "named",
+    "gap",
+    "fence",
+    "repeat",
+    "tail",
+  ]);
+  const repeated = plannedContext(scope("context", false, 1, 0), "repeat", [0, 4]);
+  const context = plannedContext(scope("context", false, 2, 2), "", [2]);
+  const primary = { pattern: [""], delta: 1 } as const;
+  const probe = t.mock.method(matcher, "findCandidates");
+  const steps = [
+    repeated,
+    plannedAnchor(scope("anchor", false, 2, 1), "named", [1]),
+    plannedRetry({ ...context, pinnedToAnchor: true, delta: 0 }, primary, {
+      kind: "empty-addition",
+      placement: "pinned",
+    }),
+    plannedContext(scope("context", false, 3, 2), "fence", [3]),
+  ];
+  assert.deepEqual(planner.prune(steps)[0]?.indices, [0]);
+  assert.equal(probe.mock.calls.filter((call) => call.arguments[0] === primary.pattern).length, 1);
+});
+
+nodeTest("unreachable EOF, pinned, and discard fallbacks do not trigger primary probes", (t) => {
+  const { scope, planner, matcher } = sequenceFixture(
+    ["repeat", "filler", "fence", "repeat", "tail"],
+    4,
+  );
+  const repeated = plannedContext(scope("context", false, 1, 0), "repeat", [0, 3]);
+  const fence = plannedContext(scope("context", false, 3, 2), "fence", [2]);
+  const primary = { pattern: [""], delta: 1 } as const;
+  const probe = t.mock.method(matcher, "findCandidates");
+  for (const placement of ["eof", "pinned"] as const) {
+    const step = plannedContext(scope("context", placement === "eof", 2, 3), "", [4]);
+    planner.prune([
+      repeated,
+      plannedRetry(step, primary, { kind: "empty-addition", placement }),
+      fence,
+    ]);
+  }
+  const anchor = plannedAnchor(scope("anchor", false, 2, 3), "-1 +1 @@", [3], {
+    kind: "discard-numeric",
+  });
+  planner.prune([repeated, anchor, fence]);
+  assert.equal(probe.mock.calls.filter((call) => call.arguments[1].chunk === 2).length, 0);
+});
+
+nodeTest(
+  "primary preimage does not probe impossible windows before a feasible short retry",
+  (t) => {
+    const { scope, planner, matcher } = sequenceFixture([
+      "repeat",
+      "gap",
+      "fence",
+      "repeat",
+      "tail",
+    ]);
+    const repeated = plannedContext(scope("context", false, 1, 0), "repeat", [0, 3]);
+    const context = plannedContext(scope("context", false, 2, 2), "", [2]);
+    const primary = { pattern: ["old", "long", "chunk", ""], delta: 1 } as const;
+    const probe = t.mock.method(matcher, "findCandidates");
+    const steps = [
+      repeated,
+      plannedAnchor(scope("anchor", false, 2, 1), "gap", [1]),
+      plannedRetry({ ...context, pinnedToAnchor: true, delta: 0 }, primary, {
+        kind: "empty-addition",
+        placement: "pinned",
+      }),
+      plannedContext(scope("context", false, 3, 2), "fence", [2]),
+    ];
+    assert.deepEqual(planner.prune(steps)[0]?.indices, [0]);
+    assert.ok(!probe.mock.calls.some((call) => call.arguments[0] === primary.pattern));
+  },
+);
+
+nodeTest("exact-only misses are not retried in the fuzzy suffix", (t) => {
+  const { scope, planner, matcher } = sequenceFixture(
+    ["repeat", "gap", "repeat", "gap", "tail"],
+    2,
+  );
+  const repeated = plannedContext(scope("context", false, 1, 0), "repeat", [0, 2]);
+  const tail = plannedContext(scope("context", false, 2, 1), "tail", [4]);
+  const primary = { pattern: ["x".repeat(FUZZY_PATTERN_BYTES + 1)], delta: 1 } as const;
+  const probe = t.mock.method(matcher, "findCandidates");
+  const context = plannedRetry(tail, primary, {
+    kind: "pattern",
+    spec: { pattern: ["tail"], delta: 1 },
+  });
+  assert.deepEqual(planner.prune([repeated, context])[0]?.indices, [0, 2]);
+  assert.equal(probe.mock.calls.filter((call) => call.arguments[0] === primary.pattern).length, 1);
+});
+
+nodeTest("strict pruning stops evaluating earlier transitions after an infeasible suffix", () => {
+  const { scope, planner } = sequenceFixture(["repeat", "middle", "repeat", "last"]);
+  const repeated = plannedContext(scope("context", false, 1, 0), "repeat", [0, 2]);
+  const middle = plannedContext(scope("context", false, 2, 1), "middle", [1]);
+  let reads = 0;
+  const tapped: PlannedContextStep = {
+    ...middle,
+    transition: {
+      kind: "match",
+      primary: { pattern: ["middle"], delta: 1 },
+      get retry() {
+        reads++;
+        return { kind: "none" } as const;
+      },
+    },
+  };
+  const impossible = plannedContext(scope("context", false, 3, 2), "absent", [2]);
+  assert.deepEqual(planner.prune([repeated, tapped, impossible])[0]?.indices, [0, 2]);
+  assert.equal(reads, 0);
+});
+
+nodeTest("a newline retry cannot turn a lone blank delete or context into an empty edit", () => {
+  for (const kind of ["delete", "context"] as const) {
+    assert.equal(withoutFinalNewline([{ kind, text: "" }]), undefined);
+  }
+  assert.throws(() => apply("not blank\n", "-"), /Could not find context/);
+  assert.equal(apply("not blank\n\n", "-").text, "not blank\n");
+});
+
+nodeTest("a truncated closest-match excerpt names the actual end of the source", () => {
+  const lines = Array.from({ length: 20 }, (_, index) => `settings value ${index}`);
+  assert.throws(
+    () =>
+      apply(lines.join("\n"), [...lines, "settings extra"].map((line) => `-${line}`).join("\n")),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /Closest match in scope/);
+      assert.match(error.message, /Source ended after line 20\./);
+      assert.doesNotMatch(error.message, /First difference at line 21/);
+      return true;
+    },
+  );
+});
+
+nodeTest("closest-window scoring keeps the literal FEFF for interior candidates only", () => {
+  const lines = ["abcdef", ...Array<string>(7).fill("unrelated"), "\uFEFFabcdeg", "unrelated"];
+  assert.throws(
+    () => apply("\uFEFF" + lines.join("\n"), "-\uFEFFabcdeh\n+new"),
+    /Closest match in scope \(lines 9-9, 83% similar\):\n\uFEFFabcdeg/,
+  );
+
+  const boundaryPattern = ["alpha", "beta", "gamma"];
+  const pattern = ["\uFEFF  alpha", "beta", "gamma"];
+  const head = ["different", "beta?", "gamma?"];
+  const expected = closestPatchWindow(
+    [...head, ...boundaryPattern],
+    pattern,
+    wholeSimilarityScope,
+    boundaryPattern,
+  );
+  assert.equal(expected?.start, head.length);
+  assert(expected.score < 1);
+  const filler = Array<string>(6_000).fill("z".repeat(120));
+  const large = closestPatchWindow(
+    [...head, ...filler, ...boundaryPattern],
+    pattern,
+    wholeSimilarityScope,
+    boundaryPattern,
+  );
+  assert.deepEqual(large, { ...expected, start: head.length + filler.length });
+});
+
+nodeTest("EOF differences use only the broadest permitted normalization", (t) => {
+  const narrow = t.mock.fn((line: string) => line);
+  const widest = t.mock.fn(normalizeTypography);
+  const message = missingPatchMessage(
+    ["“same”", "wrong"],
+    ['"same"', "right"],
+    matchScope(0, true),
+    {
+      patternLimited: false,
+      scopeLimited: false,
+      earlierMatch: undefined,
+      passes: [{ normalize: narrow }, { normalize: widest }],
+      hasBom: false,
+    },
+  );
+  assert.match(message, /First difference at line 2/);
+  assert.equal(narrow.mock.callCount(), 0);
+  assert.equal(widest.mock.callCount(), 4);
+});
+
+nodeTest("oversized source lines do not reach the anchor candidate regexes", (t) => {
+  const oversized = "candidate ".repeat(150);
+  const regex = t.mock.method(RegExp.prototype, "test");
+  const result = ambiguousPatchChunk(
+    ["same", "short separator", oversized, "same"],
+    [0, 3],
+    { ...matchScope(0), anchorHint: { stacked: false, selects: () => true } },
+    (line) => line,
+    1,
+  );
+  regex.mock.restore();
+  assert.match(result.message, /@@ short separator/);
+  assert.ok(!regex.mock.calls.some((call) => call.arguments[0] === oversized));
+});
 
 nodeTest("backward pruning only reads suffixes that can narrow a repeated context", () => {
   const text = "header\nprefix\nrepeat\nbridge\nfence\nrepeat\n" + "tail\n".repeat(512);

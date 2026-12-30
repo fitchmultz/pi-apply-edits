@@ -139,6 +139,7 @@ class PatchUpdater {
   readonly #sequence: SequencePlanner;
   readonly #matches: PatchMatch[] = [];
   readonly #replacements: Replacement[] = [];
+  #wroteAtStart = false;
   #projectedLength: number;
 
   constructor(original: string) {
@@ -166,7 +167,7 @@ class PatchUpdater {
       throw new Error(`update cannot contain more than ${MAX_CHUNKS} chunks`);
     }
     const { steps, errors, totalErrors } = this.planSteps(operation.chunks);
-    const ambiguity = this.collectAmbiguousSteps(steps, operation.chunks);
+    const ambiguity = this.collectAmbiguousSteps(steps, operation.chunks, errors);
     if (totalErrors + ambiguity.total > 0) {
       const missing = errors.map(({ chunkNumber, message }) => ({
         chunkNumber,
@@ -369,11 +370,10 @@ class PatchUpdater {
       };
     }
     const scope = this.scope("context", chunk.endOfFile, chunkNumber, minStart);
-    const retryLines = withoutFinalNewline(chunk.lines);
-    const retry = contextRetry(chunk, retryLines, recoveredAnchor, previousAnchor);
     const primary = { pattern: context, delta: chunkCursorDelta(chunk.lines) };
     const found = this.#matcher.findCandidates(context, scope);
     if (found !== undefined) {
+      let retry: ContextRetry | undefined;
       return {
         kind: "matched",
         step: this.buildContextStep({
@@ -381,14 +381,28 @@ class PatchUpdater {
           lines: chunk.lines,
           scope,
           found,
-          transition: { kind: "match", primary, retry },
+          delta: primary.delta,
+          transition: {
+            kind: "match",
+            primary,
+            get retry() {
+              retry ??= contextRetry(
+                chunk,
+                context.at(-1) === "" ? withoutFinalNewline(chunk.lines) : undefined,
+                recoveredAnchor,
+                previousAnchor,
+              );
+              return retry;
+            },
+          },
         }),
       };
     }
+    const retryLines = withoutFinalNewline(chunk.lines);
     return this.planContextRetry({
       chunk,
       primary,
-      retry,
+      retry: contextRetry(chunk, retryLines, recoveredAnchor, previousAnchor),
       retryLines,
       chunkNumber,
       minStart,
@@ -443,6 +457,7 @@ class PatchUpdater {
             lines: retryLines,
             scope,
             found: retryFound,
+            delta: retry.spec.delta,
             transition: { kind: "match", primary, retry },
           }),
         };
@@ -455,13 +470,14 @@ class PatchUpdater {
     readonly lines: readonly ChunkLine[];
     readonly scope: MatchScope;
     readonly found: MatchCandidates;
+    readonly delta: number;
     readonly transition: PlannedContextStep["transition"];
   }): PlannedContextStep {
     return {
       kind: "context",
       chunkNumber: input.chunkNumber,
       lines: input.lines,
-      delta: chunkCursorDelta(input.lines),
+      delta: input.delta,
       strategy: input.found.strategy,
       includesBomAtZero: input.found.includesBomAtZero,
       pinnedToAnchor: false,
@@ -566,19 +582,30 @@ class PatchUpdater {
   private collectAmbiguousSteps(
     steps: readonly PlannedStep[],
     chunks: readonly ReadonlyPatchChunk[],
+    missing: readonly MissingChunk[],
   ): {
     readonly errors: readonly ChunkError[];
     readonly total: number;
   } {
     const errors: ChunkError[] = [];
     let total = 0;
+    let earlierMissing = 0;
+    let resolved: ReturnType<typeof resolvedContexts> | undefined;
+    const getResolved = (): ReturnType<typeof resolvedContexts> => {
+      resolved ??= resolvedContexts(steps);
+      return resolved;
+    };
     for (const [index, step] of steps.entries()) {
       if ((step.kind === "context" && step.pinnedToAnchor) || step.indices.length <= 1) {
         continue;
       }
       total++;
-      if (errors.length < MAX_REPORTED_FAILURES) {
-        errors.push(this.ambiguity(step, steps[index - 1], chunks, steps));
+      // Missing and ambiguous failures share the cap in chunk order, with missing first on ties.
+      while ((missing[earlierMissing]?.chunkNumber ?? Infinity) <= step.chunkNumber) {
+        earlierMissing++;
+      }
+      if (earlierMissing + errors.length < MAX_REPORTED_FAILURES) {
+        errors.push(this.ambiguity(step, steps[index - 1], chunks, getResolved));
       }
     }
     return { errors, total };
@@ -588,7 +615,7 @@ class PatchUpdater {
     step: PlannedStep,
     previous: PlannedStep | undefined,
     chunks: readonly ReadonlyPatchChunk[],
-    steps: readonly PlannedStep[],
+    getResolved: () => ReadonlyMap<number, PlannedContextStep>,
   ): ChunkError {
     const start = previous === undefined ? step.scope.start : minNextCursor(previous);
     const scope = this.scope(
@@ -603,11 +630,11 @@ class PatchUpdater {
       return this.#matcher.ambiguous(step.indices, scope, step.normalize);
     }
     const matchLength = oldSide(step.lines).length;
-    // The hint must resolve the prefix without redirecting an already resolved edit.
-    const resolved = resolvedContexts(steps);
     const anchorHint = {
-      stacked: chunk.anchors.length > 0,
+      stacked: previous?.kind === "anchor" && previous.chunkNumber === step.chunkNumber,
       selects: (line: string, target: number) => {
+        // The hint must resolve the prefix without redirecting an already resolved edit.
+        const resolved = getResolved();
         // Narrowing can enable correction of the original hunk before its newline retry.
         const retry = { ...chunk, anchors: [...chunk.anchors, line] };
         const replay = resolvedContexts(
@@ -680,10 +707,10 @@ class PatchUpdater {
   }
 
   private replacementEnding(start: number, end: number): string {
-    const removed = end > start ? this.lineAt(start)?.ending : "";
     return (
       [
-        removed,
+        end > start ? this.lineAt(end - 1)?.ending : "",
+        end > start + 1 ? this.lineAt(end - 2)?.ending : "",
         this.lineAt(start - 1)?.ending,
         this.lineAt(start)?.ending,
         this.lineAt(start - 2)?.ending,
@@ -707,7 +734,11 @@ class PatchUpdater {
     for (const [index, line] of run.added.entries()) {
       // Restore the encoding BOM once; any further U+FEFF remains content.
       const text =
-        run.includesBom && run.start === 0 && index === 0 && line.startsWith("\uFEFF")
+        !this.#wroteAtStart &&
+        run.includesBom &&
+        run.start === 0 &&
+        index === 0 &&
+        line.startsWith("\uFEFF")
           ? line.slice(1)
           : line;
       const originalEnding = this.originalEnding(run, index);
@@ -726,6 +757,7 @@ class PatchUpdater {
     }
     const text = this.renderRun(run);
     const start = this.offsetAt(run.start);
+    this.#wroteAtStart ||= start === 0 && text.length > 0;
     const end = this.offsetAt(run.end);
     this.#projectedLength += text.length - (end - start);
     if (this.#projectedLength > this.#body.length + MAX_EDIT_EXPANSION_CHARS) {

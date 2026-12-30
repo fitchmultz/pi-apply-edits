@@ -32,7 +32,9 @@ function eofLinesAgree(
   requested: string,
   passes: readonly EofNormalizationPass[],
 ): boolean {
-  return passes.some((pass) => pass.normalize(actual) === pass.normalize(requested));
+  // Each diagnostic pass preserves equality from the narrower passes that precede it.
+  const widest = passes.at(-1);
+  return widest !== undefined && widest.normalize(actual) === widest.normalize(requested);
 }
 
 function normalizeBomBoundary(
@@ -148,7 +150,12 @@ function findNearestScopeWindow(
   const effective = trimTrailingEmpty(pattern);
   const windowLen = Math.min(effective.length, scopeLen);
   const scoringPattern = normalizeBomBoundary(source, effective, scope.start, hasBom, passes);
-  const best = closestPatchWindow(source, scoringPattern, scope);
+  const best = closestPatchWindow(
+    source,
+    effective,
+    scope,
+    scoringPattern === effective ? undefined : scoringPattern,
+  );
   if (best === undefined) {
     return undefined;
   }
@@ -208,9 +215,11 @@ function closestHint(source: readonly string[], nearest: NearestWindow): Closest
   const range = focus.complete
     ? ""
     : `\n[Showing lines ${start}-${end} of matched lines ${matchStart + 1}-${matchEnd}.]`;
-  const diff = excerpt.complete
-    ? ""
-    : `\n[Excerpt truncated.] First difference at line ${matchStart + excerpt.diff + 1}.`;
+  const difference =
+    excerpt.diff === matchEnd - matchStart && excerpt.diff < nearest.pattern.length
+      ? `Source ended after line ${matchEnd}.`
+      : `First difference at line ${matchStart + excerpt.diff + 1}.`;
+  const diff = excerpt.complete ? "" : `\n[Excerpt truncated.] ${difference}`;
   return {
     text:
       label +
@@ -426,6 +435,7 @@ function uniqueAnchor(
 ): line is string {
   return (
     line !== undefined &&
+    line.length <= EXCERPT_BYTES &&
     DISTINCTIVE_ANCHOR.test(line) &&
     !UNIFIED_DIFF_ANCHOR.test(trimWhitespace(line)) &&
     utf8ByteLength(line) <= EXCERPT_BYTES &&
