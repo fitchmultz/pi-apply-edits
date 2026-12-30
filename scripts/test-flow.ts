@@ -32,14 +32,20 @@ interface CollectionContext {
   readonly finalizers: readonly number[];
   readonly settles: boolean;
 }
+export type PromiseMethod = "then" | "catch" | "finally";
+export interface PromiseSource {
+  readonly target: number;
+  readonly callbacks: ReadonlyMap<number, number>;
+}
 export interface RawCallEvent extends CallSite, CollectionContext {
   readonly collection:
     | {
         readonly kind: "call";
         readonly deferred: boolean;
         readonly promise: boolean;
+        readonly promiseMethod: PromiseMethod | undefined;
         readonly promiseCallbacks: readonly number[] | undefined;
-        readonly promiseSources: readonly number[];
+        readonly promiseSources: readonly PromiseSource[];
       }
     | { readonly kind: "consumer"; readonly producers: readonly number[] };
 }
@@ -138,19 +144,20 @@ const methods = new Set([
   "doesNotMatch",
 ]);
 
+export function exitsRegion(region: FlowRegion, site: ReturnSite): boolean {
+  return (
+    site.offset >= region.start &&
+    site.offset <= region.end &&
+    (site.targetLoop === undefined ||
+      site.targetLoop[0] < region.start ||
+      site.targetLoop[1] > region.end)
+  );
+}
+
 export function regionExits(region: FlowRegion, sites: readonly ReturnSite[]): readonly string[] {
   return [
     ...region.exits,
-    ...sites
-      .filter(
-        (site) =>
-          site.offset >= region.start &&
-          site.offset <= region.end &&
-          (site.targetLoop === undefined ||
-            site.targetLoop[0] < region.start ||
-            site.targetLoop[1] > region.end),
-      )
-      .flatMap((site) => site.segments),
+    ...sites.filter((site) => exitsRegion(region, site)).flatMap((site) => site.segments),
   ];
 }
 
@@ -277,42 +284,57 @@ export function proves(
   flow: ResolvedFunctionFlow,
   satisfies: (event: ResolvedCallEvent) => boolean,
 ): boolean {
-  if (flow.returns.length === 0) {
-    return false;
-  }
-  // Must-analysis uses the greatest fixed point so loop back-edges cannot erase an entry guarantee.
-  const guaranteed = new Map(flow.segments.map((segment) => [segment.id, true]));
-  const iterations = flow.iterations.filter((region) =>
-    proves(
-      {
-        ...flow,
-        returns: region.exits,
-        iterations: flow.iterations.filter(
-          (nested) => nested.start > region.start && nested.end < region.end,
-        ),
-      },
-      (event) => event.offset >= region.start && event.end <= region.end && satisfies(event),
-    ),
-  );
-  let changed;
-  do {
-    changed = false;
-    for (const segment of flow.segments) {
-      if (guaranteed.get(segment.id) === false) {
-        continue;
-      }
-      const direct =
-        segment.events.some(satisfies) ||
-        iterations.some((region) => region.after?.includes(segment.id) === true);
-      const inherited =
-        segment.previous.length > 0 && segment.previous.every((id) => guaranteed.get(id) === true);
-      if (!direct && !inherited) {
-        guaranteed.set(segment.id, false);
-        changed = true;
-      }
+  const cache = new Map<string, boolean>();
+  const proveRegion = (
+    current: ResolvedFunctionFlow,
+    predicate: (event: ResolvedCallEvent) => boolean,
+  ): boolean => {
+    if (current.returns.length === 0) {
+      return false;
     }
-  } while (changed);
-  return flow.returns.every((id) => guaranteed.get(id) === true);
+    // Must-analysis uses the greatest fixed point so loop back-edges cannot erase an entry guarantee.
+    const guaranteed = new Map(current.segments.map((segment) => [segment.id, true]));
+    const iterations = current.iterations.filter((region) => {
+      const key = `${region.start}:${region.end}`;
+      const cached = cache.get(key);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const result = proveRegion(
+        {
+          ...current,
+          returns: region.exits,
+          iterations: current.iterations.filter(
+            (nested) => nested.start > region.start && nested.end <= region.end,
+          ),
+        },
+        (event) => event.offset >= region.start && event.end <= region.end && satisfies(event),
+      );
+      cache.set(key, result);
+      return result;
+    });
+    let changed;
+    do {
+      changed = false;
+      for (const segment of current.segments) {
+        if (guaranteed.get(segment.id) === false) {
+          continue;
+        }
+        const direct =
+          segment.events.some(predicate) ||
+          iterations.some((region) => region.after?.includes(segment.id) === true);
+        const inherited =
+          segment.previous.length > 0 &&
+          segment.previous.every((id) => guaranteed.get(id) === true);
+        if (!direct && !inherited) {
+          guaranteed.set(segment.id, false);
+          changed = true;
+        }
+      }
+    } while (changed);
+    return current.returns.every((id) => guaranteed.get(id) === true);
+  };
+  return proveRegion(flow, satisfies);
 }
 
 function skipsOwnedTest(event: ResolvedCallEvent, contexts: ReadonlySet<number>): boolean {

@@ -3,7 +3,11 @@ import { parseSync } from "oxc-parser";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { collectOperations, exceptionSite } from "./exception-sites.ts";
-import { lintDirective } from "./lint-directives.ts";
+import {
+  commentDirectiveEntries,
+  lintDirective,
+  normalizedCommentLines,
+} from "./lint-directives.ts";
 
 export interface PolicyFinding {
   readonly path: string;
@@ -81,22 +85,19 @@ export function checkSuppressions(path: string, source: string): readonly Policy
   for (const comment of parsed.comments) {
     const startLine = source.slice(0, comment.start).split("\n").length;
     const offset = comment.type === "Block" ? comment.end : comment.start;
-    for (const [index, rawLine] of comment.value.split("\n").entries()) {
-      const line = startLine + index;
-      const text = rawLine.trim().replace(/^\*\s*/u, "");
+    for (const [index, text] of normalizedCommentLines(comment).entries()) {
       const compiler = compilerSuppressionError(path, text.replace(/^[*/]+\s*/u, ""));
       if (compiler !== undefined) {
-        findings.push({ path, line, message: compiler });
+        findings.push({ path, line: startLine + index, message: compiler });
       }
-      if (!/^(?:oxlint(?:-|\s)|eslint(?:-|\s))/u.test(text)) {
-        continue;
-      }
+    }
+    for (const entry of commentDirectiveEntries(comment)) {
       operations ??= collectOperations(source, parsed.program);
-      const site = authorizedSite(path, exceptionSite(operations, source, offset), text);
+      const site = authorizedSite(path, exceptionSite(operations, source, offset), entry.text);
       if (site === undefined) {
         findings.push({
           path,
-          line,
+          line: startLine + entry.lineOffset,
           message: "Unauthorized directive: use a recorded QX ID at its exact file and operation",
         });
         continue;

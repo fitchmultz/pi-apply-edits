@@ -3,10 +3,14 @@ import {
   bindingValue,
   calleeBinding,
   callbackTargets,
+  isUnshadowedGlobal,
+  staticPropertyName,
   transparentExpression,
+  unwrapTransparent,
 } from "./node-test-bindings.ts";
 import { arrayLength, arraySnapshotSafe } from "./node-test-arrays.ts";
 import { nonemptyLiteral, type ControlView } from "./test-controls.ts";
+import type { PromiseMethod, PromiseSource } from "./test-flow.ts";
 
 interface PromiseView extends ControlView {
   readonly init?: PromiseView | null | undefined;
@@ -65,9 +69,10 @@ function expressionCalls(
   if (node.type !== "CallExpression") {
     return [];
   }
+  const callee = node.callee === undefined ? undefined : unwrapTransparent(node.callee);
   return [
     { scope, node },
-    ...callChain(scope, node.callee?.object, visited),
+    ...callChain(scope, callee?.object, visited),
     ...consumedInputs(scope, node, visited),
   ];
 }
@@ -138,16 +143,17 @@ function promiseCall(
       /^\.(?:resolve|reject|all|allSettled|race|any)$/u.test(suffix)
     );
   }
+  const callee = node.callee === undefined ? undefined : unwrapTransparent(node.callee);
   if (promiseMethod(node) !== undefined) {
-    return promiseExpression(scope, node.callee?.object, seen);
+    return promiseExpression(scope, callee?.object, seen);
   }
   if (nativeAsyncAssertion(resolved)) {
     return true;
   }
   if (binding.kind === "parameter" && suffix === "") {
-    return parameterPromise(scope, node.callee?.name ?? "");
+    return parameterPromise(scope, callee?.name ?? "");
   }
-  return asyncFunction(scope, node.callee);
+  return asyncFunction(scope, callee);
 }
 
 function parameterPromise(scope: Scope.Scope, name: string): boolean {
@@ -168,11 +174,15 @@ function asyncFunction(
   if (node === undefined || seen.has(node)) {
     return false;
   }
+  const visited = new Set(seen).add(node);
+  const expression = transparentExpression(node);
+  if (expression !== undefined) {
+    return asyncFunction(scope, expression, visited);
+  }
   if (node.type === "Identifier" && node.name !== undefined) {
     const declaration = bindingValue(scope, node.name);
     return (
-      declaration !== undefined &&
-      asyncFunction(declaration.scope, declaration.value, new Set(seen).add(node))
+      declaration !== undefined && asyncFunction(declaration.scope, declaration.value, visited)
     );
   }
   return node.async === true;
@@ -227,43 +237,55 @@ function nativeAsyncAssertion({ binding, suffix }: ReturnType<typeof calleeBindi
   }
   return (
     (["rejects", "doesNotReject"].includes(binding.name) && suffix === "") ||
-    (["default", "*"].includes(binding.name) &&
-      /^\.(?:strict\.)?(?:rejects|doesNotReject)$/u.test(suffix))
+    (["default", "*", "strict"].includes(binding.name) &&
+      /^(?:\.strict)*\.(?:rejects|doesNotReject)$/u.test(suffix))
   );
 }
 
-function promiseMethod(node: PromiseView): string | undefined {
-  const callee = node.callee;
-  const name = callee?.computed === true ? callee.property?.value : callee?.property?.name;
-  return callee?.type === "MemberExpression" &&
-    typeof name === "string" &&
-    ["then", "catch", "finally"].includes(name)
-    ? name
-    : undefined;
+export function promiseMethod(node: PromiseView): PromiseMethod | undefined {
+  const callee = node.callee === undefined ? undefined : unwrapTransparent(node.callee);
+  if (callee?.type !== "MemberExpression") {
+    return undefined;
+  }
+  const name = staticPropertyName(callee.property, callee.computed === true);
+  return name === "then" || name === "catch" || name === "finally" ? name : undefined;
 }
 
-export function promiseCallbacks(scope: Scope.Scope, node: PromiseView): readonly number[] {
-  const method = promiseMethod(node);
-  if (method === undefined || !promiseExpression(scope, node.callee?.object)) {
+export function promiseHandlerCallbacks(
+  method: PromiseMethod | undefined,
+  callbacks: ReadonlyMap<number, number>,
+): readonly number[] {
+  if (method === undefined) {
     return [];
   }
-  const callbacks = callbackTargets(scope, node.arguments ?? []);
   return (method === "then" ? [0, 1] : [0]).flatMap((index) => {
     const target = callbacks.get(index);
     return target === undefined ? [] : [target];
   });
 }
 
-export function promiseSources(scope: Scope.Scope, node: PromiseView): readonly number[] {
+export function promiseCallbacks(scope: Scope.Scope, node: PromiseView): readonly number[] {
+  const method = promiseMethod(node);
+  const callee = node.callee === undefined ? undefined : unwrapTransparent(node.callee);
+  if (method === undefined || !promiseExpression(scope, callee?.object)) {
+    return [];
+  }
+  return promiseHandlerCallbacks(method, callbackTargets(scope, node.arguments ?? []));
+}
+
+export function promiseSources(scope: Scope.Scope, node: PromiseView): readonly PromiseSource[] {
   if (promiseMethod(node) === undefined) {
     return [];
   }
-  return callChain(scope, node.callee?.object).flatMap((call) => {
+  const callee = node.callee === undefined ? undefined : unwrapTransparent(node.callee);
+  return callChain(scope, callee?.object).flatMap((call) => {
     const target =
       call.node.callee === undefined
         ? undefined
         : calleeBinding(call.scope, call.node.callee).binding.target;
-    return target === undefined ? [] : [target];
+    return target === undefined
+      ? []
+      : [{ target, callbacks: callbackTargets(call.scope, call.node.arguments ?? []) }];
   });
 }
 
@@ -296,13 +318,17 @@ export function rejectionHandlers(
   nodes: readonly ControlView[],
 ): readonly number[] {
   return nodes.flatMap((node) => {
-    if (node.type !== "CallExpression" || node.callee?.type !== "MemberExpression") {
+    if (node.type !== "CallExpression" || node.callee === undefined) {
       return [];
     }
-    const method = calleeBinding(scope, node.callee).suffix;
+    const callee = unwrapTransparent(node.callee);
+    if (callee.type !== "MemberExpression") {
+      return [];
+    }
+    const method = calleeBinding(scope, callee).suffix;
     const index = rejectionIndex(method);
     const handler = node.arguments?.[index];
-    if (index < 0 || absentHandler(handler)) {
+    if (index < 0 || absentHandler(scope, handler)) {
       return [];
     }
     return [callbackTargets(scope, node.arguments ?? []).get(index) ?? -1];
@@ -316,8 +342,57 @@ function rejectionIndex(method: string): number {
   return method.endsWith(".then") ? 1 : -1;
 }
 
-function absentHandler(handler: ControlView | undefined): boolean {
-  return handler === undefined || handler.value === null || handler.name === "undefined";
+function absentIdentifier(
+  scope: Scope.Scope,
+  name: string,
+  visited: ReadonlySet<unknown>,
+): boolean {
+  if (name === "undefined" && isUnshadowedGlobal(scope, "undefined")) {
+    return true;
+  }
+  const declaration = bindingValue(scope, name);
+  return declaration !== undefined && absentHandler(declaration.scope, declaration.value, visited);
+}
+
+function absentVoid(
+  scope: Scope.Scope,
+  argument: ControlView | null | undefined,
+  visited: ReadonlySet<unknown>,
+): boolean {
+  if (argument === null || argument === undefined) {
+    return false;
+  }
+  const target: ControlView = unwrapTransparent(argument);
+  return target.type === "Literal" || absentHandler(scope, target, visited);
+}
+
+function absentHandler(
+  scope: Scope.Scope,
+  handler: ControlView | undefined,
+  seen: ReadonlySet<unknown> = new Set(),
+): boolean {
+  if (handler === undefined) {
+    return true;
+  }
+  if (seen.has(handler)) {
+    return false;
+  }
+  const visited = new Set(seen).add(handler);
+  const expression = transparentExpression(handler);
+  if (expression !== undefined) {
+    return absentHandler(scope, expression, visited);
+  }
+  if (handler.type === "Literal" && handler.value === null) {
+    return true;
+  }
+  if (handler.type === "UnaryExpression" && handler.operator === "void") {
+    return absentVoid(scope, handler.argument, visited);
+  }
+  return (
+    handler.type === "Identifier" &&
+    handler.name !== undefined &&
+    absentIdentifier(scope, handler.name, visited)
+  );
 }
 
 export function parallelTarget(
@@ -342,13 +417,19 @@ function mappedTarget(
   context: Rule.RuleContext,
   input: ControlView | undefined,
 ): number | undefined {
+  if (input === undefined) {
+    return;
+  }
+  const target: ControlView = unwrapTransparent(input);
+  const callee: ControlView | undefined =
+    target.callee === undefined ? undefined : unwrapTransparent(target.callee);
   if (
-    input?.type !== "CallExpression" ||
-    input.callee?.type !== "MemberExpression" ||
-    input.callee.property?.name !== "map" ||
-    !nonemptyLiteral(scope, context, input.callee.object)
+    target.type !== "CallExpression" ||
+    callee?.type !== "MemberExpression" ||
+    staticPropertyName(callee.property, callee.computed === true) !== "map" ||
+    !nonemptyLiteral(scope, context, callee.object)
   ) {
     return;
   }
-  return callbackTargets(scope, input.arguments ?? []).get(0);
+  return callbackTargets(scope, target.arguments ?? []).get(0);
 }

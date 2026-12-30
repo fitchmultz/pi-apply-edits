@@ -9,18 +9,41 @@ export interface ExpressionView {
   readonly property?: ExpressionView;
   readonly computed?: boolean;
   readonly value?: unknown;
+  readonly expression?: ExpressionView | boolean | undefined;
+  readonly expressions?: readonly ExpressionView[] | undefined;
+  readonly quasis?:
+    | readonly { readonly value?: { readonly cooked?: string | null | undefined } }[]
+    | undefined;
 }
 
-export function calleeBinding(
+type InternalBinding =
+  | CallBinding
+  | { readonly kind: "global"; readonly name: "globalThis"; readonly member?: string | undefined };
+
+function normalizeGlobalBinding(
+  binding: InternalBinding,
+  suffix: string,
+): { readonly binding: InternalBinding; readonly suffix: string } {
+  if (binding.kind !== "global") {
+    return { binding, suffix };
+  }
+  const match = /^(?:\.globalThis)*\.Promise(\..*)?$/u.exec(suffix);
+  if (match !== null) {
+    return { binding: { kind: "native", name: "Promise" }, suffix: match[1] ?? "" };
+  }
+  return { binding, suffix };
+}
+
+function resolveCalleeBinding(
   scope: Scope.Scope,
   input: ExpressionView,
   seen: ReadonlySet<unknown> = new Set(),
-): { readonly binding: CallBinding; readonly suffix: string } {
+): { readonly binding: InternalBinding; readonly suffix: string } {
   const { callee, members } = calleeParts(input);
   if (callee === undefined) {
     return { binding: { kind: "unknown", name: "" }, suffix: "" };
   }
-  const binding: CallBinding =
+  const binding: InternalBinding =
     callee.type === "Identifier" && callee.name !== undefined
       ? findBinding(scope, callee.name, seen)
       : ({
@@ -28,33 +51,82 @@ export function calleeBinding(
           name: "",
           target: functionTarget(scope, callee),
         } satisfies CallBinding);
-  return {
-    binding,
-    suffix: (binding.member ?? "") + (members.length > 0 ? `.${members.join(".")}` : ""),
-  };
+  const suffix = (binding.member ?? "") + (members.length > 0 ? `.${members.join(".")}` : "");
+  return normalizeGlobalBinding(binding, suffix);
+}
+
+export function calleeBinding(
+  scope: Scope.Scope,
+  input: ExpressionView,
+  seen: ReadonlySet<unknown> = new Set(),
+): { readonly binding: CallBinding; readonly suffix: string } {
+  const resolved = resolveCalleeBinding(scope, input, seen);
+  if (resolved.binding.kind === "global") {
+    return {
+      binding: { kind: "unknown", name: resolved.binding.name },
+      suffix: resolved.suffix,
+    };
+  }
+  return { binding: resolved.binding, suffix: resolved.suffix };
+}
+
+export function unwrapTransparent(node: ExpressionView): ExpressionView {
+  let current = node;
+  let next = transparentExpression(current);
+  while (next !== undefined) {
+    current = next;
+    next = transparentExpression(current);
+  }
+  return current;
+}
+
+function validMemberName(name: string | undefined): string | undefined {
+  return name !== undefined && name.length > 0 && !name.includes(".") ? name : undefined;
+}
+
+function staticTemplateText(node: ExpressionView): string | undefined {
+  if (node.type !== "TemplateLiteral" || (node.expressions?.length ?? 0) !== 0) {
+    return undefined;
+  }
+  const cooked = node.quasis?.[0]?.value?.cooked;
+  return typeof cooked === "string" ? validMemberName(cooked) : undefined;
+}
+
+export function staticPropertyName(
+  node: ExpressionView | undefined,
+  computed = false,
+): string | undefined {
+  if (node === undefined) {
+    return undefined;
+  }
+  const target = computed ? unwrapTransparent(node) : node;
+  if (!computed && target.type === "Identifier") {
+    return validMemberName(target.name);
+  }
+  if (target.type === "Literal" && typeof target.value === "string") {
+    return validMemberName(target.value);
+  }
+  return staticTemplateText(target);
 }
 
 function calleeParts(input: ExpressionView): {
   readonly callee?: ExpressionView;
   readonly members: readonly string[];
 } {
-  let callee = input;
+  let callee = unwrapTransparent(input);
   const members: string[] = [];
   while (callee.type === "MemberExpression") {
-    const member = callee.property;
-    const name = callee.computed === true ? member?.value : member?.name;
-    if (typeof name !== "string" || callee.object === undefined) {
+    const name = staticPropertyName(callee.property, callee.computed === true);
+    if (name === undefined || callee.object === undefined) {
       return { members };
     }
     members.unshift(name);
-    callee = callee.object;
+    callee = unwrapTransparent(callee.object);
   }
   return { callee, members };
 }
 
-export function transparentExpression(
-  node: ExpressionView & { readonly expression?: ExpressionView | boolean | undefined },
-): ExpressionView | undefined {
+export function transparentExpression(node: ExpressionView): ExpressionView | undefined {
   return [
     "TSAsExpression",
     "TSSatisfiesExpression",
@@ -66,10 +138,7 @@ export function transparentExpression(
     : undefined;
 }
 
-export function functionTarget(
-  scope: Scope.Scope,
-  node: ExpressionView & { readonly expression?: ExpressionView | boolean | undefined },
-): number | undefined {
+export function functionTarget(scope: Scope.Scope, node: ExpressionView): number | undefined {
   const expression = transparentExpression(node);
   if (expression !== undefined) {
     return functionTarget(scope, expression);
@@ -78,9 +147,40 @@ export function functionTarget(
     return node.range?.[0];
   }
   if (node.type === "Identifier" && node.name !== undefined) {
-    return findBinding(scope, node.name).target;
+    const binding = findBinding(scope, node.name);
+    return binding.kind === "global" ? undefined : binding.target;
   }
   return;
+}
+
+function isValueDefinition(definition: {
+  readonly type: string;
+  readonly node: { readonly type: string };
+}): boolean {
+  return definition.type !== "Type" && definition.node.type !== "TSDeclareFunction";
+}
+
+function uniqueDefinition(variable: Scope.Variable | undefined): Scope.Definition | undefined {
+  if (variable === undefined) {
+    return undefined;
+  }
+  const definitions = variable.defs.filter((definition) => isValueDefinition(definition));
+  return definitions.length === 1 ? definitions[0] : undefined;
+}
+
+export function isUnshadowedGlobal(initial: Scope.Scope, name: string): boolean {
+  let scope: Scope.Scope | null = initial;
+  while (scope !== null) {
+    const variable = scope.set.get(name);
+    if (variable !== undefined) {
+      return (
+        variable.defs.length === 0 &&
+        !variable.references.some((reference) => reference.isWrite() && !reference.init)
+      );
+    }
+    scope = scope.upper;
+  }
+  return true;
 }
 
 interface VariableView extends ExpressionView {
@@ -110,9 +210,11 @@ function declarationValue(
   scope: Scope.Scope,
   name: string,
 ): { readonly scope: Scope.Scope; readonly value: ExpressionView } | undefined {
-  const definition = scope.set.get(name)?.defs.at(0);
+  const definition = uniqueDefinition(scope.set.get(name));
   if (definition?.type === "Variable") {
-    return definition.node.init === null || definition.node.init === undefined
+    return definition.node.id.type !== "Identifier" ||
+      definition.node.init === null ||
+      definition.node.init === undefined
       ? undefined
       : { scope, value: definition.node.init };
   }
@@ -158,11 +260,21 @@ function importName(node: ImportView): string {
   );
 }
 
+function globalBinding(name: string): InternalBinding {
+  if (name === "Promise") {
+    return { kind: "native", name };
+  }
+  if (name === "globalThis") {
+    return { kind: "global", name };
+  }
+  return { kind: "unknown", name };
+}
+
 function findBinding(
   initial: Scope.Scope,
   name: string,
   seen: ReadonlySet<unknown> = new Set(),
-): CallBinding {
+): InternalBinding {
   let scope: Scope.Scope | null = initial;
   while (scope !== null) {
     const variable = scope.set.get(name);
@@ -178,22 +290,22 @@ function findBinding(
     }
     return variableBinding(scope, name, seen);
   }
-  return { kind: name === "Promise" ? "native" : "unknown", name };
+  return globalBinding(name);
 }
 
 function variableBinding(
   scope: Scope.Scope,
   name: string,
   seen: ReadonlySet<unknown>,
-): CallBinding {
+): InternalBinding {
   const variable = scope.set.get(name);
   if (variable === undefined) {
     return { kind: "unknown", name };
   }
-  const definition = variable.defs.at(0);
-  if (definition === undefined && name === "Promise") {
-    return { kind: "native", name };
+  if (variable.defs.length === 0) {
+    return globalBinding(name);
   }
+  const definition = uniqueDefinition(variable);
   const visited = new Set(seen);
   visited.add(variable);
   if (
@@ -201,17 +313,22 @@ function variableBinding(
     definition.node.init !== null &&
     definition.node.init !== undefined
   ) {
-    const init = definition.node.init;
+    const member = patternMember(definition.node.id, name);
+    if (member === undefined) {
+      return { kind: "unknown", name };
+    }
+    const init = unwrapTransparent(definition.node.init);
     if (init.type === "Identifier" || init.type === "MemberExpression") {
-      const result = calleeBinding(variable.scope, init, visited);
-      return { ...result.binding, member: result.suffix + patternMember(definition.node.id, name) };
+      const result = resolveCalleeBinding(variable.scope, init, visited);
+      const normalized = normalizeGlobalBinding(result.binding, result.suffix + member);
+      return { ...normalized.binding, member: normalized.suffix };
     }
   }
   return declaredBinding(variable.scope, name);
 }
 
 function declaredBinding(scope: Scope.Scope, name: string): CallBinding {
-  const definition = scope.set.get(name)?.defs.at(0);
+  const definition = uniqueDefinition(scope.set.get(name));
   if (definition === undefined) {
     return { kind: "unknown", name };
   }
@@ -228,7 +345,14 @@ function declaredBinding(scope: Scope.Scope, name: string): CallBinding {
     case "FunctionName":
       return { kind: "function", name, target: definition.node.range?.[0] };
     case "Variable":
-      return { kind: "function", name, target: variableTarget(scope, definition.node) };
+      return {
+        kind: "function",
+        name,
+        target:
+          definition.node.id.type === "Identifier"
+            ? variableTarget(scope, definition.node)
+            : undefined,
+      };
     case "Parameter":
       return parameterBinding(name, definition.node, definition.name);
     case "CatchClause":
@@ -244,6 +368,7 @@ interface ParameterOwner extends ExpressionView {
   readonly params: readonly ExpressionView[];
 }
 interface PatternView extends ExpressionView {
+  readonly left?: PatternView | undefined;
   readonly properties?: readonly {
     readonly type: string;
     readonly computed?: boolean;
@@ -252,11 +377,30 @@ interface PatternView extends ExpressionView {
   }[];
 }
 
-function patternMember(pattern: PatternView, name: string): string {
+function patternMember(pattern: PatternView, name: string): string | undefined {
+  if (pattern.type === "Identifier") {
+    return pattern.name === name ? "" : undefined;
+  }
+  if (pattern.type !== "ObjectPattern") {
+    return undefined;
+  }
   const property = pattern.properties?.find(
-    (entry) => entry.type === "Property" && entry.computed !== true && entry.value?.name === name,
+    (entry) =>
+      entry.type === "Property" && entry.value?.type === "Identifier" && entry.value.name === name,
   );
-  return property?.key?.name === undefined ? "" : `.${property.key.name}`;
+  if (property === undefined) {
+    return undefined;
+  }
+  const key = staticPropertyName(property.key, property.computed === true);
+  return key === undefined ? undefined : `.${key}`;
+}
+
+function unwrapParameterPattern(pattern: PatternView, rangeStart: number): PatternView {
+  return pattern.type === "AssignmentPattern" &&
+    pattern.left?.type === "Identifier" &&
+    pattern.left.range?.[0] === rangeStart
+    ? pattern.left
+    : pattern;
 }
 
 function parameterBinding(
@@ -272,16 +416,38 @@ function parameterBinding(
     (entry) =>
       entry.range !== undefined && range[0] >= entry.range[0] && range[1] <= entry.range[1],
   );
-  const pattern: PatternView | undefined = node.params.at(parameter);
-  const property = pattern?.properties?.find(
+  if (parameter < 0) {
+    return { kind: "unknown", name };
+  }
+  const rawPattern: PatternView | undefined = node.params.at(parameter);
+  if (rawPattern === undefined) {
+    return { kind: "unknown", name };
+  }
+  const pattern = unwrapParameterPattern(rawPattern, range[0]);
+  if (pattern.type === "Identifier") {
+    return { kind: "parameter", name, owner: node.range?.[0], parameter, member: undefined };
+  }
+  if (pattern.type !== "ObjectPattern") {
+    return { kind: "unknown", name };
+  }
+  const property = pattern.properties?.find(
     (entry) =>
-      entry.type === "Property" && entry.computed !== true && entry.value?.range?.[0] === range[0],
+      entry.type === "Property" &&
+      entry.value?.type === "Identifier" &&
+      entry.value.range?.[0] === range[0],
   );
+  const key =
+    property === undefined
+      ? undefined
+      : staticPropertyName(property.key, property.computed === true);
+  if (key === undefined) {
+    return { kind: "unknown", name };
+  }
   return {
     kind: "parameter",
     name,
     owner: node.range?.[0],
     parameter,
-    member: property?.key?.name === undefined ? undefined : `.${property.key.name}`,
+    member: `.${key}`,
   };
 }

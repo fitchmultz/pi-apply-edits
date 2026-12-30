@@ -1,5 +1,10 @@
 import type { Rule, Scope } from "eslint";
-import { bindingValue, transparentExpression, type ExpressionView } from "./node-test-bindings.ts";
+import {
+  bindingValue,
+  isUnshadowedGlobal,
+  transparentExpression,
+  type ExpressionView,
+} from "./node-test-bindings.ts";
 import { referencesSafe } from "./node-test-arrays.ts";
 import {
   assertionCall,
@@ -231,7 +236,7 @@ function conditionalControl(
   offset: number,
 ): ConditionalControl | undefined {
   if (node.type === "IfStatement") {
-    return ifControl(node, source, offset);
+    return ifControl(scope, node, source, offset);
   }
   if (node.type === "SwitchStatement") {
     return switchControl(node);
@@ -282,11 +287,16 @@ function contains(
 ): boolean {
   return outer !== undefined && inner[0] >= outer[0] && inner[1] <= outer[1];
 }
-function ifControl(node: ControlView, source: string, offset: number): ConditionalControl {
+function ifControl(
+  scope: Scope.Scope,
+  node: ControlView,
+  source: string,
+  offset: number,
+): ConditionalControl {
   const consequent = branchRange(node.consequent)?.[0];
   const alternate = node.alternate?.range?.[0];
 
-  const compared = comparison(node, source, offset);
+  const compared = comparison(scope, node, source, offset);
   return {
     parts: [consequent, alternate].filter((part): part is number => part !== undefined),
     exhaustive: consequent !== undefined && alternate !== undefined,
@@ -300,6 +310,7 @@ function branchRange(node: ControlView["consequent"]): readonly [number, number]
 }
 
 function comparison(
+  scope: Scope.Scope,
   node: ControlView,
   source: string,
   offset: number,
@@ -311,15 +322,15 @@ function comparison(
   if (offset >= (node.alternate?.range?.[0] ?? Infinity)) {
     return;
   }
-  return comparedValues(test, source);
+  return comparedValues(scope, test, source);
 }
 
-function isPrimitiveLiteral(node: ExpressionView | undefined): boolean {
+function isPrimitiveLiteral(scope: Scope.Scope, node: ExpressionView | undefined): boolean {
   if (node === undefined) {
     return false;
   }
   if (node.type === "Identifier") {
-    return node.name === "undefined";
+    return node.name === "undefined" && isUnshadowedGlobal(scope, "undefined");
   }
   if (node.type !== "Literal") {
     return false;
@@ -331,11 +342,15 @@ function isPrimitiveLiteral(node: ExpressionView | undefined): boolean {
   );
 }
 
-function comparedValues(test: ControlView, source: string): readonly [string, string] | undefined {
+function comparedValues(
+  scope: Scope.Scope,
+  test: ControlView,
+  source: string,
+): readonly [string, string] | undefined {
   if (
     !stableOperand(test.left) ||
     !stableOperand(test.right) ||
-    (!isPrimitiveLiteral(test.left) && !isPrimitiveLiteral(test.right))
+    (!isPrimitiveLiteral(scope, test.left) && !isPrimitiveLiteral(scope, test.right))
   ) {
     return;
   }

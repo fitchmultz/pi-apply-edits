@@ -8,12 +8,13 @@ import {
   normalizedFlow,
   ownedFunctions,
 } from "./node-test-ownership.ts";
-import { calleeBinding, callbackTargets } from "./node-test-bindings.ts";
+import { calleeBinding, callbackTargets, staticPropertyName } from "./node-test-bindings.ts";
 import {
   callChain,
   parallelTarget,
   promiseCallbacks,
   promiseExpression,
+  promiseMethod,
   promiseReturnFacts,
   promiseSources,
   rejectionHandlers,
@@ -81,6 +82,7 @@ export class NodeTestCollector {
   private readonly frames: FrameState[] = [];
   private readonly stack: FrameState[] = [];
   private readonly registrations: Registration[] = [];
+  private readonly pendingCalls = new Set<number>();
   private readonly wrappers: readonly TestWrapper[];
 
   constructor(context: Rule.RuleContext) {
@@ -112,8 +114,16 @@ export class NodeTestCollector {
       "ArrowFunctionExpression:exit": this.consumeArrow,
       "Program:exit": this.report,
       "BlockStatement:exit": this.regionEnd,
+      "ExpressionStatement:exit": this.regionEnd,
       "IfStatement:exit": this.regionEnd,
+      "TryStatement:exit": this.regionEnd,
+      "SwitchStatement:exit": this.regionEnd,
       "SwitchCase:exit": this.regionEnd,
+      "ForInStatement:exit": this.regionEnd,
+      "ForStatement:exit": this.regionEnd,
+      "WhileStatement:exit": this.regionEnd,
+      "DoWhileStatement:exit": this.regionEnd,
+      "LabeledStatement:exit": this.regionEnd,
       "CallExpression:exit": this.regionEnd,
       "ForOfStatement:exit": this.loopEnd,
       ReturnStatement: this.returnSite,
@@ -243,6 +253,7 @@ export class NodeTestCollector {
   };
 
   private readonly loopEnd = (node: ESTree.ForOfStatement): void => {
+    this.regionEnd(node);
     const frame = this.stack.at(-1);
     const body = node.body.range;
     if (
@@ -293,6 +304,7 @@ export class NodeTestCollector {
       callbacks,
       collection: {
         kind: "call",
+        promiseMethod: promiseMethod(node),
         promiseCallbacks: promiseCallbacks(scope, node),
         promiseSources: promiseSources(scope, node),
         deferred: savedPromise(scope, node, local),
@@ -308,13 +320,18 @@ export class NodeTestCollector {
     for (const id of frame.active) {
       frame.segments.get(id)?.events.push(event);
     }
+    const lastCallback = callbacks.get(node.arguments.length - 1);
+    const pending =
+      callbacks.size === 0 && pendingRegistration(node, resolved.suffix, lastCallback);
+    if (pending) {
+      this.pendingCalls.add(event.offset);
+    }
     if (testCall(binding, resolved.suffix)) {
-      const target = callbacks.get(node.arguments.length - 1);
-      if (!pendingRegistration(node, resolved.suffix, target)) {
+      if (!pending) {
         this.registrations.push({
           offset: event.offset,
           line: event.line,
-          target,
+          target: lastCallback,
         });
       }
     }
@@ -333,6 +350,7 @@ export class NodeTestCollector {
     const scope = this.context.sourceCode.getScope(node);
     this.returnFacts(scope, node.argument ?? undefined);
     this.consumeValue(scope, node.argument, this.context.sourceCode.getAncestors(node), node.range);
+    this.regionEnd(node);
   };
 
   private readonly consumeArrow: NonNullable<Rule.RuleListener["ArrowFunctionExpression"]> = (
@@ -455,6 +473,9 @@ export class NodeTestCollector {
           continue;
         }
         registered.add(event.offset);
+        if (this.pendingCalls.has(event.offset)) {
+          continue;
+        }
         const target = [...event.callbacks.values()].at(-1);
         this.registrations.push({ offset: event.offset, line: event.line, target });
         if (target !== undefined) {
@@ -534,6 +555,7 @@ interface ObjectExpressionNode extends ControlView {
 
 interface PropertyNode extends ControlView {
   readonly type: "Property";
+  readonly kind?: string | undefined;
   readonly key?: ControlView | undefined;
   readonly value?: ControlView | undefined;
 }
@@ -546,26 +568,31 @@ function isPropertyNode(node: ControlView): node is PropertyNode {
   return node.type === "Property";
 }
 
-function propertyKeyName(key: ControlView | undefined): string | undefined {
-  if (key?.type === "Identifier") {
-    return key.name;
-  }
-  return typeof key?.value === "string" ? key.value : undefined;
-}
-
-function pendingProperty(property: ControlView): boolean {
-  if (!isPropertyNode(property) || property.computed === true) {
-    return false;
-  }
-  const name = propertyKeyName(property.key);
-  if (name !== "skip" && name !== "todo") {
-    return false;
-  }
-  const value = property.value;
+function isTruthyPendingValue(value: ControlView | undefined): boolean {
   return (
     value?.type === "Literal" &&
     (value.value === true || (typeof value.value === "string" && value.value.length > 0))
   );
+}
+
+function pendingOptionsObject(object: ObjectExpressionNode): boolean {
+  let skip = false;
+  let todo = false;
+  for (const entry of object.properties ?? []) {
+    if (!isPropertyNode(entry) || entry.kind === "get" || entry.kind === "set") {
+      return false;
+    }
+    const name = staticPropertyName(entry.key, entry.computed === true);
+    if (name === undefined) {
+      return false;
+    }
+    if (name === "skip") {
+      skip = isTruthyPendingValue(entry.value);
+    } else if (name === "todo") {
+      todo = isTruthyPendingValue(entry.value);
+    }
+  }
+  return skip || todo;
 }
 
 function pendingRegistration(
@@ -576,12 +603,14 @@ function pendingRegistration(
   if (target !== undefined) {
     return false;
   }
+  const args = node.arguments ?? [];
+  if (args.some((argument) => argument.type === "SpreadElement")) {
+    return false;
+  }
   if (suffix.endsWith(".todo") || suffix.endsWith(".skip")) {
     return true;
   }
-  return (node.arguments ?? []).some(
-    (argument) => isObjectExpression(argument) && (argument.properties ?? []).some(pendingProperty),
-  );
+  return args.some((argument) => isObjectExpression(argument) && pendingOptionsObject(argument));
 }
 
 const loopStatementTypes = new Set([
