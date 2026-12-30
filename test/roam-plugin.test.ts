@@ -93,7 +93,6 @@ import {
 } from "../roam/card-words.ts";
 import type {
   APPLY_EDITS_CARDS as ApplyEditsCards,
-  DiffGutter as DiffGutterComponent,
   effectiveShownLines as EffectiveShownLinesFn,
   mergeDiffColors as MergeDiffColorsFn,
   sideShown as SideShownFn,
@@ -3452,7 +3451,6 @@ nodeTest(
 
 interface CompiledCardsModule {
   readonly APPLY_EDITS_CARDS: typeof ApplyEditsCards;
-  readonly DiffGutter: typeof DiffGutterComponent;
   readonly effectiveShownLines: typeof EffectiveShownLinesFn;
   readonly sideShown: typeof SideShownFn;
   readonly mergeDiffColors: typeof MergeDiffColorsFn;
@@ -3473,7 +3471,6 @@ function isCompiledCardsModule(value: unknown): value is CompiledCardsModule {
     Array.isArray(value.cardTrace.messages) &&
     Array.isArray(value.cardTrace.colors) &&
     Array.isArray(value.cardTrace.memo) &&
-    typeof value.DiffGutter === "function" &&
     typeof value.effectiveShownLines === "function" &&
     typeof value.sideShown === "function" &&
     typeof value.mergeDiffColors === "function"
@@ -3604,38 +3601,37 @@ async function loadCompiledCardsModule(t: nodeTest.TestContext): Promise<Compile
 }
 
 nodeTest(
-  "DiffGutter wraps sign+pad and lineNumber inside one inline span within lineLink button (#089)",
+  "the transcript diff gutter wraps sign, padding, and number together in each lineLink (#089)",
   async (t) => {
-    const { DiffGutter } = await loadCompiledCardsModule(t);
-
-    const contextMarkup = renderToStaticMarkup(
-      createElement(DiffGutter, {
-        sign: " ",
-        line: 7,
-        oldLine: 7,
-        lineWidth: 2,
-        file: "src/a.ts",
-        linkLines: true,
-      }),
+    const cards = await loadCompiledCardsModule(t);
+    const markup = renderCardDetail(
+      cards,
+      makeToolCall(
+        "apply_patch",
+        {},
+        {
+          details: {
+            files: [
+              {
+                path: "src/a.ts",
+                operation: "patch",
+                status: "applied",
+                diff: "@@ -7,5 +7,6 @@\n seven\n eight\n nine\n ten\n eleven\n+twelve",
+              },
+            ],
+          },
+        },
+      ),
     );
-    assert.equal(
-      contextMarkup,
-      '<span class="gutter"><button aria-label="Open line 7" class="lineLink" data-apply-edits-line="7" type="button"><span>  <span class="lineNumber">7</span></span></button></span>',
+    assert.ok(
+      markup.includes(
+        '<span class="gutter"><button aria-label="Open line 7" class="lineLink" data-apply-edits-line="7" type="button"><span>  <span class="lineNumber">7</span></span></button></span>',
+      ),
     );
-
-    const addedMarkup = renderToStaticMarkup(
-      createElement(DiffGutter, {
-        sign: "+",
-        line: 12,
-        oldLine: undefined,
-        lineWidth: 2,
-        file: "src/a.ts",
-        linkLines: true,
-      }),
-    );
-    assert.equal(
-      addedMarkup,
-      '<span class="gutter"><button aria-label="Open line 12" class="lineLink" data-apply-edits-line="12" type="button"><span>+<span class="lineNumber">12</span></span></button></span>',
+    assert.ok(
+      markup.includes(
+        '<span class="gutter"><button aria-label="Open line 12" class="lineLink" data-apply-edits-line="12" type="button"><span>+<span class="lineNumber">12</span></span></button></span>',
+      ),
     );
   },
 );
@@ -4641,17 +4637,28 @@ nodeTest(
     assert.doesNotMatch(batch, /data-apply-edits-line=/u);
     assert.deepEqual(cards.cardTrace.links, [rename.moveTo]);
 
-    const zero = renderToStaticMarkup(
-      createElement(cards.DiffGutter, {
-        file: rename.moveTo,
-        sign: "+",
-        line: 0,
-        oldLine: undefined,
-        lineWidth: 1,
-        linkLines: true,
-      }),
+    const zero = renderCardDetail(
+      cards,
+      makeToolCall(
+        "apply_patch",
+        {},
+        {
+          details: {
+            files: [
+              {
+                path: rename.moveTo,
+                operation: "patch",
+                status: "applied",
+                diff: "@@ -0,0 +0,2 @@\n+zero\n+one",
+              },
+            ],
+          },
+        },
+      ),
     );
-    assert.equal(zero, '<span class="gutter">+0</span>');
+    assert.match(zero, /<span class="gutter">\+0<\/span><span class="diffCode">zero/u);
+    assert.doesNotMatch(zero, /data-apply-edits-line="0"/u);
+    assert.match(zero, /data-apply-edits-line="1"/u);
   },
 );
 

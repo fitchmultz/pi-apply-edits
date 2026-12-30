@@ -223,13 +223,6 @@ function WithFileLink({
   return children(useFileLink(file));
 }
 
-interface GutterProps {
-  readonly sign: string;
-  readonly line: number | undefined;
-  readonly oldLine: number | undefined;
-  readonly lineWidth: number;
-}
-
 function GutterLine({
   sign,
   line,
@@ -237,7 +230,14 @@ function GutterLine({
   lineWidth,
   open,
   label,
-}: GutterProps & { readonly open: OpenFile; readonly label: LineLabel }): ReactNode {
+}: {
+  readonly sign: string;
+  readonly line: number | undefined;
+  readonly oldLine: number | undefined;
+  readonly lineWidth: number;
+  readonly open: OpenFile;
+  readonly label: LineLabel;
+}): ReactNode {
   if (sign.length === 0) {
     return null;
   }
@@ -269,18 +269,6 @@ function GutterLine({
       </button>
     </span>
   );
-}
-
-export function DiffGutter({
-  file,
-  linkLines,
-  ...gutter
-}: GutterProps & { readonly file: string; readonly linkLines: boolean }): ReactNode {
-  const { t } = useMessages(messages);
-  const render = (open: OpenFile): ReactNode => (
-    <GutterLine {...gutter} label={(line) => t("openLine", line)} open={open} />
-  );
-  return linkLines ? <WithFileLink file={file}>{render}</WithFileLink> : render(undefined);
 }
 
 function CollapsibleCodeBlock({
