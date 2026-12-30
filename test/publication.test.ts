@@ -23,13 +23,17 @@ import { test as nodeTest, type MockTracker } from "node:test";
 import { writeFiles } from "../src/apply-edits.ts";
 
 import {
+  captureEntrySnapshot,
   captureSnapshot,
   discardPreparedNestedFiles,
+  planEntryMove,
   planNewFile,
   preparePlannedNestedFiles,
+  publishEntryMove,
   publishNewFile,
   publishPreparedNestedFiles,
   publishReplacement,
+  PublicationError,
 } from "../src/file-system.ts";
 
 import { withRacingFileSystem, withRacingEditing } from "./racing.ts";
@@ -1567,67 +1571,65 @@ nodeTest(
 nodeTest(
   "exclusive create removes an incomplete target when writing fails",
   { skip: process.platform === "android" },
-  async () => {
-    await inTemporaryDirectory(async (directory) => {
-      const root = await realpath(directory);
-      const target = join(root, "file");
-      const originalLink = nodeFs.promises.link;
-      const originalOpen = nodeFs.promises.open;
-      const failure = new Error("forced payload write failure");
-      let fallbackStarted = false;
-      let writeStarted = false;
+  async (t) => {
+    for (const content of ["cre", "external"]) {
+      await t.test(content, async () =>
+        inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const target = join(root, "file");
+          const originalOpen = nodeFs.promises.open;
+          const failure = new Error("forced payload write failure");
+          let writeStarted = false;
 
-      await withRacingEditing(
-        (mock) => {
-          mock.method(
-            nodeFs.promises,
-            "link",
-            async (...args: Readonly<Parameters<typeof originalLink>>) => {
-              if (filePath(args[1]) === target) {
-                fallbackStarted = true;
-                throw Object.assign(new Error("forced link refusal"), { code: "EPERM" });
-              }
-              return originalLink(...args);
+          await withRacingEditing(
+            (mock) => {
+              refuseLinkTo(mock, target);
+              mock.method(
+                nodeFs.promises,
+                "open",
+                async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+                  const handle = await originalOpen(...args);
+                  if (args[1] === "wx" && filePath(args[0]) === target) {
+                    mock.method(handle, "writeFile", async () => {
+                      writeStarted = true;
+                      await handle.write(content);
+                      throw failure;
+                    });
+                  }
+                  return handle;
+                },
+              );
+            },
+            async (module) => {
+              const result = await module.writeFiles(
+                { files: [{ path: "file", content: "created\n", mode: "create" }] },
+                root,
+              );
+              assert.match(result.details.error ?? "", /forced payload write failure/);
+              assert.deepEqual(result.details.modifiedFiles, []);
+              assert.deepEqual(
+                result.details.files.map(({ path, status, editsApplied }) => ({
+                  path,
+                  status,
+                  editsApplied,
+                })),
+                [
+                  {
+                    path: target,
+                    status: content === "cre" ? "failed" : "uncertain",
+                    editsApplied: 0,
+                  },
+                ],
+              );
             },
           );
-          mock.method(
-            nodeFs.promises,
-            "open",
-            async (...args: Readonly<Parameters<typeof originalOpen>>) => {
-              const handle = await originalOpen(...args);
-              if (fallbackStarted && args[1] === "wx" && filePath(args[0]) === target) {
-                mock.method(handle, "writeFile", async () => {
-                  writeStarted = true;
-                  throw failure;
-                });
-              }
-              return handle;
-            },
-          );
-        },
-        async (module) => {
-          const result = await module.writeFiles(
-            { files: [{ path: "file", content: "created\n", mode: "create" }] },
-            root,
-          );
-          assert.match(result.details.error ?? "", /forced payload write failure/);
-          assert.deepEqual(result.details.modifiedFiles, []);
-          assert.deepEqual(
-            result.details.files.map(({ path, status, editsApplied }) => ({
-              path,
-              status,
-              editsApplied,
-            })),
-            [{ path: target, status: "failed", editsApplied: 0 }],
-          );
-        },
+
+          assert(writeStarted);
+          assert.equal(await existingText(target), content === "cre" ? null : content);
+          assert.deepEqual(await readdir(root), content === "cre" ? [] : ["file"]);
+        }),
       );
-
-      assert(fallbackStarted);
-      assert(writeStarted);
-      await assert.rejects(lstat(target), /ENOENT/);
-      assert.deepEqual(await readdir(root), []);
-    });
+    }
   },
 );
 
@@ -1643,6 +1645,10 @@ function refuseLinkTo(mock: MockTracker, target: string): void {
       return originalLink(...args);
     },
   );
+}
+
+async function existingText(path: string): Promise<string | null> {
+  return nodeFs.existsSync(path) ? readFile(path, "utf8") : null;
 }
 
 nodeTest(
@@ -2075,6 +2081,7 @@ nodeTest(
       await writeFile(path, "before\n");
       const originalLink = nodeFs.promises.link;
       let foreignRecovery = "";
+      const escaped = join(dirname(path), "escaped");
 
       await withRacingFileSystem(
         (mock) => {
@@ -2085,7 +2092,7 @@ nodeTest(
               await originalLink(...args);
               if (foreignRecovery === "" && filePath(args[0]) === path) {
                 foreignRecovery = filePath(args[1]);
-                await unlink(foreignRecovery);
+                await rename(foreignRecovery, escaped);
                 await writeFile(foreignRecovery, "foreign\n");
               }
               return;
@@ -2097,7 +2104,7 @@ nodeTest(
           assert.ok(snapshot);
           await assert.rejects(
             module.publishReplacement(snapshot, Buffer.from("after\n")),
-            /Recovery path changed after linking:.*No changes were written/,
+            /Recovery path changed after linking:.*No changes were written.*target/s,
           );
         },
       );
@@ -2105,6 +2112,8 @@ nodeTest(
       assert.notEqual(foreignRecovery, "");
       assert.equal(await readFile(path, "utf8"), "before\n");
       assert.equal(await readFile(foreignRecovery, "utf8"), "foreign\n");
+      assert.equal(await readFile(escaped, "utf8"), "before\n");
+      assert.equal((await lstat(path)).nlink, 2);
       assert.deepEqual(
         (await readdir(directory)).filter(
           (name) => name.startsWith(".pi-apply-edits-") && name !== basename(foreignRecovery),
@@ -2124,44 +2133,33 @@ nodeTest(
       await mkdir(parent);
       const input = join(parent, "target.txt");
       const moved = join(directory, "moved");
-      const originalStat = nodeFs.promises.stat;
-      let ancestor = "";
-      let armed = false;
-      let checks = 0;
+      const originalOpen = nodeFs.promises.open;
+      const target = join(await realpath(parent), "target.txt");
+      let movedAfterOpen = false;
 
       await withRacingFileSystem(
         (mock) => {
-          mock.method(nodeFs.promises, "link", async () => {
-            throw Object.assign(new Error("forced"), { code: "EPERM" });
+          refuseLinkTo(mock, target);
+          mock.method(nodeFs.promises, "open", async (...args: Parameters<typeof originalOpen>) => {
+            const handle = await originalOpen(...args);
+            if (filePath(args[0]) === target && args[1] === "wx") {
+              await rename(parent, moved);
+              await mkdir(parent);
+              movedAfterOpen = true;
+            }
+            return handle;
           });
-          mock.method(
-            nodeFs.promises,
-            "stat",
-            async (...args: Readonly<Parameters<typeof originalStat>>) => {
-              const [path] = args;
-              if (armed && filePath(path) === ancestor && ++checks === 3) {
-                await rename(ancestor, moved);
-                await mkdir(ancestor);
-              }
-              return originalStat(...args);
-            },
-          );
         },
         async (module) => {
           const plan = await module.planNewFile(input);
-          ancestor = plan.ancestorPath;
           await assert.rejects(
-            () =>
-              module.publishNewFile(input, Buffer.from("created\n"), undefined, plan, {
-                beforeFilePublish() {
-                  armed = true;
-                },
-              }),
+            module.publishNewFile(input, Buffer.from("created\n"), undefined, plan),
             /Commit status is uncertain/,
           );
         },
       );
 
+      assert.equal(movedAfterOpen, true);
       assert.equal((await readFile(join(moved, "target.txt"))).length, 0);
     });
   },
@@ -2364,7 +2362,7 @@ nodeTest(
               const stats = await originalLstat(...args);
               if (armed && filePath(args[0]) === publishRoot) {
                 publishRootChecks += 1;
-                if (publishRootChecks === 3) {
+                if (publishRootChecks === 4) {
                   armed = false;
                   return new Proxy(stats, {
                     get(value, property, receiver) {
@@ -2403,7 +2401,7 @@ nodeTest(
         },
       );
 
-      assert.equal(publishRootChecks, 3);
+      assert.equal(publishRootChecks, 4);
       assert.equal(await readFile(source, "utf8"), "before\n");
       assert.deepEqual(await readdir(directory), ["source.txt"]);
     });
@@ -2414,12 +2412,13 @@ nodeTest(
   "nested replacement refresh does not adopt changed staged metadata",
   { skip: process.platform === "win32" || process.platform === "android" },
   async (t) => {
-    for (const phase of ["successful move", "failed move"]) {
+    for (const phase of ["successful move", "failed move", "failed with external staged link"]) {
       await t.test(phase, async () => {
         await inTemporaryDirectory(async (directory) => {
           const root = await realpath(directory);
           const source = join(root, "source");
           const target = join(root, "missing", "file");
+          const externalLink = join(root, "external-link");
           await writeFile(source, "original", { mode: 0o600 });
           let stagedPath = "";
           await withRacingFileSystem(
@@ -2438,8 +2437,12 @@ nodeTest(
                     snapshot,
                     hooks: {
                       async beforeCommit() {
-                        if (phase === "failed move") {
-                          await chmod(stagedPath, 0o700);
+                        if (phase !== "successful move") {
+                          if (phase === "failed move") {
+                            await chmod(stagedPath, 0o700);
+                          } else {
+                            await link(stagedPath, externalLink);
+                          }
                           throw new Error("forced move failure");
                         }
                       },
@@ -2453,24 +2456,28 @@ nodeTest(
               stagedPath = join(prepared.staging, "file");
               await assert.rejects(
                 module.publishPreparedNestedFiles(prepared),
-                phase === "failed move"
-                  ? /forced move failure.*Cleanup was incomplete.*Staged create entry changed/s
+                phase !== "successful move"
+                  ? /forced move failure.*Cleanup was incomplete.*Staged create (?:entry|file) changed/s
                   : {
                       message: /Staged create file changed during publication/,
                       modifiedFiles: [target, source],
                     },
               );
-              const remaining = phase === "failed move" ? source : target;
-              const removed = phase === "failed move" ? target : source;
+              const remaining = phase !== "successful move" ? source : target;
+              const removed = phase !== "successful move" ? target : source;
               await assert.rejects(lstat(removed), /ENOENT/);
               assert.equal(
                 await readFile(remaining, "utf8"),
-                phase === "failed move" ? "original" : "edited",
+                phase !== "successful move" ? "original" : "edited",
               );
             },
           );
           assert.equal(await readFile(stagedPath, "utf8"), "edited");
-          assert.equal((await stat(stagedPath)).mode & 0o777, 0o700);
+          const linked = phase === "failed with external staged link";
+          assert.equal(await existingText(externalLink), linked ? "edited" : null);
+          const stagedStats = await lstat(stagedPath);
+          assert.equal(stagedStats.mode & 0o777, linked ? 0o600 : 0o700);
+          assert.equal(stagedStats.nlink, phase === "failed move" ? 1 : 2);
         });
       });
     }
@@ -2509,6 +2516,20 @@ nodeTest(
         source: true,
         target: true,
         candidate: true,
+      },
+      {
+        name: "verified move fails before source deletion",
+        error: /post-move hook refused/,
+        source: true,
+        target: true,
+        candidate: true,
+      },
+      {
+        name: "unpublished candidate escaped",
+        error: /Cleanup was incomplete.*Atomic move candidate is no longer at/s,
+        source: true,
+        target: false,
+        candidate: false,
       },
     ]) {
       await t.test(scenario.name, async () => {
@@ -2562,6 +2583,9 @@ nodeTest(
                         } else if (scenario.name === "candidate hard link") {
                           faulted = true;
                           await link(candidate, extraLink);
+                        } else if (scenario.name === "unpublished candidate escaped") {
+                          faulted = true;
+                          await rename(candidate, extraLink);
                         }
                       });
                     }
@@ -2575,7 +2599,23 @@ nodeTest(
                 assert.ok(entry && snapshot);
                 const { destination: plan } = await module.planEntryMove(entry, target);
                 const prepared = await module.preparePlannedNestedFiles([
-                  { plan, bytes: Buffer.from("edited"), move: { entry, snapshot } },
+                  {
+                    plan,
+                    bytes: Buffer.from("edited"),
+                    move: {
+                      entry,
+                      snapshot,
+                      hooks: {
+                        async afterCommit() {
+                          if (scenario.name === "verified move fails before source deletion") {
+                            faulted = true;
+                            await link(target, candidate);
+                            throw new Error("post-move hook refused");
+                          }
+                        },
+                      },
+                    },
+                  },
                 ]);
                 stagedPath = join(prepared.staging, "file");
                 candidate = join(prepared.container, "move");
@@ -2594,11 +2634,22 @@ nodeTest(
                   error instanceof Error && error.constructor === Error,
                   scenario.name === "candidate chmod" || scenario.name === "candidate hard link",
                 );
+                const targetVerified =
+                  scenario.name === "verified move fails before source deletion";
+                const escaped = scenario.name === "unpublished candidate escaped";
+                const uncertain = scenario.name === "uncertain move";
+                const hasReceipt = targetVerified || escaped || uncertain;
                 assert.deepEqual(
-                  error instanceof Error && "uncertainFiles" in error
-                    ? error.uncertainFiles
-                    : undefined,
-                  scenario.candidate ? [target] : undefined,
+                  error instanceof Error && "uncertainFiles" in error && error.uncertainFiles,
+                  hasReceipt && (uncertain ? [target] : []),
+                );
+                assert.deepEqual(
+                  error instanceof Error && "modifiedFiles" in error && error.modifiedFiles,
+                  hasReceipt && (targetVerified ? [target] : []),
+                );
+                assert.equal(
+                  await existingText(extraLink),
+                  escaped || scenario.name === "candidate hard link" ? "edited" : null,
                 );
               },
               { native: false },
@@ -2654,7 +2705,7 @@ nodeTest(
                 }
                 if (path === publishRoot) {
                   rootChecks += 1;
-                  if (rootChecks === 3) {
+                  if (rootChecks === 4) {
                     return new Proxy(stats, {
                       get(value, property, receiver) {
                         if (property === "ino") {
@@ -2707,7 +2758,7 @@ nodeTest(
           { native: false },
         );
 
-        assert.equal(rootChecks, 3);
+        assert.equal(rootChecks, 4);
         assert.equal(targetChecks, 3);
         assert.equal((await readFile(log, "utf8")).trim(), "--no-clobber");
         assert.equal(await readFile(target, "utf8"), "source\n");
@@ -4001,6 +4052,565 @@ nodeTest(
       );
       assert(moved);
       assert.equal((await stat(join(directory, "first"))).ino, (await stat(escaped)).ino);
+    });
+  },
+);
+nodeTest(
+  "uncertain single create keeps traversal directories used by the caller's path",
+  {
+    skip: process.platform === "android",
+  },
+  async () =>
+    inTemporaryDirectory(async (directory) => {
+      const root = await realpath(directory);
+      const target = join(root, "file");
+      const input = `${root}/traverse/../file`;
+      const originalOpen = nodeFs.promises.open;
+      await withRacingEditing(
+        (mock) => {
+          refuseLinkTo(mock, target);
+          mock.method(nodeFs.promises, "open", async (...args: Parameters<typeof originalOpen>) => {
+            const handle = await originalOpen(...args);
+            if (filePath(args[0]) === target && args[1] === "wx") {
+              mock.method(handle, "sync", () =>
+                Promise.reject(new Error("visible file sync refused")),
+              );
+            }
+            return handle;
+          });
+        },
+        async (module) => {
+          const result = await module.writeFiles(
+            { files: [{ path: input, content: "published", mode: "create" }] },
+            root,
+          );
+          assert.match(result.details.error ?? "", /visible file sync refused/);
+          assert.deepEqual(result.details.modifiedFiles, []);
+          assert.deepEqual(
+            result.details.files.map(({ status }) => status),
+            ["uncertain"],
+          );
+        },
+      );
+      assert.equal(await readFile(input, "utf8"), "published");
+      assert.deepEqual(await readdir(root), ["file", "traverse"]);
+    }),
+);
+
+nodeTest(
+  "nested fallback verifies the copy across hooks and retains pre-write edits or the primary abort",
+  {
+    skip: process.platform === "android",
+  },
+  async (t) => {
+    for (const race of [
+      "no hook",
+      "after hook",
+      "initial edit",
+      "quarantine edit",
+      "abort and bad close",
+    ] as const) {
+      await t.test(race, async () =>
+        inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const target = join(root, "missing", "file");
+          const controller = new AbortController();
+          const originalOpen = nodeFs.promises.open;
+          const originalRename = nodeFs.promises.rename;
+          let reads = 0;
+          await withRacingFileSystem(
+            (mock) => {
+              refuseLinkTo(mock, target);
+              mock.method(
+                nodeFs.promises,
+                "open",
+                async (...args: Parameters<typeof originalOpen>) => {
+                  const handle = await originalOpen(...args);
+                  if (filePath(args[0]) !== target) {
+                    return handle;
+                  }
+                  if (typeof args[1] === "number") {
+                    reads++;
+                  }
+                  if (args[1] !== "wx" || race === "no hook" || race === "after hook") {
+                    return handle;
+                  }
+                  const originalStat = handle.stat.bind(handle);
+                  const close = handle.close.bind(handle);
+                  mock.method(
+                    handle,
+                    "stat",
+                    async (...statArgs: Parameters<typeof originalStat>) => {
+                      const stats = await originalStat(...statArgs);
+                      if (race === "initial edit") {
+                        await writeFile(target, "outside");
+                      }
+                      controller.abort();
+                      return stats;
+                    },
+                  );
+                  mock.method(handle, "close", async () => {
+                    await close();
+                    throw new Error("secondary close failure");
+                  });
+                  return handle;
+                },
+              );
+              mock.method(
+                nodeFs.promises,
+                "rename",
+                async (...args: Parameters<typeof originalRename>) => {
+                  if (filePath(args[0]) === target && race === "quarantine edit") {
+                    await writeFile(target, "outside");
+                  }
+                  await originalRename(...args);
+                },
+              );
+            },
+            async (module) => {
+              const plan = await module.planNewFile(target);
+              const prepared = await module.preparePlannedNestedFiles(
+                [{ plan, bytes: Buffer.from("payload") }],
+                undefined,
+                race === "after hook"
+                  ? { afterFilePublish: () => writeFile(target, "outside") }
+                  : undefined,
+              );
+              const result = await module
+                .publishPreparedNestedFiles(prepared, controller.signal)
+                .then(
+                  (warnings) => ({ message: warnings.join(" "), uncertain: [] }),
+                  (error: unknown) => {
+                    assert(error instanceof Error);
+                    return {
+                      message: error.message,
+                      uncertain: "uncertainFiles" in error ? error.uncertainFiles : [],
+                    };
+                  },
+                );
+              const expected = {
+                "no hook": {
+                  pattern: /exclusive create fallback/,
+                  target: "payload",
+                  reads: 1,
+                  uncertain: [],
+                },
+                "after hook": {
+                  pattern: /Created file changed/,
+                  target: "outside",
+                  reads: 2,
+                  uncertain: [target],
+                },
+                "initial edit": {
+                  pattern: /Created file path changed/,
+                  target: "outside",
+                  reads: 0,
+                  uncertain: [target],
+                },
+                "quarantine edit": {
+                  pattern: /Operation aborted.*Cleanup was incomplete/s,
+                  target: null,
+                  reads: 0,
+                  uncertain: [target],
+                },
+                "abort and bad close": {
+                  pattern: /Operation aborted before file content was committed/,
+                  target: null,
+                  reads: 0,
+                  uncertain: [],
+                },
+              }[race];
+              assert.doesNotMatch(result.message, /secondary close failure/);
+              assert.match(result.message, expected.pattern);
+              assert.deepEqual(result.uncertain, expected.uncertain);
+              assert.equal(await existingText(target), expected.target);
+              const siblings = nodeFs.existsSync(dirname(target))
+                ? await readdir(dirname(target))
+                : [];
+              const quarantine = siblings.find((name) => name.endsWith(".tmpdir"));
+              assert.equal(
+                quarantine === undefined
+                  ? null
+                  : await existingText(join(dirname(target), quarantine, "entry")),
+                race === "quarantine edit" ? "outside" : null,
+              );
+              assert.equal(reads, expected.reads);
+            },
+          );
+        }),
+      );
+    }
+  },
+);
+
+nodeTest(
+  "nested publication refuses missing ownership before reservation and reports vanished reserved directories",
+  async (t) => {
+    for (const race of ["missing identities", "reserved directory moved"] as const) {
+      await t.test(race, async () =>
+        inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const target = join(root, "new", "file");
+          const escaped = join(root, "escaped");
+          const plan = await planNewFile(target);
+          let reserved = false;
+          const prepared = await preparePlannedNestedFiles(
+            [{ plan, bytes: Buffer.from("payload") }],
+            undefined,
+            {
+              async afterRootReserve({ target: reservedRoot }) {
+                reserved = true;
+                if (race === "reserved directory moved") {
+                  await rename(reservedRoot, escaped);
+                  throw new Error("injected reservation failure");
+                }
+              },
+            },
+          );
+          if (race === "missing identities") {
+            prepared.stagedIdentities = undefined;
+          }
+          await assert.rejects(
+            publishPreparedNestedFiles(prepared),
+            race === "missing identities"
+              ? /Staged create identities were not recorded/
+              : /injected reservation failure.*Cleanup was incomplete.*location is uncertain/s,
+          );
+          assert.equal(reserved, race === "reserved directory moved");
+          await assert.rejects(lstat(target), /ENOENT/);
+          assert.deepEqual(
+            await readdir(root),
+            race === "reserved directory moved" ? ["escaped"] : [],
+          );
+        }),
+      );
+    }
+  },
+);
+
+nodeTest(
+  "discard compatibility resets cannot start a second in-flight staging cleanup",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const originalRename = nodeFs.promises.rename;
+      const arrived = Promise.withResolvers<undefined>();
+      const release = Promise.withResolvers<undefined>();
+      let staging = "";
+      let attempts = 0;
+      await withRacingFileSystem(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "rename",
+            async (...args: Parameters<typeof originalRename>) => {
+              if (filePath(args[0]) === staging && ++attempts === 1) {
+                arrived.resolve(undefined);
+                await release.promise;
+              }
+              await originalRename(...args);
+            },
+          );
+        },
+        async () => {
+          const plan = await planNewFile(join(directory, "new", "file"));
+          const prepared = await preparePlannedNestedFiles([
+            { plan, bytes: Buffer.from("payload") },
+          ]);
+          staging = prepared.staging;
+          const first = discardPreparedNestedFiles(prepared);
+          await arrived.promise;
+          prepared.discardAttempted = false;
+          try {
+            assert.equal(prepared.discardAttempted, true);
+            await discardPreparedNestedFiles(prepared);
+          } finally {
+            release.resolve(undefined);
+            await first;
+          }
+          assert.equal(attempts, 1);
+          await assert.rejects(lstat(prepared.container), /ENOENT/);
+        },
+      );
+    });
+  },
+);
+nodeTest(
+  "staging rejects missing expected empty directories and avoids opening substituted files",
+  async (t) => {
+    for (const race of ["empty directory escaped", "same-byte file substituted"] as const) {
+      await t.test(race, async () =>
+        inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const escaped = join(root, "escaped");
+          const destination = `${root}/missing/walk/../file`;
+          const bytes = Buffer.from("payload");
+          const originalOpen = nodeFs.promises.open;
+          const originalLstat = nodeFs.promises.lstat;
+          let newPath = "";
+          let reads = 0;
+          let moved = false;
+          await withRacingFileSystem(
+            (mock) => {
+              mock.method(
+                nodeFs.promises,
+                "lstat",
+                async (...args: Parameters<typeof originalLstat>) => {
+                  if (!moved && filePath(args[0]) === newPath) {
+                    await rename(newPath, escaped);
+                    await writeFile(newPath, bytes);
+                    moved = true;
+                  }
+                  return originalLstat(...args);
+                },
+              );
+              mock.method(
+                nodeFs.promises,
+                "open",
+                async (...args: Parameters<typeof originalOpen>) => {
+                  if (moved && filePath(args[0]) === newPath) {
+                    reads++;
+                  }
+                  return originalOpen(...args);
+                },
+              );
+            },
+            async (module) => {
+              const plan = await module.planNewFile(destination);
+              const preparing = module.preparePlannedNestedFiles([{ plan, bytes }], undefined, {
+                async deferParentSync(path) {
+                  if (race === "empty directory escaped" && basename(path) === "walk") {
+                    await rename(path, escaped);
+                    moved = true;
+                  }
+                },
+                beforeDirectoryPublish({ staging }) {
+                  if (race === "same-byte file substituted") {
+                    newPath = join(staging, "file");
+                  }
+                },
+              });
+              const emptyDirectory = race === "empty directory escaped";
+              await assert.rejects(
+                preparing.then((prepared) => module.publishPreparedNestedFiles(prepared)),
+                emptyDirectory
+                  ? /Staged create tree is incomplete/
+                  : /Staged create file changed before publish/,
+              );
+              assert.equal((await lstat(escaped)).isDirectory(), emptyDirectory);
+              assert.equal(await existingText(newPath), emptyDirectory ? null : "payload");
+              assert.equal(
+                emptyDirectory ? null : await readFile(escaped, "utf8"),
+                emptyDirectory ? null : "payload",
+              );
+              assert.equal(reads, 0);
+              assert.equal(moved, true);
+              await assert.rejects(lstat(join(root, "missing")), /ENOENT/);
+            },
+          );
+        }),
+      );
+    }
+  },
+);
+
+nodeTest(
+  "nested move uses the reserved traversal directory without trying to create it again",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const root = await realpath(directory);
+      const source = join(root, "source");
+      const walk = join(root, "new", "walk");
+      const target = join(root, "new", "file");
+      const originalMkdir = nodeFs.promises.mkdir;
+      const originalOpen = nodeFs.promises.open;
+      await writeFile(source, "original");
+      let reservations = 0;
+      let bodyReads = 0;
+      await withRacingFileSystem(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "mkdir",
+            async (...args: Parameters<typeof originalMkdir>) => {
+              if (filePath(args[0]) === walk) {
+                reservations++;
+              }
+              return originalMkdir(...args);
+            },
+          );
+          mock.method(nodeFs.promises, "open", (...args: Parameters<typeof originalOpen>) => {
+            if ([source, target].includes(filePath(args[0]))) {
+              bodyReads++;
+              return Promise.reject(
+                Object.assign(new Error("pure move cannot read the file"), { code: "EACCES" }),
+              );
+            }
+            return originalOpen(...args);
+          });
+        },
+        async (module) => {
+          const entry = await module.captureEntrySnapshot(source);
+          assert(entry);
+          const plan = await module.planEntryMove(entry, `${walk}/../file`);
+          assert.deepEqual(await module.publishEntryMove(plan), []);
+          assert.equal(reservations, 1);
+          assert.equal(bodyReads, 0);
+          assert.equal(await readFile(`${walk}/../file`, "utf8"), "original");
+          await assert.rejects(lstat(source), /ENOENT/);
+        },
+      );
+    });
+  },
+);
+nodeTest(
+  "staging reports a quarantine slot that escapes before preparation can finish",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const root = await realpath(directory);
+      const originalMkdir = nodeFs.promises.mkdir;
+      const escaped = join(root, "escaped-slot");
+      await withRacingFileSystem(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "mkdir",
+            async (...args: Parameters<typeof originalMkdir>) => {
+              const path = filePath(args[0]);
+              if (basename(path) === "publish" && path.startsWith(root)) {
+                await rename(join(dirname(path), "q"), escaped);
+                throw new Error("staging mkdir refused");
+              }
+              return originalMkdir(...args);
+            },
+          );
+        },
+        async (module) => {
+          const plan = await module.planNewFile(join(root, "new", "file"));
+          await assert.rejects(
+            module.preparePlannedNestedFiles([{ plan, bytes: Buffer.from("payload") }]),
+            /staging mkdir refused.*Cleanup was incomplete.*quarantine slot.*location is uncertain/is,
+          );
+          assert.deepEqual(await readdir(escaped), []);
+          await assert.rejects(lstat(plan.targetPath), /ENOENT/);
+        },
+      );
+    });
+  },
+);
+nodeTest(
+  "a failed content respelling hook keeps one deferred parent sync and one warning",
+  { skip: process.platform === "win32" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const parent = await realpath(directory);
+      const source = join(parent, "notes.txt");
+      const target = join(parent, "NOTES.txt");
+      await writeFile(source, "before");
+      const entry = await captureEntrySnapshot(source);
+      const snapshot = await captureSnapshot(source);
+      assert(entry && snapshot);
+      const plan = await planEntryMove(entry, target);
+      const hookFailure = new Error("respelling observer refused");
+      const synced: string[] = [];
+      await assert.rejects(
+        publishEntryMove(
+          { ...plan, respelling: true },
+          { snapshot, bytes: Buffer.from("after") },
+          undefined,
+          {
+            afterCommit() {
+              throw hookFailure;
+            },
+            async deferParentSync(path) {
+              synced.push(path);
+              throw new Error("respelling sync refused");
+            },
+          },
+        ),
+        (error: unknown) => {
+          assert(error instanceof PublicationError);
+          assert.equal(error.cause, hookFailure);
+          assert.deepEqual(error.modifiedFiles, [source, target]);
+          assert.deepEqual(error.uncertainFiles, []);
+          assert.deepEqual("warnings" in error && error.warnings, [
+            "The edit was committed, but the parent directory could not be synced: respelling sync refused",
+          ]);
+          return true;
+        },
+      );
+      assert.deepEqual(synced, [parent]);
+      assert.deepEqual(await readdir(parent), [basename(target)]);
+      assert.equal(await readFile(target, "utf8"), "after");
+    });
+  },
+);
+
+nodeTest(
+  "a failed source cleanup in a same-directory linked move syncs the common parent once",
+  { skip: process.platform === "android" || process.platform === "win32" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const parent = await realpath(directory);
+      const source = join(parent, "from.txt");
+      const target = join(parent, "to.txt");
+      await writeFile(source, "original");
+      const originalRename = nodeFs.promises.rename;
+      const originalUnlink = nodeFs.promises.unlink;
+      let retained: string | undefined;
+      let quarantined: string | undefined;
+      const synced: string[] = [];
+      await withRacingFileSystem(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "rename",
+            async (...args: Parameters<typeof originalRename>) => {
+              await originalRename(...args);
+              if (filePath(args[0]) === source) {
+                retained = filePath(args[1]);
+              } else if (filePath(args[0]) === retained) {
+                quarantined = filePath(args[1]);
+              }
+            },
+          );
+          mock.method(
+            nodeFs.promises,
+            "unlink",
+            async (...args: Parameters<typeof originalUnlink>) => {
+              if (filePath(args[0]) === quarantined) {
+                throw new Error("source unlink refused");
+              }
+              await originalUnlink(...args);
+            },
+          );
+        },
+        async (module) => {
+          const entry = await module.captureEntrySnapshot(source);
+          assert(entry);
+          const plan = await module.planEntryMove(entry, target);
+          await assert.rejects(
+            module.publishEntryMove(plan, undefined, undefined, {
+              async deferParentSync(path) {
+                synced.push(path);
+                throw new Error("move sync refused");
+              },
+            }),
+            (error: unknown) => {
+              assert(error instanceof Error);
+              assert.match(error.message, /source unlink refused/);
+              assert.equal(error.message.match(/move sync refused/g)?.length, 1);
+              assert.deepEqual("modifiedFiles" in error && error.modifiedFiles, [target, source]);
+              assert.deepEqual("uncertainFiles" in error && error.uncertainFiles, []);
+              return true;
+            },
+          );
+        },
+      );
+      assert(quarantined !== undefined);
+      assert.deepEqual(synced, [parent]);
+      await assert.rejects(lstat(source), /ENOENT/);
+      assert.equal(await readFile(target, "utf8"), "original");
+      assert.equal(await readFile(quarantined, "utf8"), "original");
     });
   },
 );

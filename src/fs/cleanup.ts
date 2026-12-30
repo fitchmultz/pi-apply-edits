@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, mkdir, open, rename, rmdir, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, rename, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { FileState } from "./contracts.ts";
-import { errorMessage, isCode } from "./errors.ts";
+import { errorMessage, isCode, isMissingPathError } from "./errors.ts";
 import {
   readStableFile,
+  readStableRegularEntry,
   sameIdentity,
+  samePreservedMetadata,
   samePublishedState,
   sameSnapshotStats,
 } from "./observation.ts";
@@ -104,7 +106,25 @@ async function quarantineOwnedPath(
       );
     }
     if (isCode(error, "ENOENT")) {
-      return { kind: "moved-elsewhere" };
+      try {
+        await lstat(path, { bigint: true });
+      } catch (statError) {
+        if (isMissingPathError(statError)) {
+          return { kind: "moved-elsewhere" };
+        }
+        throw new Error(
+          `${label} could not be located after cleanup quarantine failed at ${path}: ${errorMessage(statError)}`,
+          {
+            cause: statError,
+          },
+        );
+      }
+      throw new Error(
+        `${label} could not be quarantined; the source path still exists at ${path}: ${errorMessage(error)}`,
+        {
+          cause: error,
+        },
+      );
     }
     throw error;
   }
@@ -116,7 +136,12 @@ async function quarantineOwnedPath(
       await removeEmptyOwnedDirectory(directory, directoryStats, "Cleanup quarantine");
       return { kind: "moved-elsewhere" };
     }
-    throw error;
+    throw new Error(
+      `${label} could not be verified after quarantine and was left at ${quarantined}: ${errorMessage(error)}`,
+      {
+        cause: error,
+      },
+    );
   }
   if (!expected || !sameIdentity(expected, stats)) {
     throw new Error(`${label} changed after validation and was preserved at ${quarantined}`);
@@ -149,7 +174,19 @@ export async function unlinkOwnedPath(
   }
   const { entry } = quarantine;
   if (expectedFile) {
-    const current = await readStableFile(entry.path);
+    let current: FileState;
+    try {
+      current = await readStableFile(entry.path);
+    } catch (error) {
+      if (
+        !isMissingPathError(error) &&
+        !(error instanceof Error && isMissingPathError(error.cause))
+      ) {
+        throw error;
+      }
+      await removeEmptyOwnedDirectory(entry.directory, entry.directoryStats, "Cleanup quarantine");
+      return { kind: "moved-elsewhere" };
+    }
     if (
       !sameSnapshotStats(expectedFile.stats, entry.beforeStats) ||
       !samePublishedState(expectedFile.stats, current.stats) ||
@@ -162,6 +199,34 @@ export async function unlinkOwnedPath(
   await unlink(entry.path);
   await removeEmptyOwnedDirectory(entry.directory, entry.directoryStats, "Cleanup quarantine");
   return { kind: "unlinked" };
+}
+
+/** A failed exclusive write owns only an unchanged entry with bytes from the intended payload. */
+export async function unlinkIncompleteCreate(
+  path: string,
+  handle: FileHandle,
+  opened: BigIntStats,
+  payload: Buffer,
+): Promise<CleanupOutcome> {
+  const label = "Incomplete fallback create file";
+  const changed = `${label} changed before cleanup: ${path}.`;
+  const written = await handle.stat({ bigint: true });
+  if (
+    !sameIdentity(opened, written) ||
+    !samePreservedMetadata(opened, written) ||
+    written.nlink !== 1n ||
+    !sameSnapshotStats(written, await lstat(path, { bigint: true }))
+  ) {
+    throw new Error(changed);
+  }
+  const current = await readStableRegularEntry(path);
+  if (
+    !sameSnapshotStats(written, current.stats) ||
+    !payload.subarray(0, current.bytes.length).equals(current.bytes)
+  ) {
+    throw new Error(changed);
+  }
+  return unlinkOwnedPath(path, written, label, current);
 }
 
 export async function rmdirOwnedPath(
@@ -223,7 +288,11 @@ export async function chmodOwnedDirectory(
       throw new Error(`Published create directory changed identity at ${path}.`);
     }
     await handle.chmod(mode);
-  } finally {
-    await handle.close();
+  } catch (error) {
+    await handle.close().catch(() => {
+      // Report the identity or chmod failure rather than a secondary close error.
+    });
+    throw error;
   }
+  await handle.close();
 }

@@ -12,11 +12,7 @@ import type {
   ReadonlyPlannedNewFile,
   ReadonlyPreparedNestedFiles,
 } from "./contracts.ts";
-import {
-  assertCreatedDirectoryOwner,
-  currentOwnedPath,
-  removeEmptyOwnedDirectory,
-} from "./cleanup.ts";
+import { assertCreatedDirectoryOwner, currentOwnedPath, rmdirOwnedPath } from "./cleanup.ts";
 import { errorMessage, isCode, PrivateEntryChangedError, throwIfAborted } from "./errors.ts";
 import { samePreservedMetadata, samePublishedState, syncDirectory } from "./observation.ts";
 import {
@@ -87,7 +83,7 @@ abstract class NestedStaging {
   }
 
   set discardAttempted(attempted: boolean) {
-    if (!attempted) {
+    if (!attempted && this.#discardState.kind !== "discarding") {
       this.#discardState = { kind: "unattempted" };
     } else if (this.#discardState.kind === "unattempted") {
       this.retain();
@@ -138,7 +134,9 @@ abstract class NestedStaging {
         await this.validateEntry(entry, signal);
       }
       const requireLinks = this.entries.some((entry) => entry.move !== undefined);
+      throwIfAborted(signal);
       await assertNewFilePublishable(this.firstPlan, requireLinks);
+      throwIfAborted(signal);
       await this.createContainer(signal);
       for (const entry of this.entries) {
         await this.stageEntry(entry, signal);
@@ -203,10 +201,12 @@ abstract class NestedStaging {
     this.containerStats = container;
     await transferMacosAcl(this.firstPlan.ancestorPath, this.container, signal);
     // An unowned child blocks moving the container: relocation would disturb foreign work.
+    throwIfAborted(signal);
     await mkdir(this.quarantine, { mode: 0o700 });
     const quarantine = await lstat(this.quarantine, { bigint: true });
     this.assertOwnedOrBlockCleanup(quarantine, this.quarantine);
     this.quarantineStats = quarantine;
+    throwIfAborted(signal);
     await mkdir(this.staging, { mode: 0o777 });
     const staging = await lstat(this.staging, { bigint: true });
     this.assertOwnedOrBlockCleanup(staging, this.staging);
@@ -245,9 +245,11 @@ abstract class NestedStaging {
     this.rememberDirectory(directory);
     for (const relative of stagedTraversalDirectories(entry.plan)) {
       const traversed = join(this.staging, relative);
+      throwIfAborted(signal);
       await mkdir(traversed, { recursive: true });
       this.rememberDirectory(traversed);
     }
+    throwIfAborted(signal);
     if (entry.move?.snapshot) {
       try {
         await prepareMoveReplacement(
@@ -297,11 +299,7 @@ abstract class NestedStaging {
       await this.discardStaging();
     }
     if (!this.stagingStats && this.quarantineStats) {
-      await removeEmptyOwnedDirectory(
-        this.quarantine,
-        this.quarantineStats,
-        "Cleanup quarantine slot",
-      );
+      await rmdirOwnedPath(this.quarantine, this.quarantineStats, "Cleanup quarantine slot");
       this.quarantineStats = undefined;
     }
     if (this.containerStats) {

@@ -232,14 +232,35 @@ export async function publishRespelling(
   } catch (error) {
     throw verificationFailure(error, evidence, entry.actualPath, both, warnings);
   }
+  let hookFailure: { readonly error: unknown } | undefined;
   try {
     await hooks?.afterCommit?.();
   } catch (error) {
-    throw respellingError(errorMessage(error), both, [], error, warnings);
+    hookFailure = { error };
   }
-  if (replacement !== undefined && deferParentSync !== undefined) {
-    return warnings;
+  const earlierWarnings = warnings.length;
+  if (replacement === undefined || deferParentSync === undefined) {
+    await syncRespellingParent(entry.parentPath, deferParentSync, warnings);
   }
-  const warning = await syncDirectory(entry.parentPath, deferParentSync);
-  return warning === undefined ? warnings : [...warnings, warning];
+  if (hookFailure) {
+    throw respellingError(
+      [errorMessage(hookFailure.error), ...warnings.slice(earlierWarnings)].join(" "),
+      both,
+      [],
+      hookFailure.error,
+      warnings,
+    );
+  }
+  return warnings;
+}
+
+async function syncRespellingParent(
+  parent: string,
+  deferParentSync: ReadonlyEntryPublishHooks["deferParentSync"],
+  warnings: string[],
+): Promise<void> {
+  const warning = await syncDirectory(parent, deferParentSync);
+  if (warning !== undefined) {
+    warnings.push(warning);
+  }
 }

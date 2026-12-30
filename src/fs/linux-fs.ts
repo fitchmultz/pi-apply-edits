@@ -85,11 +85,13 @@ export async function androidMetadata(
       throw new Error(`Refusing to replace ${path}: Termux cp cannot preserve its extended ACL`);
     }
   }
-  const label = await addon.getXattr(source, "security.selinux");
+  const rawLabel = await addon.getXattr(source, "security.selinux");
+  throwIfAborted(signal);
+  const label = attribute(rawLabel, path);
   const mode = pinned === undefined ? (await lstat(path, { bigint: true })).mode : pinned.mode;
   throwIfAborted(signal);
   // Without an extended ACL, getfacl's user/group/other entries are the mode bits.
-  return `${mode & 0o777n}:${attribute(label, path)?.toString("hex") ?? "absent"}`;
+  return `${mode & 0o777n}:${label?.toString("hex") ?? "absent"}`;
 }
 
 export async function tryAndroidMove(

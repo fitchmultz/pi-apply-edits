@@ -29,6 +29,14 @@ export function execText(
   signal?: AbortSignal,
   env?: NodeJS.ProcessEnv,
 ): Promise<string> {
+  if (signal?.aborted === true) {
+    return Promise.reject(
+      Object.assign(new Error("The operation was aborted", { cause: signal.reason }), {
+        name: "AbortError",
+        code: "ABORT_ERR",
+      }),
+    );
+  }
   return new Promise((resolve, reject) => {
     let closed = false;
     let settle: (() => void) | undefined;
@@ -152,8 +160,8 @@ function androidToolDirectories(): readonly string[] {
   const prefix = process.env.PREFIX;
   const nodeBin = dirname(process.execPath);
   if (prefix === undefined || prefix.length === 0) {
-    const path = process.env.PATH;
-    return [nodeBin, ...(path === undefined ? [] : path.split(delimiter))];
+    const path = process.env.PATH?.split(delimiter).filter((directory) => directory.length > 0);
+    return [nodeBin, ...(path ?? [])];
   }
   return [join(prefix, "bin"), nodeBin];
 }
@@ -245,15 +253,47 @@ function isTransientAndroidMoveError(error: unknown): boolean {
     return true;
   }
   return (
-    ["EACCES", "EPERM", "ENOSPC", "EIO", "EDQUOT", "ENOMEM"].some((code) => isCode(error, code)) ||
+    [
+      "EACCES",
+      "EPERM",
+      "ENOSPC",
+      "EIO",
+      "EDQUOT",
+      "ENOMEM",
+      "EAGAIN",
+      "EBUSY",
+      "EMFILE",
+      "ENFILE",
+      "EROFS",
+      "ESTALE",
+    ].some((code) => isCode(error, code)) ||
     (error instanceof Error &&
       "code" in error &&
       typeof error.code === "number" &&
-      /(?:^|: )(?:Permission denied|Operation not permitted|No space left on device|Input\/output error|Disk quota exceeded|Cannot allocate memory)$/u.test(
-        error.message.trimEnd(),
-      ))
+      transientAndroidMoveMessages.has(error.message.trimEnd().split(": ").at(-1) ?? ""))
   );
 }
+
+const transientAndroidMoveMessages = new Set([
+  "Permission denied",
+  "Operation not permitted",
+  "No space left on device",
+  "Input/output error",
+  "I/O error",
+  "Disk quota exceeded",
+  "Quota exceeded",
+  "Cannot allocate memory",
+  "Out of memory",
+  "Resource temporarily unavailable",
+  "Try again",
+  "Device or resource busy",
+  "Too many open files",
+  "Too many open files in system",
+  "File table overflow",
+  "Read-only file system",
+  "Stale file handle",
+  "Stale NFS file handle",
+]);
 
 export async function assertAndroidPublicationSupport(
   directory: string,
@@ -381,7 +421,7 @@ export async function readPreservableAndroidMetadata(
       ["--absolute-names", "--dump", "--encoding=hex", "-m", ".", "--", path],
       signal,
     ),
-    execText(support.metadata.getfacl, ["--absolute-names", "--omit-header", "--", path], signal),
+    execText(support.metadata.getfacl, ["--absolute-names", "--", path], signal),
   ]);
   const xattrs = xattrOutput
     .split("\n")
@@ -389,16 +429,18 @@ export async function readPreservableAndroidMetadata(
     .filter((line) => line.length > 0 && !line.startsWith("#"));
   assertAndroidAttributes(
     path,
-    xattrs.map((line) => line.slice(0, line.indexOf("="))),
+    xattrs.map((line) => line.split("=", 1)[0] ?? ""),
   );
   const acl = aclOutput
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => line.length > 0)
+    .filter((line) => line.length > 0 && !/^# (?:file|owner|group): /u.test(line))
     .sort();
+  const permissions = acl.filter((line) => line !== "# flags: --t");
   if (
-    acl.length !== 3 ||
-    acl.some((line) => !/^(?:user::|group::|other::)[r-][w-][x-]$/.test(line))
+    acl.length > 4 ||
+    permissions.length !== 3 ||
+    permissions.some((line) => !/^(?:user::|group::|other::)[r-][w-][x-]$/.test(line))
   ) {
     throw new Error(`Refusing to replace ${path}: Termux cp cannot preserve its extended ACL`);
   }
@@ -493,7 +535,9 @@ export async function clonePrivateFile(
   expectedAndroidMetadata?: string,
   metadataOnly = false,
 ): Promise<BigIntStats> {
+  throwIfAborted(signal);
   const support = await supportedReplacement();
+  throwIfAborted(signal);
   if (support.copy === "macos-copyfile") {
     return cloneMacosPrivateFile(source, target, signal);
   }
@@ -734,7 +778,7 @@ export async function movePreparedFileNoReplace(
     return { kind: "committed" };
   }
   if (sourceUnchanged(currentSource, expectedSource)) {
-    if (currentTarget) {
+    if (currentTarget && (commandError === undefined || isCode(commandError, "EEXIST"))) {
       return { kind: "not-published" };
     }
     if (commandError) {

@@ -57,7 +57,9 @@ export async function prepareReplacement(
   signal?: AbortSignal,
   hooks?: ReadonlyReplacementPublishHooks,
 ): Promise<PreparedReplacement> {
+  throwIfAborted(signal);
   await assertSafeToReplace(snapshot, signal);
+  throwIfAborted(signal);
   const support = await replacementSupportInfo();
   if (!support.supported) {
     throw new Error(`${support.reason}. No changes were written.`);
@@ -166,14 +168,17 @@ class ReplacementPublication {
       failure = error;
       failed = true;
     }
-    // A recovery conflict can fail the batch after the target was verified committed.
-    if (!failed || this.targetVerified()) {
-      const warning = await syncDirectory(this.directory, this.hooks?.deferParentSync);
-      if (warning !== undefined) {
-        this.warnings.push(warning);
+    try {
+      await this.cleanupPrivateFiles(failure);
+    } finally {
+      // Sync after removing the private directory, even if cleanup or recovery handling failed.
+      if (this.targetVerified()) {
+        const warning = await syncDirectory(this.directory, this.hooks?.deferParentSync);
+        if (warning !== undefined) {
+          this.warnings.push(warning);
+        }
       }
     }
-    await this.cleanupPrivateFiles(failure);
     if (failed) {
       throw this.receipt(errorMessage(failure), failure);
     }
@@ -222,6 +227,7 @@ class ReplacementPublication {
 
   private async prepare(): Promise<void> {
     try {
+      throwIfAborted(this.signal);
       await mkdir(this.temporaryDirectory, { mode: 0o700 });
       const created = await lstat(this.temporaryDirectory, { bigint: true });
       assertCreatedDirectoryOwner(created, this.temporaryDirectory);
@@ -330,8 +336,7 @@ class ReplacementPublication {
     this.commitEvidence = { kind: "not-issued", recovery: this.snapshot.stats };
     const linked = await lstat(this.recovery, { bigint: true });
     if (!sameIdentity(linked, this.snapshot.stats)) {
-      // An external entry replaced the recovery link; never unlink it as though it were ours.
-      this.commitEvidence = { kind: "not-issued", recovery: undefined };
+      // Cleanup still owns the original identity and must not remove the substitute.
       throw new Error(
         `Recovery path changed after linking: ${this.recovery}. No changes were written.`,
       );

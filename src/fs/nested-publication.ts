@@ -12,7 +12,7 @@ import {
   assertPublishedDirectoriesCurrent,
   chmodOwnedDirectory,
   currentOwnedPath,
-  removeEmptyOwnedDirectory,
+  rmdirOwnedPath,
   unlinkOwnedPath,
 } from "./cleanup.ts";
 import {
@@ -45,13 +45,22 @@ import {
 import { clonePrivateFile, replacementSupportInfo } from "./platform.ts";
 import { androidMetadataForSnapshot } from "./snapshot.ts";
 
+function moveTargetMayBePublished(error: unknown, target: string): boolean {
+  return (
+    error instanceof PublicationError &&
+    (error.modifiedFiles.includes(target) || error.uncertainFiles.includes(target))
+  );
+}
+
 async function discardOwnedCandidate(
   path: string,
   identity: BigIntStats,
   failure: unknown,
 ): Promise<void> {
   try {
-    await unlinkOwnedPath(path, identity, "Atomic move candidate");
+    if ((await unlinkOwnedPath(path, identity, "Atomic move candidate")).kind !== "unlinked") {
+      throw new Error(`Atomic move candidate is no longer at ${path}; its location is uncertain.`);
+    }
   } catch (cleanupError) {
     const outcome = failure instanceof PublicationError ? failure : undefined;
     throw new PublicationError(
@@ -149,7 +158,7 @@ class NestedPublication {
     try {
       const requireLinks = this.prepared.entries.some((entry) => entry.move !== undefined);
       await assertNewFilePublishable(this.prepared.firstPlan, requireLinks);
-      const support = await replacementSupportInfo();
+      const support = process.platform === "android" ? await replacementSupportInfo() : undefined;
       await this.reserveRoot();
       await this.reserveDirectories();
       for (const entry of this.prepared.entries) {
@@ -174,7 +183,10 @@ class NestedPublication {
   }
 
   private async validateBeforeReservation(): Promise<void> {
-    const { firstPlan, staging, publishRoot } = this.prepared;
+    const { firstPlan, staging, publishRoot, stagedIdentities } = this.prepared;
+    if (!stagedIdentities) {
+      throw new Error("Staged create identities were not recorded.");
+    }
     const hooks = this.prepared.hooks;
     // Observers receive their own payloads, so one observer's edits never reach the next.
     let plansChecked = false;
@@ -193,10 +205,7 @@ class NestedPublication {
     if (!plansChecked) {
       await this.assertPlansCurrent();
     }
-    const identities = this.prepared.stagedIdentities;
-    await this.stagingOwner.inspectTree(
-      identities ? { kind: "revalidate", identities } : { kind: "initial" },
-    );
+    await this.stagingOwner.inspectTree({ kind: "revalidate", identities: stagedIdentities });
     await assertNewFilePlanCurrent(firstPlan);
     if (hooks?.beforeRootReserve) {
       await hooks.beforeRootReserve({ staging, target: publishRoot });
@@ -276,7 +285,7 @@ class NestedPublication {
       await assertPublishedDirectoriesCurrent(this.directories);
     } catch (error) {
       try {
-        await removeEmptyOwnedDirectory(path, stats, "Escaped create directory");
+        await rmdirOwnedPath(path, stats, "Escaped create directory");
       } catch (cleanupError) {
         throw new Error(
           `${errorMessage(error)} Cleanup was incomplete: ${errorMessage(cleanupError)}`,
@@ -290,7 +299,7 @@ class NestedPublication {
 
   private async publishEntry(
     entry: ReadonlyPlannedNewFile,
-    support: ReplacementSupport,
+    support: ReplacementSupport | undefined,
   ): Promise<void> {
     throwIfAborted(this.signal);
     const relative = stagedRelativePath(entry.plan);
@@ -369,6 +378,7 @@ class NestedPublication {
       replacement,
       hooks: move.hooks,
     };
+    const target = entry.plan.targetPath;
     let publishWarnings: string[];
     try {
       publishWarnings =
@@ -377,14 +387,19 @@ class NestedPublication {
           : await publishMoveDestination(plan, candidate, this.signal, this.directories);
     } catch (error) {
       if (move.snapshot) {
-        await this.refreshStagedReplacement(source, relative, stats, entry.bytes, "failed");
+        await this.refreshStagedReplacement(
+          source,
+          relative,
+          stats,
+          entry.bytes,
+          moveTargetMayBePublished(error, target) ? "possibly-published" : "not-published",
+        );
       }
       throw error;
     }
     for (const warning of publishWarnings) {
       this.stagingOwner.warnings.push(warning);
     }
-    const target = join(this.prepared.publishRoot, relative);
     this.evidence.recordPublished(target, [target, move.entry.actualPath]);
     if (move.snapshot) {
       const refreshed = await this.refreshStagedReplacement(
@@ -405,13 +420,14 @@ class NestedPublication {
     relative: string,
     identity: BigIntStats,
     bytes: Buffer,
-    outcome: "published" | "failed",
+    outcome: "published" | "possibly-published" | "not-published",
   ): Promise<boolean> {
     try {
       const staged = await readStableFile(source);
       const unchanged = samePublishedState(identity, staged.stats);
       const android = process.platform === "android";
-      const linked = !android && sameLinkedSnapshot(identity, staged.stats);
+      const linked =
+        !android && outcome !== "not-published" && sameLinkedSnapshot(identity, staged.stats);
       const expected = outcome === "published" && !android ? linked : unchanged || linked;
       if (!expected || !staged.bytes.equals(bytes)) {
         return false;
@@ -490,10 +506,7 @@ class NestedPublication {
         this.directories,
       );
     } catch (error) {
-      const uncertain =
-        error instanceof PublicationError &&
-        error.uncertainFiles.includes(plan.destination.targetPath);
-      if (owned.identity && !uncertain) {
+      if (owned.identity && !moveTargetMayBePublished(error, plan.destination.targetPath)) {
         await discardOwnedCandidate(path, owned.identity, error);
       }
       throw error;
@@ -586,7 +599,7 @@ class NestedPublication {
     for (const [path, stats] of [...this.directories].reverse()) {
       try {
         // Release reserved children before their parents; never remove unrelated substituted entries.
-        await removeEmptyOwnedDirectory(path, stats, "Reserved create directory");
+        await rmdirOwnedPath(path, stats, "Reserved create directory");
       } catch (cleanupError) {
         failures.push(`${path}: ${errorMessage(cleanupError)}`);
       }

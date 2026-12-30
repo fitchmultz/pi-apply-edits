@@ -71,6 +71,8 @@ class StagedTreeInspection {
     await this.walk(this.prepared.staging, "");
     if (
       this.seen.size !== this.expected.size ||
+      (this.inspection.kind === "initial" &&
+        this.identities.size !== this.expected.size + this.expectedDirectories.size) ||
       (this.inspection.kind === "revalidate" &&
         this.identities.size !== this.inspection.identities.size)
     ) {
@@ -81,16 +83,13 @@ class StagedTreeInspection {
     return this.identities;
   }
 
-  private rememberIdentity(relativePath: string, stats: BigIntStats): void {
+  private assertRecordedIdentity(relativePath: string, stats: BigIntStats, message: string): void {
     if (this.inspection.kind === "revalidate") {
       const expected = this.inspection.identities.get(relativePath);
       if (!expected || !sameSnapshotStats(expected, stats)) {
-        throw new PrivateEntryChangedError(
-          `Staged create entry changed before publish: ${join(this.prepared.staging, relativePath)}. No changes were written.`,
-        );
+        throw new PrivateEntryChangedError(message);
       }
     }
-    this.identities.set(relativePath, stats);
   }
 
   private async walk(directory: string, relativeDirectory: string): Promise<void> {
@@ -100,7 +99,12 @@ class StagedTreeInspection {
         `Staged create tree changed before publish: ${directory}. No changes were written.`,
       );
     }
-    this.rememberIdentity(relativeDirectory, stats);
+    this.assertRecordedIdentity(
+      relativeDirectory,
+      stats,
+      `Staged create entry changed before publish: ${directory}. No changes were written.`,
+    );
+    this.identities.set(relativeDirectory, stats);
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const relative =
         relativeDirectory.length > 0 ? join(relativeDirectory, entry.name) : entry.name;
@@ -132,6 +136,7 @@ class StagedTreeInspection {
       );
     }
     const changed = `Staged create file changed before publish: ${path}. No changes were written.`;
+    this.assertRecordedIdentity(relative, stats, changed);
     const current = await readStableFile(path).catch(async (error: unknown) => {
       // A verification mismatch has no underlying I/O error; an open failure can have the same
       // message, so recheck the path before treating a syscall failure as a changed entry.
@@ -161,7 +166,7 @@ class StagedTreeInspection {
     ) {
       throw new PrivateEntryChangedError(changed);
     }
-    this.rememberIdentity(relative, current.stats);
+    this.identities.set(relative, current.stats);
     this.seen.add(relative);
   }
 }
