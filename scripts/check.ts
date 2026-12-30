@@ -110,10 +110,14 @@ function checkPrebuilds(): void {
     }
     checkGlibc(linux);
     const android = checkElf(readelf, "native/android-arm64.node", "libc.so");
+    const hasAndroidIdentNote =
+      android.includes("NT_ANDROID_TYPE_IDENT") ||
+      (android.includes(".note.android.ident") &&
+        /^\s*Android\s+0x[0-9a-f]+\s+NT_VERSION\b/mu.test(android));
     if (
       !/^\s*Machine:\s+AArch64\s*$/mu.test(android) ||
       !/^\s*LOAD\s+.*\s0x4000\s*$/mu.test(android) ||
-      !android.includes("NT_ANDROID_TYPE_IDENT")
+      !hasAndroidIdentNote
     ) {
       throw new Error(
         "Android addon must be AArch64 with 16 KiB LOAD alignment and Android ident note",
