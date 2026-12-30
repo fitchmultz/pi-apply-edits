@@ -400,17 +400,14 @@ function builtinWriterReplacement(
   return { suppress, restore, isRestored: () => suppression.kind === "restored" };
 }
 
-interface ToolInfoWithCallers extends ToolInfo {
-  readonly callers?: readonly string[];
-}
-
-function isCodemodeCallable(tool: Readonly<ToolInfoWithCallers>): boolean {
+function isCodemodeCallable(tool: Readonly<ToolInfo>): boolean {
   const exposure: unknown = tool.exposure;
   if (exposure === "hidden" || exposure === "model-only") {
     return false;
   }
-  if (Array.isArray(tool.callers)) {
-    return tool.callers.includes("tools");
+  const callers: unknown = "callers" in tool ? tool.callers : undefined;
+  if (Array.isArray(callers)) {
+    return callers.includes("tools");
   }
   return exposure === "codemode";
 }
