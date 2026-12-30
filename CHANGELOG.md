@@ -2,7 +2,34 @@
 
 ## Unreleased
 
+## 1.1.38 - 2026-12-30
+
+<!-- npm-release:unreleased:start -->
+
 - Apply Edits declares its Harness and Files dependencies in Pi Roam. File links, diff line links, and copy buttons are easier to tap on small screens and touch devices.
+
+<!-- npm-release:unreleased:end -->
+
+- Make Apply Edits controls easier to tap in Pi Roam (#213) ([7b6716f](https://github.com/fitchmultz/pi-apply-edits/commit/7b6716f0c08b5e9b513e8f616084ccd3a5fff55d))
+
+### What's Changed
+
+- Make Apply Edits controls easier to tap in Pi Roam by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/213
+- Align Pi Roam diff line numbers with their code by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/214
+- fix: defer images when scanning session branch for suppressed writers by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/215
+- Land 100 verified correctness, parity, resilience, and performance improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/216
+- fix(roam): 25 diff-parser, card-words, and transcript card improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/217
+- fix(quality): 25 AST lint, flow-analysis, and policy enforcement improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/218
+- fix(fs): 22 local observation, snapshot, planning, and native-path improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/221
+- fix(fs): 33 publication, rollback, staging, cleanup, and platform-probe improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/224
+- fix(eval): 25 eval harness isolation, metrics, observation, and reporting improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/220
+- fix(patch): 37 patch parser, matching, sequence, similarity, and diagnostics improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/219
+- fix(editing): 22 batch orchestration, queue, receipt, and validation improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/223
+- fix(surfaces): 20 extension lifecycle, tool routing, and TUI rendering improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/222
+- fix(editing): 38 matching, planning, ambiguity, diagnostics, and diff improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/225
+- fix(env): 39 ExecutionEnv and Pi Durable parity, safety, queue, and rollback improvements by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/226
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.37...v1.1.38
 
 ## 1.1.37 - 2026-12-28
 
