@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { addAbortListener } from "node:events";
 import type { BigIntStats } from "node:fs";
 import { lstat, opendir, readlink, realpath } from "node:fs/promises";
@@ -32,7 +33,7 @@ const MAX_LOCK_REFRESHES = 2;
 const createMutationKey = Symbol("create");
 const pendingMutations = new Map<string | symbol, Promise<void>>();
 const caseInsensitiveMounts = new Map<string, boolean>();
-const inFlightMountProbes = new Map<string, Promise<boolean | undefined>>();
+const discoveryMountProbes = new AsyncLocalStorage<Map<string, Promise<boolean | undefined>>>();
 export function setDefaultMutationQueueAdapter(adapter: MutationQueueAdapter | undefined): void {
   defaultQueues = adapter ?? standalone;
 }
@@ -226,7 +227,8 @@ async function mountIsCaseInsensitive(path: string): Promise<boolean> {
     if (cached !== undefined) {
       return cached;
     }
-    const active = inFlightMountProbes.get(key);
+    const pendingProbes = discoveryMountProbes.getStore();
+    const active = pendingProbes?.get(key);
     if (active !== undefined) {
       const shared = await active;
       if (shared !== undefined) {
@@ -248,12 +250,12 @@ async function mountIsCaseInsensitive(path: string): Promise<boolean> {
         () => undefined,
       )
       .finally(() => {
-        if (inFlightMountProbes.get(key) === probe) {
-          inFlightMountProbes.delete(key);
+        if (pendingProbes?.get(key) === probe) {
+          pendingProbes.delete(key);
         }
       });
-    if (!inFlightMountProbes.has(key)) {
-      inFlightMountProbes.set(key, probe);
+    if (pendingProbes !== undefined && !pendingProbes.has(key)) {
+      pendingProbes.set(key, probe);
     }
     return (await probe) ?? true;
   } catch {
@@ -357,31 +359,13 @@ export function assertDistinctTargets(
     }
     seen.set(target.targetKey, target.index);
   }
-  const sorted = [...targets].sort((left, right) => {
-    const keyOrder = compareStrings(left.targetKey, right.targetKey);
-    return keyOrder !== 0 ? keyOrder : left.index - right.index;
-  });
-  const stack: Array<{ readonly target: QueueTarget; readonly prefix: string }> = [];
-  for (const target of sorted) {
-    while (stack.length > 0) {
-      const top = required(stack[stack.length - 1]);
-      if (target.targetKey === top.target.targetKey) {
-        break;
-      }
-      if (target.targetKey.startsWith(top.prefix)) {
-        rejectAncestorPair(top.target, target);
-      }
-      if (target.targetKey < top.prefix) {
-        break;
-      }
-      stack.pop();
+  for (let index = 0; index < targets.length; index++) {
+    const target = required(targets[index]);
+    for (let earlierIndex = 0; earlierIndex < index; earlierIndex++) {
+      const earlier = required(targets[earlierIndex]);
+      rejectAncestorPair(earlier, target);
+      rejectAncestorPair(target, earlier);
     }
-    const top = stack[stack.length - 1];
-    if (top?.target.targetKey === target.targetKey) {
-      continue;
-    }
-    const prefix = target.targetKey.endsWith(sep) ? target.targetKey : `${target.targetKey}${sep}`;
-    stack.push({ target, prefix });
   }
 }
 export async function changedLinkInPath(
@@ -431,7 +415,7 @@ export async function registerMutation<T>(
   // Discovery/reservation is ordered, but publication does not block unrelated discovery.
   const previous = canonicalLockRegistration;
   if (signal === undefined) {
-    const registration = previous.then(() => discover());
+    const registration = previous.then(() => discoveryMountProbes.run(new Map(), discover));
     canonicalLockRegistration = registration.then(ignoreSettlement, ignoreSettlement);
     return await (
       await registration
@@ -446,7 +430,7 @@ export async function registerMutation<T>(
   abortSignal.catch(ignoreSettlement);
   const registration = previous.then(async () => {
     throwIfAborted(signal);
-    return await discover();
+    return await discoveryMountProbes.run(new Map(), discover);
   });
   // Keep ordering behind predecessor, but release the global registration turn immediately on abort.
   canonicalLockRegistration = previous.then(() =>

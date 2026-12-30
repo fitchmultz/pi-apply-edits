@@ -2201,7 +2201,82 @@ nodeTest(
   },
 );
 
-nodeTest("assertDistinctTargets stack walk handles interlopers, roots, and respellings", () => {
+nodeTest(
+  "aborting a batch stalled in mount case-sensitivity probe does not block a sibling write on the same device",
+  { skip: process.platform !== "darwin" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const canonical = await realpath(directory);
+      const stalledDir = join(canonical, "StalledProbe");
+      const otherDir = join(canonical, "OtherDir");
+      const otherFile = join(otherDir, "sibling.txt");
+      await mkdir(stalledDir);
+      await mkdir(otherDir);
+      await writeFile(otherFile, "before\n");
+
+      const flippedStalled = join(canonical, "stalledProbe");
+      const originalLstat = nodeFs.promises.lstat;
+      const probeEntered: PromiseWithResolvers<void> = Promise.withResolvers();
+      const releaseProbe: PromiseWithResolvers<void> = Promise.withResolvers();
+      let held = false;
+
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "lstat",
+            async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+              if (!held && filePath(args[0]) === flippedStalled) {
+                held = true;
+                probeEntered.resolve();
+                await releaseProbe.promise;
+              }
+              return originalLstat(...args);
+            },
+          );
+        },
+        async (module) => {
+          const controller = new AbortController();
+          const first = module.writeFiles(
+            {
+              files: [{ path: join(stalledDir, "aborted.txt"), content: "x\n", mode: "create" }],
+            },
+            canonical,
+            controller.signal,
+          );
+          try {
+            await withTimeout(probeEntered.promise, "first batch enters mount case probe");
+            controller.abort();
+            const aborted = await withTimeout(
+              first,
+              "aborted batch exits while mount case probe stalls",
+            );
+            assert.match(aborted.details.error ?? "", /Operation aborted/);
+            assert.equal(aborted.details.files[0]?.status, "unattempted");
+
+            // While the aborted batch's mount probe is STILL pending, a sibling write on the
+            // same device must run its own probe and complete immediately.
+            const sibling = await withTimeout(
+              module.writeFiles(
+                { files: [{ path: otherFile, content: "after\n", mode: "replace" }] },
+                canonical,
+              ),
+              "sibling write on the same device must not await an abandoned mount probe",
+            );
+            assert.equal(sibling.details.error, undefined, sibling.summary);
+            assert.equal(await readFile(otherFile, "utf8"), "after\n");
+          } finally {
+            releaseProbe.resolve();
+          }
+          await immediate();
+          await assert.rejects(lstat(join(stalledDir, "aborted.txt")), /ENOENT/);
+        },
+      );
+    });
+  },
+);
+
+nodeTest("assertDistinctTargets handles interlopers, roots, and respellings", () => {
   const root = process.platform === "win32" ? "C:\\" : sep;
   const key = (...parts: string[]) => join(root, ...parts);
   const target = (targetKey: string, index: number) => ({
