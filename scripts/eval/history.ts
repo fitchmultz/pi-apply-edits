@@ -84,21 +84,33 @@ async function workspace(tree: Tree): Promise<TaskWorkspace> {
   }
 }
 
-async function difference(file: string, entry: Entry, stat: Stats): Promise<string | undefined> {
+async function difference(
+  file: string,
+  entry: Entry,
+  stat: Stats,
+  createdDirectory = false,
+): Promise<string | undefined> {
   if (entry.bytes === undefined ? !stat.isDirectory() : !stat.isFile()) {
     return entry.bytes === undefined ? "expected directory" : "expected regular file";
   }
   const mode = stat.mode & 0o7777;
   // Git's ce_permissions records owner execute, not the permissions selected by the creator's umask.
+  if (entry.bytes === undefined) {
+    if (entry.created === true || createdDirectory) {
+      if ((mode & 0o700) !== (entry.mode & 0o700)) {
+        return `mode ${mode.toString(8)}, expected owner rwx`;
+      }
+    } else if (mode !== entry.mode) {
+      return `mode ${mode.toString(8)}, expected ${entry.mode.toString(8)}`;
+    }
+    return undefined;
+  }
   if (entry.created === true) {
     if ((mode & 0o100) !== (entry.mode & 0o100)) {
       return "executable bit differs";
     }
   } else if (mode !== entry.mode) {
     return `mode ${mode.toString(8)}, expected ${entry.mode.toString(8)}`;
-  }
-  if (entry.bytes === undefined) {
-    return undefined;
   }
   if (stat.size !== entry.bytes.length) {
     return `${stat.size} bytes, expected ${entry.bytes.length}`;
@@ -135,17 +147,41 @@ export async function verifyHistoryTree(
     }
     deviations.push(`${path}: ${reason}`);
   }
+  async function visitRemovedDirectory(path: string, file: string): Promise<void> {
+    try {
+      const stat = await lstat(file);
+      if (!stat.isDirectory()) {
+        mismatch(path, "not removed");
+        return;
+      }
+      for (const name of (await readdir(file)).sort()) {
+        await visit(posix.join(path, name));
+      }
+    } catch (error) {
+      if (!isMissingPathError(error)) {
+        mismatch(path, "unreadable");
+      }
+    }
+  }
   async function visit(path: string): Promise<void> {
     const entry = after.get(path);
+    const file = join(workdir, path);
     if (entry === undefined) {
-      mismatch(path, before.has(path) ? "not removed" : "unexpected entry");
+      const original = before.get(path);
+      if (original !== undefined && original.bytes === undefined) {
+        await visitRemovedDirectory(path, file);
+        return;
+      }
+      mismatch(path, original !== undefined ? "not removed" : "unexpected entry");
       return;
     }
     unseen.delete(path);
-    const file = join(workdir, path);
     try {
       const stat = await lstat(file);
-      const reason = await difference(file, entry, stat);
+      const prior = before.get(path);
+      const createdDirectory =
+        entry.bytes === undefined && (prior === undefined || prior.bytes !== undefined);
+      const reason = await difference(file, entry, stat, createdDirectory);
       if (reason !== undefined) {
         mismatch(path, reason);
       }

@@ -38,13 +38,17 @@ const commonFiles: Files = {
   ".gitignore": "scratch/\n",
   "README.md": "# Fixture workspace\n\nRun TypeScript directly with Node. No install is needed.\n",
 };
-async function git(cwd: string, args: readonly string[]): Promise<string> {
+async function git(cwd: string, args: readonly string[], signal?: AbortSignal): Promise<string> {
   const gitEnv = withoutGitRepositoryOverrides({
     ...process.env,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: devNull,
   });
-  const { stdout } = await exec("git", args, { cwd, env: gitEnv });
+  const { stdout } = await exec("git", ["--no-replace-objects", ...args], {
+    cwd,
+    env: gitEnv,
+    ...(signal === undefined ? {} : { signal }),
+  });
   return stdout;
 }
 
@@ -52,12 +56,14 @@ async function node(
   cwd: string,
   args: readonly string[],
   timeout = DEFAULT_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<void> {
   await exec(process.execPath, args, {
     cwd,
     timeout,
     killSignal: "SIGKILL",
     env: withoutGitRepositoryOverrides(process.env),
+    ...(signal === undefined ? {} : { signal }),
   });
 }
 
@@ -73,9 +79,10 @@ async function runFixtureTests(
   workdir: string,
   fixture: Fixture,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (fixture.test !== undefined) {
-    await node(workdir, ["--test", "--test-isolation=none", fixture.test], timeoutMs);
+    await node(workdir, ["--test", "--test-isolation=none", fixture.test], timeoutMs, signal);
   }
 }
 
@@ -84,6 +91,7 @@ async function requireTestFailure(
   fixture: Fixture,
   mutation: TestMutation,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   const copy = await mkdtemp(join(tmpdir(), "pi-apply-edits-mutant-"));
   try {
@@ -93,7 +101,7 @@ async function requireTestFailure(
       filter: (source) => source !== join(workdir, ".git"),
     });
     // A failing copy alone is not evidence that the test catches the mutation.
-    await runFixtureTests(copy, fixture, timeoutMs);
+    await runFixtureTests(copy, fixture, timeoutMs, signal);
     const target = join(copy, mutation.path);
     const original = `.eval-original-${basename(target)}`;
     await rename(target, join(dirname(target), original));
@@ -111,12 +119,13 @@ async function requireTestFailure(
           `import assert from "node:assert/strict";\n${mutation.check}`,
         ],
         timeoutMs,
+        signal,
       );
     }
     try {
-      await runFixtureTests(copy, fixture, timeoutMs);
+      await runFixtureTests(copy, fixture, timeoutMs, signal);
     } catch (error: unknown) {
-      if (isRecord(error) && error.code === 1) {
+      if (signal?.aborted !== true && isRecord(error) && error.code === 1) {
         return;
       }
       throw error;
@@ -127,29 +136,33 @@ async function requireTestFailure(
   }
 }
 
-async function createWorkspace(fixture: Fixture): Promise<TaskWorkspace> {
+async function createWorkspace(fixture: Fixture, signal?: AbortSignal): Promise<TaskWorkspace> {
   const workdir = await mkdtemp(join(tmpdir(), "pi-apply-edits-eval-"));
   const clean = async (): Promise<void> => rm(workdir, { recursive: true, force: true });
   try {
     await writeFixture(workdir, { ...commonFiles, ...fixture.files });
-    await git(workdir, ["init", "--quiet", "--template="]);
-    await git(workdir, ["add", "--all"]);
-    await git(workdir, [
-      "-c",
-      "user.name=Eval",
-      "-c",
-      "user.email=eval@example.invalid",
-      "commit",
-      "--quiet",
-      "-m",
-      "Fixture",
-    ]);
-    await git(workdir, ["update-ref", baseRef, "HEAD"]);
+    await git(workdir, ["init", "--quiet", "--template="], signal);
+    await git(workdir, ["add", "--all"], signal);
+    await git(
+      workdir,
+      [
+        "-c",
+        "user.name=Eval",
+        "-c",
+        "user.email=eval@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "Fixture",
+      ],
+      signal,
+    );
+    await git(workdir, ["update-ref", baseRef, "HEAD"], signal);
     const imports = Object.keys(fixture.files)
       .filter((path) => path.endsWith(".ts") && path !== fixture.test)
       .map((path) => `await import(${JSON.stringify(`./${path}`)});`);
-    await node(workdir, ["--input-type=module", "-e", imports.join("\n")]);
-    await runFixtureTests(workdir, fixture);
+    await node(workdir, ["--input-type=module", "-e", imports.join("\n")], undefined, signal);
+    await runFixtureTests(workdir, fixture, undefined, signal);
     return { workdir, clean };
   } catch (error: unknown) {
     await clean();
@@ -157,11 +170,11 @@ async function createWorkspace(fixture: Fixture): Promise<TaskWorkspace> {
   }
 }
 
-async function changedPaths(workdir: string): Promise<ReadonlySet<string>> {
+async function changedPaths(workdir: string, signal?: AbortSignal): Promise<ReadonlySet<string>> {
   const [tracked, others] = await Promise.all([
-    git(workdir, ["diff", "--name-only", "-z", "--no-renames", baseRef, "--"]),
+    git(workdir, ["diff", "--name-only", "-z", "--no-renames", baseRef, "--"], signal),
     // No exclude rules: ignored scratch files are also outside the permitted edits.
-    git(workdir, ["ls-files", "--others", "-z"]),
+    git(workdir, ["ls-files", "--others", "-z"], signal),
   ]);
   return new Set([...tracked.split("\0"), ...others.split("\0")].filter((path) => path !== ""));
 }
@@ -170,19 +183,24 @@ async function checkBehavior(
   workdir: string,
   fixture: Fixture,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   try {
     await node(
       workdir,
       ["--input-type=module", "-e", `import assert from "node:assert/strict";\n${fixture.check}`],
       timeoutMs,
+      signal,
     );
-    await runFixtureTests(workdir, fixture, timeoutMs);
+    await runFixtureTests(workdir, fixture, timeoutMs, signal);
     for (const mutation of fixture.mutations ?? []) {
-      await requireTestFailure(workdir, fixture, mutation, timeoutMs);
+      await requireTestFailure(workdir, fixture, mutation, timeoutMs, signal);
     }
     return undefined;
   } catch (error: unknown) {
+    if (signal?.aborted === true) {
+      throw error;
+    }
     return errorMessage(error);
   }
 }
@@ -191,9 +209,10 @@ async function verify(
   workdir: string,
   fixture: Fixture,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<TaskVerification> {
-  const behaviorError = await checkBehavior(workdir, fixture, timeoutMs);
-  const changed = await changedPaths(workdir);
+  const behaviorError = await checkBehavior(workdir, fixture, timeoutMs, signal);
+  const changed = await changedPaths(workdir, signal);
   const unexpectedFiles = [...changed].filter((path) => !fixture.edits.includes(path)).toSorted();
   const missingEdits = fixture.edits.filter((path) => !changed.has(path));
   return {
@@ -210,8 +229,8 @@ function defineTask(fixture: Fixture): EvalTask {
   return {
     id: fixture.id,
     prompt: `${fixture.prompt}\n\nAllowed edits: ${fixture.edits.join(", ")}. Leave every other path unchanged.`,
-    createWorkspace: () => createWorkspace(fixture),
-    verify: (workdir, timeoutMs) => verify(workdir, fixture, timeoutMs),
+    createWorkspace: (signal) => createWorkspace(fixture, signal),
+    verify: (workdir, timeoutMs, signal) => verify(workdir, fixture, timeoutMs, signal),
   };
 }
 
@@ -305,6 +324,7 @@ test("local delivery", () => assert.equal(quoteDelivery(4, "local"), 500));\n`,
     "test/quote.test.ts",
   ],
   test: "test/quote.test.ts",
+  mutations: [{ path: "src/rates.ts", name: "estimateDelivery", wrongValue: -1 }],
   check: `import * as rates from "./src/rates.ts";
 import * as publicApi from "./src/index.ts";
 import { QuoteAgent } from "./src/agent.ts";
@@ -431,6 +451,7 @@ test("subtotal", () => assert.equal(subtotalCents(2, 735), 1470));\n`,
   },
   edits: ["src/money.ts", ...consumerPaths, "test/money.test.ts"],
   test: "test/money.test.ts",
+  mutations: [{ path: "src/money.ts", name: "netCents", wrongValue: -1 }],
   check: `import * as money from "./src/money.ts";
 import { legacyColumn } from "./src/export.ts";
 assert.equal(money.netCents(3, 120), 360);

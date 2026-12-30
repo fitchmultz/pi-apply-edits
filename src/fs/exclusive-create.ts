@@ -1,9 +1,9 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
-import type { ReadonlyNewFilePlan } from "./contracts.ts";
+import type { FileState, ReadonlyNewFilePlan } from "./contracts.ts";
 import { unlinkOwnedPath, type CleanupOutcome } from "./cleanup.ts";
 import { errorMessage, isCode, throwIfAborted } from "./errors.ts";
-import { readStableRegularEntry, sameIdentity, samePublishedState } from "./observation.ts";
+import { readStableRegularEntry, samePublishedState, sameSnapshotStats } from "./observation.ts";
 import { assertNewFilePlanCurrent } from "./planning.ts";
 
 export type ExclusiveCreateOutcome =
@@ -15,12 +15,17 @@ export type ExclusiveCreateOutcome =
       readonly error: unknown;
     };
 
+type ExclusiveRemoval = {
+  readonly identity: BigIntStats;
+  readonly expectedFile?: FileState;
+};
+
 type ExclusiveTarget =
   | { readonly kind: "not-visible" }
   | {
       readonly kind: "visible";
       /** The created inode once known; "unknown" when the post-open stat failed. */
-      readonly removal: { readonly identity: BigIntStats } | "unknown";
+      readonly removal: ExclusiveRemoval | "unknown";
     }
   | { readonly kind: "visible-preserved" }
   | { readonly kind: "content-verified"; readonly path: string }
@@ -95,17 +100,25 @@ class ExclusiveCreation {
     this.handle = await open(target, "wx", 0o666);
     this.target = { kind: "visible", removal: "unknown" };
     const targetStats = await this.handle.stat({ bigint: true });
-    this.target = { kind: "visible", removal: { identity: targetStats } };
+    this.target = {
+      kind: "visible",
+      removal: {
+        identity: targetStats,
+        expectedFile: { stats: targetStats, bytes: Buffer.alloc(0) },
+      },
+    };
     const pathStats = await lstat(target, { bigint: true });
     if (
       !pathStats.isFile() ||
       pathStats.isSymbolicLink() ||
-      !sameIdentity(targetStats, pathStats)
+      !sameSnapshotStats(targetStats, pathStats)
     ) {
+      this.target = { kind: "visible-preserved" };
       throw new Error(`Created file path changed during publication: ${target}.`);
     }
     await assertNewFilePlanCurrent(this.plan);
     throwIfAborted(this.signal);
+    this.target = { kind: "visible", removal: { identity: targetStats } };
     await this.handle.writeFile(this.bytes, { signal: this.signal });
     this.target = { kind: "visible-preserved" };
     await this.handle.sync();
@@ -130,7 +143,7 @@ class ExclusiveCreation {
 
   private async recoverFailure(error: unknown): Promise<void> {
     if (this.target.kind === "visible" && this.target.removal !== "unknown") {
-      await this.removeIncompleteTarget(this.target.removal.identity, error);
+      await this.removeIncompleteTarget(this.target.removal, error);
     }
     if (this.target.kind === "content-verified") {
       throw new Error(
@@ -146,13 +159,14 @@ class ExclusiveCreation {
     }
   }
 
-  private async removeIncompleteTarget(identity: BigIntStats, error: unknown): Promise<void> {
+  private async removeIncompleteTarget(removal: ExclusiveRemoval, error: unknown): Promise<void> {
     let outcome: CleanupOutcome;
     try {
       outcome = await unlinkOwnedPath(
         this.plan.targetPath,
-        identity,
+        removal.identity,
         "Incomplete fallback create file",
+        removal.expectedFile,
       );
     } catch (cleanupError) {
       throw new Error(
@@ -163,7 +177,8 @@ class ExclusiveCreation {
     if (outcome.kind !== "unlinked") {
       this.target = { kind: "location-unknown" };
       throw new Error(
-        "Create publication location changed after exclusive open. Commit status is uncertain; inspect the moved parent.",
+        `Create publication location changed after exclusive open. Commit status is uncertain; inspect the moved parent. Cause: ${errorMessage(error)}`,
+        { cause: error },
       );
     }
     this.target = { kind: "not-visible" };

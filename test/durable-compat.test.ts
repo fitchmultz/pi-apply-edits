@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -421,6 +430,81 @@ nodeTest(
     assert.equal(await readFile(path, "utf8"), changed);
   },
 );
+
+for (const scenario of ["no initial spelling", "initial spelling replaced"] as const) {
+  nodeTest(`Durable edit queues new spelling: ${scenario}`, { timeout: 5000 }, async (t) => {
+    const { env, cwd, root, turn } = await chat(t, [CodingTools, createApplyEditsExtension()]);
+    const path = "Team's\u00a0file";
+    const initial = join(cwd, "Team’s\u00a0file");
+    const alternate = join(cwd, "Team's file");
+    if (scenario === "initial spelling replaced") {
+      await writeFile(initial, original);
+    }
+
+    const initialLocked: PromiseWithResolvers<void> = Promise.withResolvers();
+    const releaseInitial: PromiseWithResolvers<void> = Promise.withResolvers();
+    const first = withEnvMutationQueue(env, [path], async () => {
+      initialLocked.resolve();
+      await releaseInitial.promise;
+    });
+    await initialLocked.promise;
+
+    const discovered: PromiseWithResolvers<void> = Promise.withResolvers();
+    let pathLookups = 0;
+    let initialScope: Context | undefined;
+    const absolutePath = env.absolutePath.bind(env);
+    t.mock.method(env, "absolutePath", async (target: string, ctx: Context) => {
+      if (target === path && ++pathLookups === 2) {
+        initialScope = ctx;
+        discovered.resolve();
+      }
+      return absolutePath(target, ctx);
+    });
+    const observed = Promise.withResolvers<"reserve" | "read">();
+    const releaseAlternate: PromiseWithResolvers<void> = Promise.withResolvers();
+    const running = turn("edit", { path, edits: [{ oldText: "old", newText: "new" }] });
+    let second: Promise<void> | undefined;
+    try {
+      await discovered.promise;
+      if (scenario === "initial spelling replaced") {
+        await rename(initial, alternate);
+      } else {
+        await writeFile(alternate, original);
+      }
+      const alternateLocked: PromiseWithResolvers<void> = Promise.withResolvers();
+      second = withEnvMutationQueue(env, [alternate], async () => {
+        alternateLocked.resolve();
+        await releaseAlternate.promise;
+      });
+      await alternateLocked.promise;
+
+      const canonicalPath = env.canonicalPath.bind(env);
+      t.mock.method(env, "canonicalPath", async (target: string, ctx: Context) => {
+        // Both queues canonicalize the target, but only our retry enters a fresh lock scope.
+        if (target === alternate && ctx !== initialScope) {
+          observed.resolve("reserve");
+        }
+        return canonicalPath(target, ctx);
+      });
+      const readTextFile = env.readTextFile.bind(env);
+      const reads = t.mock.method(env, "readTextFile", async (target: string, ctx: Context) => {
+        observed.resolve("read");
+        return readTextFile(target, ctx);
+      });
+      releaseInitial.resolve();
+      assert.equal(await observed.promise, "reserve", "edit read the spelling without queuing it");
+      assert.equal(reads.mock.callCount(), 0);
+      assert.equal(await readFile(alternate, "utf8"), original);
+    } finally {
+      releaseInitial.resolve();
+      releaseAlternate.resolve();
+      await Promise.all([first, second, running]);
+    }
+    assert.equal((await lastResult(root)).isError, false);
+    assert.deepEqual(await readdir(cwd), ["Team's file"]);
+    assert.equal(await readFile(alternate, "utf8"), changed);
+  });
+}
 
 nodeTest("Durable writes reenter with a frozen context", { timeout: 5000 }, async (t) => {
   const key = createContextKey<string>("write path");

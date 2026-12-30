@@ -15,8 +15,13 @@ import { closestPatchWindow } from "./similarity.ts";
 
 const NUMERIC_HEADER_HINT =
   "\nUnified-diff line numbers are not anchors. Use bare @@ with unique context or @@ followed by a literal source line.";
-export const UNIFIED_DIFF_ANCHOR = /^-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@(?:\s+(\S.*)?)?$/;
+export const UNIFIED_DIFF_ANCHOR =
+  /^-\d+(?:,\d+)?\p{White_Space}+\+\d+(?:,\d+)?\p{White_Space}*@@(?:\p{White_Space}+(\P{White_Space}.*)?)?$/u;
 const DISTINCTIVE_ANCHOR = /[\p{L}\p{N}]/u;
+
+export function trimWhitespace(text: string): string {
+  return text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
 
 interface EofNormalizationPass {
   readonly normalize: (text: string) => string;
@@ -28,6 +33,53 @@ function eofLinesAgree(
   passes: readonly EofNormalizationPass[],
 ): boolean {
   return passes.some((pass) => pass.normalize(actual) === pass.normalize(requested));
+}
+
+function normalizeBomBoundary(
+  source: readonly string[],
+  pattern: readonly string[],
+  start: number,
+  hasBom: boolean,
+  passes: readonly EofNormalizationPass[],
+): readonly string[] {
+  const first = pattern[0];
+  const sourceFirst = source[0];
+  if (
+    !hasBom ||
+    start !== 0 ||
+    first === undefined ||
+    sourceFirst === undefined ||
+    !first.startsWith("\uFEFF")
+  ) {
+    return pattern;
+  }
+  const stripped = first.slice(1);
+  if (
+    sourceFirst.startsWith("\uFEFF") &&
+    (eofLinesAgree(sourceFirst, first, passes) || !eofLinesAgree(sourceFirst, stripped, passes))
+  ) {
+    return pattern;
+  }
+  return pattern.with(0, stripped);
+}
+
+function firstDifferingLine(
+  actual: readonly string[],
+  requested: readonly string[],
+  passes: readonly EofNormalizationPass[],
+): number {
+  const passDiff = actual.findIndex((line, index) => {
+    const expected = requested[index];
+    return expected === undefined || !eofLinesAgree(line, expected, passes);
+  });
+  if (passDiff !== -1) {
+    return passDiff;
+  }
+  if (actual.length < requested.length) {
+    return actual.length;
+  }
+  const exactDiff = actual.findIndex((line, index) => line !== requested[index]);
+  return exactDiff === -1 ? 0 : exactDiff;
 }
 
 export interface DiagnosticScope {
@@ -50,10 +102,12 @@ interface MissingEvidence {
   readonly scopeLimited: boolean;
   readonly earlierMatch: number | undefined;
   readonly passes: readonly EofNormalizationPass[];
+  readonly hasBom: boolean;
 }
 
 interface NearestWindow {
   readonly excerpt: MatchExcerpt;
+  readonly pattern: readonly string[];
   readonly sampled: boolean;
   readonly matchStart: number;
   readonly matchEnd: number;
@@ -84,6 +138,8 @@ function findNearestScopeWindow(
   pattern: readonly string[],
   scope: DiagnosticScope,
   patternLimited: boolean,
+  passes: readonly EofNormalizationPass[],
+  hasBom: boolean,
 ): NearestWindow | undefined {
   const scopeLen = source.length - scope.start;
   if (patternLimited || !canScanForSimilarity(source.length, scope)) {
@@ -91,38 +147,53 @@ function findNearestScopeWindow(
   }
   const effective = trimTrailingEmpty(pattern);
   const windowLen = Math.min(effective.length, scopeLen);
-  const best = closestPatchWindow(source, effective, scope);
+  const scoringPattern = normalizeBomBoundary(source, effective, scope.start, hasBom, passes);
+  const best = closestPatchWindow(source, scoringPattern, scope);
   if (best === undefined) {
     return undefined;
   }
   const matchStart = best.start;
   const matchEnd = matchStart + windowLen;
   const actual = source.slice(matchStart, matchEnd);
-  const excerpt = matchExcerpt(actual, effective, best.score);
-  return { excerpt, matchStart, matchEnd, score: best.score, sampled: best.sampled };
+  const compared = matchStart === 0 ? scoringPattern : effective;
+  const rawExcerpt = matchExcerpt(actual, compared, best.score, best.sampled);
+  const diff = firstDifferingLine(actual, compared, passes);
+  let excerpt = rawExcerpt;
+  if (rawExcerpt.diff !== diff) {
+    excerpt = rawExcerpt.complete
+      ? { ...rawExcerpt, diff }
+      : focusedExcerpt(
+          actual,
+          compared,
+          diff,
+          best.score >= 0.85 ? 2 * EXCERPT_BYTES : EXCERPT_BYTES,
+        );
+  }
+  return {
+    excerpt,
+    pattern: compared,
+    matchStart,
+    matchEnd,
+    score: best.score,
+    sampled: best.sampled,
+  };
 }
-function focusWindow(
-  actual: readonly string[],
-  pattern: readonly string[],
-  nearest: NearestWindow,
-): MatchExcerpt {
-  const { excerpt, sampled } = nearest;
-  // Preserve the focused location for long chunks. Supply any remaining lines
+function focusWindow(actual: readonly string[], nearest: NearestWindow): MatchExcerpt {
+  const { excerpt, pattern, sampled } = nearest;
+  // Keep compact sampled suggestions contiguous so the caller can validate the heuristic.
+  // For exhaustive long chunks, preserve the focused location and supply remaining lines
   // in source order when the full match fits, without repeating the window.
   return excerpt.complete &&
+    !sampled &&
     actual.length > EXCERPT_LINES &&
-    (sampled || excerpt.diff >= EXCERPT_LINES)
+    excerpt.diff >= EXCERPT_LINES
     ? focusedExcerpt(actual, pattern, excerpt.diff, 2 * EXCERPT_BYTES)
     : excerpt;
 }
-function closestHint(
-  source: readonly string[],
-  pattern: readonly string[],
-  nearest: NearestWindow,
-): ClosestHint {
+function closestHint(source: readonly string[], nearest: NearestWindow): ClosestHint {
   const { matchStart, matchEnd, score, excerpt, sampled } = nearest;
   const actual = source.slice(matchStart, matchEnd);
-  const focus = focusWindow(actual, pattern, nearest);
+  const focus = focusWindow(actual, nearest);
   const start = matchStart + focus.start + 1;
   const end = matchStart + focus.end;
   const label = sampled ? "\nSampled search (not exhaustive)." : "";
@@ -170,15 +241,17 @@ function eofTailContext(
   pattern: readonly string[],
   start: number,
   passes: readonly EofNormalizationPass[],
+  hasBom: boolean,
 ): string {
   const actual = source.slice(start);
+  const compared = normalizeBomBoundary(source, pattern, start, hasBom, passes);
   const firstDiff = actual.findIndex((line, index) => {
-    const expected = pattern[index];
+    const expected = compared[index];
     return expected === undefined || !eofLinesAgree(line, expected, passes);
   });
   const ended = firstDiff === -1;
   const diff = ended ? actual.length : firstDiff;
-  const excerpt = focusedExcerpt(actual, pattern, diff, EXCERPT_BYTES);
+  const excerpt = focusedExcerpt(actual, compared, diff, EXCERPT_BYTES);
   const range = excerpt.complete
     ? ""
     : `\n[Showing lines ${start + excerpt.start + 1}-${start + excerpt.end} of original source lines ${start + 1}-${source.length}.]`;
@@ -195,6 +268,7 @@ function currentScope(
   scope: DiagnosticScope,
   closest: ClosestHint | undefined,
   passes: readonly EofNormalizationPass[],
+  hasBom: boolean,
 ): string {
   const start = effectiveScopeStart(source.length, pattern.length, scope);
   if (start >= source.length) {
@@ -205,7 +279,7 @@ function currentScope(
     return header + closest.text;
   }
   if (scope.eof) {
-    return header + eofTailContext(source, pattern, start, passes);
+    return header + eofTailContext(source, pattern, start, passes, hasBom);
   }
   return (
     header +
@@ -312,7 +386,7 @@ const wantsAnchorHint = (
 ): boolean =>
   scope.chunk > 1 ||
   last + matchLength >= source.length ||
-  /^\s*[})\]]/.test(source[last] ?? "") ||
+  /^\p{White_Space}*[})\]]/u.test(source[last] ?? "") ||
   source.slice(last, last + matchLength).every((line) => !DISTINCTIVE_ANCHOR.test(line));
 
 /** An @@ header narrows the suffix, so it cannot by itself select an earlier hit. */
@@ -332,13 +406,9 @@ function anchorHint(
   ) {
     return "";
   }
-  // The header must come after the penultimate hit to leave only the last hit in scope.
+  // The header must come at or after the penultimate hit start to exclude that hit.
   const previous = candidates.at(-2);
-  const floor = Math.max(
-    scope.start,
-    previous === undefined ? scope.start : previous + matchLength,
-    last - EXCERPT_LINES,
-  );
+  const floor = Math.max(scope.start, previous ?? scope.start, last - EXCERPT_LINES);
   const action = hint.stacked ? "add after the existing @@ anchor" : "use";
   for (let index = last - 1; index >= floor; index--) {
     const line = source[index];
@@ -357,7 +427,7 @@ function uniqueAnchor(
   return (
     line !== undefined &&
     DISTINCTIVE_ANCHOR.test(line) &&
-    !UNIFIED_DIFF_ANCHOR.test(line.trim()) &&
+    !UNIFIED_DIFF_ANCHOR.test(trimWhitespace(line)) &&
     utf8ByteLength(line) <= EXCERPT_BYTES &&
     source.indexOf(line, scopeStart) === index &&
     source.lastIndexOf(line) === index
@@ -403,15 +473,15 @@ export function missingPatchMessage(
   source: readonly string[],
   pattern: readonly string[],
   scope: DiagnosticScope,
-  { patternLimited, scopeLimited, earlierMatch, passes }: MissingEvidence,
+  { patternLimited, scopeLimited, earlierMatch, passes, hasBom }: MissingEvidence,
 ): string {
   const location = missingLocation(scope);
   const numeric = scope.numericHeader === true ? NUMERIC_HEADER_HINT : "";
   const nearest =
     scope.start < source.length
-      ? findNearestScopeWindow(source, pattern, scope, patternLimited)
+      ? findNearestScopeWindow(source, pattern, scope, patternLimited, passes, hasBom)
       : undefined;
-  const closest = nearest === undefined ? undefined : closestHint(source, pattern, nearest);
+  const closest = nearest === undefined ? undefined : closestHint(source, nearest);
   const request =
     nearest?.excerpt.complete === true && utf8ByteLength(nearest.excerpt.text) > EXCERPT_BYTES
       ? renderExcerpt(pattern, 0, pattern.length, EXCERPT_BYTES / 3)
@@ -425,7 +495,7 @@ export function missingPatchMessage(
     orderingHint(scope, earlierMatch, pattern.length) +
     sizeHint(patternLimited, scopeLimited, scanSkipped) +
     `\nRequested text:\n${request.text}` +
-    currentScope(source, pattern, scope, closest, passes) +
+    currentScope(source, pattern, scope, closest, passes, hasBom) +
     `\n${retry}`
   );
 }

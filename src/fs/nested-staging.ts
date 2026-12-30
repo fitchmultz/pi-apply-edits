@@ -18,7 +18,7 @@ import {
   removeEmptyOwnedDirectory,
 } from "./cleanup.ts";
 import { errorMessage, isCode, PrivateEntryChangedError, throwIfAborted } from "./errors.ts";
-import { sameIdentity, syncDirectory } from "./observation.ts";
+import { samePreservedMetadata, samePublishedState, syncDirectory } from "./observation.ts";
 import {
   assertNewFilePlanCurrent,
   assertNewFilePublishable,
@@ -152,7 +152,15 @@ abstract class NestedStaging {
           this.warnings.push(warning);
         }
       }
-      this.stagedIdentities = await this.inspectTree({ kind: "initial" });
+      try {
+        this.stagedIdentities = await this.inspectTree({ kind: "initial" });
+      } catch (error) {
+        if (error instanceof PrivateEntryChangedError) {
+          this.cleanupBlocked = this.staging;
+          this.#cleanupBlockedReason = "no longer matches the private tree staged by this call";
+        }
+        throw error;
+      }
       return this;
     } catch (error) {
       await this.#handle?.close().catch(() => {
@@ -316,9 +324,12 @@ abstract class NestedStaging {
     if (!this.stagingStats) {
       return;
     }
-    await this.inspectTree({ kind: "revalidate", identities: expected });
+    const identities = await this.inspectTree({ kind: "revalidate", identities: expected });
+    const expectedRoot = identities.get("");
     const quarantined = await this.quarantineStaging();
-    const identities = new Map(expected);
+    if (!expectedRoot || !samePublishedState(expectedRoot, quarantined.stats)) {
+      throw this.changedQuarantinedStaging();
+    }
     identities.set("", quarantined.stats);
     await this.inspectTree({ kind: "revalidate", identities }, quarantined.path);
     await rm(quarantined.path, { recursive: true });
@@ -342,17 +353,14 @@ abstract class NestedStaging {
     readonly stats: BigIntStats;
   }> {
     await currentOwnedPath(this.container, this.containerStats, "Staged create container");
-    const staging = await currentOwnedPath(
-      this.staging,
-      this.stagingStats,
-      "Staged create directory",
-    );
+    const recorded = this.stagingStats;
+    const staging = await currentOwnedPath(this.staging, recorded, "Staged create directory");
     const quarantine = await currentOwnedPath(
       this.quarantine,
       this.quarantineStats,
       "Cleanup quarantine slot",
     );
-    if (!staging) {
+    if (!staging || !recorded) {
       throw new Error(
         "Staged create directory disappeared before cleanup quarantine; its location is uncertain and the published target may remain linked to private staging",
       );
@@ -379,12 +387,16 @@ abstract class NestedStaging {
       throw error;
     }
     this.quarantineStats = undefined;
-    if (!sameIdentity(staging, moved)) {
-      throw new Error(
-        `Staged create directory changed after validation and was preserved at ${this.quarantine}`,
-      );
+    if (!samePublishedState(staging, moved) || !samePreservedMetadata(recorded, moved)) {
+      throw this.changedQuarantinedStaging();
     }
     return { path: this.quarantine, stats: moved };
+  }
+
+  private changedQuarantinedStaging(): Error {
+    return new Error(
+      `Staged create directory changed after validation and was preserved at ${this.quarantine}`,
+    );
   }
 
   private quarantineFailure(cause: unknown): Error {

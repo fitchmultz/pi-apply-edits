@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
 import { applyTargetedEdits, type TargetedEdit } from "../src/apply-edits.ts";
-import { FUZZY_CONTENT_CHARS, MAX_EDIT_EXPANSION_CHARS } from "../src/editing/contracts.ts";
-import { countTextLines, detectLineEnding, lineNumbersAt } from "../src/editing/text.ts";
+import {
+  FUZZY_CONTENT_CHARS,
+  FUZZY_PATTERN_BYTES,
+  MAX_EDIT_EXPANSION_CHARS,
+} from "../src/editing/contracts.ts";
+import {
+  countTextLines,
+  detectLineEnding,
+  lineNumbersAt,
+  utf8ByteLength,
+} from "../src/editing/text.ts";
 import { applyPatchUpdate } from "../src/patch.ts";
 import { PatchMatcher, type MatchScope } from "../src/patch/matching.ts";
 import type { PatchUpdate } from "../src/patch/source.ts";
@@ -175,6 +184,120 @@ nodeTest(
     assert.equal(matcher.findCandidates(["row"], limited), undefined);
     assert.equal(matcher.findCandidates(["row"], suffix)?.strategy, "whitespace");
     assert.equal(matcher.findCandidates(["row"], limited), undefined);
+  },
+);
+
+nodeTest(
+  "patch pattern correction byte limit matches exact 65,536 vs 65,537 UTF-8 boundaries across multi-byte and surrogate characters",
+  () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly within: readonly string[];
+      readonly over: readonly string[];
+    }> = [
+      {
+        label: "ASCII multi-line",
+        within: ["a".repeat(32_768), "a".repeat(32_767)],
+        over: ["a".repeat(32_768), "a".repeat(32_768)],
+      },
+      {
+        label: "2-byte UTF-8",
+        within: ["é".repeat(32_767), "a"],
+        over: ["é".repeat(32_767), "é"],
+      },
+      {
+        label: "3-byte UTF-8 fast-path vs middle-band",
+        within: ["中".repeat(21_845), ""],
+        over: ["中".repeat(21_845), "a"],
+      },
+      {
+        label: "4-byte surrogate pair single-line",
+        within: ["🙂".repeat(16_384)],
+        over: [`${"🙂".repeat(16_384)}a`],
+      },
+      {
+        label: "4-byte surrogate pair multi-line",
+        within: ["🙂".repeat(16_383), "aaa"],
+        over: ["🙂".repeat(16_383), "aaaa"],
+      },
+    ];
+    for (const item of cases) {
+      assert.equal(utf8ByteLength(item.within.join("\n")), FUZZY_PATTERN_BYTES, item.label);
+      assert.equal(utf8ByteLength(item.over.join("\n")), FUZZY_PATTERN_BYTES + 1, item.label);
+      const withinSource = item.within.map((line) => `${line}  `);
+      const withinMatcher = new PatchMatcher(withinSource, "");
+      const withinScope: MatchScope = {
+        start: 0,
+        eof: false,
+        scopedChars: withinSource.join("\n").length,
+        precedingChars: 0,
+        kind: "context",
+        chunk: 1,
+      };
+      assert.equal(withinMatcher.findCandidates(item.within, withinScope)?.strategy, "whitespace");
+
+      const overSource = item.over.map((line) => `${line}  `);
+      const overMatcher = new PatchMatcher(overSource, "");
+      const overScope: MatchScope = {
+        start: 0,
+        eof: false,
+        scopedChars: overSource.join("\n").length,
+        precedingChars: 0,
+        kind: "context",
+        chunk: 1,
+      };
+      assert.equal(overMatcher.findCandidates(item.over, overScope), undefined);
+    }
+  },
+);
+
+nodeTest(
+  "single-line matcher fast path and tagged cache keys stay separated and equivalent across scopes",
+  () => {
+    const source = ['["a","b"]', "a", "b", 'n:["a","b"]', "", "a  ", "1:a", "a"];
+    const matcher = new PatchMatcher(source, "");
+    const baseScope: MatchScope = {
+      start: 0,
+      eof: false,
+      scopedChars: source.join("\n").length,
+      precedingChars: 0,
+      kind: "context",
+      chunk: 1,
+    };
+
+    const singleJson = matcher.findCandidates(['["a","b"]'], baseScope);
+    const multiPair = matcher.findCandidates(["a", "b"], baseScope);
+    const singlePrefixed = matcher.findCandidates(['n:["a","b"]'], baseScope);
+    const singleTag = matcher.findCandidates(["1:a"], baseScope);
+    assert.deepEqual(singleJson?.indices, [0]);
+    assert.deepEqual(multiPair?.indices, [1]);
+    assert.deepEqual(singlePrefixed?.indices, [3]);
+    assert.deepEqual(singleTag?.indices, [6]);
+    assert.equal(matcher.findCandidates(['["a","b"]'], baseScope), singleJson);
+    assert.equal(matcher.findCandidates(["a", "b"], baseScope), multiPair);
+
+    // Verify single-line occurrence scan across start, eof, blank lines, and whitespace fallback.
+    assert.deepEqual(matcher.findCandidates(["a"], baseScope)?.indices, [1, 7]);
+    assert.deepEqual(matcher.findCandidates(["a"], { ...baseScope, start: 2 })?.indices, [7]);
+    assert.deepEqual(matcher.findCandidates(["a"], { ...baseScope, eof: true })?.indices, [7]);
+    assert.equal(matcher.findCandidates(["b"], { ...baseScope, eof: true }), undefined);
+    assert.deepEqual(matcher.findCandidates([""], baseScope)?.indices, [4]);
+    assert.deepEqual(
+      matcher.findCandidates(["a"], { ...baseScope, start: 5, eof: false })?.indices,
+      [7],
+    );
+    const trailingOnly = new PatchMatcher(["x", "a  ", "y"], "");
+    const trailingScope: MatchScope = {
+      start: 0,
+      eof: false,
+      scopedChars: 7,
+      precedingChars: 0,
+      kind: "context",
+      chunk: 1,
+    };
+    const whitespaceHit = trailingOnly.findCandidates(["a"], trailingScope);
+    assert.equal(whitespaceHit?.strategy, "whitespace");
+    assert.deepEqual(whitespaceHit.indices, [1]);
   },
 );
 

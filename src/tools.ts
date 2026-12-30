@@ -9,7 +9,7 @@ import {
   writeFiles,
   type ApplyEditsBatchDetails,
 } from "./apply-edits.ts";
-import { isRecord } from "./editing/contracts.ts";
+import { errorMessage, isRecord } from "./editing/contracts.ts";
 import {
   patchSchema,
   normalizePatchArguments,
@@ -54,9 +54,10 @@ export interface EditingCallTracker {
 }
 
 interface TrackerState {
-  readonly pendingIds: WeakMap<object, string[]>;
+  pendingIds: WeakMap<object, string[]>;
   readonly pendingRawIds: Map<string, string[]>;
   readonly rawById: Map<string, string>;
+  readonly objById: Map<string, WeakRef<object>>;
   readonly callCwds: Map<string, string>;
 }
 
@@ -71,10 +72,14 @@ interface CwdAdmission {
 const trackerStates = new WeakMap<EditingCallTracker, TrackerState>();
 
 export function createEditingCallTracker(): EditingCallTracker {
-  const pendingIds = new WeakMap<object, string[]>();
-  const pendingRawIds = new Map<string, string[]>();
-  const rawById = new Map<string, string>();
-  const callCwds = new Map<string, string>();
+  const state: TrackerState = {
+    pendingIds: new WeakMap(),
+    pendingRawIds: new Map(),
+    rawById: new Map(),
+    objById: new Map(),
+    callCwds: new Map(),
+  };
+  const { pendingRawIds, rawById, objById, callCwds } = state;
   const tracker: EditingCallTracker = {
     start(toolCallId, rawArgs) {
       if (typeof rawArgs === "string") {
@@ -83,9 +88,10 @@ export function createEditingCallTracker(): EditingCallTracker {
         pendingRawIds.set(rawArgs, queue);
         rawById.set(toolCallId, rawArgs);
       } else if (isRecord(rawArgs)) {
-        const queue = pendingIds.get(rawArgs) ?? [];
+        const queue = state.pendingIds.get(rawArgs) ?? [];
         queue.push(toolCallId);
-        pendingIds.set(rawArgs, queue);
+        state.pendingIds.set(rawArgs, queue);
+        objById.set(toolCallId, new WeakRef(rawArgs));
       }
     },
     end(toolCallId) {
@@ -93,22 +99,41 @@ export function createEditingCallTracker(): EditingCallTracker {
       const raw = rawById.get(toolCallId);
       if (raw !== undefined) {
         rawById.delete(toolCallId);
-        const remaining = pendingRawIds.get(raw)?.filter((id) => id !== toolCallId);
-        if (remaining === undefined || remaining.length === 0) {
-          pendingRawIds.delete(raw);
-        } else {
-          pendingRawIds.set(raw, remaining);
-        }
+        removePendingId(pendingRawIds, raw, toolCallId);
+      }
+      const obj = objById.get(toolCallId)?.deref();
+      objById.delete(toolCallId);
+      if (obj !== undefined) {
+        removePendingId(state.pendingIds, obj, toolCallId);
       }
     },
     clear() {
+      state.pendingIds = new WeakMap();
       pendingRawIds.clear();
       rawById.clear();
+      objById.clear();
       callCwds.clear();
     },
   };
-  trackerStates.set(tracker, { pendingIds, pendingRawIds, rawById, callCwds });
+  trackerStates.set(tracker, state);
   return tracker;
+}
+
+function removePendingId<Key>(
+  pending: {
+    readonly get: (key: Key) => string[] | undefined;
+    readonly set: (key: Key, value: string[]) => unknown;
+    readonly delete: (key: Key) => boolean;
+  },
+  key: Key,
+  id: string,
+): void {
+  const remaining = pending.get(key)?.filter((pendingId) => pendingId !== id);
+  if (remaining === undefined || remaining.length === 0) {
+    pending.delete(key);
+  } else {
+    pending.set(key, remaining);
+  }
 }
 
 function shiftPendingId(state: TrackerState | undefined, raw: unknown): string | undefined {
@@ -120,8 +145,12 @@ function shiftPendingId(state: TrackerState | undefined, raw: unknown): string |
     return undefined;
   }
   const id = queue.shift();
-  if (typeof raw === "string" && id !== undefined) {
-    state.rawById.delete(id);
+  if (id !== undefined) {
+    if (typeof raw === "string") {
+      state.rawById.delete(id);
+    } else {
+      state.objById.delete(id);
+    }
   }
   if (queue.length === 0) {
     if (typeof raw === "string") {
@@ -217,18 +246,30 @@ function createPatchTool(admission: CwdAdmission): PatchTool {
       return admission.prepare(raw, (resolveCwd) => {
         const args = preparePatchArguments(raw);
         const cwd = resolveCwd();
-        const input =
-          cwd === undefined ? args.input : bindPatchPaths(args.input, cwd, resolveInputPath);
         // Pi drops optional nulls during validation, after this hook returns.
         const fields: Record<string, unknown> = args;
-        return { ...fields, input };
+        const prepared = { ...fields, input: args.input };
+        if (cwd === undefined) {
+          return prepared;
+        }
+        try {
+          readPatch(args.input);
+        } catch {
+          // Execute reports parser errors in a structured receipt. Binding errors still fail here.
+          return prepared;
+        }
+        prepared.input = bindPatchPaths(args.input, cwd, resolveInputPath);
+        return prepared;
       });
     },
     getLocalEditTargets(params) {
-      return {
-        paths: readPatch(params.input).paths.map(({ path }) => path),
-        preview: params.preview === true,
-      };
+      const preview = params.preview === true;
+      try {
+        return { paths: readPatch(params.input).paths.map(({ path }) => path), preview };
+      } catch {
+        // A malformed patch has no targets and must reach execute for its error receipt.
+        return { paths: [], preview };
+      }
     },
     async execute(id, params, signal, onUpdate, ctx) {
       const cwd = validateExecutionDirectory(admission.resolve(id, params, ctx));
@@ -350,10 +391,15 @@ function bindFilePaths<File extends { path: string }>(
     files:
       cwd === undefined
         ? input.files
-        : input.files.map((file) => ({
-            ...file,
-            path: resolveInputPath(file.path, cwd),
-          })),
+        : input.files.map((file, index) => {
+            let path: string;
+            try {
+              path = resolveInputPath(file.path, cwd);
+            } catch (error) {
+              throw new Error(`files[${index}]: ${errorMessage(error)}`, { cause: error });
+            }
+            return { ...file, path };
+          }),
   };
 }
 

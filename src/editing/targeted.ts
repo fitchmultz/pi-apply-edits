@@ -1,4 +1,5 @@
 import {
+  FUZZY_PATTERN_LINES,
   MAX_EDITS_PER_FILE,
   MAX_EDIT_EXPANSION_CHARS,
   MAX_REPORTED_FAILURES,
@@ -15,7 +16,14 @@ import {
 import { MatchingDocument, toReplacement, type MatchAttempt } from "./matching.ts";
 import { missingEditMessage, orderedEditState } from "./diagnostics.ts";
 import { targetedAmbiguity, type AmbiguityMode } from "./ambiguity.ts";
-import { hasFinalLineEnding, lineNumbersAt, lineStartAt } from "./text.ts";
+import {
+  convertLineEndings,
+  hasFinalLineEnding,
+  lineNumbersAt,
+  lineStartAt,
+  splitLines,
+  uniformLineEnding,
+} from "./text.ts";
 import { EditExpansionError, hasOverlaps, nonOverlapping } from "./replacements.ts";
 
 function validateEditStrings(edit: ReadonlyTargetedEdit, index: number): void {
@@ -144,6 +152,143 @@ function assertUniqueRange(
       ),
   );
 }
+function trailingLinesStart(text: string, lineCount: number): number {
+  let cursor = text.length;
+  if (text.endsWith("\r\n")) {
+    cursor -= 2;
+  } else if (text.endsWith("\n") || text.endsWith("\r")) {
+    cursor -= 1;
+  }
+  let start = cursor;
+  for (let remaining = lineCount; remaining > 0; remaining--) {
+    start = lineStartAt(text, cursor, 0) ?? 0;
+    if (start === 0 || remaining === 1) {
+      return start;
+    }
+    cursor =
+      start >= 2 && text[start - 1] === "\n" && text[start - 2] === "\r" ? start - 2 : start - 1;
+  }
+  return start;
+}
+function endTextSuffixLine(
+  content: string,
+  start: Replacement,
+  endText: string,
+): number | undefined {
+  const offset = start.matchEnd;
+  const startText = content.slice(start.matchStart, offset);
+  let matched: string | undefined;
+  if (startText.endsWith(endText)) {
+    matched = endText;
+  } else if (/[\r\n]/.test(endText)) {
+    const ending = uniformLineEnding(content);
+    const converted = ending === undefined ? endText : convertLineEndings(endText, ending);
+    if (converted !== endText && startText.endsWith(converted)) {
+      matched = converted;
+    }
+  }
+  if (matched !== undefined) {
+    return required(lineNumbersAt(content, [offset - matched.length])[0]);
+  }
+  const patternLines = splitLines(endText).length;
+  if (patternLines === 0 || patternLines > FUZZY_PATTERN_LINES) {
+    return undefined;
+  }
+  const tailStart = trailingLinesStart(startText, patternLines);
+  const tail = startText.slice(tailStart);
+  const contentOffset = start.matchStart + tailStart;
+  let withinTail: MatchAttempt;
+  try {
+    withinTail = new MatchingDocument(tail).find({
+      oldText: endText,
+      newText: "",
+      applyAll: false,
+      maxResultLength: Number.MAX_SAFE_INTEGER,
+      field: "endText",
+      partialFirstLine: lineStartAt(content, contentOffset, contentOffset) === undefined,
+    });
+  } catch {
+    return undefined;
+  }
+  if (withinTail.strategy === "missing") {
+    return undefined;
+  }
+  const suffix = withinTail.replacements.find((item) => item.matchEnd === tail.length);
+  if (suffix === undefined) {
+    return undefined;
+  }
+  const lineOffset = required(lineNumbersAt(content, [contentOffset])[0]) - 1;
+  return suffix.line + lineOffset;
+}
+function isIndentOnlyPartialOverlap(
+  content: string,
+  strategy: MatchStrategy,
+  item: Replacement,
+  offset: number,
+): boolean {
+  return (
+    strategy === "indent-normalized" &&
+    item.matchStart < offset &&
+    item.matchEnd > offset &&
+    /^[\t ]+$/.test(content.slice(item.matchStart, offset))
+  );
+}
+function throwMissingEndText(
+  document: MatchingDocument,
+  start: Replacement,
+  endText: string,
+  endCorrectionSkipped: boolean,
+  location: EditLocation,
+): never {
+  requireDiagnostic(location);
+  const { text: content } = document;
+  const offset = start.matchEnd;
+  const suffixLine = endTextSuffixLine(content, start, endText);
+  if (suffixLine !== undefined) {
+    throw new Error(
+      `edits[${location.index}].endText already matches the end of oldText in ${location.path} (oldText line ${start.line}, endText line ${suffixLine}), with no match after oldText. Omit endText to replace oldText alone, or use a distinct endText after it.${orderedEditState(location.appliedEarlier)} No changes were written.`,
+    );
+  }
+  let earlier: MatchAttempt;
+  try {
+    earlier = document.find({
+      oldText: endText,
+      newText: "",
+      applyAll: false,
+      maxResultLength: Number.MAX_SAFE_INTEGER,
+      field: "endText",
+    });
+  } catch {
+    earlier = document.findPresence(endText);
+  }
+  if (earlier.strategy !== "missing") {
+    const { strategy } = earlier;
+    const blocking = earlier.replacements.find(
+      (item) =>
+        item.matchEnd <= offset ||
+        (item.matchStart < offset &&
+          item.matchEnd > offset &&
+          !isIndentOnlyPartialOverlap(content, strategy, item, offset)),
+    );
+    if (blocking !== undefined) {
+      throw new Error(
+        `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${blocking.line}).${orderedEditState(location.appliedEarlier)} No changes were written.`,
+      );
+    }
+  }
+  throw new Error(
+    missingEditMessage(content, {
+      ...location,
+      oldText: endText,
+      newText: "",
+      field: "endText",
+      mode: "range",
+      correctionSkipped:
+        endCorrectionSkipped || (earlier.strategy === "missing" && earlier.correctionSkipped),
+      searchFromOffset: offset,
+    }),
+  );
+}
 /** Searches only after oldText, so earlier occurrences cannot make the range end ambiguous. */
 function endMatchAfter(
   document: MatchingDocument,
@@ -166,37 +311,7 @@ function endMatchAfter(
     partialFirstLine: lineStartAt(content, offset, offset) === undefined,
   });
   if (endMatch.strategy === "missing") {
-    requireDiagnostic(location);
-    const earlier = document.find(search);
-    if (earlier.strategy !== "missing") {
-      const suffix = earlier.replacements.find(
-        (item) => item.matchStart >= start.matchStart && item.matchEnd === offset,
-      );
-      if (suffix !== undefined) {
-        throw new Error(
-          `edits[${location.index}].endText already matches the end of oldText in ${location.path} (oldText line ${start.line}, endText line ${suffix.line}), with no match after oldText. Omit endText to replace oldText alone, or use a distinct endText after it.${orderedEditState(location.appliedEarlier)} No changes were written.`,
-        );
-      }
-      const first = required(earlier.replacements[0]);
-      if (first.matchEnd <= offset) {
-        throw new Error(
-          `edits[${location.index}].endText must match after oldText in ${location.path} (oldText line ${start.line}, endText line ${first.line}).${orderedEditState(location.appliedEarlier)} No changes were written.`,
-        );
-      }
-    }
-    throw new Error(
-      missingEditMessage(content, {
-        ...location,
-        oldText: endText,
-        newText: "",
-        field: "endText",
-        mode: "range",
-        correctionSkipped:
-          endMatch.correctionSkipped ||
-          (earlier.strategy === "missing" && earlier.correctionSkipped),
-        searchFromOffset: offset,
-      }),
-    );
+    throwMissingEndText(document, start, endText, endMatch.correctionSkipped, location);
   }
   const lineOffset = required(lineNumbersAt(content, [offset])[0]) - 1;
   return {
@@ -443,7 +558,6 @@ function exactSpans(
   edits: readonly ReadonlyTargetedEdit[],
   maxLength: number,
 ): ExactSpan[] | undefined {
-  const spans: ExactSpan[] = [];
   let length = original.length;
   for (const [index, edit] of edits.entries()) {
     if (!plainReplacement(edit, index)) {
@@ -453,6 +567,9 @@ function exactSpans(
     if (length > maxLength) {
       return;
     }
+  }
+  const spans: ExactSpan[] = [];
+  for (const [index, edit] of edits.entries()) {
     const start = original.indexOf(edit.oldText);
     if (start < 0 || original.indexOf(edit.oldText, start + 1) !== -1) {
       return;
@@ -514,7 +631,7 @@ function independentReplacements(
   edits: readonly ReadonlyTargetedEdit[],
   maxLength: number,
 ): TextEditResult | undefined {
-  if (edits.length < 2 || original.includes("\r")) {
+  if (edits.length < 2) {
     return;
   }
   const spans = exactSpans(original, edits, maxLength);

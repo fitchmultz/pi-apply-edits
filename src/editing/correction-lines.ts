@@ -1,11 +1,8 @@
 import { FUZZY_CONTENT_LINES, required, type Replacement } from "./contracts.ts";
-import { prepareIndentLine, type PreparedIndentLine } from "./indentation.ts";
-import { normalizeLine, type TextLine } from "./text.ts";
+import { prepareCorrectionLine } from "./indentation.ts";
+import { trimStartSpacesAndTabs, type TextLine } from "./text.ts";
 
-interface CandidateLine {
-  readonly normalized: string;
-  readonly indent: PreparedIndentLine;
-}
+type CandidateLine = ReturnType<typeof prepareCorrectionLine>;
 
 /** Index physical offsets once, then normalize only lines reached by a probe. */
 export class CorrectionLines {
@@ -66,9 +63,9 @@ export class CorrectionLines {
       return prior;
     }
     const { body } = this.line(index);
-    const candidate = { normalized: normalizeLine(body), indent: prepareIndentLine(body) };
+    const candidate = prepareCorrectionLine(body);
     this.prepared[index] = candidate;
-    const key = candidate.normalized.trimStart();
+    const key = trimStartSpacesAndTabs(candidate.normalized);
     const rows = this.rows.get(key);
     if (rows === undefined) {
       this.rows.set(key, new Set([index]));
@@ -160,7 +157,7 @@ export class CorrectionLines {
     }
     const previous = this.prepared[row];
     if (previous !== undefined) {
-      this.rows.get(previous.normalized.trimStart())?.delete(row);
+      this.rows.get(trimStartSpacesAndTabs(previous.normalized))?.delete(row);
     }
     this.prepared[row] = undefined;
     this.content = content;

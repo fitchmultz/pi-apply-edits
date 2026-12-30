@@ -15,7 +15,9 @@ import {
 } from "./test-flow.ts";
 
 export interface ControlView extends ExpressionView {
+  readonly init?: ControlView | null | undefined;
   readonly test?: ControlView | null | undefined;
+  readonly discriminant?: ControlView | undefined;
   readonly left?: ControlView | undefined;
   readonly right?: ControlView | undefined;
   readonly operator?: string | undefined;
@@ -51,20 +53,22 @@ export function controlFacts(
   const catches: number[] = [];
   const finalizers: number[] = [];
   for (const node of nodes) {
-    const control = conditionalControl(scope, context, node, source, range[0]);
-    if (control !== undefined) {
-      controls.push(control);
-    }
-    if (
-      [
-        "IfStatement",
-        "ConditionalExpression",
-        "LogicalExpression",
-        "SwitchCase",
-        "CatchClause",
-      ].includes(node.type)
-    ) {
-      conditional = true;
+    if (!inUnconditionalPart(node, range)) {
+      const control = conditionalControl(scope, context, node, source, range[0]);
+      if (control !== undefined) {
+        controls.push(control);
+      }
+      if (
+        [
+          "IfStatement",
+          "ConditionalExpression",
+          "LogicalExpression",
+          "SwitchCase",
+          "CatchClause",
+        ].includes(node.type)
+      ) {
+        conditional = true;
+      }
     }
     if (swallowedByTry(node, range)) {
       catches.push(branchRange(node.handler?.body)?.[0] ?? -1);
@@ -75,6 +79,26 @@ export function controlFacts(
     }
   }
   return { controls, conditional, catches, finalizers };
+}
+
+function inUnconditionalPart(node: ControlView, range: readonly [number, number]): boolean {
+  switch (node.type) {
+    case "IfStatement":
+    case "ConditionalExpression":
+    case "WhileStatement":
+      return contains(node.test?.range, range);
+    case "LogicalExpression":
+      return contains(node.left?.range, range);
+    case "ForOfStatement":
+    case "ForInStatement":
+      return contains(node.right?.range, range);
+    case "ForStatement":
+      return contains(node.init?.range, range) || contains(node.test?.range, range);
+    case "SwitchStatement":
+      return contains(node.discriminant?.range, range);
+    default:
+      return false;
+  }
 }
 
 function overridingFinalizer(
@@ -103,15 +127,7 @@ export function nonemptyLiteral(
     return nonemptyLiteral(scope, context, expression, visited, shared);
   }
   if (node.type === "Identifier" && node.name !== undefined) {
-    const declaration = bindingValue(scope, node.name);
-    if (
-      declaration === undefined ||
-      !referencesSafe(declaration.scope, node.name, context, visited)
-    ) {
-      return false;
-    }
-    const reused = shared || hasOtherReads(declaration.scope, node.name, node);
-    return nonemptyLiteral(declaration.scope, context, declaration.value, visited, reused);
+    return identifierNonempty(scope, context, node, visited, shared);
   }
   if (freshArrayIterator(node, shared)) {
     return nonemptyLiteral(scope, context, node.callee?.object, visited);
@@ -125,6 +141,69 @@ export function nonemptyLiteral(
       element.type !== "SpreadElement" ||
       nonemptyLiteral(scope, context, element.argument ?? undefined, visited),
   );
+}
+
+function identifierNonempty(
+  scope: Scope.Scope,
+  context: Rule.RuleContext,
+  node: ControlView,
+  visited: ReadonlySet<unknown>,
+  shared: boolean,
+): boolean {
+  const name = node.name;
+  if (name === undefined) {
+    return false;
+  }
+  const declaration = bindingValue(scope, name);
+  if (
+    declaration === undefined ||
+    isExportedBinding(declaration.scope, name, context) ||
+    !referencesSafe(declaration.scope, name, context, visited)
+  ) {
+    return false;
+  }
+  const reused = shared || hasOtherReads(declaration.scope, name, node);
+  return nonemptyLiteral(declaration.scope, context, declaration.value, visited, reused);
+}
+
+function isExportedBinding(
+  scope: Scope.Scope,
+  name: string,
+  context: Rule.RuleContext,
+  seen: ReadonlySet<unknown> = new Set(),
+): boolean {
+  const variable = scope.set.get(name);
+  if (variable === undefined || seen.has(variable)) {
+    return false;
+  }
+  const visited = new Set(seen).add(variable);
+  const hasExportAncestor = (
+    node: Parameters<Rule.RuleContext["sourceCode"]["getAncestors"]>[0],
+  ): boolean =>
+    context.sourceCode
+      .getAncestors(node)
+      .some(
+        (ancestor) =>
+          ancestor.type === "ExportNamedDeclaration" ||
+          ancestor.type === "ExportDefaultDeclaration",
+      );
+  if (
+    variable.defs.some((def) => hasExportAncestor(def.name)) ||
+    variable.references.some((ref) => hasExportAncestor(ref.identifier))
+  ) {
+    return true;
+  }
+  return variable.references.some((ref) => {
+    if (ref.init) {
+      return false;
+    }
+    const parent = context.sourceCode.getAncestors(ref.identifier).at(-1);
+    return (
+      parent?.type === "VariableDeclarator" &&
+      parent.id.type === "Identifier" &&
+      isExportedBinding(context.sourceCode.getScope(parent), parent.id.name, context, visited)
+    );
+  });
 }
 
 function hasOtherReads(scope: Scope.Scope, name: string, node: ControlView): boolean {
@@ -235,8 +314,29 @@ function comparison(
   return comparedValues(test, source);
 }
 
+function isPrimitiveLiteral(node: ExpressionView | undefined): boolean {
+  if (node === undefined) {
+    return false;
+  }
+  if (node.type === "Identifier") {
+    return node.name === "undefined";
+  }
+  if (node.type !== "Literal") {
+    return false;
+  }
+  return (
+    !(typeof node.value === "number" && Number.isNaN(node.value)) &&
+    !(node.value instanceof RegExp) &&
+    !("regex" in node && node.regex !== undefined)
+  );
+}
+
 function comparedValues(test: ControlView, source: string): readonly [string, string] | undefined {
-  if (!stableOperand(test.left) || !stableOperand(test.right)) {
+  if (
+    !stableOperand(test.left) ||
+    !stableOperand(test.right) ||
+    (!isPrimitiveLiteral(test.left) && !isPrimitiveLiteral(test.right))
+  ) {
     return;
   }
   const left = test.left?.range;
@@ -249,7 +349,24 @@ function comparedValues(test: ControlView, source: string): readonly [string, st
 
 // ponytail: calls and accessors need saved-value snapshots; richer proof requires effect analysis.
 export function stableOperand(node: ExpressionView | undefined): boolean {
-  return node !== undefined && ["Identifier", "Literal", "ThisExpression"].includes(node.type);
+  if (node === undefined) {
+    return false;
+  }
+  if (node.type === "Identifier") {
+    return node.name !== "NaN";
+  }
+  if (node.type === "Literal") {
+    return (
+      !(typeof node.value === "number" && Number.isNaN(node.value)) &&
+      !(node.value instanceof RegExp) &&
+      !("regex" in node && node.regex !== undefined)
+    );
+  }
+  return node.type === "ThisExpression";
+}
+
+function isNonNaNLiteralText(value: string): boolean {
+  return /^(?:["'.\d]|true$|false$|null$|undefined$)/u.test(value);
 }
 
 export function failClosed(
@@ -294,6 +411,8 @@ function hardDiscriminator(
       : prior.binding.name;
   return (
     strictEquality(prior, method) &&
+    !control.compared.includes("NaN") &&
+    control.compared.some(isNonNaNLiteralText) &&
     prior.arguments[0] === control.compared[0] &&
     prior.arguments[1] === control.compared[1] &&
     source.slice(prior.end, control.guard).trim() === ";"
@@ -304,7 +423,9 @@ function strictEquality(prior: ResolvedCallEvent, method: string): boolean {
   return (
     method === "strictEqual" ||
     (method === "equal" &&
-      (prior.binding.source === "node:assert/strict" || prior.suffix.startsWith(".strict.")))
+      (prior.binding.source === "node:assert/strict" ||
+        prior.binding.name === "strict" ||
+        prior.suffix.startsWith(".strict.")))
   );
 }
 

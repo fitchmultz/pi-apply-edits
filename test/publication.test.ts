@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import nodeFs from "node:fs";
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -13,11 +14,12 @@ import {
   stat,
   symlink,
   unlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type MockTracker } from "node:test";
 import { writeFiles } from "../src/apply-edits.ts";
 
 import {
@@ -51,6 +53,33 @@ if [ "$1" = "--version" ]; then
 fi
 exit 0
 `;
+  const cpScript = `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write("cp (GNU coreutils) 9.4\\n");
+  process.exit(0);
+}
+const [source, target] = args.slice(-2);
+if (!args.includes("--attributes-only")) fs.copyFileSync(source, target);
+fs.chmodSync(target, fs.statSync(source).mode & 0o7777);
+`;
+  const aclScript = `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write("getfacl 2.3.2\\n");
+  process.exit(0);
+}
+const path = args.at(-1);
+fs.appendFileSync(${JSON.stringify(join(bin, "acl-log"))}, path + "\\n");
+const mode = fs.statSync(path).mode;
+for (const [name, shift] of [["user", 6], ["group", 3], ["other", 0]]) {
+  const bits = mode >> shift;
+  const permissions = [4, 2, 1].map((bit, index) => bits & bit ? "rwx"[index] : "-").join("");
+  process.stdout.write(name + "::" + permissions + "\\n");
+}
+`;
   const mvScript = `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
@@ -78,8 +107,8 @@ if (
 }
 `;
   const scripts: readonly [string, string][] = [
-    ["cp", versionScript],
-    ["getfacl", versionScript],
+    ["cp", cpScript],
+    ["getfacl", aclScript],
     ["getfattr", versionScript],
     ["mv", mvScript],
   ];
@@ -794,6 +823,166 @@ nodeTest("planned nested create rejects staged content tampering", async () => {
   });
 });
 
+nodeTest(
+  "initial nested inspection preserves foreign entries",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    for (const change of [
+      "unexpected entry",
+      "same-content substitution",
+      "new hard link",
+      "change during stable read",
+      "symlink before open",
+    ]) {
+      await t.test(change, async () => {
+        await inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const originalLstat = nodeFs.promises.lstat;
+          const originalOpen = nodeFs.promises.open;
+          let stagedFile = "";
+          let evidence = "";
+          await withRacingFileSystem(
+            (mock) => {
+              mock.method(
+                nodeFs.promises,
+                "lstat",
+                async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+                  const stats = await originalLstat(...args);
+                  if (filePath(args[0]) === stagedFile && evidence === "") {
+                    if (change === "same-content substitution") {
+                      evidence = stagedFile;
+                      await rename(stagedFile, join(root, "original"));
+                      await writeFile(stagedFile, "payload");
+                    } else if (change === "new hard link") {
+                      evidence = stagedFile;
+                      await link(stagedFile, join(root, "alias"));
+                    }
+                  }
+                  return stats;
+                },
+              );
+              mock.method(
+                nodeFs.promises,
+                "open",
+                async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+                  const inspecting = filePath(args[0]) === stagedFile && evidence === "";
+                  if (inspecting && change === "symlink before open") {
+                    evidence = stagedFile;
+                    const original = join(root, "original");
+                    await rename(stagedFile, original);
+                    await symlink(original, stagedFile);
+                  }
+                  const handle = await originalOpen(...args);
+                  if (inspecting && change === "change during stable read") {
+                    evidence = stagedFile;
+                    const originalRead = handle.readFile.bind(handle);
+                    mock.method(handle, "readFile", async () => {
+                      const bytes = await originalRead();
+                      await chmod(stagedFile, 0o700);
+                      return bytes;
+                    });
+                  }
+                  return handle;
+                },
+              );
+            },
+            async (module) => {
+              const target = join(root, "missing", "file");
+              const plan = await module.planNewFile(target);
+              await assert.rejects(
+                module.preparePlannedNestedFiles(
+                  [{ plan, bytes: Buffer.from("payload") }],
+                  undefined,
+                  {
+                    async deferParentSync(path) {
+                      if (basename(path) === "publish") {
+                        stagedFile = join(path, "file");
+                        if (change === "unexpected entry") {
+                          evidence = join(path, "foreign");
+                          await writeFile(evidence, "payload");
+                        }
+                      }
+                    },
+                  },
+                ),
+                /Staged create (?:tree contains an unexpected entry|file changed before publish).*staging container was left untouched/s,
+              );
+              await assert.rejects(lstat(target), /ENOENT/);
+            },
+          );
+          assert.equal(await readFile(evidence, "utf8"), "payload");
+        });
+      });
+    }
+  },
+);
+
+nodeTest(
+  "transient staging I/O failure allows cleanup unless the private directory changed",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    for (const changed of [false, true]) {
+      await t.test(changed ? "changed staging directory" : "unchanged staging", async () => {
+        await inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const originalOpen = nodeFs.promises.open;
+          const transient = Object.assign(new Error("transient staging I/O failure"), {
+            code: "EIO",
+          });
+          let stagedFile = "";
+          let failed = false;
+          await withRacingFileSystem(
+            (mock) => {
+              mock.method(
+                nodeFs.promises,
+                "open",
+                async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+                  if (!failed && filePath(args[0]) === stagedFile) {
+                    failed = true;
+                    if (changed) {
+                      const staging = dirname(stagedFile);
+                      await chmod(staging, ((await stat(staging)).mode & 0o777) ^ 0o020);
+                    }
+                    throw transient;
+                  }
+                  return originalOpen(...args);
+                },
+              );
+            },
+            async (module) => {
+              const plan = await module.planNewFile(join(root, "missing", "file"));
+              await assert.rejects(
+                module.preparePlannedNestedFiles(
+                  [{ plan, bytes: Buffer.from("payload") }],
+                  undefined,
+                  {
+                    deferParentSync(path) {
+                      if (basename(path) === "publish") {
+                        stagedFile = join(path, "file");
+                      }
+                      return Promise.resolve();
+                    },
+                  },
+                ),
+                changed
+                  ? /transient staging I\/O failure.*directory changed after validation and was preserved/s
+                  : (error: unknown) => error === transient,
+              );
+            },
+          );
+          assert.equal(failed, true);
+          assert.equal((await readdir(root)).length, changed ? 1 : 0);
+          const quarantinedFile = join(dirname(dirname(stagedFile)), "q", "file");
+          assert.equal(
+            changed ? await readFile(quarantinedFile, "utf8") : null,
+            changed ? "payload" : null,
+          );
+        });
+      });
+    }
+  },
+);
+
 nodeTest("planned nested cleanup leaves a swapped-in directory untouched", async () => {
   await inTemporaryDirectory(async (directory) => {
     const target = join(directory, "missing", "child.txt");
@@ -847,6 +1036,56 @@ nodeTest("planned nested create revalidates its ancestor at final root reservati
     await rm(moved, { recursive: true });
   });
 });
+
+nodeTest(
+  "nested finalization does not inherit setgid from a substituted ancestor",
+  { skip: process.platform === "win32" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const root = await realpath(directory);
+      const ancestor = join(root, "ancestor");
+      const displaced = join(root, "displaced");
+      const publishRoot = join(ancestor, "missing");
+      const target = join(publishRoot, "file");
+      await mkdir(ancestor);
+      const originalStat = nodeFs.promises.stat;
+      let published = false;
+      let swapped = false;
+      await withRacingFileSystem(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "stat",
+            async (...args: Readonly<Parameters<typeof originalStat>>) => {
+              if (published && !swapped && filePath(args[0]) === ancestor) {
+                swapped = true;
+                await rename(ancestor, displaced);
+                await mkdir(ancestor, { mode: 0o700 });
+                await chmod(ancestor, 0o2700);
+                await rename(join(displaced, "missing"), publishRoot);
+              }
+              return originalStat(...args);
+            },
+          );
+        },
+        async (module) => {
+          await assert.rejects(
+            module.publishNewFile(target, Buffer.from("payload"), undefined, undefined, {
+              afterFilePublish() {
+                published = true;
+              },
+            }),
+            { message: /Create parent changed during publication/, modifiedFiles: [target] },
+          );
+        },
+      );
+      assert.equal(swapped, true);
+      assert.equal(await readFile(target, "utf8"), "payload");
+      assert.equal((await stat(publishRoot)).mode & 0o2000, 0);
+      assert.equal((await stat(ancestor)).mode & 0o2000, 0o2000);
+    });
+  },
+);
 
 nodeTest("planned nested create preserves inherited setgid directory mode", async () => {
   await inTemporaryDirectory(async (directory) => {
@@ -1392,6 +1631,382 @@ nodeTest(
   },
 );
 
+function refuseLinkTo(mock: MockTracker, target: string): void {
+  const originalLink = nodeFs.promises.link;
+  mock.method(
+    nodeFs.promises,
+    "link",
+    async (...args: Readonly<Parameters<typeof originalLink>>) => {
+      if (filePath(args[1]) === target) {
+        throw Object.assign(new Error("forced link refusal"), { code: "EPERM" });
+      }
+      return originalLink(...args);
+    },
+  );
+}
+
+nodeTest(
+  "nested copy fallback removes only an incomplete target it still owns",
+  { skip: process.platform === "android" },
+  async (t) => {
+    for (const { step, content, entries } of [
+      { step: "write", content: null, entries: 0 },
+      { step: "edited write", content: "external", entries: 2 },
+      { step: "displaced write", content: "external", entries: 3 },
+      { step: "chmod write", content: "comp", entries: 2 },
+      { step: "linked write", content: "comp", entries: 3 },
+      { step: "sync", content: "complete", entries: 2 },
+      { step: "close", content: "complete", entries: 2 },
+    ] as const) {
+      const skip = process.platform === "win32" && step === "chmod write";
+      await t.test(step, { skip }, async () => {
+        await inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const target = join(root, "missing", "file");
+          const displaced = join(root, "displaced");
+          const originalOpen = nodeFs.promises.open;
+          let failed = false;
+          await withRacingEditing(
+            (mock) => {
+              refuseLinkTo(mock, target);
+              mock.method(
+                nodeFs.promises,
+                "open",
+                async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+                  const handle = await originalOpen(...args);
+                  if (filePath(args[0]) === target && args[1] === "wx") {
+                    if (step === "sync" || step === "close") {
+                      const original = handle[step].bind(handle);
+                      mock.method(handle, step, async () => {
+                        await original();
+                        failed = true;
+                        throw new Error(`forced ${step} failure`);
+                      });
+                    } else {
+                      mock.method(handle, "writeFile", async () => {
+                        await handle.write("comp");
+                        if (step === "edited write") {
+                          await writeFile(target, "external");
+                        } else if (step === "displaced write") {
+                          await rename(target, displaced);
+                          await writeFile(target, "external");
+                        } else if (step === "chmod write") {
+                          await chmod(target, 0o700);
+                        } else if (step === "linked write") {
+                          await link(target, displaced);
+                        }
+                        failed = true;
+                        throw new Error(`forced ${step} failure`);
+                      });
+                    }
+                  }
+                  return handle;
+                },
+              );
+            },
+            async (module) => {
+              const result = await module.writeFiles(
+                { files: [{ path: "missing/file", content: "complete", mode: "create" }] },
+                root,
+              );
+              assert.match(result.details.error ?? "", new RegExp(`forced ${step} failure`));
+              assert.deepEqual(result.details.modifiedFiles, []);
+              assert.deepEqual(
+                result.details.files.map(({ path, status, editsApplied }) => ({
+                  path,
+                  status,
+                  editsApplied,
+                })),
+                [
+                  {
+                    path: target,
+                    status: step === "write" ? "failed" : "uncertain",
+                    editsApplied: 0,
+                  },
+                ],
+              );
+            },
+          );
+          assert.equal(failed, true);
+          assert.equal(
+            await readFile(target, "utf8").catch((error: unknown) => {
+              if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+                return null;
+              }
+              throw error;
+            }),
+            content,
+          );
+          const otherPath = step === "displaced write" || step === "linked write";
+          assert.equal(
+            otherPath ? await readFile(displaced, "utf8") : null,
+            otherPath ? "comp" : null,
+          );
+          assert.equal(
+            step === "chmod write" ? (await stat(target)).mode & 0o777 : null,
+            step === "chmod write" ? 0o700 : null,
+          );
+          assert.equal((await readdir(root)).length, entries);
+        });
+      });
+    }
+  },
+);
+
+nodeTest(
+  "nested create rejects metadata changed after link, copy, or atomic move",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    for (const strategy of ["link", "copy", "atomic move"]) {
+      await t.test(
+        strategy,
+        { skip: process.platform === "android" && strategy !== "atomic move" },
+        async () => {
+          await inTemporaryDirectory(async (directory) => {
+            const root = await realpath(directory);
+            const target = join(root, "missing", "file");
+            const environment =
+              strategy === "atomic move"
+                ? withFakeAndroidEnvironment
+                : (run: () => Promise<void>) => run();
+            await environment(() =>
+              withRacingFileSystem(
+                (mock) => {
+                  if (strategy === "copy") {
+                    refuseLinkTo(mock, target);
+                  }
+                },
+                async (module) => {
+                  await assert.rejects(
+                    module.publishNewFile(target, Buffer.from("payload"), undefined, undefined, {
+                      async afterFilePublish({ target: published }) {
+                        await chmod(published, 0o700);
+                      },
+                    }),
+                    {
+                      message: /(?:Staged create file|Created file) changed during publication/,
+                      modifiedFiles: [],
+                      uncertainFiles: [target],
+                    },
+                  );
+                },
+                { native: strategy !== "atomic move" },
+              ),
+            );
+            assert.equal(await readFile(target, "utf8"), "payload");
+            assert.equal((await stat(target)).mode & 0o777, 0o700);
+          });
+        },
+      );
+    }
+  },
+);
+
+nodeTest(
+  "nested link rollback preserves changes to the target and staging",
+  { skip: process.platform === "android" || process.platform === "win32" },
+  async (t) => {
+    for (const side of ["changed target", "changed staging"]) {
+      await t.test(side, async () => {
+        await inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const publishRoot = join(root, "missing");
+          const target = join(publishRoot, "file");
+          const originalLstat = nodeFs.promises.lstat;
+          const originalRename = nodeFs.promises.rename;
+          const originalUnlink = nodeFs.promises.unlink;
+          let armed = false;
+          let stagedPath = "";
+          let quarantined = "";
+          await withRacingFileSystem(
+            (mock) => {
+              mock.method(
+                nodeFs.promises,
+                "lstat",
+                async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+                  if (armed && filePath(args[0]) === publishRoot) {
+                    armed = false;
+                    if (side === "changed target") {
+                      await writeFile(target, "external payload");
+                    }
+                    throw new Error("forced published directory recheck failure");
+                  }
+                  return originalLstat(...args);
+                },
+              );
+              mock.method(
+                nodeFs.promises,
+                "rename",
+                async (...args: Readonly<Parameters<typeof originalRename>>) => {
+                  await originalRename(...args);
+                  if (filePath(args[0]) === target) {
+                    quarantined = filePath(args[1]);
+                  }
+                },
+              );
+              mock.method(
+                nodeFs.promises,
+                "unlink",
+                async (...args: Readonly<Parameters<typeof originalUnlink>>) => {
+                  await originalUnlink(...args);
+                  if (side === "changed staging" && filePath(args[0]) === quarantined) {
+                    await chmod(stagedPath, 0o700);
+                  }
+                },
+              );
+            },
+            async (module) => {
+              await assert.rejects(
+                module.publishNewFile(target, Buffer.from("payload"), undefined, undefined, {
+                  beforeFilePublish({ temporary }) {
+                    stagedPath = temporary;
+                  },
+                  afterFilePublish() {
+                    armed = true;
+                  },
+                }),
+                {
+                  message:
+                    side === "changed target"
+                      ? /forced published directory recheck failure.*was preserved/s
+                      : /forced published directory recheck failure.*Staged create file changed during rollback/s,
+                  modifiedFiles: [],
+                  uncertainFiles: [target],
+                },
+              );
+            },
+          );
+          await assert.rejects(lstat(target), /ENOENT/);
+          const preserved = side === "changed target" ? quarantined : stagedPath;
+          assert.equal(
+            await readFile(preserved, "utf8"),
+            side === "changed target" ? "external payload" : "payload",
+          );
+          assert.equal((await stat(preserved)).mode & 0o100, side === "changed target" ? 0 : 0o100);
+        });
+      });
+    }
+  },
+);
+
+nodeTest(
+  "Android nested rollback does not adopt changed metadata on either side of the move",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    for (const side of ["target", "restored staging"]) {
+      await t.test(side, async () => {
+        await inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const publishRoot = join(root, "missing");
+          const target = join(publishRoot, "file");
+          const originalLstat = nodeFs.promises.lstat;
+          const originalOpen = nodeFs.promises.open;
+          let stagedPath = "";
+          let published = false;
+          let rollingBack = false;
+          await withFakeAndroidEnvironment(async () => {
+            await withRacingFileSystem(
+              (mock) => {
+                mock.method(
+                  nodeFs.promises,
+                  "lstat",
+                  async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+                    if (published && !rollingBack && filePath(args[0]) === publishRoot) {
+                      rollingBack = true;
+                      if (side === "target") {
+                        await chmod(target, 0o700);
+                      }
+                      throw new Error("forced published directory recheck failure");
+                    }
+                    return originalLstat(...args);
+                  },
+                );
+                mock.method(
+                  nodeFs.promises,
+                  "open",
+                  async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+                    if (
+                      rollingBack &&
+                      side === "restored staging" &&
+                      filePath(args[0]) === stagedPath
+                    ) {
+                      await chmod(stagedPath, 0o700);
+                    }
+                    return originalOpen(...args);
+                  },
+                );
+              },
+              async (module) => {
+                await assert.rejects(
+                  module.publishNewFile(target, Buffer.from("payload"), undefined, undefined, {
+                    beforeFilePublish({ temporary }) {
+                      stagedPath = temporary;
+                    },
+                    afterFilePublish() {
+                      published = true;
+                    },
+                  }),
+                  {
+                    message:
+                      /forced published directory recheck failure.*changed (?:before|during) rollback/s,
+                    modifiedFiles: [],
+                    uncertainFiles: [target],
+                  },
+                );
+              },
+              { native: false },
+            );
+          });
+          assert.equal(rollingBack, true);
+          const preserved = side === "target" ? target : stagedPath;
+          assert.equal(await readFile(preserved, "utf8"), "payload");
+          assert.equal((await stat(preserved)).mode & 0o777, 0o700);
+          await assert.rejects(lstat(side === "target" ? stagedPath : target), /ENOENT/);
+        });
+      });
+    }
+  },
+);
+
+nodeTest(
+  "Android nested create does not adopt modified staging directories after moving a file",
+  { skip: process.platform === "win32" },
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const root = await realpath(directory);
+      const target = join(root, "missing", "sub", "file");
+      let stagedParent = "";
+      let changedMode = 0;
+      await withFakeAndroidEnvironment(async () => {
+        await withRacingFileSystem(
+          () => {},
+          async (module) => {
+            await assert.rejects(
+              module.publishNewFile(target, Buffer.from("payload"), undefined, undefined, {
+                beforeFilePublish({ temporary }) {
+                  stagedParent = dirname(temporary);
+                },
+                async afterFilePublish() {
+                  changedMode = ((await stat(stagedParent)).mode & 0o777) ^ 0o020;
+                  await chmod(stagedParent, changedMode);
+                },
+              }),
+              {
+                message: /Staged create directory changed during publication/,
+                modifiedFiles: [],
+                uncertainFiles: [target],
+              },
+            );
+          },
+          { native: false },
+        );
+      });
+      assert.equal(await readFile(target, "utf8"), "payload");
+      assert.equal((await stat(stagedParent)).mode & 0o777, changedMode);
+    });
+  },
+);
+
 nodeTest(
   "Android create reports uncertain when post-move observation fails",
   { skip: process.platform === "win32" },
@@ -1792,6 +2407,221 @@ nodeTest(
       assert.equal(await readFile(source, "utf8"), "before\n");
       assert.deepEqual(await readdir(directory), ["source.txt"]);
     });
+  },
+);
+
+nodeTest(
+  "nested replacement refresh does not adopt changed staged metadata",
+  { skip: process.platform === "win32" || process.platform === "android" },
+  async (t) => {
+    for (const phase of ["successful move", "failed move"]) {
+      await t.test(phase, async () => {
+        await inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const source = join(root, "source");
+          const target = join(root, "missing", "file");
+          await writeFile(source, "original", { mode: 0o600 });
+          let stagedPath = "";
+          await withRacingFileSystem(
+            () => {},
+            async (module) => {
+              const entry = await module.captureEntrySnapshot(source);
+              const snapshot = await module.captureSnapshot(source);
+              assert.ok(entry && snapshot);
+              const { destination: plan } = await module.planEntryMove(entry, target);
+              const prepared = await module.preparePlannedNestedFiles([
+                {
+                  plan,
+                  bytes: Buffer.from("edited"),
+                  move: {
+                    entry,
+                    snapshot,
+                    hooks: {
+                      async beforeCommit() {
+                        if (phase === "failed move") {
+                          await chmod(stagedPath, 0o700);
+                          throw new Error("forced move failure");
+                        }
+                      },
+                      async beforeSourceDelete() {
+                        await chmod(stagedPath, 0o700);
+                      },
+                    },
+                  },
+                },
+              ]);
+              stagedPath = join(prepared.staging, "file");
+              await assert.rejects(
+                module.publishPreparedNestedFiles(prepared),
+                phase === "failed move"
+                  ? /forced move failure.*Cleanup was incomplete.*Staged create entry changed/s
+                  : {
+                      message: /Staged create file changed during publication/,
+                      modifiedFiles: [target, source],
+                    },
+              );
+              const remaining = phase === "failed move" ? source : target;
+              const removed = phase === "failed move" ? target : source;
+              await assert.rejects(lstat(removed), /ENOENT/);
+              assert.equal(
+                await readFile(remaining, "utf8"),
+                phase === "failed move" ? "original" : "edited",
+              );
+            },
+          );
+          assert.equal(await readFile(stagedPath, "utf8"), "edited");
+          assert.equal((await stat(stagedPath)).mode & 0o777, 0o700);
+        });
+      });
+    }
+  },
+);
+
+nodeTest(
+  "Android nested replacement verifies copied metadata and preserves uncertain candidates",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    for (const scenario of [
+      {
+        name: "recorded ACL",
+        error: undefined,
+        source: false,
+        target: true,
+        candidate: false,
+      },
+      {
+        name: "candidate chmod",
+        error: /Atomic move candidate changed/,
+        source: true,
+        target: false,
+        candidate: false,
+      },
+      {
+        name: "candidate hard link",
+        error: /Atomic move candidate changed/,
+        source: true,
+        target: false,
+        candidate: false,
+      },
+      {
+        name: "uncertain move",
+        error: /Atomic no-clobber publication could not be observed.*Commit status is uncertain/s,
+        source: true,
+        target: true,
+        candidate: true,
+      },
+    ]) {
+      await t.test(scenario.name, async () => {
+        await inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const source = join(root, "source");
+          const target = join(root, "missing", "file");
+          const extraLink = join(root, "candidate-alias");
+          await writeFile(source, "original", { mode: 0o600 });
+          await withFakeAndroidEnvironment(async (bin) => {
+            const marker = join(bin, "marker");
+            const aclLog = join(bin, "acl-log");
+            const originalLstat = nodeFs.promises.lstat;
+            const originalOpen = nodeFs.promises.open;
+            let stagedPath = "";
+            let candidate = "";
+            let faulted = false;
+            await withRacingFileSystem(
+              (mock) => {
+                mock.method(
+                  nodeFs.promises,
+                  "lstat",
+                  async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+                    if (
+                      scenario.name === "uncertain move" &&
+                      filePath(args[0]) === target &&
+                      nodeFs.existsSync(marker) &&
+                      !faulted
+                    ) {
+                      faulted = true;
+                      await link(target, candidate);
+                      throw Object.assign(new Error("forced post-move observation failure"), {
+                        code: "EIO",
+                      });
+                    }
+                    return originalLstat(...args);
+                  },
+                );
+                mock.method(
+                  nodeFs.promises,
+                  "open",
+                  async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+                    const handle = await originalOpen(...args);
+                    if (filePath(args[0]) === candidate && !faulted) {
+                      const close = handle.close.bind(handle);
+                      mock.method(handle, "close", async () => {
+                        await close();
+                        if (scenario.name === "candidate chmod") {
+                          faulted = true;
+                          await chmod(candidate, 0o700);
+                        } else if (scenario.name === "candidate hard link") {
+                          faulted = true;
+                          await link(candidate, extraLink);
+                        }
+                      });
+                    }
+                    return handle;
+                  },
+                );
+              },
+              async (module) => {
+                const entry = await module.captureEntrySnapshot(source);
+                const snapshot = await module.captureSnapshot(source);
+                assert.ok(entry && snapshot);
+                const { destination: plan } = await module.planEntryMove(entry, target);
+                const prepared = await module.preparePlannedNestedFiles([
+                  { plan, bytes: Buffer.from("edited"), move: { entry, snapshot } },
+                ]);
+                stagedPath = join(prepared.staging, "file");
+                candidate = join(prepared.container, "move");
+                await writeFile(aclLog, "");
+                process.env.FAKE_MV_MARKER = marker;
+                process.env.FAKE_MV_TARGET = target;
+
+                const receipt = await module.publishPreparedNestedFiles(prepared).then(
+                  (warnings) => ({ warnings, error: undefined }),
+                  (error: unknown) => ({ warnings: undefined, error }),
+                );
+                const { error, warnings } = receipt;
+                assert.deepEqual(warnings, scenario.error ? undefined : []);
+                assert.match(error instanceof Error ? error.message : "", scenario.error ?? /^$/);
+                assert.equal(
+                  error instanceof Error && error.constructor === Error,
+                  scenario.name === "candidate chmod" || scenario.name === "candidate hard link",
+                );
+                assert.deepEqual(
+                  error instanceof Error && "uncertainFiles" in error
+                    ? error.uncertainFiles
+                    : undefined,
+                  scenario.candidate ? [target] : undefined,
+                );
+              },
+              { native: false },
+            );
+            assert.equal(faulted, scenario.error !== undefined);
+            assert.equal(nodeFs.existsSync(source), scenario.source);
+            assert.equal(nodeFs.existsSync(target), scenario.target);
+            assert.equal(nodeFs.existsSync(candidate), scenario.candidate);
+            assert.equal(
+              scenario.candidate ? await readFile(candidate, "utf8") : undefined,
+              scenario.candidate ? "edited" : undefined,
+            );
+            const payloadPath = scenario.target ? target : source;
+            assert.equal(
+              await readFile(payloadPath, "utf8"),
+              scenario.target ? "edited" : "original",
+            );
+            assert.equal((await stat(payloadPath)).mode & 0o777, 0o600);
+            assert.equal((await readFile(aclLog, "utf8")).split("\n").includes(stagedPath), false);
+          });
+        });
+      });
+    }
   },
 );
 
@@ -2791,6 +3621,90 @@ nodeTest(
         (await stat(join(escaped, "file"))).ino,
       );
     });
+  },
+);
+
+nodeTest(
+  "staging cleanup preserves a directory changed after the first tree inspection",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    for (const change of ["mode before rename", "mtime before rename", "mode after rename"]) {
+      await t.test(change, async () => {
+        await inTemporaryDirectory(async (directory) => {
+          const root = await realpath(directory);
+          const target = join(root, "missing", "file");
+          const originalLstat = nodeFs.promises.lstat;
+          const originalRename = nodeFs.promises.rename;
+          let container = "";
+          let staging = "";
+          let quarantine = "";
+          let changedMode = 0;
+          let changed = false;
+          await withRacingFileSystem(
+            (mock) => {
+              mock.method(
+                nodeFs.promises,
+                "lstat",
+                async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+                  if (
+                    !changed &&
+                    filePath(args[0]) === container &&
+                    change !== "mode after rename"
+                  ) {
+                    changed = true;
+                    if (change === "mode before rename") {
+                      changedMode = ((await stat(staging)).mode & 0o777) ^ 0o020;
+                      await chmod(staging, changedMode);
+                    } else {
+                      await utimes(staging, 0, 0);
+                    }
+                  }
+                  return originalLstat(...args);
+                },
+              );
+              mock.method(
+                nodeFs.promises,
+                "rename",
+                async (...args: Readonly<Parameters<typeof originalRename>>) => {
+                  await originalRename(...args);
+                  if (
+                    change === "mode after rename" &&
+                    filePath(args[0]) === staging &&
+                    filePath(args[1]) === quarantine
+                  ) {
+                    changed = true;
+                    changedMode = ((await stat(quarantine)).mode & 0o777) ^ 0o020;
+                    await chmod(quarantine, changedMode);
+                  }
+                },
+              );
+            },
+            async (module) => {
+              const plan = await module.planNewFile(target);
+              const prepared = await module.preparePlannedNestedFiles([
+                { plan, bytes: Buffer.from("payload") },
+              ]);
+              container = prepared.container;
+              staging = prepared.staging;
+              quarantine = prepared.quarantine;
+              const warnings = await module.publishPreparedNestedFiles(prepared);
+              assert.match(
+                warnings.join("\n"),
+                /Staged create directory changed after validation and was preserved/,
+              );
+            },
+          );
+          assert.equal(changed, true);
+          assert.equal(await readFile(target, "utf8"), "payload");
+          const stats = await stat(quarantine);
+          assert.equal(
+            change === "mtime before rename" ? stats.mtimeMs : stats.mode & 0o777,
+            change === "mtime before rename" ? 0 : changedMode,
+          );
+          await assert.rejects(lstat(staging), /ENOENT/);
+        });
+      });
+    }
   },
 );
 

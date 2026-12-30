@@ -51,7 +51,7 @@ if (values.help === true) {
   });
   const ignored = execFileSync(
     "git",
-    ["ls-files", "-z", "--cached", "--ignored", "--exclude-per-directory=.gitignore"],
+    ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"],
     { encoding: "utf8" },
   ).split("\0");
   for (const path of ignored.filter((entry) => files.includes(entry))) {

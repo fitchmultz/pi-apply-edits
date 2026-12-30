@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import nodeFs from "node:fs";
 import {
   lstat,
@@ -8,6 +9,7 @@ import {
   realpath,
   stat,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -1627,3 +1629,271 @@ nodeTest("batch ancestor rejection survives realpath loss on every ancestor", as
     await assert.rejects(lstat(join(directory, "a")), /ENOENT/);
   });
 });
+
+nodeTest(
+  "post-host-lock refresh retargets locks when a symlink moves during Pi host queue wait",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const canonical = await realpath(directory);
+      const oldTarget = join(canonical, "old.txt");
+      const newTarget = join(canonical, "new.txt");
+      const link = join(canonical, "link.txt");
+      await writeFile(oldTarget, "old-before\n");
+      await writeFile(newTarget, "new-before\n");
+      await symlink("old.txt", link);
+
+      const newTargetHeld: PromiseWithResolvers<void> = Promise.withResolvers();
+      const releaseNewTarget: PromiseWithResolvers<void> = Promise.withResolvers();
+      const oldTargetQueued: PromiseWithResolvers<void> = Promise.withResolvers();
+      const newTargetQueued: PromiseWithResolvers<void> = Promise.withResolvers();
+      let newTargetBlocker: Promise<void> | undefined;
+
+      let pendingWrite: ReturnType<typeof writeFiles> | undefined;
+      setDefaultMutationQueueAdapter({
+        withFileMutationQueue(path, operation) {
+          if (path === oldTarget) {
+            oldTargetQueued.resolve();
+          } else if (path === newTarget) {
+            newTargetQueued.resolve();
+          }
+          return withFileMutationQueue(path, operation);
+        },
+      });
+      try {
+        await withFileMutationQueue(oldTarget, async () => {
+          pendingWrite = writeFiles(
+            { files: [{ path: link, content: "updated\n", mode: "replace" }] },
+            canonical,
+          );
+          await withTimeout(oldTargetQueued.promise, "write queued on the original target");
+          // Hold the new target in Pi's queue before retargeting the symlink so the
+          // retried acquisition must wait on newTarget instead of racing into it.
+          newTargetBlocker = withFileMutationQueue(newTarget, async () => {
+            newTargetHeld.resolve();
+            await releaseNewTarget.promise;
+          });
+          await withTimeout(newTargetHeld.promise, "new target host queue held");
+          await unlink(link);
+          await symlink("new.txt", link);
+        });
+        assert(pendingWrite !== undefined);
+        await withTimeout(newTargetQueued.promise, "write queued on the new target");
+        assert.equal(await readFile(newTarget, "utf8"), "new-before\n");
+        releaseNewTarget.resolve();
+        await newTargetBlocker;
+        const result = await withTimeout(pendingWrite, "retargeted write completion");
+        assert.equal(result.details.error, undefined, result.summary);
+        assert.equal(await readFile(oldTarget, "utf8"), "old-before\n");
+        assert.equal(await readFile(newTarget, "utf8"), "updated\n");
+      } finally {
+        releaseNewTarget.resolve();
+        await Promise.allSettled([newTargetBlocker, pendingWrite].filter((p) => p !== undefined));
+        setDefaultMutationQueueAdapter(pi);
+      }
+    });
+  },
+);
+
+nodeTest(
+  "a create batch reenters Pi's host queue when its existing target disappears",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const canonical = await realpath(directory);
+      const targetPath = join(canonical, "ephemeral.txt");
+      await writeFile(targetPath, "present\n");
+      const queued: PromiseWithResolvers<void> = Promise.withResolvers();
+      const hostPaths: string[] = [];
+      let pendingWrite: ReturnType<typeof writeFiles> | undefined;
+      setDefaultMutationQueueAdapter({
+        withFileMutationQueue(path, operation) {
+          hostPaths.push(path);
+          queued.resolve();
+          return withFileMutationQueue(path, operation);
+        },
+      });
+      try {
+        await withFileMutationQueue(targetPath, async () => {
+          pendingWrite = writeFiles(
+            { files: [{ path: targetPath, content: "created\n", mode: "create" }] },
+            canonical,
+          );
+          await withTimeout(queued.promise, "create queued while the target still exists");
+          await unlink(targetPath);
+        });
+        assert(pendingWrite !== undefined);
+        const result = await withTimeout(pendingWrite, "create after refreshing its reservation");
+        assert.equal(result.details.error, undefined, result.summary);
+        // Neither path key changed; acquiring this same host key again proves the
+        // change in the batch's create-lock requirement forced a fresh reservation.
+        assert.deepEqual(hostPaths, [targetPath, targetPath]);
+        assert.equal(await readFile(targetPath, "utf8"), "created\n");
+      } finally {
+        await pendingWrite?.catch(() => undefined);
+        setDefaultMutationQueueAdapter(pi);
+      }
+    });
+  },
+);
+
+nodeTest(
+  "registerMutation aborts queued and pre-aborted callers promptly without running discovery",
+  async (t) => {
+    const preAbortedDiscover = t.mock.fn(async () => ({ operation: Promise.resolve("never") }));
+    await assert.rejects(
+      registerMutation(preAbortedDiscover, AbortSignal.abort()),
+      /Operation aborted/,
+    );
+    assert.equal(preAbortedDiscover.mock.callCount(), 0);
+
+    const firstEntered: PromiseWithResolvers<void> = Promise.withResolvers();
+    const releaseFirst: PromiseWithResolvers<void> = Promise.withResolvers();
+    const first = registerMutation(async () => {
+      firstEntered.resolve();
+      await releaseFirst.promise;
+      return { operation: Promise.resolve("first") };
+    });
+    await firstEntered.promise;
+
+    const controller = new AbortController();
+    const secondDiscover = t.mock.fn(async () => ({ operation: Promise.resolve("second") }));
+    const second = registerMutation(secondDiscover, controller.signal);
+    const third = registerMutation(async () => ({ operation: Promise.resolve("third") }));
+    try {
+      controller.abort();
+      await withTimeout(
+        assert.rejects(second, /Operation aborted/),
+        "aborted queued registerMutation must reject before predecessor finishes",
+      );
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+      assert.equal(secondDiscover.mock.callCount(), 0);
+    } finally {
+      releaseFirst.resolve();
+    }
+    assert.equal(await first, "first");
+    assert.equal(await third, "third");
+    assert.equal(secondDiscover.mock.callCount(), 0);
+  },
+);
+
+nodeTest(
+  "transient ENOENT during case-insensitivity probes does not poison mount cache",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    await inTemporaryDirectory(async (directory) => {
+      const canonical = await realpath(directory);
+      if (!(await caseInsensitiveDirectory(canonical))) {
+        t.skip("Requires a case-insensitive filesystem");
+        return;
+      }
+
+      // 1. probeCaseInsensitivity: vanish the probed child right before flipped-name lstat.
+      const subDir = join(canonical, "probe-ancestor");
+      await mkdir(subDir);
+      const transientFile = join(subDir, "Transient.txt");
+      const flippedFile = join(subDir, "transient.txt");
+      await writeFile(transientFile, "temp\n");
+      const originalLstat = nodeFs.promises.lstat;
+      let ancestorVanished = false;
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "lstat",
+            async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+              if (!ancestorVanished && filePath(args[0]) === flippedFile) {
+                ancestorVanished = true;
+                await unlink(transientFile);
+              }
+              return originalLstat(...args);
+            },
+          );
+        },
+        async (module) => {
+          // Triggers mountIsCaseInsensitive via normalizeLockKey on transientFile.
+          await module.writeFiles(
+            { files: [{ path: join(subDir, "Transient.txt"), content: "x\n", mode: "create" }] },
+            canonical,
+          );
+          assert.equal(ancestorVanished, true);
+          // Cache must still recognize this mount as case-insensitive and dedupe case variants.
+          await assertFailure(
+            module.writeFiles(
+              {
+                files: [
+                  { path: "case-a/Target.txt", content: "1\n", mode: "create" },
+                  { path: "case-a/target.txt", content: "2\n", mode: "create" },
+                ],
+              },
+              canonical,
+            ),
+            /refers to the same file/,
+          );
+        },
+      );
+
+      // 2. probeMountRootEntries: treat mountRoot as a mount root and vanish its first entry.
+      const mountRoot = join(canonical, "mount-root");
+      await mkdir(mountRoot);
+      await writeFile(join(mountRoot, "Alpha.txt"), "a\n");
+      await writeFile(join(mountRoot, "Beta.txt"), "b\n");
+      let rootEntryVanished = false;
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "lstat",
+            async (...args: Readonly<Parameters<typeof originalLstat>>) => {
+              const target = filePath(args[0]);
+              if (
+                !rootEntryVanished &&
+                dirname(target) === mountRoot &&
+                (basename(target) === "alpha.txt" || basename(target) === "beta.txt")
+              ) {
+                rootEntryVanished = true;
+                const originalName = basename(target) === "alpha.txt" ? "Alpha.txt" : "Beta.txt";
+                await unlink(join(mountRoot, originalName));
+              }
+              const stats = await originalLstat(...args);
+              if (target === canonical) {
+                // Report a different device for the parent so mountRoot is probed as a mount root.
+                return new Proxy(stats, {
+                  get(obj, property, receiver) {
+                    if (property === "dev") {
+                      return typeof obj.dev === "bigint" ? obj.dev + 1n : obj.dev + 1;
+                    }
+                    const value: unknown = Reflect.get(obj, property, receiver);
+                    return value;
+                  },
+                });
+              }
+              return stats;
+            },
+          );
+        },
+        async (module) => {
+          await module.writeFiles(
+            {
+              files: [
+                { path: join(mountRoot, "NewFile.txt"), content: "created\n", mode: "create" },
+              ],
+            },
+            canonical,
+          );
+          assert.equal(rootEntryVanished, true);
+          await assertFailure(
+            module.writeFiles(
+              {
+                files: [
+                  { path: "case-b/Target.txt", content: "1\n", mode: "create" },
+                  { path: "case-b/target.txt", content: "2\n", mode: "create" },
+                ],
+              },
+              canonical,
+            ),
+            /refers to the same file/,
+          );
+        },
+      );
+    });
+  },
+);

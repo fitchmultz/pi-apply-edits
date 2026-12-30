@@ -63,7 +63,14 @@ function maxLineNumberWidth(lines: readonly ParsedDiffLine[]): number {
   return maxLine > 0 ? String(maxLine).length : 0;
 }
 
-function sideShown(
+export function effectiveShownLines(
+  shown: ShownLines | undefined,
+  lineCount: number,
+): ShownLines | undefined {
+  return shown !== undefined && shown.from < lineCount ? shown : undefined;
+}
+
+export function sideShown(
   diff: ParsedUnifiedDiff,
   side: "oldIndex" | "newIndex",
   shown: ShownLines | undefined,
@@ -104,6 +111,25 @@ function tokensForLine(
     return oldColors.lines[line.oldIndex - oldColors.from];
   }
   return undefined;
+}
+
+export function mergeDiffColors(
+  visible: ParsedUnifiedDiff,
+  oldColors: CodeColors,
+  newColors: CodeColors,
+  shown: ShownLines | undefined,
+): CodeColors {
+  const effectiveShown = effectiveShownLines(shown, visible.lines.length);
+  const from = effectiveShown?.from ?? 0;
+  const merged: HighlightedLines[number][] = [];
+  for (let index = from; index < visible.lines.length; index++) {
+    const tokens = tokensForLine(visible.lines[index], oldColors, newColors);
+    if (tokens === undefined) {
+      break;
+    }
+    merged.push(tokens);
+  }
+  return { from, lines: merged };
 }
 
 function statusBadgeTone(file: ParsedFileReceipt): BadgeTone {
@@ -173,7 +199,7 @@ function LinkedPath({ label, path }: { readonly label: string; readonly path: st
   );
 }
 
-function DiffGutter({
+export function DiffGutter({
   sign,
   line,
   oldLine,
@@ -214,8 +240,10 @@ function DiffGutter({
         }}
         type="button"
       >
-        {`${sign}${pad}`}
-        <span className={styles.lineNumber}>{numberText}</span>
+        <span>
+          {`${sign}${pad}`}
+          <span className={styles.lineNumber}>{numberText}</span>
+        </span>
       </button>
     </span>
   );
@@ -315,21 +343,22 @@ function FileDiffBlock({
   const snippetState = resolveSnippetState(expanded, cut);
 
   const language = codeLanguage(filePath);
-  const oldColors = useCodeColors(visible.oldText, language, sideShown(visible, "oldIndex", shown));
-  const newColors = useCodeColors(visible.newText, language, sideShown(visible, "newIndex", shown));
+  const effectiveShown = effectiveShownLines(shown, visible.lines.length);
+  const oldColors = useCodeColors(
+    visible.oldText,
+    language,
+    sideShown(visible, "oldIndex", effectiveShown),
+  );
+  const newColors = useCodeColors(
+    visible.newText,
+    language,
+    sideShown(visible, "newIndex", effectiveShown),
+  );
 
-  const colors = useMemo<CodeColors>(() => {
-    const from = shown?.from ?? 0;
-    const merged: HighlightedLines[number][] = [];
-    for (let index = from; index < visible.lines.length; index++) {
-      const tokens = tokensForLine(visible.lines[index], oldColors, newColors);
-      if (tokens === undefined) {
-        break;
-      }
-      merged.push(tokens);
-    }
-    return { from, lines: merged };
-  }, [newColors, oldColors, shown, visible]);
+  const colors = useMemo<CodeColors>(
+    () => mergeDiffColors(visible, oldColors, newColors, effectiveShown),
+    [effectiveShown, newColors, oldColors, visible],
+  );
 
   const renderLine = useCallback(
     (index: number, content: ReactNode): ReactNode => {
@@ -387,6 +416,7 @@ function FileDiffBlock({
           iconEnd={expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
           onClick={() => {
             setExpanded((current) => !current);
+            setShown(undefined);
           }}
         >
           {expanded

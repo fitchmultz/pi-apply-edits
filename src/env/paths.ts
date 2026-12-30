@@ -1,10 +1,15 @@
 import { inspectEntryInfo } from "./fs-io.ts";
 import { foldName } from "../editing/text.ts";
 import { displayRelativePath, isWindowsPathStyle, windowsRootLength } from "../patch/parser.ts";
-import type { EnvContext, EnvExecutionEnv, EnvFileInfo } from "./types.ts";
+import {
+  throwIfEnvAborted,
+  type EnvContext,
+  type EnvExecutionEnv,
+  type EnvFileInfo,
+} from "./types.ts";
 
 export function isWindowsEnv(
-  env: Pick<EnvExecutionEnv, "cwd" | "os">,
+  env: { readonly cwd: string; readonly os?: string | undefined },
   paths: readonly string[],
 ): boolean {
   return env.os !== undefined
@@ -72,16 +77,32 @@ export function envBaseName(path: string, windows = isWindowsPathStyle(path)): s
   return trimmed.slice(rootLength);
 }
 
+function normalizeWindowsComparablePath(path: string): string {
+  const unified = path.replaceAll("\\", "/");
+  const collapsed = unified.startsWith("//")
+    ? `//${unified.slice(2).replace(/\/+/gu, "/")}`
+    : unified.replace(/\/+/gu, "/");
+  const stripped = stripTrailingSeparators(collapsed, true);
+  const rootLength = windowsRootLength(stripped);
+  if (rootLength > 0 && stripped.length === rootLength && !stripped.endsWith("/")) {
+    return `${stripped}/`;
+  }
+  return stripped;
+}
+
 export function envDisplayPath(
   path: string,
   cwd: string,
   windows = isWindowsPathStyle(cwd),
 ): string {
-  const normalizedPath = stripTrailingSeparators(path, windows);
-  const normalizedCwd = stripTrailingSeparators(cwd, windows);
+  const normalizedPath = windows
+    ? normalizeWindowsComparablePath(path)
+    : stripTrailingSeparators(path, false);
+  const normalizedCwd = windows
+    ? normalizeWindowsComparablePath(cwd)
+    : stripTrailingSeparators(cwd, false);
   const samePath = windows
-    ? normalizedPath.replaceAll("\\", "/").toLowerCase() ===
-      normalizedCwd.replaceAll("\\", "/").toLowerCase()
+    ? normalizedPath.toLowerCase() === normalizedCwd.toLowerCase()
     : normalizedPath === normalizedCwd;
   if (samePath && normalizedCwd.length > 0) {
     return ".";
@@ -89,7 +110,10 @@ export function envDisplayPath(
   return displayRelativePath(path, cwd, windows);
 }
 
-function normalizeEnvComparisonKey(path: string, windows = isWindowsPathStyle(path)): string {
+export function normalizeEnvComparisonKey(
+  path: string,
+  windows = isWindowsPathStyle(path),
+): string {
   if (!windows) {
     const collapsed = path.replace(/\/+/gu, "/");
     return stripTrailingSeparators(collapsed, false);
@@ -99,7 +123,157 @@ function normalizeEnvComparisonKey(path: string, windows = isWindowsPathStyle(pa
   const body = isUnc
     ? `\\\\${unified.slice(2).replace(/\\+/gu, "\\")}`
     : unified.replace(/\\+/gu, "\\");
-  return stripTrailingSeparators(body, true).toLowerCase().normalize("NFC");
+  const stripped = stripTrailingSeparators(body, true);
+  const rootLength = windowsRootLength(stripped);
+  const normalized =
+    rootLength > 0 && stripped.length === rootLength ? normalizeRoot(stripped, true) : stripped;
+  return normalized.toLowerCase().normalize("NFC");
+}
+
+export function assertEnvFileAddress(path: string, windows: boolean): void {
+  const trailingSep = path.endsWith("/") || (windows && path.endsWith("\\"));
+  const bareDrive = windows && /^[A-Za-z]:$/u.test(path);
+  const base = trailingSep || bareDrive ? "" : envBaseName(path, windows);
+  if (trailingSep || bareDrive || base === "" || base === "." || base === "..") {
+    throw new Error(
+      `Target is a directory path, not a regular file: ${path}. No changes were written.`,
+    );
+  }
+}
+
+function decodeRawFileUrlPath(rawPath: string, windows: boolean): string | undefined {
+  if (!/^file:\/\//iu.test(rawPath)) {
+    return undefined;
+  }
+  const queryOrHash = rawPath.search(/[?#]/u);
+  const body = (queryOrHash === -1 ? rawPath : rawPath.slice(0, queryOrHash)).slice(7);
+  const slash = body.indexOf("/");
+  if (slash === -1) {
+    return undefined;
+  }
+  const host = body.slice(0, slash);
+  const rawRest = body.slice(slash);
+  let decodedSegments: string[];
+  try {
+    decodedSegments = rawRest.split("/").map((segment) => decodeURIComponent(segment));
+  } catch {
+    return undefined;
+  }
+  const decodedRest = decodedSegments.join("/");
+  if (host.length === 0 || host.toLowerCase() === "localhost") {
+    if (windows && /^\/[A-Za-z]:(?:\/|$)/u.test(decodedRest)) {
+      return decodedRest.slice(1).replaceAll("/", "\\");
+    }
+    return windows ? decodedRest.replaceAll("/", "\\") : decodedRest;
+  }
+  return windows ? `\\\\${host}${decodedRest.replaceAll("/", "\\")}` : undefined;
+}
+
+function splitPathParts(
+  path: string,
+  windows: boolean,
+): { readonly root: string; readonly segments: string[] } {
+  const rootLength = pathRootLength(path, windows);
+  const root = rootLength > 0 ? normalizeRoot(path.slice(0, rootLength), windows) : "";
+  const rest = path.slice(rootLength);
+  const segments = rest.split(windows ? /[\\/]+/u : /\/+/u).filter((segment) => segment.length > 0);
+  return { root, segments };
+}
+
+function normalizeLexicalStack(segments: readonly string[]): string[] {
+  const stack: string[] = [];
+  for (const segment of segments) {
+    if (segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      stack.pop();
+      continue;
+    }
+    stack.push(segment);
+  }
+  return stack;
+}
+
+function joinLexicalPrefix(root: string, stack: readonly string[], windows: boolean): string {
+  const sep = windows ? "\\" : "/";
+  const body = stack.join(sep);
+  if (root.length === 0) {
+    return body;
+  }
+  return root.endsWith("/") || (windows && root.endsWith("\\"))
+    ? `${root}${body}`
+    : `${root}${sep}${body}`;
+}
+
+/**
+ * Extract every intermediate path prefix immediately preceding a `..` segment from a raw
+ * path (resolved lexically against `cwd` or `~`) before `env.absolutePath` collapses it.
+ */
+export async function extractEnvTraversalPrefixes(
+  env: EnvExecutionEnv,
+  rawPath: string,
+  cwd: string,
+  windows: boolean,
+  context: EnvContext,
+): Promise<string[]> {
+  let effectivePath = rawPath;
+  let pathWindows = windows;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(rawPath)) {
+    const decoded = decodeRawFileUrlPath(rawPath, windows);
+    if (decoded === undefined) {
+      return [];
+    }
+    effectivePath = decoded;
+    pathWindows = windows || isWindowsPathStyle(decoded);
+  }
+  const rawParts = splitPathParts(effectivePath, pathWindows);
+  if (!rawParts.segments.includes("..")) {
+    return [];
+  }
+  let root: string;
+  let stack: string[];
+  let segments: readonly string[];
+  if (rawParts.root.length > 0) {
+    root = rawParts.root;
+    stack = [];
+    segments = rawParts.segments;
+  } else if (effectivePath.startsWith("~/") || (pathWindows && effectivePath.startsWith("~\\"))) {
+    const home = await env.absolutePath("~", context);
+    if (!home.ok) {
+      return [];
+    }
+    const homeParts = splitPathParts(home.value, pathWindows);
+    root = homeParts.root;
+    stack = normalizeLexicalStack(homeParts.segments);
+    segments = rawParts.segments.slice(1);
+  } else {
+    const cwdParts = splitPathParts(cwd, pathWindows);
+    root = cwdParts.root;
+    stack = normalizeLexicalStack(cwdParts.segments);
+    segments = rawParts.segments;
+  }
+  const collected: { readonly depth: number; readonly path: string }[] = [];
+  const seen = new Set<string>();
+  for (const segment of segments) {
+    if (segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      if (stack.length > 0) {
+        const prefix = joinLexicalPrefix(root, stack, pathWindows);
+        if (!seen.has(prefix)) {
+          seen.add(prefix);
+          collected.push({ depth: stack.length, path: prefix });
+        }
+        stack.pop();
+      }
+      continue;
+    }
+    stack.push(segment);
+  }
+  collected.sort((left, right) => left.depth - right.depth);
+  return collected.map((entry) => entry.path);
 }
 
 export function isEnvAncestorKey(
@@ -172,18 +346,39 @@ async function probeCaseFold(
   parent: string,
   flippedName: string,
   existingPath: string,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
+  throwIfEnvAborted(context.abortSignal);
   const probe = await joinEnvPath(env, [parent, flippedName], context);
   const probeInfo = await env.fileInfo(probe, context);
-  if (!probeInfo.ok || probeInfo.value.kind === "symlink") {
+  if (!probeInfo.ok) {
+    if (probeInfo.error.code === "aborted") {
+      throw probeInfo.error;
+    }
+    return probeInfo.error.code === "not_found" ? false : undefined;
+  }
+  if (probeInfo.value.kind === "symlink") {
     return false;
   }
   const existingInfo = await env.fileInfo(existingPath, context);
-  if (!existingInfo.ok || existingInfo.value.kind !== probeInfo.value.kind) {
+  if (!existingInfo.ok) {
+    if (existingInfo.error.code === "aborted") {
+      throw existingInfo.error;
+    }
+    return existingInfo.error.code === "not_found" ? false : undefined;
+  }
+  if (existingInfo.value.kind !== probeInfo.value.kind) {
     return false;
   }
   const resolved = await env.canonicalPath(probe, context);
-  return resolved.ok && resolved.value === existingPath;
+  if (!resolved.ok) {
+    if (resolved.error.code === "aborted") {
+      throw resolved.error;
+    }
+    return resolved.error.code === "not_found" || resolved.error.code === "not_supported"
+      ? false
+      : undefined;
+  }
+  return resolved.value === existingPath;
 }
 
 async function probeChildCase(
@@ -192,7 +387,7 @@ async function probeChildCase(
   context: EnvContext,
   name: string,
   flipped: string,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   const existing = await joinEnvPath(env, [directory, name], context);
   return probeCaseFold(env, context, directory, flipped, existing);
 }
@@ -201,7 +396,7 @@ async function resolveAuthoritativeFold(
   directory: string,
   cache: Map<string, boolean>,
   state: FoldProbeState,
-  probe: () => Promise<boolean>,
+  probe: () => Promise<boolean | undefined>,
 ): Promise<boolean> {
   const pending = state.authoritative.get(directory);
   if (pending !== undefined) {
@@ -209,10 +404,12 @@ async function resolveAuthoritativeFold(
   }
   const running = (async (): Promise<boolean> => {
     const insensitive = await probe();
-    state.authoritativeSettled.add(directory);
-    state.fallbackSettled.delete(directory);
-    cache.set(directory, insensitive);
-    return insensitive;
+    if (insensitive !== undefined) {
+      state.authoritativeSettled.add(directory);
+      state.fallbackSettled.delete(directory);
+      cache.set(directory, insensitive);
+    }
+    return insensitive ?? false;
   })();
   state.authoritative.set(directory, running);
   try {
@@ -226,7 +423,7 @@ async function resolveFallbackFold(
   directory: string,
   cache: Map<string, boolean>,
   state: FoldProbeState,
-  probe: () => Promise<boolean>,
+  probe: () => Promise<boolean | undefined>,
 ): Promise<boolean> {
   const pending = state.fallback.get(directory);
   if (pending !== undefined) {
@@ -234,11 +431,11 @@ async function resolveFallbackFold(
   }
   const running = (async (): Promise<boolean> => {
     const insensitive = await probe();
-    if (!state.authoritativeSettled.has(directory)) {
+    if (insensitive !== undefined && !state.authoritativeSettled.has(directory)) {
       state.fallbackSettled.add(directory);
       cache.set(directory, insensitive);
     }
-    return insensitive;
+    return insensitive ?? false;
   })();
   state.fallback.set(directory, running);
   try {
@@ -252,22 +449,31 @@ async function listChildFold(
   env: EnvExecutionEnv,
   directory: string,
   context: EnvContext,
-): Promise<boolean | undefined> {
+): Promise<{ readonly found: boolean; readonly result: boolean | undefined }> {
   const children = await env.listDir?.(directory, context);
-  if (children?.ok !== true) {
-    return;
+  if (children === undefined) {
+    return { found: false, result: undefined };
+  }
+  if (!children.ok) {
+    if (children.error.code === "aborted") {
+      throw children.error;
+    }
+    return { found: false, result: undefined };
   }
   const child = children.value.find(
     (item) => item.kind !== "symlink" && /[A-Za-z]/u.test(item.name),
   );
   if (child === undefined) {
-    return;
+    return { found: false, result: undefined };
   }
   const flipped = flipFirstAsciiLetter(child.name);
   if (flipped === undefined) {
-    return;
+    return { found: false, result: undefined };
   }
-  return probeChildCase(env, directory, context, child.name, flipped);
+  return {
+    found: true,
+    result: await probeChildCase(env, directory, context, child.name, flipped),
+  };
 }
 
 /** Probe only existing names. Cache within a resolution pass, never beyond a remount. */
@@ -291,6 +497,10 @@ async function foldsCase(
       probeChildCase(env, directory, context, knownChild, knownFlipped),
     );
   }
+  const pendingAuthoritative = state.authoritative.get(directory);
+  if (pendingAuthoritative !== undefined) {
+    return pendingAuthoritative;
+  }
   const cached = cache.get(directory);
   if (cached !== undefined) {
     return cached;
@@ -298,8 +508,8 @@ async function foldsCase(
   return resolveFallbackFold(directory, cache, state, async () => {
     // The directory may be a mount point with different rules from its parent.
     const childFold = await listChildFold(env, directory, context);
-    if (childFold !== undefined) {
-      return childFold;
+    if (childFold.found) {
+      return childFold.result;
     }
     let ancestor = directory;
     for (;;) {
@@ -320,6 +530,9 @@ export interface EnvTarget {
   readonly inputPath: string;
   readonly canonicalTarget: string;
   readonly targetKey: string;
+  readonly existingAncestor: string;
+  readonly missingSegments: readonly string[];
+  readonly caseInsensitive: boolean;
   readonly needsCreateLock: boolean;
   readonly windows: boolean;
 }
@@ -340,6 +553,11 @@ async function canonicalExistingPath(
   }
   const canonical = resolved.ok ? resolved.value : current;
   if (parent) {
+    if (!resolved.ok && info.kind === "symlink") {
+      throw new Error(
+        `Cannot resolve symbolic link parent path because canonicalPath is not supported: ${current}`,
+      );
+    }
     const target =
       info.kind === "symlink" ? await inspectEntryInfo(env, canonical, current, context) : info;
     if (target?.kind !== "directory") {
@@ -347,6 +565,36 @@ async function canonicalExistingPath(
     }
   }
   return canonical;
+}
+
+interface TargetKeyParams {
+  readonly canonical: string;
+  readonly canonicalTarget: string;
+  readonly directory: string;
+  readonly existingName: string | undefined;
+  readonly kind: EnvFileInfo["kind"];
+  readonly names: readonly string[];
+  readonly windows: boolean;
+  readonly insensitive: boolean;
+}
+
+function buildTargetKey(params: TargetKeyParams): string {
+  const { canonical, canonicalTarget, directory, existingName, kind, names, windows, insensitive } =
+    params;
+  if (windows) {
+    return normalizeEnvComparisonKey(canonicalTarget, true);
+  }
+  if (names.length === 0) {
+    if (insensitive && kind === "file" && existingName !== undefined && existingName.length > 0) {
+      const parentKey = normalizeEnvComparisonKey(directory, false);
+      const folded = foldName(existingName);
+      return parentKey === "/" ? `/${folded}` : `${parentKey}/${folded}`;
+    }
+    return normalizeEnvComparisonKey(canonical, false);
+  }
+  const baseKey = normalizeEnvComparisonKey(canonical, false);
+  const suffix = names.map((name) => (insensitive ? foldName(name) : name)).join("/");
+  return baseKey === "/" ? `/${suffix}` : `${baseKey}/${suffix}`;
 }
 
 /** Walk to the deepest existing directory and append missing names without probing by creation. */
@@ -384,12 +632,23 @@ export async function resolveCanonicalEnvPath(
     names.length === 0 ? canonical : await joinEnvPath(env, [canonical, ...names], context);
   const directory = names.length === 0 ? envParentDir(canonical, windows) : canonical;
   const existingName = names.length === 0 ? envBaseName(canonical, windows) : undefined;
-  const key = normalizeEnvComparisonKey(canonicalTarget, windows);
   const insensitive = !windows && (await foldsCase(env, directory, context, cache, existingName));
   return {
     inputPath,
     canonicalTarget,
-    targetKey: insensitive ? foldName(key) : key,
+    targetKey: buildTargetKey({
+      canonical,
+      canonicalTarget,
+      directory,
+      existingName,
+      kind: info.kind,
+      names,
+      windows,
+      insensitive,
+    }),
+    existingAncestor: canonical,
+    missingSegments: needsCreateLock ? names : [],
+    caseInsensitive: windows || insensitive,
     windows,
     needsCreateLock,
   };

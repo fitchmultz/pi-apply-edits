@@ -1,7 +1,9 @@
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, stat, type FileHandle } from "node:fs/promises";
 import { FILE_IO_CONCURRENCY, type DeferParentSync, type FileState } from "./contracts.ts";
-import { errorMessage, isCode } from "./errors.ts";
+import { errorMessage, isCode, isMissingPathError } from "./errors.ts";
+
+const DIRECTORY_OPEN_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK;
 
 /** Stable cache key for one mounted device. */
 export async function volumeCacheKey(directory: string): Promise<string> {
@@ -99,18 +101,35 @@ export async function readStableRegularEntry(path: string): Promise<FileState> {
 }
 
 export async function readStableFile(path: string): Promise<FileState> {
-  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  const message = `File changed while verifying ${path}`;
+  const handle = await open(
+    path,
+    constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+  ).catch((error: unknown) => {
+    if (isMissingPathError(error) || isCode(error, "ELOOP") || isCode(error, "EISDIR")) {
+      throw new Error(message, { cause: error });
+    }
+    throw error;
+  });
   try {
     const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || before.isSymbolicLink()) {
+      throw new Error(message);
+    }
     const bytes = await handle.readFile();
     const after = await handle.stat({ bigint: true });
-    const pathStats = await lstat(path, { bigint: true });
+    const pathStats = await lstat(path, { bigint: true }).catch((error: unknown) => {
+      if (isMissingPathError(error)) {
+        throw new Error(message, { cause: error });
+      }
+      throw error;
+    });
     if (
       BigInt(bytes.length) !== after.size ||
       !sameSnapshotStats(before, after) ||
-      !sameIdentity(after, pathStats)
+      !sameSnapshotStats(after, pathStats)
     ) {
-      throw new Error(`File changed while verifying ${path}`);
+      throw new Error(message);
     }
     return { stats: after, bytes };
   } finally {
@@ -156,7 +175,7 @@ export async function syncDirectory(
     if (deferParentSync) {
       await deferParentSync(directory);
     } else {
-      await syncAndClose(await open(directory, "r"));
+      await syncAndClose(await open(directory, DIRECTORY_OPEN_FLAGS));
     }
     return;
   } catch (error) {
@@ -181,10 +200,12 @@ export class DirtyParentSyncTracker {
     const key = `${current.dev}:${current.ino}`;
     const parent = this.parents.get(key);
     if (parent) {
-      parent.indices.push(index);
+      if (!parent.indices.includes(index)) {
+        parent.indices.push(index);
+      }
       return;
     }
-    const handle = await open(directory, "r");
+    const handle = await open(directory, DIRECTORY_OPEN_FLAGS);
     try {
       const pinned = await handle.stat({ bigint: true });
       if (!pinned.isDirectory() || !sameIdentity(current, pinned)) {

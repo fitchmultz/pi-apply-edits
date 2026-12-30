@@ -7,7 +7,8 @@ import {
   type ReadonlyTargetedEdit,
   type UnreachedFile,
 } from "./contracts.ts";
-import { targetedEditCount } from "./receipts.ts";
+import { isReceiptPath, targetedEditCount } from "./receipts.ts";
+import { preparePreview } from "./schemas.ts";
 import { editTargetedText } from "./targeted.ts";
 import {
   convertLineEndings,
@@ -144,21 +145,44 @@ export function assertExistingSourceMode(
   }
 }
 
+function readUnreachedField<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch {
+    return;
+  }
+}
+
 function unreachedInputs(files: unknown, fallback: "edit" | "rewrite"): UnreachedFile[] {
-  if (!Array.isArray(files)) {
+  const items = readUnreachedField(() => (Array.isArray(files) ? files : undefined));
+  if (items === undefined) {
     return [];
   }
   const evidence: UnreachedFile[] = [];
-  for (const file of files) {
-    if (!isRecord(file) || typeof file.path !== "string" || file.path.length === 0) {
+  const length = readUnreachedField(() => items.length) ?? 0;
+  for (let index = 0; index < length; index++) {
+    const file = readUnreachedField(() => {
+      const value: unknown = items[index];
+      return isRecord(value) ? value : undefined;
+    });
+    if (file === undefined) {
+      continue;
+    }
+    const path = readUnreachedField(() => file.path);
+    if (!isReceiptPath(path)) {
       continue;
     }
     evidence.push({
-      path: file.path,
-      operation: fallback === "rewrite" && file.mode === "create" ? "create" : fallback,
+      path,
+      operation:
+        fallback === "rewrite" && readUnreachedField(() => file.mode) === "create"
+          ? "create"
+          : fallback,
       editsRequested:
         fallback === "edit"
-          ? targetedEditCount(Object.getOwnPropertyDescriptor(file, "edits")?.value)
+          ? (readUnreachedField(() =>
+              targetedEditCount(Object.getOwnPropertyDescriptor(file, "edits")?.value),
+            ) ?? 0)
           : 1,
     });
   }
@@ -271,13 +295,29 @@ export function parseBatchFiles(
 ):
   | { readonly preview: boolean; readonly files: MutationInput[] }
   | { readonly preview: boolean; readonly error: unknown; readonly files: UnreachedFile[] } {
-  const preview = isRecord(raw) && raw.preview === true;
+  let preview = false;
+  let rawFiles: unknown;
   try {
-    if (!isRecord(raw) || !Array.isArray(raw.files)) {
+    if (!isRecord(raw)) {
       throw new Error("files must be an array");
     }
-    return { preview, files: raw.files.map(fallback === "edit" ? replaceMutation : writeMutation) };
+    try {
+      preview = preparePreview({ preview: raw.preview }).preview === true;
+    } catch (error) {
+      rawFiles = readUnreachedField(() => raw.files);
+      throw error;
+    }
+    rawFiles = raw.files;
+    if (!Array.isArray(rawFiles)) {
+      throw new Error("files must be an array");
+    }
+    const parseFile = fallback === "edit" ? replaceMutation : writeMutation;
+    const files: MutationInput[] = [];
+    for (let index = 0; index < rawFiles.length; index++) {
+      files.push(parseFile(rawFiles[index], index));
+    }
+    return { preview, files };
   } catch (error) {
-    return { error, preview, files: unreachedInputs(isRecord(raw) ? raw.files : [], fallback) };
+    return { error, preview, files: unreachedInputs(rawFiles, fallback) };
   }
 }

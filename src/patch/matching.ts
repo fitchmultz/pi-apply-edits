@@ -9,14 +9,14 @@ import type { MatchStrategy, PatchMatch } from "./source.ts";
 import {
   ambiguousPatchChunk,
   missingPatchMessage,
+  trimWhitespace,
   type ChunkError,
   type DiagnosticScope,
 } from "./diagnostics.ts";
 
 const trimEnd = (text: string): string => text.replace(/\p{White_Space}+$/u, "");
-const trim = (text: string): string => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
 function typography(text: string): string {
-  return trim(normalizeTypography(text));
+  return trimWhitespace(normalizeTypography(text));
 }
 
 function prefixTable(pattern: readonly string[]): Uint32Array {
@@ -48,8 +48,17 @@ function scanOccurrences(
   range: ScanRange,
   onMatch: (index: number) => void,
 ): void {
-  const prefix = prefixTable(pattern);
   const first = range.eof ? Math.max(range.start, range.end - pattern.length) : range.start;
+  if (pattern.length === 1) {
+    const target = pattern[0];
+    for (let i = first; i < range.end; i++) {
+      if (source(i) === target) {
+        onMatch(i);
+      }
+    }
+    return;
+  }
+  const prefix = prefixTable(pattern);
   for (let i = first, j = 0; i < range.end; i++) {
     const line = source(i);
     while (j > 0 && line !== pattern[j]) {
@@ -107,15 +116,36 @@ export interface MatchCandidates {
 const passes: readonly NormalizationPass[] = [
   { normalize: (text) => text, strategy: "exact" },
   { normalize: trimEnd, strategy: "whitespace" },
-  { normalize: trim, strategy: "whitespace" },
+  { normalize: trimWhitespace, strategy: "whitespace" },
   { normalize: typography, strategy: "typography" },
 ];
 
 function patternWithinCorrectionLimits(pattern: readonly string[]): boolean {
-  return (
-    pattern.length <= FUZZY_PATTERN_LINES &&
-    utf8ByteLength(pattern.join("\n")) <= FUZZY_PATTERN_BYTES
-  );
+  if (pattern.length > FUZZY_PATTERN_LINES) {
+    return false;
+  }
+  if (pattern.length === 0) {
+    return true;
+  }
+  const separators = pattern.length - 1;
+  let chars = 0;
+  for (const line of pattern) {
+    chars += line.length;
+  }
+  if (separators + chars > FUZZY_PATTERN_BYTES) {
+    return false;
+  }
+  if (separators + 3 * chars <= FUZZY_PATTERN_BYTES) {
+    return true;
+  }
+  let bytes = separators;
+  for (const line of pattern) {
+    bytes += utf8ByteLength(line);
+    if (bytes > FUZZY_PATTERN_BYTES) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function withinCorrectionLimits(pattern: readonly string[], lines: number, chars: number): boolean {
@@ -147,7 +177,9 @@ export class PatchMatcher {
     // Include the scoped character budget as well as the suffix and EOF constraint:
     // identical patterns can have different correction eligibility. Chunk and anchor
     // metadata affect only diagnostics, which are never shared across probes.
-    const key = `${scope.start}:${scope.scopedChars}:${Number(scope.eof)}:${JSON.stringify(pattern)}`;
+    const patternKey =
+      pattern.length === 1 ? `1:${pattern[0] ?? ""}` : `n:${JSON.stringify(pattern)}`;
+    const key = `${scope.start}:${scope.scopedChars}:${Number(scope.eof)}:${patternKey}`;
     if (this.#results.has(key)) {
       return this.#results.get(key);
     }
@@ -207,6 +239,7 @@ export class PatchMatcher {
         scopeLimited: limits.scope,
         earlierMatch: this.earlierMatch(pattern, scope),
         passes: limits.pattern || limits.scope ? passes.slice(0, 1) : passes,
+        hasBom: this.#bom.length > 0,
       });
     };
   }

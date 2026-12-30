@@ -7,16 +7,20 @@ import {
   mkdir,
   readFile,
   readdir,
+  readlink,
   realpath,
   rm,
   stat,
   symlink,
+  truncate,
   unlink,
   writeFile,
 } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test as nodeTest } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
+  applyPatchToFiles,
   writeFiles,
   applyTargetedEdits,
   replaceTextInFiles,
@@ -26,11 +30,31 @@ import {
   type TargetedEdit,
 } from "../src/apply-edits.ts";
 import type { ReadonlyApplyEditsBatchDetails } from "../src/editing/contracts.ts";
+import { unreachedMutations } from "../src/editing/receipts.ts";
 import { createEditingTools } from "../src/tools.ts";
 import { toolResult } from "../src/tool-results.ts";
 
 import { withRacingFileSystem, withRacingEditing } from "./racing.ts";
 import { filePath, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
+
+nodeTest("edited moves report both paths in the diff header", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const source = join(directory, "old.txt");
+    const destination = join(directory, "new.txt");
+    await writeFile(source, "before\n");
+
+    const result = await applyPatchToFiles(
+      "*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n@@\n-before\n+after\n*** End Patch",
+      directory,
+    );
+    assert.equal(result.details.error, undefined, result.summary);
+    assert.equal(result.details.files[0]?.status, "applied");
+    const receipt = singleDetails(result.details);
+    assert.ok(receipt.diff.startsWith("--- old.txt\n+++ new.txt\n"), receipt.diff);
+    await assert.rejects(lstat(source), /ENOENT/);
+    assert.equal(await readFile(destination, "utf8"), "after\n");
+  });
+});
 
 nodeTest("rewrite creation is explicit and creates parent directories", async () => {
   await inTemporaryDirectory(async (directory) => {
@@ -685,12 +709,15 @@ nodeTest(
       );
       assert.equal(result.details.error, result.summary);
       assert.match(result.summary, /Earlier planning failures/);
+      assert.match(result.summary, /Failed or uncertain: missing, last\n/);
       assert.deepEqual(
         result.details.files.map((file) => file.status),
         ["applied", "failed", "failed"],
       );
       assert.match(result.summary, /first: edits\[0\] used indent-normalized matching/);
       assert.equal(result.summary.match(/used indent-normalized matching/g)?.length, 1);
+      assert.deepEqual(result.details.modifiedFiles, [await realpath(join(directory, "first"))]);
+      assert.equal(await readFile(join(directory, "first"), "utf8"), "  new\n");
       assert.equal(await readFile(join(directory, "last"), "utf8"), "  old\n");
     });
   },
@@ -1699,3 +1726,635 @@ nodeTest("nested error summary retains uncertain status without implying no writ
       "Editing failed (0 verified committed paths). files[0] uncertain; files[1] unattempted. Inspect error before retrying.",
   });
 });
+
+function withRawPreview<T extends ReplaceTextRequest | WriteFilesRequest>(
+  request: T,
+  value: unknown,
+): T {
+  return Object.defineProperty(request, "preview", { value });
+}
+
+nodeTest("structured edits coerce boolean previews without applying invalid requests", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const path = join(directory, "file");
+    const files = [{ path, edits: [{ oldText: "old", newText: "new" }] }];
+    for (const [preview, expected] of [
+      [true, true],
+      ["true", true],
+      ["TRUE", true],
+      ["1", true],
+      [1, true],
+      [false, false],
+      ["false", false],
+      ["0", false],
+      [0, false],
+      [undefined, false],
+      [null, false],
+    ] as const) {
+      await writeFile(path, "old\n");
+      const result = await replaceTextInFiles(withRawPreview({ files }, preview), directory);
+      assert.equal(result.details.error, undefined, result.summary);
+      assert.equal(result.details.preview ?? false, expected);
+      assert.equal(await readFile(path, "utf8"), expected ? "old\n" : "new\n");
+    }
+    await writeFile(path, "old\n");
+    for (const preview of ["yes", "", 2, []]) {
+      const result = await replaceTextInFiles(withRawPreview({ files }, preview), directory);
+      assert.match(result.details.error ?? "", /preview must be a boolean/);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["unattempted"],
+      );
+      assert.equal(await readFile(path, "utf8"), "old\n");
+    }
+  });
+});
+
+nodeTest("throwing batch and file getters return no-write receipts", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const valid = { path: "valid", mode: "create", content: "new\n" } as const;
+    const unavailable = (field: string): never => {
+      throw new Error(`unavailable ${field}`);
+    };
+    const requests = [
+      {
+        field: "preview",
+        request: {
+          files: [valid],
+          get preview() {
+            return unavailable("preview");
+          },
+        },
+        paths: ["valid"],
+        preview: undefined,
+      },
+      {
+        field: "files",
+        request: {
+          preview: true,
+          get files() {
+            return unavailable("files");
+          },
+        },
+        paths: [],
+        preview: true,
+      },
+      {
+        field: "path",
+        request: {
+          files: [
+            {
+              ...valid,
+              get path() {
+                return unavailable("path");
+              },
+            },
+            valid,
+          ],
+        },
+        paths: ["valid"],
+        preview: undefined,
+      },
+      {
+        field: "mode",
+        request: {
+          files: [
+            {
+              ...valid,
+              path: "inaccessible",
+              get mode() {
+                return unavailable("mode");
+              },
+            },
+            valid,
+          ],
+        },
+        paths: ["inaccessible", "valid"],
+        preview: undefined,
+      },
+    ];
+    for (const { field, request, paths, preview } of requests) {
+      const result = await writeFiles(request, directory);
+      assert.match(result.details.error ?? "", new RegExp(`unavailable ${field}`));
+      assert.equal(result.details.preview, preview);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => [file.path, file.status]),
+        paths.map((path) => [join(directory, path), "unattempted"]),
+      );
+      assert.deepEqual(await readdir(directory), []);
+    }
+  });
+});
+
+nodeTest("a revoked files array still returns a no-write receipt", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const files = Proxy.revocable<WriteFilesRequest["files"]>([], {});
+    files.revoke();
+    const result = await writeFiles({ files: files.proxy, preview: true }, directory);
+    assert.match(result.details.error ?? "", /revoked/);
+    assert.equal(result.details.preview, true);
+    assert.deepEqual(result.details.modifiedFiles, []);
+    assert.deepEqual(result.details.files, []);
+    assert.deepEqual(await readdir(directory), []);
+  });
+});
+
+nodeTest(
+  "a sparse batch reports the missing file input and retains its valid sibling",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const files: WriteFilesRequest["files"] = [];
+      files[1] = { path: "valid", mode: "create", content: "new\n" };
+      const result = await writeFiles({ files }, directory);
+      assert.match(result.details.error ?? "", /files\[0\]: File mutation input must be an object/);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => [file.path, file.status]),
+        [[join(directory, "valid"), "unattempted"]],
+      );
+      assert.deepEqual(await readdir(directory), []);
+    });
+  },
+);
+
+nodeTest(
+  "both input recovery and batch validation exclude invalid paths from receipts",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const files = ["bad\0name", "bad\uD800name", "", "valid"].map((path) => ({
+        path,
+        mode: "create" as const,
+        content: "new\n",
+      }));
+      for (const [preview, diagnostic] of [
+        ["invalid", /preview must be a boolean/],
+        [false, /files\[0\]: path cannot contain NUL bytes/],
+      ] as const) {
+        const result = await writeFiles(withRawPreview({ files }, preview), directory);
+        assert.match(result.details.error ?? "", diagnostic);
+        assert.deepEqual(result.details.modifiedFiles, []);
+        assert.deepEqual(
+          result.details.files.map((file) => [file.path, file.status]),
+          [[join(directory, "valid"), "unattempted"]],
+        );
+        assert.deepEqual(await readdir(directory), []);
+      }
+    });
+  },
+);
+
+nodeTest("recovery retains move sources without leaking invalid destinations", () => {
+  const details = unreachedMutations(
+    ["bad\0name", "bad\uD800name", "", "valid"].map((moveTo, index) => ({
+      kind: "patch",
+      path: `source-${index}`,
+      patch: { kind: "update", path: `source-${index}`, moveTo, chunks: [] },
+    })),
+  );
+  assert.deepEqual(
+    details.map((file) => [file.path, file.operation, file.moveTo]),
+    [
+      ["source-0", "move", undefined],
+      ["source-1", "move", undefined],
+      ["source-2", "move", undefined],
+      ["source-3", "move", "valid"],
+    ],
+  );
+});
+
+nodeTest(
+  "a failed respelling discloses the whitespace correction committed at the source",
+  async (t) => {
+    await inTemporaryDirectory(async (directory) => {
+      const source = join(directory, "lower");
+      const destination = join(directory, "LOWER");
+      await writeFile(source, "  old\n");
+      if (!aliasesExistingPath(source, destination)) {
+        t.skip("Requires a case-insensitive filesystem");
+        return;
+      }
+      const originalRename = nodeFs.promises.rename;
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "rename",
+            async (...args: Readonly<Parameters<typeof originalRename>>) => {
+              const [from, to] = args;
+              if (basename(filePath(from)) === "lower" && basename(filePath(to)) === "LOWER") {
+                throw Object.assign(new Error("forced respelling failure"), { code: "EIO" });
+              }
+              return originalRename(...args);
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.applyPatchToFiles(
+            "*** Begin Patch\n*** Update File: lower\n*** Move to: LOWER\n@@\n-old\n+new\n*** End Patch",
+            directory,
+          );
+          assert.match(result.details.error ?? "", /forced respelling failure/);
+          assert.match(
+            result.summary,
+            /Applied corrections: lower: matches\[0\] used whitespace matching/,
+          );
+          assert.equal(result.summary.split("Applied corrections:").length, 2);
+          assert.deepEqual(result.details.modifiedFiles, [await realpath(source)]);
+          assert.deepEqual(
+            result.details.files.map((file) => file.status),
+            ["failed"],
+          );
+          assert.equal(await readFile(source, "utf8"), "new\n");
+          assert.deepEqual(await readdir(directory), ["lower"]);
+        },
+      );
+    });
+  },
+);
+
+nodeTest("aborting after replacement staging discards all private replacements", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await writeFile(join(directory, "first"), "old\n");
+    await writeFile(join(directory, "second"), "old\n");
+    const controller = new AbortController();
+    const originalOpen = nodeFs.promises.open;
+    await withRacingEditing(
+      (mock) => {
+        mock.method(
+          nodeFs.promises,
+          "open",
+          async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+            const [path, flags] = args;
+            const handle = await originalOpen(...args);
+            if (
+              basename(filePath(path)) === "replacement" &&
+              flags === (nodeFs.constants.O_RDWR | nodeFs.constants.O_NOFOLLOW)
+            ) {
+              const close = handle.close.bind(handle);
+              mock.method(handle, "close", async () => {
+                await close();
+                controller.abort();
+              });
+            }
+            return handle;
+          },
+        );
+      },
+      async (module) => {
+        const result = await module.writeFiles(
+          {
+            files: [
+              { path: "first", mode: "replace", content: "new\n" },
+              { path: "second", mode: "replace", content: "old\n" },
+            ],
+          },
+          directory,
+          controller.signal,
+        );
+        assert.equal(controller.signal.aborted, true);
+        assert.match(result.details.error ?? "", /Operation aborted/);
+        assert.deepEqual(result.details.modifiedFiles, []);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["failed", "unattempted"],
+        );
+      },
+    );
+    assert.deepEqual((await readdir(directory)).sort(), ["first", "second"]);
+    assert.equal(await readFile(join(directory, "first"), "utf8"), "old\n");
+    assert.equal(await readFile(join(directory, "second"), "utf8"), "old\n");
+  });
+});
+
+nodeTest(
+  "a removed-link conflict retains an earlier missing match and writes nothing",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await mkdir(join(directory, "real"));
+      await symlink("real", join(directory, "alias"));
+      await writeFile(join(directory, "unmatched"), "actual\n");
+      const patch = [
+        "*** Begin Patch",
+        "*** Update File: unmatched\n@@\n-missing\n+new",
+        "*** Delete File: alias",
+        "*** Add File: alias/child\n+new",
+        "*** End Patch",
+      ].join("\n");
+      const result = await applyPatchToFiles(patch, directory);
+      assert.match(result.details.error ?? "", /files\[2\].*traverses symbolic link/);
+      assert.match(result.summary, /Earlier planning failures[\s\S]*files\[0\]: Could not find/);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["failed", "unattempted", "failed"],
+      );
+      assert.equal(await readlink(join(directory, "alias")), "real");
+      assert.equal(await readFile(join(directory, "unmatched"), "utf8"), "actual\n");
+      assert.deepEqual(await readdir(join(directory, "real")), []);
+    });
+  },
+);
+
+nodeTest("nested publication warnings reach every file in the group once", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const parent = await realpath(directory);
+    const warning = "forced nested parent sync failure";
+    const originalOpen = nodeFs.promises.open;
+    await withRacingEditing(
+      (mock) => {
+        mock.method(
+          nodeFs.promises,
+          "open",
+          async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+            const handle = await originalOpen(...args);
+            if (filePath(args[0]) === parent) {
+              mock.method(handle, "sync", async () => {
+                throw new Error(warning);
+              });
+            }
+            return handle;
+          },
+        );
+      },
+      async (module) => {
+        const paths = ["shared/first", "shared/second"];
+        const result = await module.writeFiles(
+          { files: paths.map((path) => ({ path, mode: "create", content: `${path}\n` })) },
+          directory,
+        );
+        assert.equal(result.details.error, undefined, result.summary);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["applied", "applied"],
+        );
+        assert.deepEqual(
+          result.details.files.map(
+            (file) => file.warnings.filter((text) => text.includes(warning)).length,
+          ),
+          [1, 1],
+        );
+        assert.equal(result.summary.split(warning).length, 2);
+        assert.deepEqual(
+          result.details.modifiedFiles,
+          paths.map((path) => join(parent, path)),
+        );
+        for (const path of paths) {
+          assert.equal(await readFile(join(directory, path), "utf8"), `${path}\n`);
+        }
+      },
+    );
+  });
+});
+
+nodeTest("preview and apply reject alias-spelled staged traversal directories", async (t) => {
+  await inTemporaryDirectory(async (directory) => {
+    if (!(await aliasesMissingPath(join(directory, "probe"), join(directory, "PROBE")))) {
+      t.skip("Requires a case-insensitive filesystem");
+      return;
+    }
+    const files = [
+      { path: "shared/Extra/deep/../../first", mode: "create", content: "first\n" },
+      { path: "shared/extra/other/../../second", mode: "create", content: "second\n" },
+    ] as const;
+    for (const preview of [true, false]) {
+      const result = await writeFiles({ files, preview }, directory);
+      assert.match(result.details.error ?? "", /files\[0, 1\] use alias spellings/);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["failed", "failed"],
+      );
+      assert.deepEqual(await readdir(directory), []);
+    }
+  });
+});
+
+nodeTest("preview and apply identify missing-root aliases beside a planning failure", async (t) => {
+  await inTemporaryDirectory(async (directory) => {
+    if (!(await aliasesMissingPath(join(directory, "probe"), join(directory, "PROBE")))) {
+      t.skip("Requires a case-insensitive filesystem");
+      return;
+    }
+    const files = [
+      { path: "missing", mode: "replace", content: "not written\n" },
+      { path: "Shared/first", mode: "create", content: "first\n" },
+      { path: "shared/second", mode: "create", content: "second\n" },
+    ] as const;
+    for (const preview of [true, false]) {
+      const result = await writeFiles({ files, preview }, directory);
+      assert.match(result.details.error ?? "", /files\[1, 2\] use alias spellings/);
+      assert.match(
+        result.summary,
+        /Earlier planning failures[\s\S]*files\[0\]: File does not exist/,
+      );
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["failed", "failed", "failed"],
+      );
+      assert.deepEqual(await readdir(directory), []);
+    }
+  });
+});
+
+nodeTest(
+  "create isolates existing targets without opening unreadable, read-only, or large files",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const parent = await realpath(directory);
+      const targets = [
+        { path: "read-only", mode: 0o444, size: 4 },
+        { path: "unreadable", mode: 0o000, size: 4 },
+        { path: "large", mode: 0o644, size: 20 * 1024 * 1024 },
+      ];
+      for (const { path, mode, size } of targets) {
+        const fullPath = join(parent, path);
+        await writeFile(fullPath, "old\n");
+        await truncate(fullPath, size);
+        await chmod(fullPath, mode);
+      }
+      const names = new Set(targets.map(({ path }) => join(parent, path)));
+      const originalOpen = nodeFs.promises.open;
+      const opened: string[] = [];
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "open",
+            (...args: Readonly<Parameters<typeof originalOpen>>) => {
+              const path = filePath(args[0]);
+              if (names.has(path)) {
+                opened.push(path);
+              }
+              return originalOpen(...args);
+            },
+          );
+        },
+        async (module) => {
+          const files = [...targets.map(({ path }) => path), "created"].map((path) => ({
+            path,
+            mode: "create" as const,
+            content: "new\n",
+          }));
+          const result = await module.writeFiles({ files }, directory);
+          for (const [index, { path }] of targets.entries()) {
+            assert.match(
+              result.details.error ?? "",
+              new RegExp(`files\\[${index}\\]: File now exists: ${path}`),
+            );
+          }
+          assert.deepEqual(result.details.modifiedFiles, [join(parent, "created")]);
+          assert.deepEqual(
+            result.details.files.map((file) => [file.status, file.bytesBefore]),
+            [...targets.map(({ size }) => ["failed", size]), ["applied", 0]],
+          );
+        },
+      );
+      assert.deepEqual(opened, []);
+      assert.equal(await readFile(join(parent, "created"), "utf8"), "new\n");
+      for (const { path, mode, size } of targets) {
+        const fullPath = join(parent, path);
+        const info = await stat(fullPath);
+        assert.equal(info.mode & 0o777, mode);
+        assert.equal(info.size, size);
+        await chmod(fullPath, 0o600);
+        assert.equal((await readFile(fullPath)).subarray(0, 4).toString("utf8"), "old\n");
+      }
+    });
+  },
+);
+
+nodeTest(
+  "metadata-only create checks still reject directories, dangling links, and link loops",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      await mkdir(join(directory, "folder"));
+      await symlink("absent", join(directory, "dangling"));
+      await symlink("loop", join(directory, "loop"));
+      for (const [path, diagnostic] of [
+        ["folder", /Target is not a regular file/],
+        ["dangling", /dangling symbolic link/],
+        ["loop", /a symbolic-link loop was detected/],
+      ] as const) {
+        const result = await writeFiles(
+          { files: [{ path, mode: "create", content: "new\n" }] },
+          directory,
+        );
+        assert.match(result.details.error ?? "", diagnostic);
+        assert.deepEqual(result.details.modifiedFiles, []);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["failed"],
+        );
+      }
+      assert.deepEqual(await readdir(join(directory, "folder")), []);
+      assert.equal(await readlink(join(directory, "dangling")), "absent");
+      assert.equal(await readlink(join(directory, "loop")), "loop");
+    });
+  },
+);
+
+nodeTest("path resolution blames the blocked move destination rather than its source", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    await writeFile(join(directory, "source"), "old\n");
+    await writeFile(join(directory, "blocked"), "not a directory\n");
+    for (const [source, destination] of [
+      ["source", "blocked/child"],
+      ["blocked/child", "free"],
+    ] as const) {
+      const result = await applyPatchToFiles(
+        `*** Begin Patch\n*** Update File: ${source}\n*** Move to: ${destination}\n*** End Patch`,
+        directory,
+      );
+      assert.match(
+        result.details.error ?? "",
+        /files\[0\]: A parent path is not a directory: blocked\/child\./,
+      );
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => file.status),
+        ["failed"],
+      );
+    }
+    assert.equal(await readFile(join(directory, "source"), "utf8"), "old\n");
+    assert.equal(await readFile(join(directory, "blocked"), "utf8"), "not a directory\n");
+    assert.deepEqual((await readdir(directory)).sort(), ["blocked", "source"]);
+  });
+});
+
+nodeTest("decoded file URL paths reject NUL before reaching the filesystem", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const bad = `${pathToFileURL(join(directory, "bad")).href}%00name`;
+    await writeFile(join(directory, "source"), "old\n");
+    const create = await writeFiles(
+      { files: [{ path: bad, mode: "create", content: "new\n" }] },
+      directory,
+    );
+    const move = await applyPatchToFiles(
+      `*** Begin Patch\n*** Update File: source\n*** Move to: ${bad}\n*** End Patch`,
+      directory,
+    );
+    for (const result of [create, move]) {
+      assert.match(result.details.error ?? "", /files\[0\]: path cannot contain NUL bytes/);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.deepEqual(
+        result.details.files.map((file) => [
+          file.status,
+          file.path.includes("\0"),
+          file.moveTo?.includes("\0") ?? false,
+        ]),
+        [["failed", false, false]],
+      );
+    }
+    assert.equal(await readFile(join(directory, "source"), "utf8"), "old\n");
+    assert.deepEqual(await readdir(directory), ["source"]);
+  });
+});
+
+nodeTest(
+  "an abort after observing the source size keeps that evidence in the failure receipt",
+  async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const path = join(await realpath(directory), "source");
+      await writeFile(path, "original\n");
+      const controller = new AbortController();
+      const originalOpen = nodeFs.promises.open;
+      await withRacingEditing(
+        (mock) => {
+          mock.method(
+            nodeFs.promises,
+            "open",
+            async (...args: Readonly<Parameters<typeof originalOpen>>) => {
+              const handle = await originalOpen(...args);
+              if (filePath(args[0]) === path) {
+                const close = handle.close.bind(handle);
+                mock.method(handle, "close", async () => {
+                  await close();
+                  controller.abort();
+                });
+              }
+              return handle;
+            },
+          );
+        },
+        async (module) => {
+          const result = await module.writeFiles(
+            { files: [{ path, mode: "replace", content: "changed\n" }] },
+            directory,
+            controller.signal,
+          );
+          assert.equal(controller.signal.aborted, true);
+          assert.match(result.details.error ?? "", /Operation aborted/);
+          assert.deepEqual(result.details.modifiedFiles, []);
+          assert.deepEqual(
+            result.details.files.map((file) => [file.status, file.bytesBefore]),
+            [["failed", 9]],
+          );
+        },
+      );
+      assert.equal(await readFile(path, "utf8"), "original\n");
+    });
+  },
+);

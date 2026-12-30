@@ -28,6 +28,7 @@ const standalone: MutationQueueAdapter = {
 };
 let defaultQueues = standalone;
 let canonicalLockRegistration = Promise.resolve();
+const MAX_LOCK_REFRESHES = 2;
 const createMutationKey = Symbol("create");
 const pendingMutations = new Map<string | symbol, Promise<void>>();
 const caseInsensitiveMounts = new Map<string, boolean>();
@@ -52,6 +53,22 @@ export interface QueueKeys {
   readonly queueKeys: readonly string[];
   readonly needsCreateLock: boolean;
 }
+export interface RefreshedLockTargets {
+  readonly targets: readonly QueueTarget[];
+  readonly queueKeys?: readonly string[];
+}
+export type MutationLockRefreshResult =
+  | readonly string[]
+  | readonly QueueTarget[]
+  | RefreshedLockTargets;
+interface LockPlan {
+  readonly targetKeys: readonly string[];
+  readonly queueKeys: readonly string[];
+  readonly needsCreateLock: boolean;
+}
+type LockAttemptResult<T> =
+  | { readonly refreshed: true; readonly nextPlan: LockPlan }
+  | { readonly refreshed: false; readonly value: T };
 export { resolveInputPath } from "../native-path.ts";
 function hostMutationKey(path: string): string {
   // Pi folds Windows queue keys even when the file does not exist. Use the key only for comparison.
@@ -90,6 +107,38 @@ async function existingPath(
     }
   }
 }
+async function entryStillExists(path: string, expected: BigIntStats): Promise<boolean> {
+  try {
+    const current = await lstat(path, { bigint: true });
+    return current.dev === expected.dev && current.ino === expected.ino;
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
+async function probeFlippedCase(
+  directory: string,
+  name: string,
+  expected: BigIntStats,
+): Promise<boolean | undefined> {
+  const flipped = flipComponentCase(name);
+  if (flipped === name) {
+    return;
+  }
+  try {
+    const alias = await lstat(join(directory, flipped), { bigint: true });
+    if (alias.dev === expected.dev && alias.ino === expected.ino) {
+      return true;
+    }
+  } catch (error) {
+    if (!isMissingPathError(error)) {
+      throw error;
+    }
+  }
+  return (await entryStillExists(join(directory, name), expected)) ? false : undefined;
+}
 async function probeMountRootEntries(
   directory: string,
   device: bigint,
@@ -97,17 +146,17 @@ async function probeMountRootEntries(
   const dir = await opendir(directory);
   try {
     for (let entry = await dir.read(); entry !== null; entry = await dir.read()) {
-      const flipped = flipComponentCase(entry.name);
-      if (flipped === entry.name) {
+      if (flipComponentCase(entry.name) === entry.name) {
         continue;
       }
-      const entryPath = join(directory, entry.name);
-      const stats = await lstat(entryPath, { bigint: true }).catch((error: unknown) => {
-        if (isMissingPathError(error)) {
-          return;
-        }
-        throw error;
-      });
+      const stats = await lstat(join(directory, entry.name), { bigint: true }).catch(
+        (error: unknown) => {
+          if (isMissingPathError(error)) {
+            return;
+          }
+          throw error;
+        },
+      );
       if (
         stats === undefined ||
         stats.isSymbolicLink() ||
@@ -116,14 +165,9 @@ async function probeMountRootEntries(
       ) {
         continue;
       }
-      try {
-        const alias = await lstat(join(directory, flipped), { bigint: true });
-        return alias.dev === stats.dev && alias.ino === stats.ino;
-      } catch (error) {
-        if (isMissingPathError(error)) {
-          return false;
-        }
-        throw error;
+      const probed = await probeFlippedCase(directory, entry.name, stats);
+      if (probed !== undefined) {
+        return probed;
       }
     }
     return;
@@ -154,22 +198,13 @@ async function probeCaseInsensitivity(existing: {
         ? probeMountRootEntries(current, currentStats.dev)
         : undefined;
     }
-    if (currentStats.isSymbolicLink() || (!currentStats.isDirectory() && currentStats.nlink > 1n)) {
-      current = parent;
-      currentStats = parentStats;
-      continue;
-    }
-    const name = basename(current);
-    const flipped = flipComponentCase(name);
-    if (flipped !== name) {
-      try {
-        const alias = await lstat(join(parent, flipped), { bigint: true });
-        return alias.dev === currentStats.dev && alias.ino === currentStats.ino;
-      } catch (error) {
-        if (isMissingPathError(error)) {
-          return false;
-        }
-        throw error;
+    if (
+      !currentStats.isSymbolicLink() &&
+      (currentStats.isDirectory() || currentStats.nlink <= 1n)
+    ) {
+      const probed = await probeFlippedCase(parent, basename(current), currentStats);
+      if (probed !== undefined) {
+        return probed;
       }
     }
     current = parent;
@@ -342,13 +377,40 @@ export async function changedLinkInPath(
 function ignoreSettlement(): void {
   // Settlement advances ordering; the returned operation owns the actual failure.
 }
-export function registerMutation<T>(
+export async function registerMutation<T>(
   discover: () => Promise<{ readonly operation: Promise<T> }>,
+  signal?: AbortSignal,
 ): Promise<T> {
+  throwIfAborted(signal);
   // Discovery/reservation is ordered, but publication does not block unrelated discovery.
-  const registration = canonicalLockRegistration.then(discover);
+  const registration = canonicalLockRegistration.then(async () => {
+    throwIfAborted(signal);
+    return await discover();
+  });
   canonicalLockRegistration = registration.then(ignoreSettlement, ignoreSettlement);
-  return registration.then(({ operation }) => operation);
+  let registered: { readonly operation: Promise<T> };
+  if (signal === undefined) {
+    registered = await registration;
+  } else {
+    const aborted: PromiseWithResolvers<void> = Promise.withResolvers();
+    using _listener = addAbortListener(signal, () => aborted.resolve());
+    try {
+      registered = await Promise.race([
+        registration,
+        aborted.promise.then(() => {
+          throwIfAborted(signal);
+          return registration;
+        }),
+      ]);
+    } catch (error) {
+      void registration.then(
+        ({ operation }) => operation.catch(ignoreSettlement),
+        ignoreSettlement,
+      );
+      throw error;
+    }
+  }
+  return await registered.operation;
 }
 function reserve<K, T>(
   pending: Map<K, Promise<void>>,
@@ -371,34 +433,131 @@ function reserve<K, T>(
   return run;
 }
 
+function compareStrings(left: string, right: string): number {
+  if (left < right) {
+    return -1;
+  }
+  return left > right ? 1 : 0;
+}
+
+function sameKeySet(left: readonly string[], right: readonly string[]): boolean {
+  const orderedLeft = [...new Set(left)].sort(compareStrings);
+  const orderedRight = [...new Set(right)].sort(compareStrings);
+  return (
+    orderedLeft.length === orderedRight.length &&
+    orderedLeft.every((item, index) => item === orderedRight[index])
+  );
+}
+
+function planFromTargets(targets: readonly QueueTarget[], queueKeys?: readonly string[]): LockPlan {
+  return {
+    targetKeys: targets.map((target) => target.targetKey),
+    queueKeys: queueKeys ?? targets.flatMap((target) => target.queueKeys),
+    needsCreateLock: targets.some((target) => target.needsCreateLock),
+  };
+}
+
+function isRefreshedLockTargets(value: MutationLockRefreshResult): value is RefreshedLockTargets {
+  return !Array.isArray(value);
+}
+
+function isQueueTargetList(
+  value: readonly string[] | readonly QueueTarget[],
+): value is readonly QueueTarget[] {
+  return value.length > 0 && typeof value[0] !== "string";
+}
+
+function planFromRefresh(current: LockPlan, refreshed: MutationLockRefreshResult): LockPlan {
+  if (isRefreshedLockTargets(refreshed)) {
+    return planFromTargets(refreshed.targets, refreshed.queueKeys);
+  }
+  if (isQueueTargetList(refreshed)) {
+    return planFromTargets(refreshed);
+  }
+  return {
+    targetKeys: current.targetKeys,
+    queueKeys: refreshed,
+    needsCreateLock: current.needsCreateLock,
+  };
+}
+
+function locksCover(held: LockPlan, needed: LockPlan): boolean {
+  if (!held.needsCreateLock && needed.needsCreateLock) {
+    return false;
+  }
+  return (
+    sameKeySet(held.targetKeys, needed.targetKeys) &&
+    sameKeySet(held.queueKeys.map(hostMutationKey), needed.queueKeys.map(hostMutationKey))
+  );
+}
+
+function localLockKeys(plan: LockPlan): (string | symbol)[] {
+  const keys: (string | symbol)[] = [
+    ...new Set([...plan.queueKeys.map(hostMutationKey), ...plan.targetKeys]),
+  ];
+  if (plan.needsCreateLock) {
+    keys.push(createMutationKey);
+  }
+  return keys;
+}
+
 export async function withMutationLocks<T>(
   targets: readonly QueueTarget[],
   operation: () => Promise<T>,
-  refresh: () => Promise<readonly string[]>,
+  refresh: () => Promise<MutationLockRefreshResult>,
   signal?: AbortSignal,
 ): Promise<T> {
   throwIfAborted(signal);
   const queues = defaultQueues;
-  const paths = targets.flatMap((target) => target.queueKeys);
-  const keys: (string | symbol)[] = [
-    ...new Set([...paths.map(hostMutationKey), ...targets.map((target) => target.targetKey)]),
-  ];
-  if (targets.some((target) => target.needsCreateLock)) {
-    keys.push(createMutationKey);
-  }
   const aborted: PromiseWithResolvers<void> = Promise.withResolvers();
   using listener = signal && addAbortListener(signal, () => aborted.resolve());
-  const run = reserve(pendingMutations, keys, async (contended) => {
-    throwIfAborted(signal);
-    const current = contended ? await refresh() : paths;
-    throwIfAborted(signal);
-    return withOrderedFileLocks(queues, current, () => {
-      // Publication owns cancellation once it starts, including cleanup and partial receipts.
-      listener?.[Symbol.dispose]();
+  const execute = async (): Promise<T> => {
+    let plan = planFromTargets(targets);
+    for (let attempt = 0; attempt <= MAX_LOCK_REFRESHES; attempt++) {
       throwIfAborted(signal);
-      return operation();
-    });
-  });
+      const outcome = await reserve(
+        pendingMutations,
+        localLockKeys(plan),
+        async (contended): Promise<LockAttemptResult<T>> => {
+          throwIfAborted(signal);
+          const shouldRefresh = contended || (attempt > 0 && queues === standalone);
+          const current = shouldRefresh ? planFromRefresh(plan, await refresh()) : plan;
+          throwIfAborted(signal);
+          if (shouldRefresh && !locksCover(plan, current)) {
+            return { refreshed: true, nextPlan: current };
+          }
+          if (current.queueKeys.length === 0) {
+            // Publication owns cancellation once it starts, including cleanup and partial receipts.
+            listener?.[Symbol.dispose]();
+            throwIfAborted(signal);
+            return { refreshed: false, value: await operation() };
+          }
+          return withOrderedFileLocks(queues, current.queueKeys, async () => {
+            throwIfAborted(signal);
+            if (queues !== standalone) {
+              const afterHost = planFromRefresh(current, await refresh());
+              throwIfAborted(signal);
+              if (!locksCover(plan, afterHost)) {
+                return { refreshed: true, nextPlan: afterHost };
+              }
+            }
+            // Publication owns cancellation once it starts, including cleanup and partial receipts.
+            listener?.[Symbol.dispose]();
+            throwIfAborted(signal);
+            return { refreshed: false, value: await operation() };
+          });
+        },
+      );
+      if (!outcome.refreshed) {
+        return outcome.value;
+      }
+      plan = outcome.nextPlan;
+    }
+    throw new Error(
+      "File aliases changed repeatedly during lock acquisition. No changes were written.",
+    );
+  };
+  const run = execute();
   if (signal === undefined) {
     return await run;
   }
@@ -433,20 +592,20 @@ async function withOrderedFileLocks<T>(
   const result = ready.promise.then(operation);
   // A reservation can fail before any hold subscribes. The caller still gets the original result.
   result.catch(ignoreSettlement);
-  let remaining = paths.length;
-  let failed = false;
+  const state = { remaining: paths.length, failed: false, started: false };
   const hold = (): Promise<T> => {
-    if (failed) {
+    if (state.failed) {
       return result;
     }
-    remaining -= 1;
-    if (remaining === 0) {
+    state.remaining -= 1;
+    if (state.remaining === 0) {
+      state.started = true;
       ready.resolve();
     }
     return result;
   };
   const fail = (error: unknown): void => {
-    failed = true;
+    state.failed = true;
     ready.reject(error);
   };
   const reservations: Promise<T>[] = [];
@@ -460,9 +619,19 @@ async function withOrderedFileLocks<T>(
   } catch (error) {
     // Registration threw before returning a promise. Release any earlier holds.
     fail(error);
+    if (state.started) {
+      await result.catch(ignoreSettlement);
+    }
     throw error;
   }
-  // A host may also fail while releasing a key, after the gate has already opened.
-  await Promise.all(reservations);
+  try {
+    // A host may also fail while releasing a key, after the gate has already opened.
+    await Promise.all(reservations);
+  } catch (error) {
+    if (state.started) {
+      await result.catch(ignoreSettlement);
+    }
+    throw error;
+  }
   return result;
 }

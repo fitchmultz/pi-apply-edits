@@ -9,10 +9,13 @@ export function failedMatchPercentage(score: number): number {
 }
 
 export function normalizeForSimilarity(value: string): string {
-  const trimmed = value.trim();
-  return /[^\x00-\x7f]|[^\S ]|  /.test(trimmed)
-    ? normalizeTypography(trimmed).replace(/\s+/g, " ")
-    : trimmed;
+  if (!/[^\x00-\x7f]|[\t-\r]|^ | $|  /.test(value)) {
+    return value;
+  }
+  const collapsed = /[^\x00-\x7f]/.test(value)
+    ? normalizeTypography(value).replace(/\p{White_Space}+/gu, " ")
+    : value.replace(/[ \t-\r]+/g, " ");
+  return collapsed.replace(/^ | $/g, "");
 }
 
 /** Score ascending, possibly overlapping windows. Empty lines collapse into a single separator. */

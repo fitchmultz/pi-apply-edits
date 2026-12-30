@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { isAbsolute, sep } from "node:path";
+import { isAbsolute, parse, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, Text, type Component } from "@earendil-works/pi-tui";
@@ -139,8 +139,17 @@ export function displayToolPath(path: string, cwd: string): string {
   if (!isAbsolute(display)) {
     return display;
   }
-  const home = homedir();
-  if (home === sep) {
+  const homeDir = homedir();
+  if (homeDir.length === 0 || !isAbsolute(homeDir)) {
+    return display;
+  }
+  const { root } = parse(homeDir);
+  let end = homeDir.length;
+  while (end > root.length && homeDir[end - 1] === sep) {
+    end--;
+  }
+  const home = homeDir.slice(0, end);
+  if (home === root) {
     return display;
   }
   const prefix = home.endsWith(sep) ? home : `${home}${sep}`;
@@ -170,23 +179,25 @@ function renderFile(file: RenderedFile, preview: boolean, theme: Theme, cwd: str
     text += ` ${renderCounts(counts, theme)}`;
   }
   text += renderFileWarnings(file, theme);
+  const renderedDiff = renderDiff(file.diff, theme);
   // Failed/unattempted diffs are plans, never evidence that those bytes were published.
   if (
     !preview &&
     file.status !== "applied" &&
     file.status !== "unchanged" &&
-    file.diff.length > 0
+    renderedDiff.length > 0
   ) {
     text += `\n${theme.fg("warning", "Planned diff (not verified applied):")}`;
   }
-  return text + renderDiff(file.diff, theme);
+  return text + renderedDiff;
 }
 
 function sanitizeMultiline(text: string): string {
   return text
     .split(/\r\n|\r|\n/)
     .map((line) => replaceControlCharacters(line.replaceAll("\t", "   ")))
-    .join("\n");
+    .join("\n")
+    .replace(/\n+$/, "");
 }
 
 function extractTextMessage(content: unknown): string {
@@ -272,7 +283,7 @@ export const editingResultRenderer: NonNullable<
   ToolDefinition<TSchema, RenderedDetails, unknown>["renderResult"]
 > = (result, options, theme, context) => {
   const previous = context.lastComponent;
-  const message = extractTextMessage(result.content);
+  let message = extractTextMessage(result.content);
   if (options.isPartial) {
     return updateText(
       previous,
@@ -281,6 +292,10 @@ export const editingResultRenderer: NonNullable<
   }
   const receipt = cardReceipt(result.details);
   const failed = context.isError || receipt.error !== undefined;
+  if (failed && message.trim().length === 0) {
+    const error = sanitizeMultiline(receipt.error ?? "");
+    message = error.trim().length > 0 ? error : "Editing failed";
+  }
   const messageLines = message.split("\n").length;
   const card: Card = {
     message,

@@ -410,7 +410,9 @@ class ReplacementPublication {
       });
     } catch (error) {
       throw new Error(
-        `File conflict handling failed for ${this.snapshot.inputPath}. Commit status is uncertain; inspect the target and recovery path ${this.recovery}. Cause: ${errorMessage(error)}`,
+        targetMatches
+          ? `The edit was verified committed to ${this.snapshot.inputPath}, but conflict handling failed. Inspect the target and recovery path ${this.recovery}. Cause: ${errorMessage(error)}`
+          : `File conflict handling failed for ${this.snapshot.inputPath}. Commit status is uncertain; inspect the target and recovery path ${this.recovery}. Cause: ${errorMessage(error)}`,
         { cause: error },
       );
     }

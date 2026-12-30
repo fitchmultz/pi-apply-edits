@@ -1,8 +1,9 @@
 import type { MatchResult, Replacement } from "./contracts.ts";
-import { relativeIndentation } from "./indentation.ts";
+import { REPLACEMENT_TEXT_UNAVAILABLE, relativeIndentation } from "./indentation.ts";
 import { EDIT_DIAGNOSTIC_WORK } from "./similarity.ts";
 import {
   findOccurrences,
+  hasFinalLineEnding,
   lineEndingsAt,
   lineStartAt,
   normalizeLine,
@@ -11,6 +12,10 @@ import {
   uniformLineEnding,
   utf8ByteLength,
 } from "./text.ts";
+
+function replacementTextUnavailable(item: Replacement): boolean {
+  return REPLACEMENT_TEXT_UNAVAILABLE in item;
+}
 
 // Measured on 278 real ambiguous refusals: 80% match at most four places, and in 93% the
 // first two matches differ within three lines above them. Go as far as one excerpt can show.
@@ -57,14 +62,20 @@ export function focusedExcerpt(
 ): MatchExcerpt {
   let start = Math.max(0, Math.min(diff - 2, actual.length - EXCERPT_LINES));
   const limit = Math.min(actual.length, start + EXCERPT_LINES);
-  while (start < diff && utf8ByteLength(actual.slice(start, diff + 3).join("\n")) > bytes) {
+  const maxStart = Math.min(diff, Math.max(0, actual.length - 1));
+  while (start < maxStart && utf8ByteLength(actual.slice(start, diff + 3).join("\n")) > bytes) {
     start++;
   }
   const line = actual[diff] ?? "";
   const longLine = utf8ByteLength(line) > bytes;
-  const excerpt = longLine
-    ? driftSlice(line, requested[diff] ?? "", bytes)
-    : truncateUtf8(actual.slice(start, limit).join("\n"), bytes);
+  let excerpt: { readonly text: string; readonly truncated: boolean };
+  if (longLine) {
+    excerpt = driftSlice(line, requested[diff] ?? "", bytes);
+  } else if (diff === actual.length && utf8ByteLength(actual[start] ?? "") > bytes) {
+    excerpt = truncateUtf8(actual[start] ?? "", bytes);
+  } else {
+    excerpt = truncateUtf8(actual.slice(start, limit).join("\n"), bytes);
+  }
   const end = start + excerpt.text.split("\n").length;
   return {
     text: excerpt.text,
@@ -408,6 +419,13 @@ function prefixedReplacement(content: string, item: Replacement, rawPrefix: stri
   return prefix + item.text;
 }
 
+function suffixedReplacement(content: string, item: Replacement, rawSuffix: string): string {
+  // The original replacement consumes the LF after a matched CR when it supplies a trailing newline.
+  const joinsCrLf = content[item.matchEnd - 1] === "\r" && rawSuffix.startsWith("\n");
+  const suffix = joinsCrLf && hasFinalLineEnding(item.text) ? rawSuffix.slice(1) : rawSuffix;
+  return item.text + suffix;
+}
+
 function prefixRetryIsFaithful(
   scope: TargetedScope,
   item: Replacement,
@@ -421,7 +439,18 @@ function prefixRetryIsFaithful(
     scope.mode === "replace" || scope.mode === "range-start"
       ? prefixedReplacement(scope.content, item, rawPrefix)
       : item.text;
-  return retryReplacementIsFaithful(scope.content, anchor.start, newText);
+  if (
+    scope.mode === "replace" &&
+    scope.content[item.matchEnd - 1] === "\r" &&
+    scope.content[item.matchEnd] === "\n" &&
+    !hasFinalLineEnding(item.text) &&
+    hasFinalLineEnding(newText)
+  ) {
+    return false;
+  }
+  const endingOffset =
+    scope.mode === "insert-after" ? Math.max(anchor.start, anchor.end - 1) : anchor.start;
+  return retryReplacementIsFaithful(scope.content, endingOffset, newText);
 }
 
 function suffixRetryIsFaithful(
@@ -432,10 +461,18 @@ function suffixRetryIsFaithful(
   if (scope.mode !== "replace" && scope.mode !== "insert-before") {
     return true;
   }
+  const rawSuffix = scope.content.slice(item.matchEnd, anchor.end);
   const newText =
-    scope.mode === "replace"
-      ? item.text + scope.content.slice(item.matchEnd, anchor.end)
-      : item.text;
+    scope.mode === "replace" ? suffixedReplacement(scope.content, item, rawSuffix) : item.text;
+  if (
+    scope.mode === "replace" &&
+    scope.content[item.matchStart] === "\n" &&
+    scope.content[item.matchStart - 1] === "\r" &&
+    !/^[\r\n]/.test(item.text) &&
+    /^[\r\n]/.test(newText)
+  ) {
+    return false;
+  }
   return retryReplacementIsFaithful(scope.content, anchor.start, newText);
 }
 
@@ -465,12 +502,17 @@ function suffixAnchor(
   return anchor !== undefined && suffixRetryIsFaithful(scope, item, anchor) ? anchor : undefined;
 }
 
+interface AmbiguityHint {
+  readonly text: string;
+  readonly hasRetry: boolean;
+}
+
 function prefixHint(
   scope: TargetedScope,
   match: MatchResult,
   item: Replacement,
   minimumDepth: number,
-): string {
+): AmbiguityHint {
   const starts = contextStarts(scope, item.matchStart);
   for (const [depth, start] of starts.entries()) {
     if (depth < minimumDepth) {
@@ -533,7 +575,7 @@ function formatPrefix(
   depth: number,
   rawPrefix: string,
   anchor: string,
-): string {
+): AmbiguityHint {
   const line = item.line;
   const prefix = rawPrefix.replace(/(?:\r\n|\n|\r)$/, "");
   const heading =
@@ -541,16 +583,18 @@ function formatPrefix(
       ? `Before the match on line ${line}`
       : `Above line ${line} (${depth === 1 ? `line ${line - 1}` : `lines ${line - depth}-${line - 1}`})`;
   if (scope.mode === "insert-before") {
-    return `${heading}:\n${prefix}`;
+    return { text: `${heading}:\n${prefix}`, hasRetry: false };
   }
   const retry = `Retry for line ${line}: ${anchor}`;
   const recipe =
     scope.mode === "replace" || scope.mode === "range-start"
       ? `${retry}\n${boundedNewTextRecipe(match, line, prefixedReplacement(scope.content, item, rawPrefix), "prefix")}`
       : retry;
-  return depth === 0 || utf8ByteLength(prefix) + utf8ByteLength(anchor) > EXCERPT_BYTES
-    ? recipe
-    : `${heading}:\n${prefix}\n${recipe}`;
+  const text =
+    depth === 0 || utf8ByteLength(prefix) + utf8ByteLength(anchor) > EXCERPT_BYTES
+      ? recipe
+      : `${heading}:\n${prefix}\n${recipe}`;
+  return { text, hasRetry: true };
 }
 
 function missingPrefix(
@@ -558,27 +602,52 @@ function missingPrefix(
   match: MatchResult,
   item: Replacement,
   count: number,
-): string {
+): AmbiguityHint {
   const missing =
     count <= EXCERPT_LINES
       ? `Line ${item.line}: nothing unique above it inside the search scope within the excerpt budget.`
       : `Line ${item.line}: nothing unique within ${EXCERPT_LINES} lines above it.`;
   if (scope.mode === "insert-before") {
-    return missing;
+    return { text: missing, hasRetry: false };
   }
   const suffix = suffixAnchor(scope, match, item);
   if (suffix === undefined) {
-    return missing;
+    return { text: missing, hasRetry: false };
   }
   if (scope.mode === "replace") {
-    const newText = item.text + scope.content.slice(item.matchEnd, suffix.end);
-    return `${missing}\nSuffix retry for line ${item.line}: ${suffix.encoded}\n${boundedNewTextRecipe(match, item.line, newText, "suffix")}`;
+    const rawSuffix = scope.content.slice(item.matchEnd, suffix.end);
+    const newText = suffixedReplacement(scope.content, item, rawSuffix);
+    return {
+      text: `${missing}\nSuffix retry for line ${item.line}: ${suffix.encoded}\n${boundedNewTextRecipe(match, item.line, newText, "suffix")}`,
+      hasRetry: true,
+    };
   }
   // A suffix would shift a range start, range end, or insert-after position.
-  return `${missing}\nContext for line ${item.line} (not a retry string): ${suffix.encoded}`;
+  return {
+    text: `${missing}\nContext for line ${item.line} (not a retry string): ${suffix.encoded}`,
+    hasRetry: false,
+  };
 }
 
-function ambiguityGuidance(mode: AmbiguityMode): string {
+function missingRetryGuidance(mode: AmbiguityMode): string {
+  switch (mode) {
+    case "endText":
+      return "No retry string is available within the excerpt budget; add unique preceding context to endText, or use apply_patch:";
+    case "insert-after":
+      return 'No retry string is available within the excerpt budget; appending context after oldText would move the insert: "after" point, so add unique preceding context or use a plain replacement or apply_patch:';
+    case "insert-before":
+      return 'Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:';
+    case "range-start":
+      return "No retry string is available within the excerpt budget; add unique preceding context to oldText and keep it in newText, or use apply_patch:";
+    case "replace":
+      return "No retry string is available within the excerpt budget; add enough surrounding context to oldText and preserve it in newText, or use apply_patch:";
+  }
+}
+
+function ambiguityGuidance(mode: AmbiguityMode, hasRetry: boolean): string {
+  if (!hasRetry) {
+    return missingRetryGuidance(mode);
+  }
   switch (mode) {
     case "endText":
       return "Use a retry string as endText without changing newText:";
@@ -619,13 +688,23 @@ export function targetedAmbiguity(
       ? []
       : match.replacements.map((item) => normalizedContext(scope, item, match.strategy));
   const suffixes =
-    mode === "insert-before" ? listed.map((item) => suffixAnchor(scope, match, item)) : [];
+    mode === "insert-before"
+      ? listed.map((item) =>
+          replacementTextUnavailable(item) ? undefined : suffixAnchor(scope, match, item),
+        )
+      : [];
   const suffixOnly = suffixes.length > 0 && suffixes.every((anchor) => anchor !== undefined);
   const hasSuffix = suffixes.some((anchor) => anchor !== undefined);
-  const hints = listed.map((item, index) => {
+  const hints = listed.map((item, index): AmbiguityHint => {
+    if (replacementTextUnavailable(item)) {
+      return {
+        text: `Line ${item.line}: cannot reindent newText for this match.`,
+        hasRetry: false,
+      };
+    }
     const suffix = suffixes[index];
     if (suffixOnly && suffix !== undefined) {
-      return insertBeforeRetry(item, suffix);
+      return { text: insertBeforeRetry(item, suffix), hasRetry: true };
     }
     const lines = context[index];
     const minimumDepth =
@@ -637,13 +716,17 @@ export function targetedAmbiguity(
             (other, depth) => depth < lines.length && lines[depth] === context[other]?.[depth],
           ) + 1;
     const hint = prefixHint(scope, match, item, minimumDepth);
-    return suffix === undefined ? hint : `${hint}\n${insertBeforeRetry(item, suffix)}`;
+    return suffix === undefined
+      ? hint
+      : { text: `${hint.text}\n${insertBeforeRetry(item, suffix)}`, hasRetry: true };
   });
-  let guidance = suffixOnly ? insertBeforeGuidance(true) : ambiguityGuidance(mode);
+  const hasRetry = hints.some((hint) => hint.hasRetry);
+  let guidance = suffixOnly ? insertBeforeGuidance(true) : ambiguityGuidance(mode, hasRetry);
   if (!suffixOnly && hasSuffix && mode === "insert-before") {
-    guidance = `${ambiguityGuidance(mode)}\n${insertBeforeGuidance(false)}`;
+    guidance = `${ambiguityGuidance(mode, hasRetry)}\n${insertBeforeGuidance(false)}`;
   }
   return (
-    `\n${guidance}\n${hints.join("\n")}` + (more > 0 ? `\n${more} more matches not shown.` : "")
+    `\n${guidance}\n${hints.map((hint) => hint.text).join("\n")}` +
+    (more > 0 ? `\n${more} more matches not shown.` : "")
   );
 }

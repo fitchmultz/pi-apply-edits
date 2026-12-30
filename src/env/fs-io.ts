@@ -23,11 +23,33 @@ export interface EnvFileSnapshot {
 
 export function isDefinitePreWriteError(code: EnvFileErrorCode): boolean {
   return (
+    code === "not_found" ||
     code === "permission_denied" ||
     code === "not_directory" ||
     code === "is_directory" ||
     code === "not_supported"
   );
+}
+
+function tryBufferEquals(left: Uint8Array, right: Uint8Array): boolean | undefined {
+  const ctor: unknown = Reflect.get(globalThis, "Buffer");
+  if (typeof ctor !== "function") {
+    return undefined;
+  }
+  const from: unknown = Reflect.get(ctor, "from");
+  if (typeof from !== "function") {
+    return undefined;
+  }
+  const view: unknown = Reflect.apply(from, ctor, [left.buffer, left.byteOffset, left.byteLength]);
+  if (typeof view !== "object" || view === null) {
+    return undefined;
+  }
+  const equals: unknown = Reflect.get(view, "equals");
+  if (typeof equals !== "function") {
+    return undefined;
+  }
+  const matched: unknown = Reflect.apply(equals, view, [right]);
+  return typeof matched === "boolean" ? matched : undefined;
 }
 
 export function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
@@ -36,6 +58,10 @@ export function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   }
   if (left === right) {
     return true;
+  }
+  const fast = tryBufferEquals(left, right);
+  if (fast !== undefined) {
+    return fast;
   }
   const length = left.byteLength;
   const leftView = new DataView(left.buffer, left.byteOffset, length);
@@ -204,6 +230,7 @@ export async function readRegularFileBytes(
     );
   }
   const reader = opened.value;
+  let failed = false;
   try {
     const initial = await reader.info(context);
     if (!initial.ok) {
@@ -235,8 +262,20 @@ export async function readRegularFileBytes(
       );
     }
     return { info: after.value, bytes };
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    await reader.close(context);
+    const cleanup = createCleanupContext(context);
+    if (failed) {
+      try {
+        await reader.close(cleanup);
+      } catch {
+        // Ignore close errors when a primary read error is already propagating.
+      }
+    } else {
+      await reader.close(cleanup);
+    }
   }
 }
 
@@ -353,6 +392,25 @@ export async function writeAndFlushFile(
   }
 }
 
+function isFileReadConflict(error: unknown): boolean {
+  if (error instanceof FileReadConflict) {
+    return true;
+  }
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const code = "code" in error ? error.code : undefined;
+  if (
+    code === "not_found" ||
+    code === "not_directory" ||
+    code === "is_directory" ||
+    code === "invalid"
+  ) {
+    return true;
+  }
+  return error.cause instanceof Error && "code" in error.cause && error.cause.code === "invalid";
+}
+
 export async function assertRegularFileCurrent(
   env: EnvExecutionEnv,
   absPath: string,
@@ -364,13 +422,7 @@ export async function assertRegularFileCurrent(
   try {
     current = await readRegularFileBytes(env, absPath, displayPath, context);
   } catch (error) {
-    const code = error instanceof Error && "code" in error ? error.code : undefined;
-    const conflict =
-      error instanceof FileReadConflict ||
-      code === "not_found" ||
-      code === "not_directory" ||
-      code === "is_directory";
-    if (!conflict || context.abortSignal?.aborted === true) {
+    if (!isFileReadConflict(error) || context.abortSignal?.aborted === true) {
       throw error;
     }
     throw new Error(`File changed on disk during edit: ${displayPath}. No changes were written.`, {

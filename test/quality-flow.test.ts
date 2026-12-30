@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
+import { failClosed } from "../scripts/test-controls.ts";
+import {
+  flowSummaries,
+  type ResolvedCallEvent,
+  type ResolvedFunctionFlow,
+} from "../scripts/test-flow.ts";
 import {
   expectDiagnostics,
   frameworkConfig,
@@ -627,6 +633,124 @@ const cases = [
     body: 'const first = second; const second = first; test("empty", first);',
     expected: [[missing, 3]],
   },
+  {
+    name: "named strict import from node:assert proves assertions and strict guards",
+    body: 'import { strict } from "node:assert"; test("strict", () => { const value = process.env.VALUE ?? 1; strict.equal(value, 1); if (value === 1) { strict(process.env.PAYLOAD === "expected"); } });',
+    expected: [],
+  },
+  {
+    name: "named strict import from node:assert/strict proves assertions",
+    body: 'import { strict } from "node:assert/strict"; test("strict", () => { strict.equal(1, 1); });',
+    expected: [],
+  },
+  {
+    name: "top-level only import from node:test enforces assertions",
+    body: 'import { only } from "node:test"; only("empty", () => { console.log("no assert"); });',
+    expected: [[missing, 3]],
+  },
+  {
+    name: "namespace only call from node:test enforces assertions",
+    body: 'import * as runner from "node:test"; runner.only("empty", () => { console.log("no assert"); });',
+    expected: [[missing, 3]],
+  },
+  {
+    name: "NaN strictEqual cannot prove === guard",
+    body: 'test("nan", () => { const value = Number(process.env.VALUE); assert.strictEqual(value, NaN); if (value === NaN) { assert.fail("unreachable"); } });',
+    expected: [[conditional, 3]],
+  },
+  {
+    name: "two-identifier strictEqual cannot prove === guard without a literal operand",
+    body: 'test("two-id", () => { const left = Number(process.env.LEFT); const right = Number(process.env.RIGHT); assert.strictEqual(left, right); if (left === right) { assert.fail("skippable for NaN"); } });',
+    expected: [[conditional, 3]],
+  },
+  {
+    name: "regex literal strictEqual cannot prove === guard",
+    body: 'test("regex-guard", () => { const value: unknown = /x/; assert.strictEqual(value, /x/); if (value === /x/) { assert.fail("unreachable"); } });',
+    expected: [[conditional, 3]],
+  },
+  {
+    name: "undefined strictEqual retains fail-closed === guard",
+    body: 'test("undefined-guard", () => { const value = process.env.MAYBE; assert.strictEqual(value, undefined); if (value === undefined) { assert.equal(process.argv.length > 0, true); } });',
+    expected: [],
+  },
+  {
+    name: "generator helper does not execute assertions on call",
+    body: 'function* verify() { assert.equal(1, 1); yield 1; } test("empty", () => { verify(); });',
+    expected: [[missing, 3]],
+  },
+  {
+    name: "generator test callback does not execute assertions on call",
+    body: 'test("empty", function* () { assert.equal(1, 1); yield 1; });',
+    expected: [[missing, 3]],
+  },
+  {
+    name: "async generator helper does not execute assertions on call",
+    body: 'async function* verify() { assert.equal(1, 1); yield 1; } test("empty", async () => { verify(); });',
+    expected: [[missing, 3]],
+  },
+  {
+    name: "IfStatement.test executes unconditionally",
+    body: 'function verify(): boolean { assert.equal(1, 1); return true; } test("if-test", () => { if (verify()) { console.log("ok"); } });',
+    expected: [],
+  },
+  {
+    name: "ConditionalExpression.test executes unconditionally",
+    body: 'function verify(): boolean { assert.equal(1, 1); return true; } test("ternary-test", () => { const out = verify() ? 1 : 2; console.log(out); });',
+    expected: [],
+  },
+  {
+    name: "LogicalExpression.left executes unconditionally while right stays conditional",
+    body: 'function verify(): boolean { assert.equal(1, 1); return true; } test("logical-left", () => { const out = verify() && process.env.FLAG !== undefined; console.log(out); });',
+    expected: [],
+  },
+  {
+    name: "LogicalExpression.right remains conditional",
+    body: 'function verify(): boolean { assert.equal(1, 1); return true; } test("logical-right", () => { const out = process.env.FLAG !== undefined && verify(); console.log(out); });',
+    expected: [
+      [missing, 3],
+      [conditional, 3],
+    ],
+  },
+  {
+    name: "ForOfStatement.right executes unconditionally",
+    body: 'function items(): number[] { assert.equal(1, 1); return []; } test("for-of-right", () => { for (const item of items()) { console.log(item); } });',
+    expected: [],
+  },
+  {
+    name: "ForInStatement.right executes unconditionally",
+    body: 'function record(): Record<string, number> { assert.equal(1, 1); return {}; } test("for-in-right", () => { for (const key in record()) { console.log(key); } });',
+    expected: [],
+  },
+  {
+    name: "WhileStatement.test executes unconditionally",
+    body: 'function check(): boolean { assert.equal(1, 1); return false; } test("while-test", () => { while (check()) { console.log("loop"); } });',
+    expected: [],
+  },
+  {
+    name: "ForStatement init and test execute unconditionally",
+    body: 'function init(): number { assert.equal(1, 1); return 0; } function cond(): boolean { assert.equal(2, 2); return false; } test("for-header", () => { for (let i = init(); cond(); i++) { console.log(i); } });',
+    expected: [],
+  },
+  {
+    name: "exported const array is not trusted as a nonempty literal",
+    body: 'export const rows = [1, 2]; test("table", () => { for (const row of rows) { assert.equal(row > 0, true); } });',
+    expected: [[missing, 3]],
+  },
+  {
+    name: "exported const array iterator is not trusted as a nonempty literal",
+    body: 'export const iter = [1, 2].values(); test("table", () => { for (const row of iter) { assert.equal(row > 0, true); } });',
+    expected: [[missing, 3]],
+  },
+  {
+    name: "default exported const array is not trusted as a nonempty literal",
+    body: 'const rows = [1, 2]; export default rows; test("table", () => { for (const row of rows) { assert.equal(row > 0, true); } });',
+    expected: [[missing, 3]],
+  },
+  {
+    name: "named export specifier array is not trusted as a nonempty literal",
+    body: 'const rows = [1, 2]; export { rows }; test("table", () => { for (const row of rows) { assert.equal(row > 0, true); } });',
+    expected: [[missing, 3]],
+  },
 ] satisfies readonly {
   readonly name: string;
   readonly body: string;
@@ -777,4 +901,127 @@ nodeTest("native assertion ownership and conditional exceptions", async () => {
   for (const { name, actual, expected } of results) {
     assert.deepEqual(actual, expected, name);
   }
+});
+
+nodeTest("flowSummaries does not credit generator functions as asserting on call", () => {
+  const assertEvent: ResolvedCallEvent = {
+    offset: 10,
+    end: 26,
+    line: 2,
+    binding: { kind: "import", name: "default", source: "node:assert/strict" },
+    suffix: ".equal",
+    callbacks: new Map(),
+    conditional: false,
+    arguments: ["1", "1"],
+    stableArguments: true,
+    controls: [],
+    evidence: { kind: "immediate" },
+    caught: false,
+    promiseCallbacks: undefined,
+  };
+  const makeFlow = (start: number, generator?: boolean): ResolvedFunctionFlow => ({
+    start,
+    promise: false,
+    ...(generator === undefined ? {} : { generator }),
+    returns: ["s1"],
+    parameterCount: 0,
+    regions: [],
+    returnSites: [],
+    throws: [],
+    iterations: [],
+    segments: [{ id: "s1", previous: [], events: [assertEvent] }],
+  });
+  const caller = (start: number, target: number): ResolvedFunctionFlow => ({
+    start,
+    promise: false,
+    returns: ["s1"],
+    parameterCount: 0,
+    regions: [],
+    returnSites: [],
+    throws: [],
+    iterations: [],
+    segments: [
+      {
+        id: "s1",
+        previous: [],
+        events: [
+          {
+            ...assertEvent,
+            offset: start + 5,
+            end: start + 15,
+            binding: { kind: "function", name: "helper", target },
+            suffix: "",
+          },
+        ],
+      },
+    ],
+  });
+  const summaries = flowSummaries(
+    [makeFlow(1, true), makeFlow(2, false), makeFlow(3), caller(100, 1), caller(200, 2)],
+    [],
+    [],
+    [],
+  );
+  assert.equal(summaries.get(1)?.asserts, false);
+  assert.equal(summaries.get(2)?.asserts, true);
+  assert.equal(summaries.get(3)?.asserts, true);
+  assert.equal(summaries.get(100)?.asserts, false);
+  assert.equal(summaries.get(200)?.asserts, true);
+});
+
+nodeTest("failClosed requires a non-NaN literal operand in hardDiscriminator", () => {
+  const source = "assert.strictEqual(a, b); if (a === b) { assert.equal(1, 1); }";
+  const makePrior = (args: readonly [string, string]): ResolvedCallEvent => ({
+    offset: 0,
+    end: 24,
+    line: 1,
+    binding: { kind: "import", name: "default", source: "node:assert/strict" },
+    suffix: ".strictEqual",
+    callbacks: new Map(),
+    conditional: false,
+    arguments: args,
+    stableArguments: true,
+    controls: [],
+    evidence: { kind: "immediate" },
+    caught: false,
+    promiseCallbacks: undefined,
+  });
+  const makeGuarded = (compared: readonly [string, string]): ResolvedCallEvent => ({
+    ...makePrior(compared),
+    offset: 41,
+    end: 59,
+    conditional: true,
+    controls: [{ parts: [39], exhaustive: false, guard: 26, compared }],
+  });
+  const flowFor = (prior: ResolvedCallEvent): ResolvedFunctionFlow => ({
+    start: 0,
+    promise: false,
+    returns: ["s1"],
+    parameterCount: 0,
+    regions: [],
+    returnSites: [],
+    throws: [],
+    iterations: [],
+    segments: [{ id: "s1", previous: [], events: [prior] }],
+  });
+  assert.equal(
+    failClosed(makeGuarded(["a", "NaN"]), flowFor(makePrior(["a", "NaN"])), source, []),
+    false,
+  );
+  assert.equal(
+    failClosed(makeGuarded(["a", "b"]), flowFor(makePrior(["a", "b"])), source, []),
+    false,
+  );
+  assert.equal(
+    failClosed(makeGuarded(["a", "/x/"]), flowFor(makePrior(["a", "/x/"])), source, []),
+    false,
+  );
+  assert.equal(
+    failClosed(makeGuarded(["a", "undefined"]), flowFor(makePrior(["a", "undefined"])), source, []),
+    true,
+  );
+  assert.equal(
+    failClosed(makeGuarded(["a", "1"]), flowFor(makePrior(["a", "1"])), source, []),
+    true,
+  );
 });

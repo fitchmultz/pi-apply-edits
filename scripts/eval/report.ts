@@ -323,6 +323,13 @@ function tokens(value: number | null): string {
   return value === null ? "n/a" : value.toFixed(1);
 }
 
+function escapeTableCell(value: string): string {
+  return value
+    .replaceAll("\\", "\\\\")
+    .replaceAll("|", "\\|")
+    .replace(/\r\n?|\n/gu, " ");
+}
+
 function scoreboardRow(
   label: string,
   { baseline, candidate }: Comparison,
@@ -331,7 +338,7 @@ function scoreboardRow(
   const pair = (value: (arm: ArmAggregate) => string | number) =>
     `${value(baseline)} → ${value(candidate)}`;
   return [
-    `| ${label.replaceAll("|", "\\|")}`,
+    `| ${escapeTableCell(label)}`,
     pair((arm) => `${arm.passes}/${arm.runs}`),
     pair((arm) => percent(arm.firstPassRate)),
     pair((arm) => arm.noRecoveryPasses),

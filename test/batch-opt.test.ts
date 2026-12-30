@@ -20,6 +20,7 @@ import { promisify } from "node:util";
 import type { Worker } from "node:worker_threads";
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import { writeFiles } from "../src/apply-edits.ts";
+import { computeDiff } from "../src/editing/diff.ts";
 import { BatchDiffs } from "../src/editing/diff-runner.ts";
 import { withRacingEditing } from "./racing.ts";
 
@@ -53,6 +54,188 @@ async function fixture(t: TestContext, count: number, parentCount = 1) {
   await Promise.all(paths.map((path, index) => writeFile(path, `before ${index}\n`)));
   return { cwd, files, paths, parents };
 }
+
+nodeTest(
+  "computeDiff and worker diffs emit old/new headers when newPath is provided",
+  async (t) => {
+    const movedSync = computeDiff({
+      path: "src/old.ts",
+      newPath: "src/new.ts",
+      oldText: "alpha\n",
+      newText: "beta\n",
+    });
+    assert.equal(movedSync.diffTruncated, false);
+    assert.equal(movedSync.addedLines, 1);
+    assert.equal(movedSync.deletedLines, 1);
+    assert(movedSync.diff.startsWith("--- src/old.ts\n+++ src/new.ts\n"));
+
+    const samePathSync = computeDiff({
+      path: "src/same.ts",
+      oldText: "alpha\n",
+      newText: "beta\n",
+    });
+    assert(samePathSync.diff.startsWith("--- src/same.ts\n+++ src/same.ts\n"));
+
+    const spawned: Worker[] = [];
+    const observe = (worker: Worker) => {
+      spawned.push(worker);
+    };
+    process.on("worker", observe);
+    t.after(async () => {
+      process.off("worker", observe);
+      await Promise.allSettled(spawned.map((worker) => worker.terminate()));
+    });
+
+    const oldText = "same\n".repeat(1000);
+    const newText = `${oldText}moved\n`;
+    const input = {
+      path: "src/old-large.ts",
+      newPath: "src/new-large.ts",
+      oldText,
+      newText,
+    };
+    const batch = new BatchDiffs();
+    try {
+      const workerResult = await batch.patch(input, oldText.length + newText.length);
+      assert.equal(spawned.length, 1);
+      assert(workerResult.diff.startsWith("--- src/old-large.ts\n+++ src/new-large.ts\n"));
+      assert.deepEqual(workerResult, computeDiff(input));
+    } finally {
+      await batch[Symbol.asyncDispose]();
+    }
+    assert.deepEqual(
+      spawned.map((worker) => worker.threadId),
+      [-1],
+    );
+  },
+);
+
+nodeTest(
+  "diffs under 1000 lines run synchronously even above 64 KiB and match jsdiff output",
+  async (t) => {
+    const spawned: Worker[] = [];
+    const observe = (worker: Worker) => {
+      spawned.push(worker);
+    };
+    process.on("worker", observe);
+    t.after(async () => {
+      process.off("worker", observe);
+      await Promise.allSettled(spawned.map((worker) => worker.terminate()));
+    });
+
+    const oldText = Array.from({ length: 100 }, (_, i) => `line ${i} ${"x".repeat(360)}\n`).join(
+      "",
+    );
+    const newText = oldText.replace("line 50 ", "changed 50 ");
+    const bytes = Buffer.byteLength(oldText) + Buffer.byteLength(newText);
+    assert(bytes > 64 * 1024);
+
+    const input = { path: "wide.txt", oldText, newText };
+    const batch = new BatchDiffs();
+    try {
+      const actual = await batch.patch(input, bytes);
+      assert.equal(spawned.length, 0);
+      assert.deepEqual(actual, computeDiff(input));
+      const expected = structuredPatch(
+        input.path,
+        input.path,
+        oldText,
+        newText,
+        undefined,
+        undefined,
+        { context: 3, maxEditLength: 4000 },
+      );
+      assert(expected);
+      assert.equal(actual.diff, formatPatch(expected, FILE_HEADERS_ONLY));
+      assert.equal(actual.addedLines, 1);
+      assert.equal(actual.deletedLines, 1);
+    } finally {
+      await batch[Symbol.asyncDispose]();
+    }
+  },
+);
+
+nodeTest("BatchDiffs dispatches to the idle worker when the other worker is busy", async (t) => {
+  const spawned: Worker[] = [];
+  const bothObserved: PromiseWithResolvers<void> = Promise.withResolvers();
+  const observe = (worker: Worker) => {
+    spawned.push(worker);
+    if (spawned.length === 2) {
+      bothObserved.resolve();
+    }
+  };
+  process.on("worker", observe);
+  t.after(async () => {
+    process.off("worker", observe);
+    await Promise.allSettled(spawned.map((worker) => worker.terminate()));
+  });
+
+  const oldText = "same\n".repeat(1000);
+  const newText = `${oldText}new\n`;
+  const bytes = oldText.length + newText.length;
+  const batch = new BatchDiffs();
+  let firstSettled = false;
+  try {
+    // Warm up both worker slots so next === 2 (even -> slot 0 under round-robin).
+    await batch.patch({ path: "warmup-0", oldText, newText }, bytes);
+    await batch.patch({ path: "warmup-1", oldText, newText }, bytes);
+    await withTimeout(bothObserved.promise, "both diff workers must start");
+    const [worker0, worker1] = spawned;
+    assert(worker0 !== undefined && worker1 !== undefined);
+
+    let worker0Posts = 0;
+    let worker1Posts = 0;
+    const firstPosted: PromiseWithResolvers<void> = Promise.withResolvers();
+    let heldArgs: Parameters<Worker["postMessage"]> | undefined;
+    const originalPost0 = worker0.postMessage.bind(worker0);
+    const originalPost1 = worker1.postMessage.bind(worker1);
+    t.mock.method(worker0, "postMessage", (...args: Parameters<Worker["postMessage"]>) => {
+      worker0Posts++;
+      if (worker0Posts === 1) {
+        heldArgs = args;
+        firstPosted.resolve();
+        return;
+      }
+      originalPost0(...args);
+    });
+    t.mock.method(worker1, "postMessage", (...args: Parameters<Worker["postMessage"]>) => {
+      worker1Posts++;
+      originalPost1(...args);
+    });
+
+    // Request 1 goes to worker 0 (next 2 -> 3) and stays pending while held.
+    const first = batch.patch({ path: "first", oldText, newText }, bytes).then((value) => {
+      firstSettled = true;
+      return value;
+    });
+    await withTimeout(firstPosted.promise, "first request must dispatch to worker 0");
+    // Request 2 goes to worker 1 (next 3 -> 4) and finishes so worker 1 is idle again.
+    const second = await withTimeout(
+      batch.patch({ path: "second", oldText, newText }, bytes),
+      "second request must complete on worker 1",
+    );
+    assert.deepEqual(second, computeDiff({ path: "second", oldText, newText }));
+    // next is now 4 (4 % 2 === 0): blind round-robin would stall behind busy worker 0.
+    const third = await withTimeout(
+      batch.patch({ path: "third", oldText, newText }, bytes),
+      "third request must dispatch to idle worker 1",
+    );
+    assert.deepEqual(third, computeDiff({ path: "third", oldText, newText }));
+    assert.equal(firstSettled, false);
+    assert.equal(worker0Posts, 1);
+    assert.equal(worker1Posts, 2);
+
+    assert(heldArgs !== undefined);
+    originalPost0(...heldArgs);
+    assert.deepEqual(await first, computeDiff({ path: "first", oldText, newText }));
+  } finally {
+    await batch[Symbol.asyncDispose]();
+  }
+  assert.deepEqual(
+    spawned.map((worker) => worker.threadId),
+    [-1, -1],
+  );
+});
 
 nodeTest(
   "large diffs share bounded workers, preserve jsdiff output and exit before returning",
@@ -863,7 +1046,11 @@ for (const count of [1, 2]) {
             nodeFs.promises,
             "open",
             async (...args: Readonly<Parameters<typeof originalOpen>>) => {
-              if (args[0] === parent && args[1] === "r") {
+              const directoryOpenFlags =
+                nodeFs.constants.O_RDONLY |
+                nodeFs.constants.O_DIRECTORY |
+                nodeFs.constants.O_NONBLOCK;
+              if (args[0] === parent && (args[1] === "r" || args[1] === directoryOpenFlags)) {
                 syncAttempts++;
                 throw new Error("injected directory open failure");
               }
@@ -1157,7 +1344,11 @@ for (const change of ["growth", "shrink"] as const) {
             if (
               typeof path !== "string" ||
               basename(path) !== "replacement" ||
-              flags !== (nodeFs.constants.O_RDONLY | nodeFs.constants.O_NONBLOCK)
+              (flags !== (nodeFs.constants.O_RDONLY | nodeFs.constants.O_NONBLOCK) &&
+                flags !==
+                  (nodeFs.constants.O_RDONLY |
+                    nodeFs.constants.O_NONBLOCK |
+                    nodeFs.constants.O_NOFOLLOW))
             ) {
               return handle;
             }

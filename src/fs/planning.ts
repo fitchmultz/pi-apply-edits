@@ -14,6 +14,7 @@ import {
   removeEmptyOwnedDirectory,
 } from "./cleanup.ts";
 import { errorMessage, isCode, throwIfAborted } from "./errors.ts";
+import { lstatIfExists } from "./observation.ts";
 import { assertPublicationFilesystem } from "./volume-support.ts";
 
 /** Bind a missing target to its validated canonical ancestor and traversal preconditions. */
@@ -67,13 +68,14 @@ export async function assertNewFilePublishable(
 }
 
 export async function assertNewFileTargetAbsent(plan: ReadonlyNewFilePlan): Promise<void> {
-  try {
-    await lstat(plan.targetPath);
-    throw new Error(`File appeared before create: ${plan.targetPath}. No changes were written.`);
-  } catch (error) {
-    if (!isCode(error, "ENOENT")) {
-      throw error;
+  const target = await lstatIfExists(plan.targetPath).catch((error: unknown) => {
+    if (isCode(error, "ENOTDIR")) {
+      throw createParentChanged(plan, { cause: error });
     }
+    throw error;
+  });
+  if (target) {
+    throw new Error(`File appeared before create: ${plan.targetPath}. No changes were written.`);
   }
 }
 
@@ -197,33 +199,36 @@ export async function assertDirectoryWritableForPublish(
   }
 }
 
+function createParentChanged(plan: ReadonlyNewFilePlan, options?: ErrorOptions): Error {
+  return new Error(
+    `Create parent changed after planning ${plan.inputPath}. No changes were written.`,
+    options,
+  );
+}
+
 export async function assertNewFilePlanCurrent(plan: ReadonlyNewFilePlan): Promise<void> {
-  const ancestor = await stat(plan.ancestorPath, { bigint: true });
+  const ancestor = await stat(plan.ancestorPath, { bigint: true }).catch((error: unknown) => {
+    throw createParentChanged(plan, { cause: error });
+  });
   if (
     !ancestor.isDirectory() ||
     ancestor.dev !== plan.ancestorDev ||
     ancestor.ino !== plan.ancestorIno
   ) {
-    throw new Error(
-      `Create parent changed after planning ${plan.inputPath}. No changes were written.`,
-    );
+    throw createParentChanged(plan);
   }
   await assertDirectoryWritableForPublish(plan.ancestorPath, plan.inputPath);
   let current = plan.ancestorPath;
   for (const part of plan.missingDirectories) {
     current = join(current, part);
-    try {
-      const stats = await lstat(current, { bigint: true });
-      if (stats.isSymbolicLink() || !stats.isDirectory()) {
-        throw new Error(
-          `Create parent changed after planning ${plan.inputPath}. No changes were written.`,
-        );
-      }
-    } catch (error) {
-      if (isCode(error, "ENOENT")) {
-        break;
-      }
-      throw error;
+    const stats = await lstatIfExists(current).catch((error: unknown) => {
+      throw createParentChanged(plan, { cause: error });
+    });
+    if (!stats) {
+      break;
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw createParentChanged(plan);
     }
   }
 }
@@ -246,6 +251,7 @@ export function stagedTraversalDirectories(plan: {
 /** Owns only traversal directories canceled by later `..`, and identity-checks their cleanup. */
 export class TraversalDirectories {
   private readonly created = new Map<string, BigIntStats>();
+  private readonly observed = new Map<string, BigIntStats>();
 
   async publish(
     plans: readonly ReadonlyNewFilePlan[],
@@ -259,11 +265,16 @@ export class TraversalDirectories {
       }
       await this.claim(path, parents, signal);
     }
-    await assertPublishedDirectoriesCurrent(parents);
-    await assertPublishedDirectoriesCurrent(this.created);
+    await this.assertCurrent(parents);
     for (const plan of plans) {
       await assertNewFilePlanCurrent(plan);
     }
+  }
+
+  private async assertCurrent(parents: ReadonlyMap<string, BigIntStats>): Promise<void> {
+    await assertPublishedDirectoriesCurrent(parents);
+    await assertPublishedDirectoriesCurrent(this.created);
+    await assertPublishedDirectoriesCurrent(this.observed);
   }
 
   private async claim(
@@ -272,8 +283,7 @@ export class TraversalDirectories {
     signal?: AbortSignal,
   ): Promise<void> {
     throwIfAborted(signal);
-    await assertPublishedDirectoriesCurrent(parents);
-    await assertPublishedDirectoriesCurrent(this.created);
+    await this.assertCurrent(parents);
     let owned = true;
     try {
       await mkdir(path, { mode: 0o777 });
@@ -283,13 +293,23 @@ export class TraversalDirectories {
       }
       owned = false;
     }
-    const info = await lstat(path, { bigint: true });
+    const info = await lstat(path, { bigint: true }).catch((error: unknown) => {
+      if (owned) {
+        throw new Error(
+          `Could not verify the created traversal directory at ${path}; it was left untouched.`,
+          { cause: error },
+        );
+      }
+      throw error;
+    });
     if (!info.isDirectory() || info.isSymbolicLink()) {
       throw new Error(`Create traversal directory changed: ${path}`);
     }
     if (owned) {
       assertCreatedDirectoryOwner(info, path);
       this.created.set(path, info);
+    } else if (!this.created.has(path) && !this.observed.has(path)) {
+      this.observed.set(path, info);
     }
   }
 

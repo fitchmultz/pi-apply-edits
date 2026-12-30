@@ -77,6 +77,7 @@ interface FunctionFacts {
   readonly start: number;
   /** May return a Promise; this is not proof of assertions or callback execution. */
   readonly promise: boolean;
+  readonly generator?: boolean | undefined;
   readonly returns: readonly string[];
   readonly parameterCount: number;
   readonly regions: readonly FlowRegion[];
@@ -167,10 +168,14 @@ export function assertionCall(event: CallSite, helpers: readonly AssertionHelper
   if (event.binding.source !== "node:assert" && event.binding.source !== "node:assert/strict") {
     return false;
   }
-  if (event.binding.name !== "default" && event.binding.name !== "*") {
+  if (
+    event.binding.name !== "default" &&
+    event.binding.name !== "*" &&
+    event.binding.name !== "strict"
+  ) {
     return methods.has(event.binding.name) && event.suffix.length === 0;
   }
-  const member = event.suffix.replace(/^\.strict(?=\.|$)/u, "").replace(/^\./u, "");
+  const member = event.suffix.replace(/^(?:\.strict)+(?=\.|$)/u, "").replace(/^\./u, "");
   return member.length === 0 || methods.has(member);
 }
 
@@ -179,7 +184,10 @@ export function testCall(binding: CallBinding, suffix: string): boolean {
     return false;
   }
   if (binding.name === "*") {
-    return /^\.(?:test|it)(?:\.(?:only|skip|todo))?$/u.test(suffix);
+    return /^\.(?:(?:test|it)(?:\.(?:only|skip|todo))?|only)$/u.test(suffix);
+  }
+  if (binding.name === "only") {
+    return suffix === "";
   }
   return (
     ["default", "test", "it"].includes(binding.name) && /^(?:\.(?:only|skip|todo))?$/u.test(suffix)
@@ -245,6 +253,7 @@ export function flowSummaries(
       const summary = summaries.get(flow.start);
       if (
         summary?.asserts === false &&
+        flow.generator !== true &&
         proves(flow, (event) => ownsAssertions(event, summaries, context))
       ) {
         summaries.set(flow.start, { ...summary, asserts: true });

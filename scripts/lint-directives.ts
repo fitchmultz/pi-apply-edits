@@ -3,7 +3,7 @@ import type { Rule } from "eslint";
 export function lintDirective(
   text: string,
 ): { readonly rule: string; readonly id: string } | undefined {
-  const match = /^\s*oxlint-disable-next-line\s+([\w/-]+)\s+-- (QX-\d+): .+\s*$/u.exec(text);
+  const match = /^\s*oxlint-disable-next-line\s+([\w/-]+)\s+-- (QX-\d+): \s*\S.*$/u.exec(text);
   const rule = match?.[1];
   const id = match?.[2];
   return rule === undefined || id === undefined ? undefined : { rule, id };

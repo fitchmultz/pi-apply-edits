@@ -1,4 +1,4 @@
-import { lstat } from "node:fs/promises";
+import { lstat, stat } from "node:fs/promises";
 import {
   assertSafeToReplace,
   assertSnapshotCurrent,
@@ -20,6 +20,8 @@ import type {
   ReadonlyNewFilePlan,
 } from "../fs/contracts.ts";
 import { assertNewFilePublishable } from "../fs/planning.ts";
+import { isCode } from "../fs/errors.ts";
+import { filePathAccessError } from "../fs/snapshot.ts";
 import {
   assertPlannedPathBudget,
   assertReplacementPathBudget,
@@ -27,7 +29,12 @@ import {
   assertEntryDeletePathBudget,
   assertEntryMovePathBudget,
 } from "../path-budget.ts";
-import { displayPathFor, resolveInputPath } from "../native-path.ts";
+import {
+  assertFileAddress,
+  displayPathFor,
+  nativeRealpath,
+  resolveInputPath,
+} from "../native-path.ts";
 import { decodeText } from "./text.ts";
 import {
   FileContentPlanError,
@@ -200,6 +207,37 @@ async function computeContentUpdate(
     throw error;
   }
 }
+async function existingCreateSize(inputPath: string): Promise<number | undefined> {
+  assertFileAddress(inputPath);
+  try {
+    const inputStats = await lstat(inputPath, { bigint: true }).catch((error: unknown) => {
+      if (isCode(error, "ENOENT")) {
+        return;
+      }
+      throw error;
+    });
+    if (inputStats === undefined) {
+      return;
+    }
+    const actualPath = await nativeRealpath(inputPath).catch((error: unknown) => {
+      if (inputStats.isSymbolicLink() && isCode(error, "ENOENT")) {
+        throw new Error(`Refusing to edit dangling symbolic link: ${inputPath}`, { cause: error });
+      }
+      throw error;
+    });
+    const stats = await stat(actualPath, { bigint: true });
+    if (!stats.isFile()) {
+      throw new Error(`Target is not a regular file: ${inputPath}`);
+    }
+    return Number(stats.size);
+  } catch (error) {
+    const accessError = filePathAccessError(inputPath, false, error);
+    if (accessError !== undefined) {
+      throw accessError;
+    }
+    throw error;
+  }
+}
 async function planContent(
   input: ContentMutationInput,
   inputPath: string,
@@ -207,11 +245,13 @@ async function planContent(
   recordSize: (bytes: number) => void,
 ): Promise<Draft> {
   const displayPath = displayPathFor(inputPath, options.cwd);
-  const snapshot = await captureSnapshot(inputPath, !options.preview);
-  if (snapshot !== undefined) {
-    recordSize(snapshot.bytes.length);
+  const create = input.kind === "write" && input.mode === "create";
+  const snapshot = create ? undefined : await captureSnapshot(inputPath, !options.preview);
+  const bytesBefore = create ? await existingCreateSize(inputPath) : snapshot?.bytes.length;
+  if (bytesBefore !== undefined) {
+    recordSize(bytesBefore);
   }
-  assertExistingSourceMode(input, snapshot !== undefined, displayPath);
+  assertExistingSourceMode(input, bytesBefore !== undefined, displayPath);
   const original =
     snapshot === undefined
       ? { text: "", body: "", hadBom: false }

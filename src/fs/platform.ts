@@ -27,11 +27,12 @@ export function execText(
   executable: string,
   args: readonly string[],
   signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let closed = false;
     let settle: (() => void) | undefined;
-    const child = execFile(executable, args, { encoding: "utf8", signal }, (error, stdout) => {
+    const child = execFile(executable, args, { encoding: "utf8", signal, env }, (error, stdout) => {
       settle = () => {
         if (error instanceof Error) {
           reject(error);
@@ -220,17 +221,39 @@ async function androidMove(
   ) {
     return;
   }
-  await execText(support.mv, [
-    operation === "exchange" ? "--exchange" : "--no-clobber",
-    "--",
-    source,
-    target,
-  ]);
+  const allLocale = process.env.LC_ALL;
+  await execText(
+    support.mv,
+    [operation === "exchange" ? "--exchange" : "--no-clobber", "--", source, target],
+    undefined,
+    {
+      ...process.env,
+      LC_ALL: undefined,
+      LC_CTYPE:
+        allLocale === undefined || allLocale.length === 0 ? process.env.LC_CTYPE : allLocale,
+      LC_MESSAGES: "C",
+    },
+  );
 }
 
 const androidMoveProbes = new Map<string, Promise<void>>();
 
 class AndroidMoveCapabilityError extends Error {}
+
+function isTransientAndroidMoveError(error: unknown): boolean {
+  if (error instanceof Error && "signal" in error && typeof error.signal === "string") {
+    return true;
+  }
+  return (
+    ["EACCES", "EPERM", "ENOSPC", "EIO", "EDQUOT", "ENOMEM"].some((code) => isCode(error, code)) ||
+    (error instanceof Error &&
+      "code" in error &&
+      typeof error.code === "number" &&
+      /(?:^|: )(?:Permission denied|Operation not permitted|No space left on device|Input\/output error|Disk quota exceeded|Cannot allocate memory)$/u.test(
+        error.message.trimEnd(),
+      ))
+  );
+}
 
 export async function assertAndroidPublicationSupport(
   directory: string,
@@ -248,11 +271,7 @@ export async function assertAndroidPublicationSupport(
   try {
     await assertAndroidAtomicMoves(support, directory);
   } catch (error) {
-    const cause = error instanceof AndroidMoveCapabilityError ? error.cause : undefined;
-    const transient = ["EACCES", "EPERM", "ENOSPC", "EIO", "EDQUOT", "ENOMEM"].some((code) =>
-      isCode(cause, code),
-    );
-    if (error instanceof AndroidMoveCapabilityError && !transient) {
+    if (error instanceof AndroidMoveCapabilityError) {
       notifyUnsupportedFilesystem();
     }
     throw new Error(
@@ -294,14 +313,21 @@ async function probeAndroidAtomicMoves(
     const right = join(directory, "right");
     await writeFile(left, "left");
     await writeFile(right, "right");
-    await probeAndroidMove(tools, "exchange", left, right);
-    if ((await readFile(left, "utf8")) !== "right" || (await readFile(right, "utf8")) !== "left") {
+    await verifyAndroidMove(androidMove(tools, "exchange", left, right));
+    if (
+      (await verifyAndroidMove(readFile(left, "utf8"))) !== "right" ||
+      (await verifyAndroidMove(readFile(right, "utf8"))) !== "left"
+    ) {
       throw new AndroidMoveCapabilityError("mv --exchange did not exchange files");
     }
     await probeAndroidNoClobber(tools, directory);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true }).catch(() => {
+      // Preserve the probe failure when cleanup also fails.
+    });
+    throw error;
   }
+  await rm(directory, { recursive: true, force: true });
 }
 
 async function probeAndroidNoClobber(
@@ -312,29 +338,30 @@ async function probeAndroidNoClobber(
   const target = join(directory, "target");
   await writeFile(source, "source");
   await writeFile(target, "target");
-  await probeAndroidMove(tools, "noReplace", source, target);
+  await verifyAndroidMove(androidMove(tools, "noReplace", source, target));
   if (
-    (await readFile(source, "utf8")) !== "source" ||
-    (await readFile(target, "utf8")) !== "target"
+    (await verifyAndroidMove(readFile(source, "utf8"))) !== "source" ||
+    (await verifyAndroidMove(readFile(target, "utf8"))) !== "target"
   ) {
     throw new AndroidMoveCapabilityError("mv --no-clobber replaced an existing file");
   }
-  await unlink(target);
-  await probeAndroidMove(tools, "noReplace", source, target);
-  if ((await readFile(target, "utf8")) !== "source" || (await lstatIfExists(source))) {
+  await verifyAndroidMove(unlink(target));
+  await verifyAndroidMove(androidMove(tools, "noReplace", source, target));
+  if (
+    (await verifyAndroidMove(readFile(target, "utf8"))) !== "source" ||
+    (await verifyAndroidMove(lstatIfExists(source)))
+  ) {
     throw new AndroidMoveCapabilityError("mv --no-clobber did not publish a missing file");
   }
 }
 
-async function probeAndroidMove(
-  tools: AndroidReplacementSupport,
-  operation: "exchange" | "noReplace",
-  source: string,
-  target: string,
-): Promise<void> {
+async function verifyAndroidMove<T>(operation: Promise<T>): Promise<T> {
   try {
-    await androidMove(tools, operation, source, target);
+    return await operation;
   } catch (error) {
+    if (isTransientAndroidMoveError(error)) {
+      throw error;
+    }
     throw new AndroidMoveCapabilityError(errorMessage(error), { cause: error });
   }
 }
@@ -406,8 +433,10 @@ async function cloneMacosPrivateFile(
 ): Promise<BigIntStats> {
   await copyMacosFile(source, target.path, signal);
   const created = await lstatIfExists(target.path);
-  if (!created) {
-    throw new PrivateEntryChangedError(`Private copy vanished during native copy: ${target.path}`);
+  if (!created || !created.isFile() || created.isSymbolicLink()) {
+    throw new PrivateEntryChangedError(
+      `Private copy changed identity during native copy: ${target.path}`,
+    );
   }
   if ("own" in target) {
     target.own(created);

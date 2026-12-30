@@ -182,11 +182,16 @@ export default defineFacet((_host, self) => {
 
   thingHarness(self, ApplyEditsToolsKind, (things) => {
     const nearest = things.at(-1);
-    nearestNow = nearest?.thing;
-    const use = nearest === undefined ? undefined : withTicks(nearest.ref, "use");
-    if (nearest === undefined || use === undefined) {
+    if (nearest === undefined || !nearest.granted.has("use")) {
+      nearestNow = undefined;
       return {};
     }
+    const use = withTicks(nearest.ref, "use");
+    if (use === undefined) {
+      nearestNow = undefined;
+      return {};
+    }
+    nearestNow = nearest.thing;
     const disabled = use.disabled.value;
     const enabledNames = APPLY_EDITS_TOOLS.filter(
       (name) => !disabled.some((entry) => entry === name),

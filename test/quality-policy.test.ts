@@ -1,17 +1,28 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { delimiter, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
+import { parseSync } from "oxc-parser";
 import config from "../.oxlintrc.json" with { type: "json" };
 import { compilerProject } from "../scripts/compiler-projects.ts";
-import { checkSuppressions } from "../scripts/suppression-policy.ts";
+import { collectOperations, exceptionSite } from "../scripts/exception-sites.ts";
 import { checkLanguageScope, checkSourceProfiles } from "../scripts/language-policy.ts";
+import { lintDirective } from "../scripts/lint-directives.ts";
 import { checkLintProfiles, checkQualityConfig } from "../scripts/quality-config.ts";
+import { checkSuppressions } from "../scripts/suppression-policy.ts";
 import { isRecord } from "../src/editing/contracts.ts";
 import { inProbe, lintProbes } from "./quality-probe-support.ts";
 
 nodeTest("only the checked compiler projects can configure maintained source", () => {
-  const unexpected = ["tsconfig.other.json", "roam/tsconfig.build.json", "jsconfig.json"];
+  const unexpected = [
+    "tsconfig.other.json",
+    "tsconfig.jsonc",
+    "tsconfig.other.jsonc",
+    "roam/tsconfig.build.json",
+    "jsconfig.json",
+    "jsconfig.jsonc",
+  ];
   assert.deepEqual(
     checkQualityConfig(["tsconfig.json", "tsconfig.build.json", ...unexpected]).map(
       (finding) => finding.path,
@@ -81,8 +92,10 @@ nodeTest("profile policy canonicalizes Oxlint plugin aliases", () => {
     "eslint-plugin-typescript/strict-boolean-expressions",
     "eslint-plugin-typescript-eslint/strict-boolean-expressions",
     "eslint-plugin-@typescript-eslint/strict-boolean-expressions",
+    "@typescript-eslint/eslint-plugin/strict-boolean-expressions",
     "eslint-plugin-eslint/array-callback-return",
     "@typescript-eslint/prefer-promise-reject-errors",
+    "@typescript-eslint/eslint-plugin/prefer-promise-reject-errors",
   ]) {
     const rules = { ...config.rules, [rule]: "error" };
     const findings = checkLintProfiles(JSON.stringify({ ...config, rules }));
@@ -287,6 +300,11 @@ const imports = [
   'export { value } from "../test/support.ts";',
   'export * from "../test/support.ts";',
   'export const value = import("../test/support.ts");',
+  'export const value = import(("../test/support.ts"));',
+  'export const value = import("../test/support.ts" as string);',
+  'export const value = import("../test/support.ts" satisfies string);',
+  "export const value = import(`../test/support.ts`);",
+  "export const value = import((`../test/support.ts` as const));",
   'export { value } from "./internal.test-support.ts";',
 ];
 for (const source of imports) {
@@ -304,10 +322,21 @@ for (const source of imports) {
 for (const source of [
   "export function f(a: number[], b: number[]) { a.push(...b); }",
   'export function f(a: number[], b: number[]) { a["push"](...b); }',
+  "export function f(a: number[], b: number[]) { (a.push)(...b); }",
+  "export function f(a: number[], b: number[]) { (a.push as typeof a.push)(...b); }",
+  "export function f(a: number[], b: number[]) { (a.push satisfies typeof a.push)(...b); }",
+  "export function f(a: number[], b: number[]) { a.push!(...b); }",
+  "export function f(a: number[], b: number[]) { a?.push?.(...b); }",
+  "export function f(a: number[], b: number[]) { a.push.call(a, ...b); }",
+  "export function f(a: number[], b: number[]) { Array.prototype.unshift.call(a, ...b); }",
   "export function f(a: number[], b: number[]) { a.unshift(...b); }",
   "export function f(a: number[]) { return Math.min(...a); }",
   "export function f(a: number[]) { return Math.max(...a); }",
   'export function f(a: number[]) { return Math["max"](...a); }',
+  "export function f(a: number[]) { return globalThis.Math.max(...a); }",
+  "export function f(a: number[]) { return (globalThis as typeof globalThis).Math.min(...a); }",
+  "export function f(a: number[]) { return globalThis.Math.max.call(null, ...a); }",
+  "export function f(a: number[]) { return (Math.min as typeof Math.min).call(null, ...a); }",
 ]) {
   nodeTest(`runtime source forbids call-stack argument spreads: ${source}`, () => {
     assert.deepEqual(checkSourceProfiles("test/probe.ts", source), []);
@@ -321,6 +350,145 @@ for (const source of [
     }
   });
 }
+
+nodeTest(
+  "runtime source forbids call-stack argument spreads through angle-bracket assertion",
+  () => {
+    const source = "export function f(a: number[], b: number[]) { (<typeof a.push>a.push)(...b); }";
+    assert.match(
+      checkSourceProfiles("src/probe.ts", source)[0]?.message ?? "",
+      /Runtime source cannot spread arguments/u,
+    );
+  },
+);
+
+nodeTest("check-policy flags tracked files hidden by .git/info/exclude", async () => {
+  const mainTsconfig = readFileSync(new URL("../tsconfig.json", import.meta.url), "utf8");
+  const oxlintrc = readFileSync(new URL("../.oxlintrc.json", import.meta.url), "utf8");
+  const oxfmtrc = readFileSync(new URL("../.oxfmtrc.json", import.meta.url), "utf8");
+  const checkPolicyScript = resolve("scripts/check-policy.ts");
+  const repoNodeModules = resolve("node_modules");
+  const repoScripts = resolve("scripts");
+  await inProbe(
+    {
+      ".gitignore": "node_modules/\nscripts/\n",
+      "package.json": JSON.stringify({
+        private: true,
+        type: "module",
+        scripts: { lint: "oxlint" },
+      }),
+      "tsconfig.json": JSON.stringify({
+        ...JSON.parse(mainTsconfig),
+        include: ["src/**/*.ts"],
+      }),
+      "tsconfig.build.json": JSON.stringify({
+        ...JSON.parse(mainTsconfig),
+        include: ["src/**/*.ts"],
+      }),
+      ".oxlintrc.json": oxlintrc,
+      ".oxfmtrc.json": oxfmtrc,
+      "src/probe.ts": "export const value = 1;\n",
+    },
+    async (directory) => {
+      if (!existsSync(join(directory, "node_modules"))) {
+        symlinkSync(repoNodeModules, join(directory, "node_modules"), "dir");
+      }
+      if (!existsSync(join(directory, "scripts"))) {
+        symlinkSync(repoScripts, join(directory, "scripts"), "dir");
+      }
+      execFileSync("git", ["init", "--quiet", "--template="], { cwd: directory });
+      execFileSync("git", ["add", "src/probe.ts"], { cwd: directory });
+      mkdirSync(join(directory, ".git", "info"), { recursive: true });
+      writeFileSync(join(directory, ".git", "info", "exclude"), "src/probe.ts\n");
+      const env = {
+        ...process.env,
+        PATH: `${join(repoNodeModules, ".bin")}${delimiter}${process.env.PATH ?? ""}`,
+      };
+      let stderr = "";
+      try {
+        execFileSync(process.execPath, [checkPolicyScript], {
+          cwd: directory,
+          env,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (error: unknown) {
+        if (isRecord(error) && typeof error.stderr === "string") {
+          stderr = error.stderr;
+        }
+      }
+      assert.match(stderr, /src\/probe\.ts:1: Tracked files must remain visible to quality tools/u);
+    },
+  );
+});
+
+nodeTest("exceptionSite does not wrap EOF comments onto line 1", () => {
+  const source =
+    "if (cond) { assert.equal(1, 1); } else { assert.equal(2, 2); }\n// trailing comment without newline";
+  const parsed = parseSync("test/probe.test.ts", source);
+  const ops = collectOperations(source, parsed.program);
+  const comment = parsed.comments.at(-1);
+  assert(comment !== undefined);
+  assert.equal(exceptionSite(ops, source, comment.start), undefined);
+});
+
+nodeTest(
+  "suppression policy reports split-line numbers and resolves block comments from comment.end",
+  () => {
+    const compilerFindings = checkSuppressions(
+      "src/probe.ts",
+      "/**\n * note\n * @ts-nocheck\n */\nexport const value = 1;\n",
+    );
+    assert.deepEqual(
+      compilerFindings.map((finding) => [finding.line, finding.message]),
+      [[3, compilerSuppression]],
+    );
+    const directiveFindings = checkSuppressions(
+      "src/probe.ts",
+      "/*\n * note\n * oxlint-disable no-console\n */\nexport const value = 1;\n",
+    );
+    assert.deepEqual(
+      directiveFindings.map((finding) => [finding.line, finding.message]),
+      [[3, unauthorized]],
+    );
+    const path = "test/entry-queue.test.ts";
+    const source = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+    const lineDirective =
+      /^( *)\/\/ (oxlint-disable-next-line node-test\/no-conditional-assertions[^\n]*)\n/mu.exec(
+        source,
+      );
+    assert(lineDirective !== null);
+    const [, indent = "", body = ""] = lineDirective;
+    const blockSource = source.replace(
+      lineDirective[0],
+      `${indent}/*\n${indent} * ${body}\n${indent} */\n`,
+    );
+    assert.deepEqual(checkSuppressions(path, blockSource), []);
+  },
+);
+
+nodeTest("lintDirective requires non-whitespace text in QX descriptions", () => {
+  assert.equal(
+    lintDirective("oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003:   "),
+    undefined,
+  );
+  assert.equal(
+    lintDirective("oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: \t "),
+    undefined,
+  );
+  assert.deepEqual(
+    lintDirective("oxlint-disable-next-line node-test/no-conditional-assertions -- QX-003: Valid."),
+    { rule: "node-test/no-conditional-assertions", id: "QX-003" },
+  );
+  const path = "test/entry-queue.test.ts";
+  const source = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  const blankReason = source.replace(/-- QX-003: [^\n]+/u, "-- QX-003:    ");
+  assert(
+    checkSuppressions(path, blankReason)
+      .map((finding) => finding.message)
+      .includes(unauthorized),
+  );
+});
 
 const assertionCases = [
   {

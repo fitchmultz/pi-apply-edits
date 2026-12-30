@@ -1,5 +1,7 @@
 import { isBlankLine, normalizeLine, splitLines, type TextLine } from "./text.ts";
 
+export const REPLACEMENT_TEXT_UNAVAILABLE = Symbol("replacement text unavailable");
+
 function leadingWhitespace(line: string): string {
   return line.match(/^[\t ]*/)?.[0] ?? "";
 }
@@ -41,13 +43,27 @@ export interface PreparedIndentLine {
 }
 
 export function prepareIndentLine(line: string): PreparedIndentLine {
-  if (isBlankLine(line)) {
-    return { body: "", width: -1 };
+  return prepareCorrectionLine(line).indent;
+}
+
+export function prepareCorrectionLine(line: string): {
+  readonly normalized: string;
+  readonly indent: PreparedIndentLine;
+} {
+  const normalized = normalizeLine(line);
+  if (normalized === "") {
+    return { normalized, indent: { body: "", width: -1 } };
   }
-  const leading = leadingWhitespace(line);
+  let leading = 0;
+  let width = 0;
+  // Only literal spaces and tabs in the original line are indentation.
+  while (line[leading] === " " || line[leading] === "\t") {
+    width += line[leading] === "\t" ? 4 - (width % 4) : 1;
+    leading++;
+  }
   return {
-    body: normalizeLine(line.slice(leading.length)),
-    width: indentationWidth(leading),
+    normalized,
+    indent: { body: normalized.slice(leading), width },
   };
 }
 

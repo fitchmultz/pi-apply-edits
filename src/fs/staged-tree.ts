@@ -2,6 +2,7 @@ import type { BigIntStats } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ReadonlyPlannedNewFile } from "./contracts.ts";
+import { isMissingPathError, PrivateEntryChangedError } from "./errors.ts";
 import { readStableFile, sameSnapshotStats } from "./observation.ts";
 import { stagedRelativePath, stagedTraversalDirectories } from "./planning.ts";
 
@@ -73,7 +74,9 @@ class StagedTreeInspection {
       (this.inspection.kind === "revalidate" &&
         this.identities.size !== this.inspection.identities.size)
     ) {
-      throw new Error("Staged create tree is incomplete. No changes were written.");
+      throw new PrivateEntryChangedError(
+        "Staged create tree is incomplete. No changes were written.",
+      );
     }
     return this.identities;
   }
@@ -82,7 +85,7 @@ class StagedTreeInspection {
     if (this.inspection.kind === "revalidate") {
       const expected = this.inspection.identities.get(relativePath);
       if (!expected || !sameSnapshotStats(expected, stats)) {
-        throw new Error(
+        throw new PrivateEntryChangedError(
           `Staged create entry changed before publish: ${join(this.prepared.staging, relativePath)}. No changes were written.`,
         );
       }
@@ -93,7 +96,7 @@ class StagedTreeInspection {
   private async walk(directory: string, relativeDirectory: string): Promise<void> {
     const stats = await lstat(directory, { bigint: true });
     if (stats.isSymbolicLink() || !stats.isDirectory()) {
-      throw new Error(
+      throw new PrivateEntryChangedError(
         `Staged create tree changed before publish: ${directory}. No changes were written.`,
       );
     }
@@ -108,13 +111,13 @@ class StagedTreeInspection {
   private async inspectEntry(path: string, relative: string): Promise<void> {
     const stats = await lstat(path, { bigint: true });
     if (stats.isSymbolicLink()) {
-      throw new Error(
+      throw new PrivateEntryChangedError(
         `Staged create tree contains a symbolic link: ${path}. No changes were written.`,
       );
     }
     if (stats.isDirectory()) {
       if (!this.expectedDirectories.has(relative)) {
-        throw new Error(
+        throw new PrivateEntryChangedError(
           `Staged create tree contains an unexpected directory: ${path}. No changes were written.`,
         );
       }
@@ -124,15 +127,39 @@ class StagedTreeInspection {
     const bytes = this.expected.get(relative);
     // Only the initial tree owns unlinked files; revalidation runs after publish linked them.
     if (!stats.isFile() || (this.inspection.kind === "initial" && stats.nlink !== 1n) || !bytes) {
-      throw new Error(
+      throw new PrivateEntryChangedError(
         `Staged create tree contains an unexpected entry: ${path}. No changes were written.`,
       );
     }
-    const current = await readStableFile(path);
-    if (!current.bytes.equals(bytes)) {
-      throw new Error(
-        `Staged create file changed before publish: ${path}. No changes were written.`,
-      );
+    const changed = `Staged create file changed before publish: ${path}. No changes were written.`;
+    const current = await readStableFile(path).catch(async (error: unknown) => {
+      // A verification mismatch has no underlying I/O error; an open failure can have the same
+      // message, so recheck the path before treating a syscall failure as a changed entry.
+      if (
+        error instanceof Error &&
+        error.cause === undefined &&
+        error.message === `File changed while verifying ${path}`
+      ) {
+        throw new PrivateEntryChangedError(changed, { cause: error });
+      }
+      const afterFailure = await lstat(path, { bigint: true }).catch((statError: unknown) => {
+        if (isMissingPathError(statError)) {
+          return;
+        }
+        throw error;
+      });
+      if (!afterFailure || !afterFailure.isFile() || !sameSnapshotStats(stats, afterFailure)) {
+        throw new PrivateEntryChangedError(changed, { cause: error });
+      }
+      throw error;
+    });
+    if (
+      !current.stats.isFile() ||
+      !sameSnapshotStats(stats, current.stats) ||
+      (this.inspection.kind === "initial" && current.stats.nlink !== 1n) ||
+      !current.bytes.equals(bytes)
+    ) {
+      throw new PrivateEntryChangedError(changed);
     }
     this.rememberIdentity(relative, current.stats);
     this.seen.add(relative);

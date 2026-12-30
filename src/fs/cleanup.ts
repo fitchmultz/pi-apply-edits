@@ -3,7 +3,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, rename, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { FileState } from "./contracts.ts";
-import { isCode } from "./errors.ts";
+import { errorMessage, isCode } from "./errors.ts";
 import {
   readStableFile,
   sameIdentity,
@@ -20,6 +20,9 @@ export function temporaryDirectoryPath(targetPath: string): string {
 }
 
 export function assertCreatedDirectoryOwner(stats: BigIntStats, path: string): void {
+  if (!stats.isDirectory() || stats.isSymbolicLink()) {
+    throw new Error(`Created directory changed type at ${path}; it was left untouched.`);
+  }
   // Node exposes no mkdirat/openat API. A same-user substitution remains possible before
   // lstat; this check closes cross-user adoption before recording cleanup ownership.
   if (typeof process.geteuid !== "function") {
@@ -86,7 +89,20 @@ async function quarantineOwnedPath(
   try {
     await rename(path, quarantined);
   } catch (error) {
-    await removeEmptyOwnedDirectory(directory, directoryStats, "Cleanup quarantine");
+    let cleanupError: unknown;
+    let cleanupFailed = false;
+    try {
+      await removeEmptyOwnedDirectory(directory, directoryStats, "Cleanup quarantine");
+    } catch (caught) {
+      cleanupFailed = true;
+      cleanupError = caught;
+    }
+    if (cleanupFailed) {
+      throw new Error(
+        `${errorMessage(error)} Cleanup quarantine could not be removed at ${directory}: ${errorMessage(cleanupError)}`,
+        { cause: error },
+      );
+    }
     if (isCode(error, "ENOENT")) {
       return { kind: "moved-elsewhere" };
     }
@@ -97,6 +113,7 @@ async function quarantineOwnedPath(
     stats = await lstat(quarantined, { bigint: true });
   } catch (error) {
     if (isCode(error, "ENOENT")) {
+      await removeEmptyOwnedDirectory(directory, directoryStats, "Cleanup quarantine");
       return { kind: "moved-elsewhere" };
     }
     throw error;
@@ -176,12 +193,30 @@ export async function assertPublishedDirectoriesCurrent(
   }
 }
 
+function optionalOpenFlag(flag: number | undefined): number {
+  return flag ?? 0;
+}
+
 export async function chmodOwnedDirectory(
   path: string,
   expected: BigIntStats | undefined,
   mode: number,
 ): Promise<void> {
-  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  const flags =
+    constants.O_RDONLY |
+    optionalOpenFlag(constants.O_NONBLOCK) |
+    (process.platform === "win32"
+      ? 0
+      : optionalOpenFlag(constants.O_NOFOLLOW) | optionalOpenFlag(constants.O_DIRECTORY));
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(path, flags);
+  } catch (error) {
+    if (isCode(error, "ELOOP") || isCode(error, "ENOTDIR")) {
+      throw new Error(`Published create directory changed identity at ${path}.`, { cause: error });
+    }
+    throw error;
+  }
   try {
     const current = await handle.stat({ bigint: true });
     if (!expected || !sameIdentity(expected, current) || !current.isDirectory()) {

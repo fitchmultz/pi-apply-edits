@@ -58,6 +58,7 @@ interface FrameState {
   readonly start: number;
   readonly parameterCount: number;
   readonly function: boolean;
+  readonly generator: boolean;
   promise: boolean;
   readonly promiseReturns: Set<number>;
   readonly promiseParameters: Set<number>;
@@ -127,6 +128,7 @@ export class NodeTestCollector {
       start: node.range?.[0] ?? 0,
       parameterCount: "params" in node && Array.isArray(node.params) ? node.params.length : 0,
       function: path.origin === "function",
+      generator: "generator" in node && node.generator === true,
       promise: "async" in node && node.async === true,
       promiseReturns: new Set(),
       promiseParameters: new Set(),
@@ -416,6 +418,7 @@ export class NodeTestCollector {
       .map((frame) => ({
         start: frame.start,
         promise: frame.promise,
+        generator: frame.generator,
         promiseReturns: [...frame.promiseReturns],
         promiseParameters: [...frame.promiseParameters],
         parameterCount: frame.parameterCount,

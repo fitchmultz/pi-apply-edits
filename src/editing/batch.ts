@@ -1,5 +1,6 @@
 import { dirname, join, sep } from "node:path";
 import { AmbiguousPatchError } from "../patch/diagnostics.ts";
+import { validateText } from "../patch/source.ts";
 import {
   DirtyParentSyncTracker,
   discardPreparedNestedFiles,
@@ -16,6 +17,7 @@ import {
   type ReadonlyPreparedNestedFiles,
 } from "../fs/contracts.ts";
 import { isMissingPathError } from "../fs/errors.ts";
+import { stagedTraversalDirectories } from "../fs/planning.ts";
 import { ReplacementPublicationError } from "../fs/replacement.ts";
 import { displayPathFor } from "../native-path.ts";
 import {
@@ -147,14 +149,6 @@ function preparedEntry(plan: PlannedMutation): ReadonlyPlannedNewFile {
   }
   return { ...create, move: { entry: plan.movePlan.entry, snapshot: plan.snapshot } };
 }
-async function resolveMoveDestination(
-  moveTo: string,
-  cwd: string,
-  index: number,
-): Promise<QueueTarget> {
-  const inputPath = resolveInputPath(moveTo, cwd);
-  return { inputPath, ...(await entryMutationQueueKeys(inputPath)), index };
-}
 function formatFailures(
   failures: readonly ContentFailure[],
   omittedIndices: readonly number[],
@@ -278,24 +272,35 @@ class EditingBatch {
     }
     return this.receipts.failure(`files[${index}]: ${reason} No changes were written.`);
   }
-  private async resolveFile(file: MutationInput, index: number): Promise<ResolvedMutation> {
-    const inputPath = resolveInputPath(file.path, this.options.cwd);
+  private async resolveTarget(
+    path: string,
+    index: number,
+    queueKeys: typeof mutationQueueKeys,
+  ): Promise<QueueTarget> {
+    let inputPath = path;
     try {
-      const sourceKeys = isEntryMutation(file)
-        ? entryMutationQueueKeys(inputPath)
-        : mutationQueueKeys(inputPath);
-      const moveTo = file.kind === "patch" ? file.patch.moveTo : undefined;
-      if (moveTo === undefined) {
-        return { file, inputPath, ...(await sourceKeys), index };
-      }
-      const [keys, destination] = await Promise.all([
-        sourceKeys,
-        resolveMoveDestination(moveTo, this.options.cwd, index),
-      ]);
-      return { file, inputPath, ...keys, index, destination };
+      inputPath = resolveInputPath(path, this.options.cwd);
+      validateText(inputPath, "path");
+      return { inputPath, ...(await queueKeys(inputPath)), index };
     } catch (error) {
       throw this.resolutionFailure(error, inputPath, index);
     }
+  }
+  private async resolveFile(file: MutationInput, index: number): Promise<ResolvedMutation> {
+    const source = this.resolveTarget(
+      file.path,
+      index,
+      isEntryMutation(file) ? entryMutationQueueKeys : mutationQueueKeys,
+    );
+    const moveTo = file.kind === "patch" ? file.patch.moveTo : undefined;
+    if (moveTo === undefined) {
+      return { file, ...(await source) };
+    }
+    const [target, destination] = await Promise.all([
+      source,
+      this.resolveTarget(moveTo, index, entryMutationQueueKeys),
+    ]);
+    return { file, ...target, destination };
   }
   private async resolveFiles(): Promise<ResolvedBatch> {
     const resolved = await Promise.all(
@@ -316,7 +321,7 @@ class EditingBatch {
         async () => {
           // An earlier move may have introduced aliases; refresh while reservations remain held.
           this.resolved = await this.resolveFiles();
-          return this.resolved.targets.flatMap((item) => item.queueKeys);
+          return this.resolved.targets;
         },
         this.options.signal,
       ),
@@ -373,10 +378,10 @@ class EditingBatch {
   ): ContentFailure | undefined {
     const { item, bytesBefore } = outcome;
     try {
-      throwIfAborted(this.options.signal);
       if (bytesBefore !== undefined) {
         this.receipts.sourceSize(item.index, bytesBefore);
       }
+      throwIfAborted(this.options.signal);
       if ("error" in outcome) {
         throw outcome.error;
       }
@@ -413,14 +418,21 @@ class EditingBatch {
         }
       }
     } catch (error) {
-      if (contentFailures.length === 0 && omittedFailureIndices.length === 0) {
-        throw error;
-      }
-      throw this.receipts.failure(
-        `${errorMessage(error)}\n\nEarlier planning failures (not attempted):\n\n${formatFailures(contentFailures, omittedFailureIndices, false)}`,
-      );
+      return this.rethrowWithPlanningFailures(error, contentFailures, omittedFailureIndices);
     }
     return { plans, contentFailures, omittedFailureIndices };
+  }
+  private rethrowWithPlanningFailures(
+    error: unknown,
+    failures: readonly ContentFailure[],
+    omittedIndices: readonly number[],
+  ): never {
+    if (failures.length === 0 && omittedIndices.length === 0) {
+      throw outcomeError(error);
+    }
+    throw this.receipts.failure(
+      `${errorMessage(error)}\n\nEarlier planning failures (not attempted):\n\n${formatFailures(failures, omittedIndices, false)}`,
+    );
   }
   /** Identical pairs are skipped beside an edit that changes a file, never on their own. */
   private assertSomeEditChanges(plans: ReadonlyMap<number, PlannedEntry>): void {
@@ -522,10 +534,9 @@ class EditingBatch {
     indices: readonly number[],
   ): Promise<void> {
     const spellings = new Map<string, { readonly path: string; readonly index: number }>();
-    for (const index of indices) {
-      const create = required(plannedCreate(required(plans.get(index)).plan));
-      let cumulative = create.ancestorPath;
-      for (const part of create.missingDirectories) {
+    const checkPrefixes = async (ancestor: string, parts: readonly string[], index: number) => {
+      let cumulative = ancestor;
+      for (const part of parts) {
         cumulative = join(cumulative, part);
         const normalized = await normalizeLockKey(cumulative);
         const prior = spellings.get(normalized);
@@ -533,13 +544,21 @@ class EditingBatch {
           if (prior.path === cumulative) {
             continue;
           }
-          const conflicts = [prior.index, index];
+          const conflicts = prior.index === index ? [index] : [prior.index, index];
           this.receipts.fail(conflicts);
           throw this.receipts.failure(
             `files[${conflicts.join(", ")}] use alias spellings for one missing directory. Use one consistent path spelling so the batch can publish it safely.`,
           );
         }
         spellings.set(normalized, { path: cumulative, index });
+      }
+    };
+    for (const index of indices) {
+      const create = required(plannedCreate(required(plans.get(index)).plan));
+      await checkPrefixes(create.ancestorPath, create.missingDirectories, index);
+      const root = join(create.ancestorPath, required(create.missingDirectories[0]));
+      for (const directory of stagedTraversalDirectories(create)) {
+        await checkPrefixes(root, directory.split(sep), index);
       }
     }
   }
@@ -618,12 +637,13 @@ class EditingBatch {
       });
     }
     const outcome = await pending;
-    this.replacements.delete(index);
     if ("error" in outcome) {
+      this.replacements.delete(index);
       throw outcome.error;
     }
     throwIfAborted(signal);
     this.publicationStarted = true;
+    this.replacements.delete(index);
     return outcome.prepared.publish();
   }
   private async flushParents(): Promise<void> {
@@ -667,8 +687,8 @@ class EditingBatch {
         `Publishing ${names} (${this.receipts.completedCount()}/${plans.size} files complete).`,
       );
       const warnings = await this.publishNext(plans, index, prepared);
-      this.receipts.warnings(required(group[0]), warnings);
       for (const item of group) {
+        this.receipts.warnings(item, warnings);
         this.receipts.complete(item, toReceiptPlan(required(plans.get(item)).plan));
       }
       this.reportProgress(`Completed ${this.receipts.completedCount()}/${plans.size}: ${names}.`);
@@ -708,12 +728,15 @@ class EditingBatch {
     }
     return failures;
   }
-  private async publish(plans: ReadonlyMap<number, PlannedEntry>): Promise<void> {
+  private async publish(
+    plans: ReadonlyMap<number, PlannedEntry>,
+    groups: readonly CreateGroup[],
+  ): Promise<void> {
     const prepared = new Map<string, PreparedGroup>();
     let failure: BatchPublicationError | undefined;
     let publication: FailedPublication | undefined;
     try {
-      for (const group of await this.groupCreates(plans)) {
+      for (const group of groups) {
         prepared.set(group.root, await this.prepareGroup(plans, group.indices));
       }
       publication = await this.publishFiles(plans, prepared);
@@ -758,19 +781,23 @@ class EditingBatch {
     if (totalContentFailures === 0) {
       this.assertSomeEditChanges(plans);
     }
-    await this.assertLinksRetained(plans);
-    await this.assertTraversalDisjoint(plans);
     const hasMutatingPlan = [...plans.values()].some(({ plan }) => plan.operation !== "no_change");
+    let groups: readonly CreateGroup[];
+    try {
+      await this.assertLinksRetained(plans);
+      await this.assertTraversalDisjoint(plans);
+      groups = hasMutatingPlan ? await this.groupCreates(plans) : [];
+    } catch (error) {
+      return this.rethrowWithPlanningFailures(error, contentFailures, omittedFailureIndices);
+    }
     if (totalContentFailures > 0) {
       if (this.options.preview || !hasMutatingPlan) {
         throw this.receipts.failure(formatFailures(contentFailures, omittedFailureIndices, true));
       }
       try {
-        await this.publish(plans);
+        await this.publish(plans, groups);
       } catch (error) {
-        throw this.receipts.failure(
-          `${errorMessage(error)}\n\nEarlier planning failures (not attempted):\n\n${formatFailures(contentFailures, omittedFailureIndices, false)}`,
-        );
+        return this.rethrowWithPlanningFailures(error, contentFailures, omittedFailureIndices);
       }
       throw this.receipts.failure(
         formatPartialPlanningError(
@@ -782,10 +809,8 @@ class EditingBatch {
         ),
       );
     }
-    if (this.options.preview) {
-      await this.groupCreates(plans);
-    } else {
-      await this.publish(plans);
+    if (!this.options.preview) {
+      await this.publish(plans, groups);
     }
     return describeBatch(this.receipts.snapshot(), this.options.cwd);
   }
@@ -800,7 +825,7 @@ export async function executeFileBatch(
       validateBatch(files);
       const batch = new EditingBatch(files, options);
       return batch.register();
-    });
+    }, options.signal);
   } catch (error) {
     return failedExecution(
       error,

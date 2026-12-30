@@ -350,7 +350,7 @@ export function previewRequested(value: unknown): boolean {
   return normalizePreview(value) === true;
 }
 
-function preparePreview(
+export function preparePreview(
   args: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> & { preview?: boolean | null } {
   const { preview, ...fields } = args;
@@ -554,11 +554,15 @@ function extractSubjectTarget(
       preview: previewRequested(normalized.preview),
     };
   }
-  if (!isRecord(args) || !Array.isArray(args.files)) {
+  if (!isRecord(args)) {
+    return undefined;
+  }
+  const files = normalizeStructuredArray(args.files, isRecord);
+  if (files === undefined) {
     return undefined;
   }
   const paths: string[] = [];
-  for (const file of args.files) {
+  for (const file of files) {
     if (!isRecord(file) || typeof file.path !== "string") {
       return undefined;
     }
@@ -692,10 +696,14 @@ function formatPreviewDiff(
   if (prefix.text.length === 0) {
     return undefined;
   }
-  const preview =
-    options?.truncatePreview === undefined
-      ? truncatePreviewHead(prefix.text, DEFAULT_MAX_PREVIEW_LINES, maxBytes)
-      : options.truncatePreview(prefix.text);
+  let preview: PreviewTruncationResult;
+  if (options?.truncatePreview === undefined) {
+    preview = truncatePreviewHead(prefix.text, DEFAULT_MAX_PREVIEW_LINES, maxBytes);
+  } else {
+    const custom = options.truncatePreview(prefix.text);
+    const bounded = truncatePreviewHead(custom.content, DEFAULT_MAX_PREVIEW_LINES, maxBytes);
+    preview = { content: bounded.content, truncated: custom.truncated || bounded.truncated };
+  }
   const contentTruncated = preview.truncated || prefix.clipped;
   return {
     text: preview.content + (contentTruncated ? PREVIEW_TRUNCATION_FOOTER : ""),
@@ -750,8 +758,11 @@ function nestedErrorSummary(details: ReadonlyApplyEditsBatchDetails): string {
       ? []
       : [`files[${index}] ${file.status}`],
   );
-  const outcome = verified > 0 || applied > 0 ? "Editing partially failed" : "Editing failed";
   const status = attention.length > 0 ? ` ${attention.join("; ")}.` : "";
+  if (details.preview === true && verified === 0 && applied === 0) {
+    return `Preview failed.${status} No files written. Inspect error before retrying.`;
+  }
+  const outcome = verified > 0 || applied > 0 ? "Editing partially failed" : "Editing failed";
   return `${outcome} (${verified} verified committed path${verified === 1 ? "" : "s"}).${status} Inspect error before retrying.`;
 }
 

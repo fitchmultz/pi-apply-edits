@@ -1,8 +1,13 @@
 import { constants, type BigIntStats } from "node:fs";
 import { open } from "node:fs/promises";
 import type { ReadonlyEntrySnapshot, ReadonlyFileSnapshot } from "./contracts.ts";
-import { PrivateEntryChangedError } from "./errors.ts";
-import { sameIdentity, samePreservedMetadata, sameSnapshotStats } from "./observation.ts";
+import { isCode, PrivateEntryChangedError } from "./errors.ts";
+import {
+  lstatIfExists,
+  sameIdentity,
+  samePreservedMetadata,
+  sameSnapshotStats,
+} from "./observation.ts";
 import { assertNoLinuxCapabilities, clonePrivateFile, type PrivateCopyTarget } from "./platform.ts";
 import {
   androidMetadataForSnapshot,
@@ -61,7 +66,18 @@ export async function preparePrivateCopy(
     androidMetadataForSnapshot(snapshot),
     true,
   );
-  const handle = await open(target.path, constants.O_RDWR | constants.O_NOFOLLOW);
+  const handle = await open(target.path, constants.O_RDWR | constants.O_NOFOLLOW).catch(
+    async (error: unknown) => {
+      if (["ELOOP", "ENOENT", "EISDIR", "ENOTDIR"].some((code) => isCode(error, code))) {
+        throw new PrivateEntryChangedError(messages.identity, { cause: error });
+      }
+      const current = await lstatIfExists(target.path).catch(() => undefined);
+      if (!current || !sameIdentity(created, current)) {
+        throw new PrivateEntryChangedError(messages.identity, { cause: error });
+      }
+      throw error;
+    },
+  );
   try {
     const cloned = await handle.stat({ bigint: true });
     if (!sameIdentity(created, cloned)) {

@@ -17,6 +17,7 @@ export type BoundedPatch = Pick<
 
 export interface DiffInput {
   readonly path: string;
+  readonly newPath?: string;
   readonly oldText: string;
   readonly newText: string;
 }
@@ -55,8 +56,65 @@ function computeBoundedDiff(input: DiffInput, bytes: number): BoundedPatch {
   return computeDiff(input);
 }
 
-export function computeDiff({ path, oldText, newText }: DiffInput): BoundedPatch {
-  const patch = structuredPatch(path, path, oldText, newText, undefined, undefined, PATCH_OPTIONS);
+function countDiffTokens(text: string): {
+  readonly counts: Map<string, number>;
+  readonly total: number;
+} {
+  const counts = new Map<string, number>();
+  let total = 0;
+  let start = 0;
+  while (start < text.length) {
+    const nl = text.indexOf("\n", start);
+    const end = nl === -1 ? text.length : nl + 1;
+    const token = text.slice(start, end);
+    counts.set(token, (counts.get(token) ?? 0) + 1);
+    total++;
+    start = end;
+  }
+  return { counts, total };
+}
+
+/** Exact O(N) multiset lower bound on Myers edit distance for `diffLines` tokenization. */
+function exceedsMaxEditLength(oldText: string, newText: string): boolean {
+  if (countTextLines(oldText) + countTextLines(newText) <= PATCH_OPTIONS.maxEditLength) {
+    return false;
+  }
+  const { counts, total } = countDiffTokens(oldText);
+  let remainingOld = total;
+  let unmatchedNew = 0;
+  let start = 0;
+  while (start < newText.length) {
+    const nl = newText.indexOf("\n", start);
+    const end = nl === -1 ? newText.length : nl + 1;
+    const token = newText.slice(start, end);
+    const count = counts.get(token);
+    if (count !== undefined && count > 0) {
+      counts.set(token, count - 1);
+      remainingOld--;
+    } else {
+      unmatchedNew++;
+      if (unmatchedNew > PATCH_OPTIONS.maxEditLength) {
+        return true;
+      }
+    }
+    start = end;
+  }
+  return remainingOld + unmatchedNew > PATCH_OPTIONS.maxEditLength;
+}
+
+export function computeDiff({ path, newPath, oldText, newText }: DiffInput): BoundedPatch {
+  if (exceedsMaxEditLength(oldText, newText)) {
+    return OMITTED_DIFF;
+  }
+  const patch = structuredPatch(
+    path,
+    newPath ?? path,
+    oldText,
+    newText,
+    undefined,
+    undefined,
+    PATCH_OPTIONS,
+  );
   if (patch === undefined) {
     return OMITTED_DIFF;
   }

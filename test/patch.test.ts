@@ -3,10 +3,25 @@ import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/pro
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
+import { pathToFileURL } from "node:url";
 import { applyPatchToFiles, resolveInputPath } from "../src/apply-edits.ts";
+import { FUZZY_CONTENT_LINES } from "../src/editing/contracts.ts";
 import { normalizeTypography } from "../src/editing/text.ts";
 import { applyPatchUpdate, bindPatchPaths, parsePatch, type PatchOperation } from "../src/patch.ts";
-import { readPatch } from "../src/patch/parser.ts";
+import { PatchMatcher, type MatchScope } from "../src/patch/matching.ts";
+import {
+  displayRelativePath,
+  readPatch,
+  resolvePatchPath,
+  windowsRootLength,
+} from "../src/patch/parser.ts";
+import {
+  SequencePlanner,
+  type PlannedContextStep,
+  type PlannedStep,
+  type SequenceHost,
+} from "../src/patch/sequence.ts";
+import { splitLines, type SourceLine } from "../src/patch/source.ts";
 
 const wrap = (body: string) => `*** Begin Patch\n${body}\n*** End Patch`;
 function update(body: string): Extract<PatchOperation, { kind: "update" }> {
@@ -248,6 +263,21 @@ nodeTest("body parse failures name the offending line", () => {
   );
 });
 
+nodeTest("malformed move destinations are reported at their own header", () => {
+  for (const header of ["*** Move to:", "*** Move to: "]) {
+    assert.throws(
+      () => parsePatch(wrap(`*** Update File: f\n${header}\n-old\n+new`)),
+      /Invalid patch at line 3: path must be non-empty/,
+    );
+  }
+  for (const header of ["*** Move to:g", "*** Move to:\tg"]) {
+    assert.throws(
+      () => parsePatch(wrap(`*** Update File: f\n${header}\n-old\n+new`)),
+      /Invalid patch at line 3: '\*\*\* Move to:' must be followed by a space and destination path/,
+    );
+  }
+});
+
 nodeTest("reports patch boundary failures with line numbers and offending text", () => {
   assert.throws(
     () => parsePatch(""),
@@ -277,6 +307,17 @@ nodeTest("reports patch boundary failures with line numbers and offending text",
     () => parsePatch(wrap("*** Delete File: f") + "\n\n"),
     /Invalid patch at line 4: unexpected content after earlier '\*\*\* End Patch': found ""/,
   );
+});
+
+nodeTest("patch boundary errors quote a bounded UTF-8 excerpt of the offending line", () => {
+  const line = "x" + "🧭".repeat(125_000);
+  const excerpt = "x" + "🧭".repeat(63) + "...";
+  assert.throws(() => parsePatch(line), {
+    message: `Invalid patch at line 1: expected '*** Begin Patch', found ${JSON.stringify(excerpt)}`,
+  });
+  assert.throws(() => parsePatch(`${wrap("*** Delete File: f")}\n${line}`), {
+    message: `Invalid patch at line 4: unexpected content after earlier '*** End Patch': found ${JSON.stringify(excerpt)}`,
+  });
 });
 
 nodeTest("rejects misplaced structural markers with the offending line", () => {
@@ -361,6 +402,49 @@ nodeTest("binds original UTF-16 header spans only, expanding leading ~/", () => 
   assert.throws(() => bindPatchPaths(input, "/bad\0"), /NUL/);
 });
 
+nodeTest("binding validates every resolver result before caching a patch", () => {
+  const cwd = resolve("/tmp", "bind");
+  const input = wrap("*** Update File: source\n*** Move to: destination");
+  for (const [invalid, expected] of [
+    ["a\0b", /Patch path cannot contain NUL bytes/],
+    ["\ud800", /Patch path must contain valid Unicode text/],
+    ["\udc00", /Patch path must contain valid Unicode text/],
+    ["", /Patch path must be non-empty/],
+    ["a\nb", /Patch path contains a line break/],
+  ] as const) {
+    assert.throws(
+      () => bindPatchPaths(input, cwd, (path) => (path === "destination" ? invalid : path)),
+      expected,
+    );
+  }
+  const nonStringResolver = new Proxy((path: string) => path, { apply: () => false });
+  assert.throws(() => bindPatchPaths(input, cwd, nonStringResolver), /Patch path must be a string/);
+  const url = pathToFileURL(join(cwd, "a\0b")).href;
+  assert.throws(
+    () => bindPatchPaths(wrap(`*** Delete File: ${url}`), cwd, resolveInputPath),
+    /Patch path cannot contain NUL bytes/,
+  );
+  assert.deepEqual(readPatch(input), parsePatch(input));
+});
+
+nodeTest(
+  "repeated raw paths bind positionally even when the resolver returns different paths",
+  () => {
+    const input = wrap(
+      "*** Update File: same\n*** Move to: same\n@@\n-old\n+new\n*** Delete File: same\n*** Add File: same\n+x",
+    );
+    const destinations = ["/first 🧭", "same", "/third", "/first 🧭"];
+    const bound = bindPatchPaths(input, "/workspace", () => destinations.shift() ?? assert.fail());
+    assert.equal(
+      bound,
+      wrap(
+        "*** Update File: /first 🧭\n*** Move to: same\n@@\n-old\n+new\n*** Delete File: /third\n*** Add File: /first 🧭\n+x",
+      ),
+    );
+    assert.deepEqual(readPatch(bound), parsePatch(bound));
+  },
+);
+
 nodeTest("binding relative patch paths rejects line breaks in the working directory", () => {
   const input = wrap("*** Add File: rel\n+content");
   const absolute = wrap(`*** Delete File: ${resolve("/tmp", "existing")}`);
@@ -368,6 +452,89 @@ nodeTest("binding relative patch paths rejects line breaks in the working direct
     const cwd = `${resolve("/tmp", "safe")}${ending}*** Delete File: ${resolve("/tmp", "important")}`;
     assert.throws(() => bindPatchPaths(input, cwd), /line break/);
     assert.equal(bindPatchPaths(absolute, cwd), absolute);
+  }
+});
+
+nodeTest("display paths keep root and home syntax distinct when stripping the cwd", () => {
+  for (const [path, cwd, windows, expected] of [
+    ["/notes", "", false, "/notes"],
+    ["C:/notes", "C:", true, "C:/notes"],
+    ["C:", "C:/", true, "C:"],
+    ["C:/", "C:\\\\", true, "."],
+    ["/work", "/work///", false, "."],
+    ["/work///", "/work/", false, "."],
+    ["c:\\Work", "C:/work\\\\", true, "."],
+    ["\\\\SERVER\\share", "\\\\server\\Share\\", true, "."],
+    ["//SERVER/SHARE/Work", "\\\\server\\share\\work\\", true, "."],
+    ["//host/share", "/", false, "//host/share"],
+    ["//", "/", false, "//"],
+    ["//foo", "//", false, "foo"],
+    ["//", "//", false, "."],
+    ["/foo", "//", false, "/foo"],
+    ["\\foo", "\\\\", true, "\\foo"],
+    ["\\", "\\\\", true, "\\"],
+    ["/foo", "///", false, "foo"],
+    ["/", "/", false, "."],
+    ["/workbench/a", "/work", false, "/workbench/a"],
+    ["/work///notes", "/work//", false, "notes"],
+    ["/work///~/notes", "/work", false, "./~/notes"],
+    ["/work///~\\notes", "/work", false, "~\\notes"],
+    ["C:/work/\\\\~\\notes", "c:\\work", true, ".\\~\\notes"],
+    ["C:/work/\\\\~/notes", "c:\\work", true, "./~/notes"],
+  ] as const) {
+    assert.equal(displayRelativePath(path, cwd, windows), expected, JSON.stringify({ path, cwd }));
+  }
+});
+
+nodeTest("recognizes extended UNC roots and leaves drive-relative paths on their own drive", () => {
+  for (const [root, end] of [
+    ["\\\\?\\UNC\\server\\share", "\\"],
+    ["//?/uNc/server/share", "/"],
+    ["\\\\?\\uNc/server\\share", "/"],
+    ["\\\\server\\share", "\\"],
+    ["C:", "\\"],
+  ] as const) {
+    const prefix = root + end;
+    assert.equal(windowsRootLength(`${prefix}dir`), prefix.length);
+  }
+  const share = "\\\\?\\UNC\\server\\share";
+  assert.equal(windowsRootLength(share), share.length);
+  for (const path of ["C:", "c:child", "D:..\\child"]) {
+    assert.equal(resolvePatchPath(path, "C:\\work"), path);
+    assert.equal(resolvePatchPath(path, share), path);
+    assert.equal(resolvePatchPath(path, "/work"), `/work/${path}`);
+  }
+  assert.equal(resolvePatchPath("D:\\child", "C:\\work"), "D:\\child");
+  assert.equal(resolvePatchPath("child", share), `${share}\\child`);
+});
+
+nodeTest("line splitting matches CRLF, CR, and LF with exact UTF-16 spans", () => {
+  for (const input of [
+    "",
+    "🧭",
+    "\r",
+    "\n",
+    "\r\n",
+    "\n\r",
+    "\r\r\n\n",
+    "\n\n",
+    "\r\r",
+    "\r\n\r\n",
+    "\na\r\n🧭\r\rb\u2028\u2029",
+    "a\nb\nc\r",
+    "a\rb\rc\n",
+  ]) {
+    const expected: SourceLine[] = [];
+    let start = 0;
+    for (const match of input.matchAll(/\r\n|\n|\r/g)) {
+      const end = match.index + match[0].length;
+      expected.push({ text: input.slice(start, match.index), ending: match[0], start, end });
+      start = end;
+    }
+    if (start < input.length) {
+      expected.push({ text: input.slice(start), ending: "", start, end: input.length });
+    }
+    assert.deepEqual(splitLines(input), expected, JSON.stringify(input));
   }
 });
 
@@ -454,7 +621,7 @@ const boilerplatePatchBlock = [
   "  configure blue channel",
   "  configure green channel",
   "  configure red channel",
-  "  configure alpha channel",
+  "  configure α channel",
   ...boilerplatePatchTail,
 ];
 
@@ -759,11 +926,11 @@ for (const fixture of [
     body: ["@@", ...boilerplatePatchBlock.map((line) => `-${line}`), "+updated"].join("\n"),
     preview: false,
     expected: [
-      /Closest match in scope \(lines 16803-16810, \d+% similar\):/,
+      /Closest match in scope \(lines 16801-16812, \d+% similar\):/,
       /configure cyan channel/,
-      /of matched lines 16801-16812/,
+      /Sampled search \(not exhaustive\)/,
     ],
-    forbidden: [/  empty/],
+    forbidden: [/  empty/, /of matched lines/],
   },
   {
     name: "large in-limit scope samples for a closest match when no anchor lines match",
@@ -1543,6 +1710,132 @@ nodeTest(
     );
   },
 );
+
+function plannedContext(
+  scope: MatchScope,
+  line: string,
+  indices: PlannedContextStep["indices"],
+): PlannedContextStep {
+  return {
+    kind: "context",
+    chunkNumber: scope.chunk,
+    delta: 1,
+    strategy: "exact",
+    includesBomAtZero: false,
+    scope,
+    normalize: (value) => value,
+    indices,
+    lines: [{ kind: "context", text: line }],
+    pinnedToAnchor: false,
+    transition: { kind: "match", primary: { pattern: [line], delta: 1 }, retry: { kind: "none" } },
+  };
+}
+
+nodeTest("backward pruning only reads suffixes that can narrow a repeated context", () => {
+  const text = "header\nprefix\nrepeat\nbridge\nfence\nrepeat\n" + "tail\n".repeat(512);
+  const lines = splitLines(text);
+  const scope: SequenceHost["scope"] = (kind, eof, chunk, start) => {
+    const precedingChars = lines[start]?.start ?? text.length;
+    return { kind, eof, chunk, start, precedingChars, scopedChars: text.length - precedingChars };
+  };
+  for (const kind of ["context", "anchor"] as const) {
+    const reads = new Uint32Array(lines.length);
+    const source = new Proxy(
+      lines.map((line) => line.text),
+      {
+        get(target, key, receiver): unknown {
+          if (typeof key === "string" && /^\d+$/u.test(key)) {
+            const index = Number(key);
+            reads[index] = (reads[index] ?? 0) + 1;
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      },
+    );
+    const planner = new SequencePlanner({
+      lineCount: lines.length,
+      matcher: new PatchMatcher(source, ""),
+      fuzzyTailStart: () => 0,
+      scope,
+    });
+    const repeated = plannedContext(scope("context", false, 3, 2), "repeat", [2, 5]);
+    const bridge = plannedContext(scope("context", false, 4, 3), "bridge", [3]);
+    const steps: PlannedStep[] = [
+      plannedContext(scope("context", false, 1, 0), "header", [0]),
+      plannedContext(scope("context", false, 2, 1), "prefix", [1]),
+      repeated,
+      kind === "context"
+        ? bridge
+        : {
+            ...bridge,
+            kind: "anchor",
+            delta: 1,
+            scope: scope("anchor", false, 4, 3),
+            primaryPattern: ["bridge"],
+            fallback: { kind: "none" },
+          },
+      plannedContext(scope("context", false, 5, 4), "fence", [4]),
+    ];
+    assert.deepEqual(planner.prune(steps), steps.with(2, { ...repeated, indices: [2] }));
+    assert.equal(reads[1], 0, "the singleton prefix needs no preimage");
+    const fenceReads = reads[4] ?? 0;
+    assert.ok(
+      fenceReads <= 2,
+      `the fence and bridge each need one scan, but read the fence ${fenceReads} times`,
+    );
+  }
+});
+
+nodeTest("backward pruning skips an infeasible exact-prefix probe without a fallback", () => {
+  const text = "repeat\nbridge\nfence\nrepeat\n" + "tail\n".repeat(FUZZY_CONTENT_LINES - 1);
+  const lines = splitLines(text);
+  const scope: SequenceHost["scope"] = (kind, eof, chunk, start) => {
+    const precedingChars = lines[start]?.start ?? text.length;
+    return { kind, eof, chunk, start, precedingChars, scopedChars: text.length - precedingChars };
+  };
+  let prefixProbes = 0;
+  const planner = new SequencePlanner({
+    lineCount: lines.length,
+    matcher: new PatchMatcher(
+      lines.map((line) => line.text),
+      "",
+    ),
+    fuzzyTailStart: () => lines.length - FUZZY_CONTENT_LINES,
+    scope: (kind, eof, chunk, start) => {
+      if (kind === "context" && chunk === 2 && start === 2) {
+        prefixProbes++;
+      }
+      return scope(kind, eof, chunk, start);
+    },
+  });
+  const repeated = plannedContext(scope("context", false, 1, 0), "repeat", [0, 3]);
+  const pinnedInsertion: PlannedContextStep = {
+    ...plannedContext(scope("context", false, 2, 2), "", [2]),
+    delta: 0,
+    pinnedToAnchor: true,
+    lines: [{ kind: "add", text: "inserted" }],
+    transition: {
+      kind: "match",
+      primary: { pattern: [""], delta: 1 },
+      retry: { kind: "empty-addition", placement: "pinned" },
+    },
+  };
+  const steps: PlannedStep[] = [
+    repeated,
+    {
+      ...plannedContext(scope("anchor", false, 2, 1), "bridge", [1]),
+      kind: "anchor",
+      delta: 1,
+      primaryPattern: ["bridge"],
+      fallback: { kind: "none" },
+    },
+    pinnedInsertion,
+    plannedContext(scope("context", false, 3, 2), "fence", [2]),
+  ];
+  assert.deepEqual(planner.prune(steps), steps.with(0, { ...repeated, indices: [0] }));
+  // The fallback can insert before the fence, but consuming an old line would pass it.
+  assert.equal(prefixProbes, 1, "only the fallback-capable preimage needs the exact-prefix probe");
+});
 
 nodeTest("reports multiple failing chunks in one file together instead of one per retry", () => {
   const source = "alpha\ndup\nbeta\ndup\ngamma\nother\ndelta\nother\n";

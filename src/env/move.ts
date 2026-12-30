@@ -61,7 +61,7 @@ async function verifyMoveRespelling(
   }
   const destinationName = envBaseName(plan.canonicalDestination, plan.destinationWindows);
   const directory = envParentDir(plan.canonicalDestination, plan.destinationWindows);
-  const listed = await listDestination(env, directory, context, plan);
+  const listed = await listDestination(env, directory, createCleanupContext(context), plan);
   if (!listed.ok) {
     throw moveVerificationFailure(
       plan,
@@ -74,8 +74,13 @@ async function verifyMoveRespelling(
   const foldedName = foldName(destinationName);
   const kept = listed.value.find((item) => foldName(item.name) === foldedName);
   if (kept !== undefined) {
-    const separator = plan.destinationWindows ? "\\" : "/";
-    const keptPath = `${directory}${directory.endsWith(separator) ? "" : separator}${kept.name}`;
+    const endsWithSep =
+      directory.endsWith("/") || (plan.destinationWindows && directory.endsWith("\\"));
+    const separator =
+      plan.destinationWindows && (directory.includes("\\") || !directory.includes("/"))
+        ? "\\"
+        : "/";
+    const keptPath = `${directory}${endsWithSep ? "" : separator}${kept.name}`;
     throw new PublicationError(
       `The filesystem kept the name ${keptPath}; it cannot change only the spelling of a name.${edited ? " The content change was published under the original name." : " No changes were written."}`,
       edited ? [plan.canonicalTarget] : [],
@@ -88,11 +93,35 @@ async function verifyMoveRespelling(
   );
 }
 
+async function assertOriginalRespellingNameIntact(
+  env: EnvExecutionEnv,
+  plan: MovePlan,
+  cleanup: EnvContext,
+): Promise<void> {
+  const originalName = envBaseName(plan.canonicalTarget, plan.windows);
+  if (env.listDir === undefined) {
+    throw new Error(
+      `Cannot verify whether original name ${originalName} is still present because listDir is unavailable`,
+    );
+  }
+  const directory = envParentDir(plan.canonicalTarget, plan.windows);
+  const listed = await listDestination(env, directory, cleanup, plan);
+  if (!listed.ok) {
+    throw new Error(
+      `Original name ${originalName} could not be verified: ${listed.error.message}`,
+      { cause: listed.error },
+    );
+  }
+  if (!listed.value.some((item) => item.name === originalName)) {
+    throw new Error(`Original name ${originalName} is no longer present in ${directory}`);
+  }
+}
+
 async function restoreMoveSource(
   ops: MoveCommitOperations,
   plan: MovePlan,
   original: Uint8Array,
-  attemptedRename: boolean,
+  renameUncertain: boolean,
   written: boolean,
   error: unknown,
 ): Promise<never> {
@@ -100,6 +129,9 @@ async function restoreMoveSource(
   // Mandatory cleanup must not inherit cancellation from the failed operation.
   const cleanup = createCleanupContext(context);
   try {
+    if (plan.respelling && renameUncertain) {
+      await assertOriginalRespellingNameIntact(env, plan, cleanup);
+    }
     const current = await ops.readMoveSourceAfterWrite(plan, cleanup);
     if (!bytesEqual(current, original)) {
       if (!written || !bytesEqual(current, plan.nextBytes)) {
@@ -118,7 +150,7 @@ async function restoreMoveSource(
     throw new PublicationError(
       `${errorMessage(error)} Failed to restore ${plan.displayPath}: ${errorMessage(rollback)}`,
       [],
-      attemptedRename ? [plan.canonicalTarget, plan.canonicalDestination] : [plan.canonicalTarget],
+      renameUncertain ? [plan.canonicalTarget, plan.canonicalDestination] : [plan.canonicalTarget],
       rollback,
     );
   }
@@ -208,7 +240,7 @@ export async function commitMove(
   const original = plan.snapshot?.bytes;
   const edited = original !== undefined && !bytesEqual(original, plan.nextBytes);
   const movedPaths = [plan.canonicalTarget, plan.canonicalDestination];
-  let attemptedRename = false;
+  let renameUncertain = false;
   let renameSucceeded = false;
   let canRestore = false;
   let createdDirectories: readonly string[] = [];
@@ -226,13 +258,16 @@ export async function commitMove(
       canRestore = true;
     }
     await ops.assertMoveDestinationAbsent(plan);
-    attemptedRename = true;
+    renameUncertain = true;
     const renamed = await renameMoveSource(env, plan, edited, movedPaths, context);
     if (!renamed.ok) {
+      if (isDefinitePreWriteError(renamed.error.code)) {
+        renameUncertain = false;
+      }
       throw new PublicationError(
         `Failed to move ${plan.displayPath} to ${plan.destinationDisplayPath}: ${renamed.error.message}`,
         [],
-        isDefinitePreWriteError(renamed.error.code) ? [] : movedPaths,
+        renameUncertain ? movedPaths : [],
         renamed.error,
       );
     }
@@ -244,7 +279,7 @@ export async function commitMove(
     let failure: unknown = error;
     if (edited && canRestore && !renameSucceeded) {
       try {
-        await restoreMoveSource(ops, plan, original, attemptedRename, true, error);
+        await restoreMoveSource(ops, plan, original, renameUncertain, true, error);
       } catch (restoreError) {
         failure = restoreError;
       }

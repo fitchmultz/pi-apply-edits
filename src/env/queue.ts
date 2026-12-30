@@ -1,4 +1,5 @@
-import { resolveCanonicalEnvPath, resolveEnvAbsolutePath } from "./paths.ts";
+import { inspectEntryInfo } from "./fs-io.ts";
+import { resolveCanonicalEnvPath, resolveEnvAbsolutePath, type EnvTarget } from "./paths.ts";
 import {
   createAbortError,
   createDefaultEnvContext,
@@ -96,6 +97,17 @@ function ensureLockFrame(context: EnvContext): {
 
 function revokeFrame(frame: LockFrame): void {
   frame.active = false;
+}
+
+async function drainFrameClaims(frame: LockFrame, envId: string): Promise<void> {
+  for (;;) {
+    const claims = frame.claims.get(envId);
+    if (claims === undefined || claims.size === 0) {
+      frame.claims.delete(envId);
+      return;
+    }
+    await Promise.allSettled(claims.values());
+  }
 }
 
 function claimScopeFor(frame: LockFrame, envId: string): Map<LockKey, Promise<void>> {
@@ -241,11 +253,12 @@ function planLockKeys(frame: LockFrame, envId: string, ordered: readonly LockKey
   const targetsByFrame = new Map<LockFrame, ClaimTarget>();
   for (const key of ordered) {
     const owner = owners?.get(key);
-    if (owner === undefined || !owner.active) {
+    const holder = nearestAncestorClaimFrame(frame, envId, key);
+    const targetFrame = holder ?? (owner?.active === true ? owner : undefined);
+    if (targetFrame === undefined) {
       freshKeys.push(key);
       continue;
     }
-    const targetFrame = nearestAncestorClaimFrame(frame, envId, key) ?? owner;
     let target = targetsByFrame.get(targetFrame);
     if (target === undefined) {
       target = { frame: targetFrame, map: claimScopeFor(targetFrame, envId), keys: [] };
@@ -330,6 +343,7 @@ async function withEnvMutationLocks<T>(
   needsCreateLock: boolean,
   fn: (contended: boolean) => Promise<T>,
   context?: EnvContext,
+  shouldRetainFrame?: (value: T) => boolean,
 ): Promise<T> {
   const signal = context?.abortSignal;
   throwIfEnvAborted(signal);
@@ -379,13 +393,26 @@ async function withEnvMutationLocks<T>(
     freshKeys.length === 0 ? () => undefined : addOwnedKeys(frame, env.id, freshKeys);
   const untrackClaims =
     claimedKeys.length === 0 ? () => undefined : addHeldClaims(frame, env.id, claimedKeys);
+  let retainFrame = false;
   try {
     throwIfEnvAborted(signal);
-    return await fn(waited);
+    const result = await fn(waited);
+    retainFrame = shouldRetainFrame?.(result) === true;
+    return result;
   } finally {
+    const wasActive = frame.active;
+    // Close the frame synchronously before draining so no new child claims can attach while yielding.
+    frame.active = false;
     untrackOwned();
     untrackClaims();
-    cleanup();
+    try {
+      await drainFrameClaims(frame, env.id);
+    } finally {
+      cleanup();
+      if (retainFrame && wasActive) {
+        frame.active = true;
+      }
+    }
   }
 }
 
@@ -430,7 +457,23 @@ async function resolvePathKeys(
   for (const rawPath of paths) {
     throwIfEnvAborted(context.abortSignal);
     const absolutePath = await resolveEnvAbsolutePath(env, rawPath, context);
-    const target = await resolveCanonicalEnvPath(env, absolutePath, context, cache);
+    let target: EnvTarget;
+    try {
+      target = await resolveCanonicalEnvPath(env, absolutePath, context, cache);
+    } catch (error) {
+      throwIfEnvAborted(context.abortSignal);
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      if (code === "aborted") {
+        throw error;
+      }
+      const info = await inspectEntryInfo(env, absolutePath, absolutePath, context).catch(
+        () => undefined,
+      );
+      if (info?.kind !== "symlink") {
+        throw error;
+      }
+      target = await resolveCanonicalEnvPath(env, absolutePath, context, cache, { entry: true });
+    }
     needsCreateLock ||= target.needsCreateLock;
     pathKeys.push(target.targetKey);
   }
@@ -478,6 +521,7 @@ export async function withEnvRefreshedLocks<TEnv extends EnvExecutionEnv, TState
         plan.needsCreateLock,
         (contended) => execute(contended, hostFileMutationQueues),
         scopedContext,
+        (result) => result.refreshed,
       );
       if (!outcome.refreshed) {
         return outcome.value;
@@ -489,6 +533,7 @@ export async function withEnvRefreshedLocks<TEnv extends EnvExecutionEnv, TState
     );
   } finally {
     revokeFrame(frame);
+    await drainFrameClaims(frame, env.id);
   }
 }
 
@@ -505,12 +550,11 @@ export async function withEnvMutationQueue<T>(
   fn: (context: EnvContext) => Promise<T>,
   context?: EnvContext,
 ): Promise<T> {
-  const cache = new Map<string, boolean>();
   return withEnvRefreshedLocks(
     env,
     async (scopedContext) => ({
       state: undefined,
-      ...(await resolvePathKeys(env, paths, scopedContext, cache)),
+      ...(await resolvePathKeys(env, paths, scopedContext, new Map<string, boolean>())),
     }),
     async (_state, scopedContext) => fn(scopedContext),
     context ?? createDefaultEnvContext(),

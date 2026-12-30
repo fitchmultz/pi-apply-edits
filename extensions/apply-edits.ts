@@ -112,6 +112,26 @@ export default function editingExtension(pi: ExtensionAPI): void {
       ];
     }
   });
+  pi.on("tool_call", (event) => {
+    const isWriter = event.toolName === "edit" || event.toolName === "write";
+    const catalog =
+      isWriter &&
+      maySupportExistingFileReplacement() &&
+      !keepBuiltins(pi) &&
+      writerReplacement?.isRestored() !== true
+        ? pi.getAllTools()
+        : undefined;
+    const block =
+      catalog !== undefined &&
+      pi.getActiveTools().some((name) => ownsTool(name, catalog)) &&
+      replaceableWriterNames(catalog).has(event.toolName);
+    return block
+      ? {
+          block: true,
+          reason: `Use the active Apply Edits tools instead of Pi's built-in ${event.toolName}.`,
+        }
+      : undefined;
+  });
   pi.on("session_before_compact", (event) => {
     for (const message of [
       ...event.preparation.messagesToSummarize,
@@ -167,12 +187,16 @@ interface EntryRecorder {
   readonly appendEntry?: (customType: string, data?: unknown) => void;
 }
 
-function recordSuppressedWriters(pi: EntryRecorder, names: readonly string[]): void {
+function recordSuppressedWriters(pi: EntryRecorder, names: readonly string[]): boolean {
   try {
-    pi.appendEntry?.(SUPPRESSED_WRITERS_ENTRY, { names });
+    if (pi.appendEntry !== undefined) {
+      pi.appendEntry(SUPPRESSED_WRITERS_ENTRY, { names });
+      return true;
+    }
   } catch {
     // Older hosts or unbound sessions cannot persist entries; suppression still works in memory.
   }
+  return false;
 }
 
 function sameNames(left: readonly string[], right: readonly string[]): boolean {
@@ -222,17 +246,20 @@ function builtinWriterReplacement(
     initialNames.length === 0 ? { kind: "none" } : { kind: "suppressed", names: [...initialNames] };
   let persistedNames = [...initialNames];
   const persist = (names: readonly string[]): void => {
-    if (sameNames(names, persistedNames)) {
-      return;
+    if (!sameNames(names, persistedNames) && recordSuppressedWriters(pi, names)) {
+      persistedNames = [...names];
     }
-    persistedNames = [...names];
-    recordSuppressedWriters(pi, names);
   };
   const restore = (persistClear = true) => {
     if (suppression.kind === "suppressed") {
       const { names } = suppression;
       const active = pi.getActiveTools();
-      const eligible = replaceableWriterNames(pi.getAllTools());
+      const catalog = pi.getAllTools();
+      if (!persistClear && !active.some((name) => ownsTool(name, catalog))) {
+        suppression = { kind: "restored" };
+        return;
+      }
+      const eligible = replaceableWriterNames(catalog);
       const restored = names.filter((name) => !active.includes(name) && eligible.has(name));
       if (restored.length > 0) {
         pi.setActiveTools([...active, ...restored]);
@@ -263,6 +290,15 @@ function builtinWriterReplacement(
         catalog.some((tool) => tool.name === name && isDeclarableExposure(tool)),
     );
     const suppressBuiltins = editing && !keepBuiltins(pi) && maySupportExistingFileReplacement();
+    if (editing && !suppressBuiltins && previous.length > 0) {
+      const restored = previous.filter((name) => replaceable.has(name) && !active.includes(name));
+      if (restored.length > 0 || custom.length > 0) {
+        pi.setActiveTools([...active, ...restored, ...custom]);
+      }
+      suppression = { kind: "none" };
+      persist([]);
+      return;
+    }
     const removed = suppressBuiltins ? active.filter((name) => replaceable.has(name)) : [];
     if (removed.length > 0 || custom.length > 0) {
       pi.setActiveTools([...active.filter((name) => !removed.includes(name)), ...custom]);
@@ -273,7 +309,7 @@ function builtinWriterReplacement(
     suppression = names.length === 0 ? { kind: "none" } : { kind: "suppressed", names };
     persist(names);
   };
-  return { suppress, restore };
+  return { suppress, restore, isRestored: () => suppression.kind === "restored" };
 }
 
 function isDeclarableExposure(tool: Readonly<ToolInfo>): boolean {

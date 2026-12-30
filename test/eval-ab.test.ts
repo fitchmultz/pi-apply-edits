@@ -17,12 +17,17 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { promisify } from "node:util";
+import type { ToolInfo } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { isMutationAttempt, withoutGitRepositoryOverrides } from "../scripts/eval/environment.ts";
 import { parseMetrics, PiMetrics } from "../scripts/eval/metrics.ts";
+import { fingerprint, matchesExtension, resolveTurnShell } from "../scripts/eval/observe.ts";
 import {
   buildReport,
   defaultThresholds,
   formatGateFailures,
   formatMarkdown,
+  formatScoreboard,
 } from "../scripts/eval/report.ts";
 import { resolvePiExecutable, runMatrix } from "../scripts/eval/run.ts";
 import { evalTasks } from "../scripts/eval/tasks.ts";
@@ -33,7 +38,7 @@ import type {
   RunResult,
   TaskVerification,
 } from "../scripts/eval/types.ts";
-import { isRecord } from "../src/editing/contracts.ts";
+import { EDITING_TOOL_NAMES, isRecord } from "../src/editing/contracts.ts";
 
 const exec = promisify(execFile);
 
@@ -1679,10 +1684,12 @@ nodeTest(
     await writeFile(
       fakePi,
       `#!/usr/bin/env node
-const { writeFileSync } = require("node:fs");
+const { renameSync, writeFileSync } = require("node:fs");
 const { spawn } = require("node:child_process");
 const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ parent: process.pid, child: child.pid }));
+const pidTmp = ${JSON.stringify(`${pidFile}.tmp`)};
+writeFileSync(pidTmp, JSON.stringify({ parent: process.pid, child: child.pid }));
+renameSync(pidTmp, ${JSON.stringify(pidFile)});
 setInterval(() => {}, 1000);\n`,
       { mode: 0o700 },
     );
@@ -1777,4 +1784,480 @@ nodeTest("markdown reports include run configuration and gate failure reasons", 
   assert.match(markdown, /- Started: 2026-12-28T00:00:00\.000Z/u);
   assert.match(markdown, /- Thresholds: .*5.*20.*10/u);
   assert.match(formatGateFailures(report), /terra: /u);
+});
+
+nodeTest(
+  "runMatrix sends SIGTERM on abort so Pi can clean up detached subprocesses",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-term-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const pidFile = join(root, "pids.json");
+    const termMarker = join(root, "got-sigterm");
+    const fakePi = join(root, "pi");
+    await writeFile(
+      fakePi,
+      `#!/usr/bin/env node
+const { renameSync, writeFileSync } = require("node:fs");
+const { spawn } = require("node:child_process");
+const detached = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+  stdio: "ignore",
+  detached: true,
+});
+process.on("SIGTERM", () => {
+  writeFileSync(${JSON.stringify(termMarker)}, "yes");
+  try { process.kill(-detached.pid, "SIGKILL"); } catch {}
+  process.exit(0);
+});
+const pidTmp = ${JSON.stringify(`${pidFile}.tmp`)};
+writeFileSync(pidTmp, JSON.stringify({ parent: process.pid, detached: detached.pid }));
+renameSync(pidTmp, ${JSON.stringify(pidFile)});
+setInterval(() => {}, 1000);\n`,
+      { mode: 0o700 },
+    );
+    const controller = new AbortController();
+    const definition: EvalTask = {
+      id: "detached-cleanup",
+      prompt: "wait",
+      createWorkspace: async () => ({ workdir: root, clean: async () => {} }),
+      verify: async () => ({
+        passed: false,
+        behaviorPassed: false,
+        unexpectedFiles: [],
+        missingEdits: [],
+      }),
+    };
+    const runPromise = runMatrix(
+      [
+        {
+          arm: "baseline",
+          model: "test/model",
+          task: definition.id,
+          runIndex: 1,
+          definition,
+          configuration: { name: "baseline", extensionPath: "unused", env: {} },
+        },
+      ],
+      "off",
+      15_000,
+      1,
+      { piExecutable: fakePi, signal: controller.signal },
+    );
+    let detachedPid: number | undefined;
+    try {
+      await waitUntil(async () =>
+        lstat(pidFile).then(
+          () => true,
+          () => false,
+        ),
+      );
+      const pids: unknown = JSON.parse(await readFile(pidFile, "utf8"));
+      assert.ok(isRecord(pids));
+      assert.equal(typeof pids.detached, "number");
+      detachedPid = Number(pids.detached);
+      controller.abort();
+      const results = await runPromise;
+      assert.equal(results[0]?.processError, "Pi interrupted.");
+      assert.equal(await readFile(termMarker, "utf8"), "yes");
+      await waitUntil(async () => {
+        try {
+          process.kill(detachedPid ?? -1, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      }, 2_000);
+    } finally {
+      if (detachedPid !== undefined) {
+        try {
+          process.kill(-detachedPid, "SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }
+    }
+  },
+);
+
+nodeTest(
+  "real Pi classifies shell mutations alongside unexecuted sibling edit errors as bypass regardless of order",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-unexec-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const extensionPath = join(root, "package");
+    await mkdir(extensionPath);
+    await symlink(process.env.PI_HOST_CLI ?? resolve("node_modules/.bin/pi"), join(root, "pi"));
+    await writeFile(
+      join(extensionPath, "package.json"),
+      JSON.stringify({ pi: { extensions: ["./probe.js"] } }),
+    );
+    await writeFile(
+      join(extensionPath, "probe.js"),
+      `import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import applyEdits from ${JSON.stringify(resolve("extensions/apply-edits.ts"))};
+export default function (pi) {
+  applyEdits(pi);
+  const steps = JSON.parse(process.env.PROBE_STEPS);
+${scriptedProvider}
+}`,
+    );
+    const definition: EvalTask = {
+      id: "unexec-sibling",
+      prompt: "Update file.",
+      createWorkspace: async () => {
+        const workdir = await mkdtemp(join(root, "fixture-"));
+        await writeFile(join(workdir, "a"), "old");
+        return { workdir, clean: async () => rm(workdir, { recursive: true, force: true }) };
+      },
+      verify: async (dir) => {
+        const passed = (await readFile(join(dir, "a"), "utf8")) === "new";
+        return { passed, behaviorPassed: passed, unexpectedFiles: [], missingEdits: [] };
+      },
+    };
+    const invalidEdit = {
+      type: "toolCall",
+      id: "bad-edit",
+      name: "replace_text",
+      arguments: { files: [] },
+    };
+    const shellWrite = {
+      type: "toolCall",
+      id: "sh",
+      name: "bash",
+      arguments: { command: "printf new > a" },
+    };
+    const orderings = [[[invalidEdit, shellWrite]], [[shellWrite, invalidEdit]]];
+    const plan = orderings.map((calls, index) => ({
+      arm: "candidate" as const,
+      configuration: {
+        name: "candidate" as const,
+        extensionPath,
+        env: {
+          PATH: `${root}${delimiter}${process.env.PATH ?? ""}`,
+          PI_OFFLINE: "1",
+          PI_CODING_AGENT_DIR: join(root, `agent-${index}`),
+          PROBE_STEPS: JSON.stringify(calls),
+        },
+      },
+      definition,
+      task: definition.id,
+      model: "regression-probe/scripted",
+      runIndex: index + 1,
+    }));
+    const results = await runMatrix(plan, "off", 15_000, 2);
+    assert.deepEqual(
+      results.map((row) => [
+        row.processError,
+        row.observation?.bypassTurns,
+        row.observation?.unattributedTurns,
+        row.observation?.firstMutationShell,
+      ]),
+      [
+        [undefined, 1, 0, "bypass"],
+        [undefined, 1, 0, "bypass"],
+      ],
+    );
+  },
+);
+
+nodeTest(
+  "observe helpers handle duration fallback, synthetic tool paths, and vanished entries",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-obs-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    // resolveTurnShell: legacy host without durationMs falls back to unattributed; host with durationMs distinguishes executed vs unexecuted.
+    assert.equal(resolveTurnShell([new Set(["e1"])], new Set(), new Set(), true), "bypass");
+    assert.equal(
+      resolveTurnShell([new Set(["e1"])], new Set(["e1"]), new Set(), true),
+      "unattributed",
+    );
+    assert.equal(resolveTurnShell([new Set(["e1"])], new Set(), new Set(), false), "unattributed");
+
+    // matchesExtension: synthetic <sdk:...> and empty paths return false without throwing ENOENT.
+    const extensionFile = join(root, "ext.ts");
+    await writeFile(extensionFile, "export default function () {}\n");
+    const makeTools = (sourcePath: string): ToolInfo[] =>
+      EDITING_TOOL_NAMES.map((name) => ({
+        name,
+        description: "",
+        parameters: Type.Object({}),
+        exposure: "direct",
+        sourceInfo: {
+          path: sourcePath,
+          source: "sdk",
+          scope: "temporary",
+          origin: "top-level",
+        },
+      }));
+    assert.equal(
+      matchesExtension({ getAllTools: () => makeTools("<sdk:apply_patch>") }, extensionFile),
+      false,
+    );
+    assert.equal(matchesExtension({ getAllTools: () => makeTools("") }, extensionFile), false);
+    assert.equal(
+      matchesExtension({ getAllTools: () => makeTools(extensionFile) }, extensionFile),
+      true,
+    );
+
+    // fingerprint: branches on lstatSync (handles dangling symlinks) and skips missing paths cleanly.
+    await mkdir(join(root, "sub"));
+    await writeFile(join(root, "sub/file.txt"), "hello");
+    await symlink(join(root, "does-not-exist"), join(root, "dangling"));
+    const before = fingerprint(root);
+    assert.equal(before.length, 64);
+    await writeFile(join(root, "sub/file.txt"), "changed");
+    assert.notEqual(fingerprint(root), before);
+    assert.equal(fingerprint(join(root, "vanished-dir")).length, 64);
+  },
+);
+
+nodeTest("isMutationAttempt only exempts preview on EDITING_TOOL_NAMES", () => {
+  assert.equal(isMutationAttempt("edit", { preview: true }), true);
+  assert.equal(isMutationAttempt("write", { preview: true }), true);
+  assert.equal(isMutationAttempt("replace_text", { preview: true }), false);
+  assert.equal(isMutationAttempt("write_files", { preview: true }), false);
+  assert.equal(isMutationAttempt("apply_patch", { preview: true }), false);
+  assert.equal(isMutationAttempt("replace_text", { preview: false }), true);
+});
+
+nodeTest(
+  "withoutGitRepositoryOverrides strips extended git env overrides and preserves global/nosystem",
+  () => {
+    const cleaned = withoutGitRepositoryOverrides({
+      GIT_DIR: "/tmp/git",
+      GIT_IMPLICIT_WORK_TREE: "1",
+      GIT_GRAFT_FILE: "/tmp/grafts",
+      GIT_NO_REPLACE_OBJECTS: "0",
+      GIT_REPLACE_REF_BASE: "refs/custom/",
+      GIT_SHALLOW_FILE: "/tmp/shallow",
+      GIT_CONFIG: "/tmp/gitconfig",
+      GIT_CONFIG_PARAMETERS: "'core.autocrlf=true'",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.autocrlf",
+      GIT_CONFIG_VALUE_0: "true",
+      GIT_CONFIG_KEY_12: "user.name",
+      GIT_CONFIG_VALUE_12: "override",
+      GIT_CEILING_DIRECTORIES: "/tmp",
+      GIT_DISCOVERY_ACROSS_FILESYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      KEEP_ME: "yes",
+    });
+    assert.deepEqual(cleaned, {
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      KEEP_ME: "yes",
+    });
+  },
+);
+
+nodeTest(
+  "EvalTask createWorkspace and verify honor AbortSignal and runMatrix threads it",
+  async (context) => {
+    const task = fixtureTask("repeated-block-ambiguity");
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(task.createWorkspace(aborted.signal), { name: "AbortError" });
+    const workspace = await task.createWorkspace();
+    context.after(workspace.clean);
+    await assert.rejects(task.verify(workspace.workdir, 5_000, aborted.signal), {
+      name: "AbortError",
+    });
+
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-sig-thread-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const fakePi = join(root, "pi");
+    const ndjson = stream(
+      { type: "turn_start" },
+      { type: "message_end", message: { role: "assistant", usage: { totalTokens: 5 } } },
+      { type: "turn_end" },
+    );
+    await writeFile(
+      fakePi,
+      `#!/usr/bin/env node
+const { writeFileSync } = require("node:fs");
+writeFileSync(process.env.PAE_EVAL_OBSERVATION + "/observation.json", JSON.stringify({
+  host: "test", model: "test/model", thinking: "off", toolsMatch: true, extensionMatch: true,
+  mutationTurns: 0, bypassTurns: 0, unattributedTurns: 0, firstMutationShell: "none",
+  firstMutationTurn: null,
+}));
+process.stdout.write(${JSON.stringify(ndjson)});\n`,
+      { mode: 0o700 },
+    );
+    const controller = new AbortController();
+    const seenSignals: (AbortSignal | undefined)[] = [];
+    const customTask: EvalTask = {
+      id: "sig-check",
+      prompt: "noop",
+      createWorkspace: async (signal) => {
+        seenSignals.push(signal);
+        return { workdir: root, clean: async () => {} };
+      },
+      verify: async (_dir, _timeoutMs, signal) => {
+        seenSignals.push(signal);
+        return { passed: true, behaviorPassed: true, unexpectedFiles: [], missingEdits: [] };
+      },
+    };
+    await runMatrix(
+      [
+        {
+          arm: "baseline",
+          model: "test/model",
+          task: customTask.id,
+          runIndex: 1,
+          definition: customTask,
+          configuration: { name: "baseline", extensionPath: "unused", env: {} },
+        },
+      ],
+      "off",
+      10_000,
+      1,
+      { piExecutable: fakePi, signal: controller.signal },
+    );
+    assert.deepEqual(seenSignals, [controller.signal, controller.signal]);
+  },
+);
+
+nodeTest("A/B CLI rejects empty or whitespace --baseline and --candidate paths", async () => {
+  for (const args of [
+    ["--baseline", "", "--dry-run"],
+    ["--baseline", "   ", "--dry-run"],
+    ["--candidate", "", "--dry-run"],
+    ["--candidate", "\t ", "--dry-run"],
+  ]) {
+    await assert.rejects(
+      exec(process.execPath, ["scripts/eval/ab-harness.ts", ...args]),
+      (error: unknown) =>
+        isRecord(error) &&
+        error.code === 1 &&
+        typeof error.stderr === "string" &&
+        /must be a nonempty path/u.test(error.stderr),
+    );
+  }
+});
+
+nodeTest("Pi NDJSON classifies expanded ambiguity, budget, and invalid-input diagnostics", () => {
+  const errors = [
+    [
+      "a1",
+      "Corrected oldText matched more than 10,000 locations. Add surrounding context instead.",
+    ],
+    ["b1", "File exceeds the 10485760-byte limit: src/a.ts. No changes were written."],
+    ["b2", "Ordered edits would expand the result by more than 8,388,608 characters."],
+    ["b3", "Patch would expand the file by more than 8 MiB; use a whole-file write"],
+    ["b4", "beyond the supported 991 bytes on macOS (32-byte safety margin below PATH_MAX 1024)."],
+    ["b5", "files[0]: edits cannot contain more than 100 entries"],
+    ["b6", "patch cannot contain more than 100 file operations"],
+    ["b7", "update cannot contain more than 100 chunks"],
+    ["i1", "edits[0].oldText must not be empty"],
+    ["i2", "content cannot contain NUL bytes"],
+    ["i3", "Patch would move or add U+FEFF to the start of a file without a BOM."],
+    ["i4", "Patch path contains a line break after working-directory binding"],
+  ] as const;
+  const events = errors.flatMap(([id, message]) => [
+    start(id, "replace_text", {}),
+    end(id, "replace_text", true, message),
+  ]);
+  const metrics = parseMetrics(stream(...events));
+  assert.deepEqual(metrics.errorCategories, {
+    ambiguity: 1,
+    budget: 7,
+    "invalid-input": 4,
+  });
+});
+
+nodeTest(
+  "Pi NDJSON detects printf/echo/tee shell redirections while excluding /dev/null and fd dups",
+  () => {
+    const detected = [
+      "printf 'new' > src/a.ts",
+      "echo hi >> src/a.ts",
+      "echo hi 2>&1 > src/a.ts",
+      "echo hi &> src/a.ts",
+      "echo hi &>> src/a.ts",
+      "echo hi >& src/a.ts",
+      "printf 'new' >&src/a.ts",
+      "echo hi | tee src/a.ts",
+      "echo hi | tee -a src/a.ts",
+      "cmd | tee /dev/null src/a.ts",
+      "tee <<< data src/a.ts",
+      "tee &> src/a.ts",
+      "tee &>> src/a.ts",
+      "tee >& src/a.ts",
+    ];
+    const ignored = [
+      "echo hi",
+      "echo hi > /dev/null",
+      "echo hi >> /dev/null",
+      "echo hi &> /dev/null",
+      "echo hi &>> /dev/null",
+      "echo hi >& /dev/null",
+      "printf 'x' > '/dev/null'",
+      "echo hi >&2",
+      "echo hi >& 2",
+      "echo hi >&-",
+      "echo hi 2>&1",
+      "echo hi | tee /dev/null",
+      "echo hi | tee -a /dev/null",
+      "echo hi | tee",
+      "tee <<< data",
+      "tee <<<data",
+      "tee &> /dev/null",
+      "tee >& /dev/null",
+      "tee >&2",
+    ];
+    const detectedMetrics = parseMetrics(
+      stream(...detected.map((command, index) => start(`d${index}`, "bash", { command }))),
+    );
+    const ignoredMetrics = parseMetrics(
+      stream(...ignored.map((command, index) => start(`i${index}`, "bash", { command }))),
+    );
+    assert.equal(detectedMetrics.bashEditFallbacks, detected.length);
+    assert.equal(ignoredMetrics.bashEditFallbacks, 0);
+  },
+);
+
+for (const item of [
+  {
+    task: "multi-file-coordinated-refactor",
+    solution: coordinated,
+    testPath: "test/quote.test.ts",
+    mutatedName: "estimateDelivery",
+  },
+  {
+    task: "bulk-symbol-rename",
+    solution: bulkRename,
+    testPath: "test/money.test.ts",
+    mutatedName: "netCents",
+  },
+]) {
+  nodeTest(
+    `${item.task} rejects a weakened test that does not catch broken ${item.mutatedName}`,
+    async (context) => {
+      const fixture = fixtureTask(item.task);
+      const { workdir, clean } = await fixture.createWorkspace();
+      context.after(clean);
+      await item.solution(workdir);
+      await writeFile(
+        join(workdir, item.testPath),
+        'import assert from "node:assert/strict";\nimport { test } from "node:test";\ntest("vacuous", () => assert.ok(true));\n',
+      );
+      const result = await fixture.verify(workdir);
+      assert.equal(result.passed, false);
+      assert.match(
+        result.behaviorError ?? "",
+        new RegExp(`Submitted tests passed with broken ${item.mutatedName} behavior`, "u"),
+      );
+    },
+  );
+}
+
+nodeTest("formatScoreboard escapes backslashes before pipes and normalizes newlines", () => {
+  const nastyModel = "vendor\\|model\nline2\r\nline3\rline4";
+  const report = buildReport([
+    run(nastyModel, "baseline", 1, true),
+    run(nastyModel, "candidate", 1, true),
+  ]);
+  const lines = formatScoreboard(report).split("\n");
+  assert.equal(lines.length, 4);
+  assert.equal(lines[2]?.startsWith("| vendor\\\\\\|model line2 line3 line4 |"), true);
 });

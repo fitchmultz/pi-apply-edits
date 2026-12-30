@@ -1,3 +1,4 @@
+import { LISTED_MATCHES } from "./ambiguity.ts";
 import {
   FUZZY_CONTENT_CHARS,
   FUZZY_PATTERN_BYTES,
@@ -9,7 +10,12 @@ import {
   type InsertPosition,
   required,
 } from "./contracts.ts";
-import { prepareIndentLine, reindentReplacement, type PreparedIndentLine } from "./indentation.ts";
+import {
+  prepareIndentLine,
+  reindentReplacement,
+  REPLACEMENT_TEXT_UNAVAILABLE,
+  type PreparedIndentLine,
+} from "./indentation.ts";
 import {
   findOccurrences,
   splitLines,
@@ -18,10 +24,12 @@ import {
   lineNumbersAt,
   lineEndingsAt,
   normalizeLine,
+  trimStartSpacesAndTabs,
   hasFinalLineEnding,
   lazyLineEnding,
   utf8ByteLength,
   type LineEnding,
+  type TextLine,
 } from "./text.ts";
 import { applyReplacements, throwExpansionError } from "./replacements.ts";
 import { CorrectionLines } from "./correction-lines.ts";
@@ -78,6 +86,9 @@ function exactMatches(content: string, search: EditSearch, presence = false): Re
       offsets = findOccurrences(content, matched, limit);
     }
   }
+  if (offsets.length === 0) {
+    return [];
+  }
   if (!presence) {
     assertMatchCount(offsets.length, search.field ?? "oldText");
   }
@@ -92,7 +103,10 @@ function exactMatches(content: string, search: EditSearch, presence = false): Re
       }),
     );
   }
-  const endings = lineEndingsAt(content, offsets);
+  const endings = lineEndingsAt(
+    content,
+    search.insert === "after" ? offsets.map((start) => start + matched.length - 1) : offsets,
+  );
   const replacement = convertedReplacements(search.newText);
   return offsets.map((start, index) =>
     toReplacement(
@@ -164,6 +178,7 @@ export class MatchingDocument {
     }
     if (
       this.text.length > FUZZY_CONTENT_CHARS ||
+      search.oldText.length > FUZZY_PATTERN_BYTES ||
       utf8ByteLength(search.oldText) > FUZZY_PATTERN_BYTES
     ) {
       return CORRECTION_LIMIT;
@@ -234,7 +249,7 @@ function literalProbe(bodies: readonly string[], offsets: readonly number[]) {
       }
     }
   }
-  return { literal, offset, key: normalizeLine(required(bodies[offset])).trimStart() };
+  return { literal, offset, key: trimStartSpacesAndTabs(normalizeLine(required(bodies[offset]))) };
 }
 function selectProbeOffsets(lines: readonly string[]): readonly number[] {
   const last = lines.length - 1;
@@ -337,31 +352,29 @@ function matchIndentedWindow(block: BlockSearch, start: number, budget: number):
   }
   return { matched: true, remaining };
 }
-function windowReplacement(block: BlockSearch, start: number): Replacement {
+function windowReplacement(block: BlockSearch, match: Replacement, ambiguous = false): Replacement {
+  const start = match.line - 1;
   const window = block.bodies.map((_, offset) => block.content.line(start + offset));
-  const first = required(window[0]);
-  const last = required(window.at(-1));
-  const ending = window.find((line) => line.ending !== "")?.ending;
+  const hasEnding = (line: TextLine): boolean => line.ending !== "";
+  const ending = (
+    block.search.insert === "after" ? window.findLast(hasEnding) : window.find(hasEnding)
+  )?.ending;
   const local = block.replacement(
     ending === undefined || ending === "" ? block.fallbackEnding() : ending,
   );
-  const text =
-    block.search.insert !== undefined || !block.ignoreBaseIndent
-      ? local
-      : reindentReplacement(
-          local,
-          block.bodies,
-          window.map((line) => line.body),
-        );
-  return toReplacement(
-    {
-      start: first.start,
-      end: block.includeFinalEnding ? last.end : last.bodyEnd,
-      text,
-      line: first.number,
-    },
-    block.search.insert,
-  );
+  if (block.search.insert !== undefined || !block.ignoreBaseIndent) {
+    return { ...match, text: local };
+  }
+  const bodies = window.map((line) => line.body);
+  try {
+    return { ...match, text: reindentReplacement(local, block.bodies, bodies) };
+  } catch (error) {
+    if (!ambiguous) {
+      throw error;
+    }
+    const unavailable = { ...match, [REPLACEMENT_TEXT_UNAVAILABLE]: true };
+    return unavailable;
+  }
 }
 function lineBlockMatches(
   content: string,
@@ -405,6 +418,24 @@ function projectedSize(
   }
   return next;
 }
+
+function fillSingleEditReplacements(
+  block: BlockSearch,
+  matches: Replacement[],
+  contentLength: number,
+): void {
+  if (matches.length === 1) {
+    const match = windowReplacement(block, required(matches[0]));
+    projectedSize(contentLength, contentLength, match, block.search);
+    matches[0] = match;
+    return;
+  }
+  // Uniqueness is already settled. Only listed windows need optional retry recipes.
+  for (let index = 0; index < Math.min(matches.length, LISTED_MATCHES); index++) {
+    matches[index] = windowReplacement(block, required(matches[index]), true);
+  }
+}
+
 function collectBlockMatches(
   content: string,
   search: EditSearch,
@@ -427,8 +458,8 @@ function collectBlockMatches(
     if (!check.matched) {
       continue;
     }
+    const first = block.content.line(start);
     if (presence) {
-      const first = block.content.line(start);
       matches.push(
         toReplacement({
           start: first.start,
@@ -442,13 +473,26 @@ function collectBlockMatches(
       }
       continue;
     }
-    const match = windowReplacement(block, start);
-    if (search.applyAll ? match.matchStart >= countedEnd : matches.length === 0) {
+    const last = block.size === 1 ? first : block.content.line(start + block.size - 1);
+    let match = toReplacement(
+      {
+        start: first.start,
+        end: block.includeFinalEnding ? last.end : last.bodyEnd,
+        text: "",
+        line: first.number,
+      },
+      search.insert,
+    );
+    if (search.applyAll && first.start >= countedEnd) {
+      match = windowReplacement(block, match);
       projectedLength = projectedSize(content.length, projectedLength, match, search);
       countedEnd = match.matchEnd;
     }
     matches.push(match);
     assertMatchCount(matches.length, search.field ?? "oldText", true);
+  }
+  if (!search.applyAll && !presence) {
+    fillSingleEditReplacements(block, matches, content.length);
   }
   return matches;
 }

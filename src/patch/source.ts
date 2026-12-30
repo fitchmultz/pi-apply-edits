@@ -52,9 +52,28 @@ export function validateText(text: unknown, label: string): void {
 export function splitLines(text: string): SourceLine[] {
   const lines: SourceLine[] = [];
   let start = 0;
-  for (const match of text.matchAll(/\r\n|\n|\r/g)) {
-    const end = match.index + match[0].length;
-    lines.push({ text: text.slice(start, match.index), ending: match[0], start, end });
+  let nextLf = text.indexOf("\n");
+  let nextCr = text.indexOf("\r");
+  // Advance only the cursor(s) consumed by this ending so sparse endings aren't searched again.
+  while (nextLf !== -1 || nextCr !== -1) {
+    let separator: number;
+    let ending: string;
+    if (nextLf !== -1 && (nextCr === -1 || nextLf < nextCr)) {
+      separator = nextLf;
+      ending = "\n";
+      nextLf = text.indexOf("\n", separator + 1);
+    } else {
+      separator = nextCr;
+      if (nextLf === separator + 1) {
+        ending = "\r\n";
+        nextLf = text.indexOf("\n", separator + 2);
+      } else {
+        ending = "\r";
+      }
+      nextCr = text.indexOf("\r", separator + ending.length);
+    }
+    const end = separator + ending.length;
+    lines.push({ text: text.slice(start, separator), ending, start, end });
     start = end;
   }
   if (start < text.length) {

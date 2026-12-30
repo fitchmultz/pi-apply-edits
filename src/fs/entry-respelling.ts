@@ -1,5 +1,5 @@
 import type { BigIntStats } from "node:fs";
-import { lstat, readdir, rename, stat } from "node:fs/promises";
+import { lstat, readdir, readlink, rename, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { foldName } from "../editing/text.ts";
 import type {
@@ -16,8 +16,9 @@ import {
   sameSnapshotStats,
   syncDirectory,
 } from "./observation.ts";
-import { publishReplacement } from "./replacement.ts";
+import { publishReplacement, ReplacementPublicationError } from "./replacement.ts";
 import { assertEntryCurrent, assertEntryParentCurrent } from "./snapshot.ts";
+import { assertPublicationFilesystem } from "./volume-support.ts";
 
 /** Some filesystems, such as Linux vfat, treat a respelling as a rename onto itself and keep the old name. */
 class SpellingKeptError extends Error {}
@@ -118,7 +119,17 @@ async function verifyRespelling(
   ]);
   const target = basename(plan.destination.targetPath);
   const renamed = sameIdentity(evidence.stats, published);
-  if (evidence.kind === "verifiedReplacement") {
+  if (evidence.kind === "originalEntry") {
+    if (
+      !samePublishedState(evidence.stats, published) ||
+      (plan.entry.linkTarget &&
+        !(await readlink(plan.destination.targetPath, { encoding: "buffer" })).equals(
+          plan.entry.linkTarget,
+        ))
+    ) {
+      throw new Error(`Move destination could not be verified: ${plan.destination.inputPath}`);
+    }
+  } else {
     const current = await readStableRegularEntry(plan.destination.targetPath);
     if (
       !samePublishedState(evidence.stats, current.stats) ||
@@ -127,6 +138,7 @@ async function verifyRespelling(
       throw new Error(`Move destination could not be verified: ${plan.destination.inputPath}`);
     }
   }
+  await assertEntryParentCurrent(plan.entry);
   if (renamed && names.includes(target)) {
     return;
   }
@@ -140,11 +152,28 @@ async function verifyRespelling(
   throw new Error(`Move destination could not be verified: ${plan.destination.inputPath}`);
 }
 
+function respellingError(
+  message: string,
+  modifiedFiles: readonly string[],
+  uncertainFiles: readonly string[],
+  cause: unknown,
+  warnings: readonly string[],
+): PublicationError {
+  if (warnings.length > 0) {
+    return new ReplacementPublicationError(message, modifiedFiles, uncertainFiles, cause, {
+      warnings,
+      cleanupFailures: [],
+    });
+  }
+  return new PublicationError(message, modifiedFiles, uncertainFiles, cause);
+}
+
 function verificationFailure(
   error: unknown,
   evidence: RenameEvidence,
   entryPath: string,
   both: readonly string[],
+  warnings: readonly string[],
 ): PublicationError {
   // The verified-replacement evidence is the content-published fact; no separate list can disagree.
   const replaced = evidence.kind === "verifiedReplacement" ? [entryPath] : [];
@@ -153,10 +182,10 @@ function verificationFailure(
       replaced.length > 0
         ? "The content change was published under the original name."
         : "No changes were written.";
-    return new PublicationError(`${error.message} ${outcome}`, replaced, [], error);
+    return respellingError(`${error.message} ${outcome}`, replaced, [], error, warnings);
   }
   const uncertain = both.filter((path) => !replaced.includes(path));
-  return new PublicationError(errorMessage(error), replaced, uncertain, error);
+  return respellingError(errorMessage(error), replaced, uncertain, error, warnings);
 }
 
 /**
@@ -171,11 +200,20 @@ export async function publishRespelling(
 ): Promise<string[]> {
   const { entry, destination } = plan;
   throwIfAborted(signal);
+  if (replacement === undefined) {
+    await assertPublicationFilesystem(entry.parentPath, destination.inputPath, false);
+  }
   await assertEntryCurrent(entry);
+  const deferParentSync = hooks?.deferParentSync;
   const warnings =
     replacement === undefined
       ? []
-      : await publishReplacement(replacement.snapshot, replacement.bytes, signal);
+      : await publishReplacement(
+          replacement.snapshot,
+          replacement.bytes,
+          signal,
+          deferParentSync === undefined ? undefined : { deferParentSync },
+        );
   const replaced = replacement === undefined ? [] : [entry.actualPath];
   let evidence: RenameEvidence;
   try {
@@ -186,19 +224,22 @@ export async function publishRespelling(
       replaced.length > 0
         ? " The content change was already published under the original name."
         : "";
-    throw new PublicationError(`${errorMessage(error)}${outcome}`, replaced, [], error);
+    throw respellingError(`${errorMessage(error)}${outcome}`, replaced, [], error, warnings);
   }
   const both = [entry.actualPath, destination.targetPath];
   try {
     await verifyRespelling(plan, evidence);
   } catch (error) {
-    throw verificationFailure(error, evidence, entry.actualPath, both);
+    throw verificationFailure(error, evidence, entry.actualPath, both, warnings);
   }
   try {
     await hooks?.afterCommit?.();
   } catch (error) {
-    throw new PublicationError(errorMessage(error), both, [], error);
+    throw respellingError(errorMessage(error), both, [], error, warnings);
   }
-  const warning = await syncDirectory(entry.parentPath, hooks?.deferParentSync);
+  if (replacement !== undefined && deferParentSync !== undefined) {
+    return warnings;
+  }
+  const warning = await syncDirectory(entry.parentPath, deferParentSync);
   return warning === undefined ? warnings : [...warnings, warning];
 }

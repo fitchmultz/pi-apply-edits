@@ -264,12 +264,33 @@ function queueBuiltin(base: ToolRegistration): ToolRegistration {
       if (env === undefined || !isRecord(args) || typeof args.path !== "string") {
         return base.execute(args, api, context);
       }
-      const paths = base.name === "edit" ? await editPaths(env, args.path, context) : [args.path];
-      return withEnvMutationQueue(
-        env,
-        paths,
-        (scopedContext) => base.execute(args, api, scopedContext),
-        context,
+      const { path } = args;
+      const execute = (scopedContext: EnvContext) => base.execute(args, api, scopedContext);
+      if (base.name !== "edit" || readSpellings(path).length === 1) {
+        return withEnvMutationQueue(env, [path], execute, context);
+      }
+
+      let paths = await editPaths(env, path, context);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const outcome = await withEnvMutationQueue(
+          env,
+          paths,
+          async (scopedContext) => {
+            const current = await editPaths(env, path, scopedContext);
+            if (current.some((spelling) => !paths.includes(spelling))) {
+              return { retry: true as const, paths: current };
+            }
+            return { retry: false as const, result: await execute(scopedContext) };
+          },
+          context,
+        );
+        if (!outcome.retry) {
+          return outcome.result;
+        }
+        paths = outcome.paths;
+      }
+      throw new Error(
+        "File spellings changed repeatedly during lock acquisition. No changes were written.",
       );
     },
   };

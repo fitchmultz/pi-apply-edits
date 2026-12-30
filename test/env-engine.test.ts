@@ -35,11 +35,20 @@ import {
   type HostFileMutationQueues,
 } from "../src/env/index.ts";
 import {
+  MAX_ENV_FILE_BYTES,
+  bytesEqual,
+  isDefinitePreWriteError,
+  readRegularFileBytes,
+} from "../src/env/fs-io.ts";
+import {
   envBaseName,
   envDisplayPath,
   envParentDir,
+  extractEnvTraversalPrefixes,
+  normalizeEnvComparisonKey,
   resolveCanonicalEnvPath,
 } from "../src/env/paths.ts";
+import { toReceiptPlan, type EnvPlannedMutation } from "../src/env/planning.ts";
 import { displayRelativePath, resolvePatchPath } from "../src/patch/parser.ts";
 
 const before = "header\nold\nfooter\n";
@@ -557,7 +566,7 @@ nodeTest("a drive target identifies Windows throughout an OS-less batch", async 
   local.remove = async () => ({ ok: false, error: new FileError("permission_denied", "denied") });
   const failed = await applyPatchInEnv(env, patch(`*** Delete File: /dir\\Missing\n${deletes}`));
   receipt(failed, ["failed", "failed", "unattempted"], [], /denied/);
-  assert.match(failed.summary, /Failed or uncertain: \.\\~\\note\n/);
+  assert.match(failed.summary, /Failed or uncertain: Missing, \.\\~\\note\n/);
   assert.match(
     failed.summary,
     /Earlier planning failures \(not attempted\):\n\nfiles\[0\]: File does not exist: Missing\./,
@@ -2245,5 +2254,1214 @@ nodeTest(
       }
     }
     assert.deepEqual(await violations(roots, "source"), []);
+  },
+);
+
+nodeTest(
+  "rejects trailing-separator and dot-segment raw file addresses before resolving paths",
+  async (t) => {
+    const { env, cwd, calls, publications, local } = await setup(t);
+    await writeFile(join(cwd, "foo.txt"), before);
+    await writeFile(join(cwd, "dot.txt"), before);
+    await writeFile(join(cwd, "del.txt"), before);
+    await writeFile(join(cwd, "src.txt"), before);
+    const badCases: readonly [string, () => Promise<EditingExecution>][] = [
+      ["foo.txt/", () => replaceTextInEnv(env, { files: [edit("foo.txt/")] })],
+      ["dot.txt/.", () => replaceTextInEnv(env, { files: [edit("dot.txt/.")] })],
+      ["dot.txt/..", () => replaceTextInEnv(env, { files: [edit("dot.txt/..")] })],
+      ["del.txt/", () => applyPatchInEnv(env, patch("*** Delete File: del.txt/"))],
+      ["newslash/", () => applyPatchInEnv(env, patch("*** Add File: newslash/\n+hi"))],
+      [
+        "dst.txt/",
+        () => applyPatchInEnv(env, patch("*** Update File: src.txt\n*** Move to: dst.txt/")),
+      ],
+    ];
+    for (const [badPath, run] of badCases) {
+      calls.length = 0;
+      const result = await run();
+      receipt(result, ["failed"], [], /Target is a directory path, not a regular file/);
+      assert.equal(
+        calls.some((call) => call.method === "absolutePath" && call.args[0] === badPath),
+        false,
+        badPath,
+      );
+      assert.deepEqual(publications(), []);
+    }
+    const multi = await replaceTextInEnv(env, { files: [edit("foo.txt"), edit("foo.txt/")] });
+    receipt(multi, ["unattempted", "failed"], [], /files\[1\]: Target is a directory path/);
+    assert.equal(await readFile(join(cwd, "foo.txt"), "utf8"), before);
+    assert.equal(await readFile(join(cwd, "del.txt"), "utf8"), before);
+    await assert.rejects(lstat(join(cwd, "newslash")), { code: "ENOENT" });
+    await assert.rejects(lstat(join(cwd, "dst.txt")), { code: "ENOENT" });
+    Object.assign(local, { os: "win32" });
+    const winSlash = await writeFilesInEnv(env, {
+      files: [{ path: "win.txt\\", content: "hi", mode: "create" }],
+    });
+    receipt(winSlash, ["failed"], [], /Target is a directory path, not a regular file/);
+    const winDot = await writeFilesInEnv(env, {
+      files: [{ path: "win\\.", content: "hi", mode: "create" }],
+    });
+    receipt(winDot, ["failed"], [], /Target is a directory path, not a regular file/);
+    const winBareDrive = await writeFilesInEnv(env, {
+      files: [{ path: "C:", content: "hi", mode: "create" }],
+    });
+    receipt(winBareDrive, ["failed"], [], /Target is a directory path, not a regular file/);
+  },
+);
+
+nodeTest(
+  "rejects non-directory traversal prefixes and batch conflicts through .. segments in preview and commit",
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    await writeFile(join(cwd, "notdir"), "file\n");
+    await writeFile(join(cwd, "escape.txt"), before);
+    await mkdir(join(cwd, "sub"));
+    await writeFile(join(cwd, "sub", "ok.txt"), before);
+    for (const preview of [false, true]) {
+      const nonDir = await replaceTextInEnv(env, {
+        files: [edit("notdir/../escape.txt")],
+        preview,
+      });
+      receipt(nonDir, ["failed"], [], /Parent path is not a directory/);
+      const fileUrlNonDir = await replaceTextInEnv(env, {
+        files: [edit(`${pathToFileURL(join(cwd, "notdir")).href}/../escape.txt`)],
+        preview,
+      });
+      receipt(fileUrlNonDir, ["failed"], [], /Parent path is not a directory/);
+      const missConflict = await writeFilesInEnv(env, {
+        files: [
+          { path: "miss/../b.txt", content: "b\n", mode: "create" },
+          { path: "miss", content: "m\n", mode: "create" },
+        ],
+        preview,
+      });
+      receipt(missConflict, ["failed", "failed"], [], /conflict through path traversal prefix/);
+      const ancestorConflict = await writeFilesInEnv(env, {
+        files: [
+          { path: "miss/deep/../b.txt", content: "b\n", mode: "create" },
+          { path: "miss", content: "m\n", mode: "create" },
+        ],
+        preview,
+      });
+      receipt(ancestorConflict, ["failed", "failed"], [], /conflict through path traversal prefix/);
+    }
+    assert.deepEqual(publications(), []);
+    assert.equal(await readFile(join(cwd, "escape.txt"), "utf8"), before);
+    await assert.rejects(lstat(join(cwd, "b.txt")), { code: "ENOENT" });
+    await assert.rejects(lstat(join(cwd, "miss")), { code: "ENOENT" });
+    const validSibling = await replaceTextInEnv(env, {
+      files: [edit("sub/../escape.txt"), edit("sub/ok.txt")],
+    });
+    receipt(
+      validSibling,
+      ["applied", "applied"],
+      [join(cwd, "escape.txt"), join(cwd, "sub", "ok.txt")],
+    );
+    assert.equal(await readFile(join(cwd, "escape.txt"), "utf8"), after);
+    const winUrlPrefixes = await extractEnvTraversalPrefixes(
+      env,
+      "file:///C:/work/notdir/../escape.txt",
+      "C:\\work",
+      true,
+      createDefaultEnvContext(),
+    );
+    assert.deepEqual(winUrlPrefixes, ["C:\\work\\notdir"]);
+  },
+);
+
+nodeTest(
+  "rejects inconsistent missing directory spellings on case-insensitive volumes while allowing distinct dirs on case-sensitive volumes",
+  async (t) => {
+    for (const [mount, insensitive] of [
+      ["/mnt/CaseFold", true],
+      ["/mnt/CaseSens", false],
+    ] as const) {
+      const { env, local, publications } = await setup(t);
+      local.cwd = mount;
+      const rootInfo = {
+        name: mount.slice(mount.lastIndexOf("/") + 1),
+        path: mount,
+        kind: "directory" as const,
+        size: 0,
+        mtimeMs: 0,
+      };
+      const probeInfo = {
+        name: "Probe",
+        path: `${mount}/Probe`,
+        kind: "file" as const,
+        size: 0,
+        mtimeMs: 0,
+      };
+      const entries = new Map<string, typeof rootInfo | typeof probeInfo>([
+        [mount, rootInfo],
+        [probeInfo.path, probeInfo],
+        ...(insensitive ? [[`${mount}/probe`, probeInfo] as const] : []),
+      ]);
+      local.absolutePath = async (raw) => ({
+        ok: true,
+        value: raw.startsWith("/") ? raw : `${mount}/${raw}`,
+      });
+      local.joinPath = async (parts) => ({ ok: true, value: parts.join("/") });
+      local.fileInfo = async (path) => {
+        const entry = entries.get(path);
+        return entry === undefined
+          ? { ok: false, error: new FileError("not_found", "missing") }
+          : { ok: true, value: entry };
+      };
+      local.canonicalPath = async (path) => ({
+        ok: true,
+        value: entries.get(path)?.path ?? path,
+      });
+      local.listDir = async (path) => ({ ok: true, value: path === mount ? [probeInfo] : [] });
+      local.writeFile = async () => ({ ok: true, value: undefined });
+      local.flushFile = async () => ({ ok: true, value: undefined });
+      local.flushDir = async () => ({ ok: true, value: undefined });
+      const target = await resolveCanonicalEnvPath(
+        env,
+        `${mount}/NewDir/a.txt`,
+        createDefaultEnvContext(),
+        new Map(),
+      );
+      assert.equal(target.existingAncestor, mount);
+      assert.deepEqual(target.missingSegments, ["NewDir", "a.txt"]);
+      assert.equal(target.caseInsensitive, insensitive);
+      const files = [
+        { path: "NewDir/a.txt", content: "a\n", mode: "create" as const },
+        { path: "newdir/b.txt", content: "b\n", mode: "create" as const },
+      ];
+      const previewResult = await writeFilesInEnv(env, { files, preview: true });
+      const liveResult = await writeFilesInEnv(env, { files, preview: false });
+      const expectedError = insensitive ? /alias spellings for one missing directory/ : undefined;
+      receipt(
+        previewResult,
+        insensitive ? ["failed", "failed"] : ["unattempted", "unattempted"],
+        [],
+        expectedError,
+      );
+      receipt(
+        liveResult,
+        insensitive ? ["failed", "failed"] : ["applied", "applied"],
+        insensitive ? [] : [`${mount}/NewDir/a.txt`, `${mount}/newdir/b.txt`],
+        expectedError,
+      );
+      assert.equal(publications().length > 0, !insensitive);
+    }
+  },
+);
+
+nodeTest(
+  "enforces MAX_ENV_FILE_BYTES on create, rewrite, edit, and patch outputs in preview and commit",
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    const oversized = "x".repeat(MAX_ENV_FILE_BYTES + 1);
+    for (const preview of [true, false]) {
+      const created = await writeFilesInEnv(env, {
+        files: [{ path: "new-big.txt", content: oversized, mode: "create" }],
+        preview,
+      });
+      receipt(created, ["failed"], [], /16777216-byte limit/);
+    }
+    await assert.rejects(lstat(join(cwd, "new-big.txt")), { code: "ENOENT" });
+    const tail = "\nend\n";
+    const nearLimit = `${"a".repeat(MAX_ENV_FILE_BYTES - tail.length)}${tail}`;
+    const existing = join(cwd, "near.txt");
+    await writeFile(existing, nearLimit, "utf8");
+    for (const preview of [true, false]) {
+      const rewritten = await writeFilesInEnv(env, {
+        files: [{ path: "near.txt", content: oversized, mode: "replace" }],
+        preview,
+      });
+      receipt(rewritten, ["failed"], [], /16777216-byte limit/);
+      const edited = await replaceTextInEnv(env, {
+        files: [{ path: "near.txt", edits: [{ oldText: "end", newText: "end-overflow" }] }],
+        preview,
+      });
+      receipt(edited, ["failed"], [], /16777216-byte limit/);
+      const patched = await applyPatchInEnv(
+        env,
+        patch("*** Update File: near.txt\n@@\n-end\n+end-overflow"),
+        preview,
+      );
+      receipt(patched, ["failed"], [], /16777216-byte limit/);
+    }
+    assert.deepEqual(publications(), []);
+    assert.equal(await readFile(existing, "utf8"), nearLimit);
+  },
+);
+
+nodeTest(
+  "bounds resolveBatch and planFiles concurrency to 4 and stops before later windows on fatal error",
+  async (t) => {
+    const { env, cwd, local } = await setup(t);
+    const names = Array.from({ length: 10 }, (_, index) => `f${index}.txt`);
+    await Promise.all(names.map((name) => writeFile(join(cwd, name), before)));
+    let activeFileInfo = 0;
+    let peakFileInfo = 0;
+    let activeOpen = 0;
+    let peakOpen = 0;
+    const origFileInfo = local.fileInfo.bind(local);
+    const origOpen = local.openBinaryReader.bind(local);
+    local.fileInfo = async (path, ctx) => {
+      activeFileInfo += 1;
+      peakFileInfo = Math.max(peakFileInfo, activeFileInfo);
+      await delay(10);
+      try {
+        return await origFileInfo(path, ctx);
+      } finally {
+        activeFileInfo -= 1;
+      }
+    };
+    local.openBinaryReader = async (path, opts, ctx) => {
+      activeOpen += 1;
+      peakOpen = Math.max(peakOpen, activeOpen);
+      await delay(10);
+      try {
+        return await origOpen(path, opts, ctx);
+      } finally {
+        activeOpen -= 1;
+      }
+    };
+    const ok = await replaceTextInEnv(env, { files: names.map((name) => edit(name)) });
+    receipt(
+      ok,
+      names.map(() => "applied"),
+      names.map((name) => join(cwd, name)),
+    );
+    assert.ok(peakFileInfo <= 4, `expected fileInfo concurrency <= 4, got ${peakFileInfo}`);
+    assert.ok(peakOpen <= 4, `expected openBinaryReader concurrency <= 4, got ${peakOpen}`);
+    const resolvedLater: string[] = [];
+    local.fileInfo = async (path, ctx) => {
+      if (path.endsWith("/f0.txt")) {
+        return { ok: false, error: new FileError("permission_denied", "stop resolve") };
+      }
+      if (/\/f[4-9]\.txt$/u.test(path)) {
+        resolvedLater.push(path);
+      }
+      return origFileInfo(path, ctx);
+    };
+    const failedResolve = await replaceTextInEnv(env, {
+      files: names.map((name) => edit(name, "new")),
+    });
+    receipt(
+      failedResolve,
+      ["failed", ...names.slice(1).map(() => "unattempted" as const)],
+      [],
+      /stop resolve/,
+    );
+    assert.deepEqual(resolvedLater, []);
+    local.fileInfo = origFileInfo;
+    const openedLater: string[] = [];
+    local.openBinaryReader = async (path, opts, ctx) => {
+      if (path.endsWith("/f0.txt")) {
+        return { ok: false, error: new FileError("permission_denied", "stop plan") };
+      }
+      if (/\/f[4-9]\.txt$/u.test(path)) {
+        openedLater.push(path);
+      }
+      return origOpen(path, opts, ctx);
+    };
+    const failedPlan = await replaceTextInEnv(env, {
+      files: names.map((name) => edit(name, "new")),
+    });
+    receipt(
+      failedPlan,
+      ["failed", ...names.slice(1).map(() => "unattempted" as const)],
+      [],
+      /stop plan/,
+    );
+    assert.deepEqual(openedLater, []);
+  },
+);
+
+nodeTest(
+  "strips originalText and nextText from EnvPlannedMutation while preserving diffs",
+  async (t) => {
+    const source = await readFile("src/env/planning.ts", "utf8");
+    const parsed = parseSync("src/env/planning.ts", source);
+    const contentFields: string[] = [];
+    new Visitor({
+      TSInterfaceDeclaration(node) {
+        if (node.id.name !== "EnvPlannedContent") {
+          return;
+        }
+        for (const member of node.body.body) {
+          if (member.type === "TSPropertySignature" && member.key.type === "Identifier") {
+            contentFields.push(member.key.name);
+          }
+        }
+      },
+    }).visit(parsed.program);
+    assert.equal(contentFields.includes("originalText"), false);
+    assert.equal(contentFields.includes("nextText"), false);
+    const stripped: EnvPlannedMutation = {
+      inputPath: "/tmp/a.txt",
+      canonicalTarget: "/tmp/a.txt",
+      displayPath: "a.txt",
+      windows: false,
+      operation: "create",
+      nextBytes: new TextEncoder().encode("hi\n"),
+      matches: [],
+    };
+    assert.equal(toReceiptPlan(stripped).bytesAfter, 3);
+    const { env, cwd } = await setup(t);
+    await writeFile(join(cwd, "diff.txt"), before);
+    const applied = await replaceTextInEnv(env, { files: [edit("diff.txt")] });
+    receipt(applied, ["applied"], [join(cwd, "diff.txt")]);
+    assert.match(applied.details.files[0]?.diff ?? "", /-old\n\+new/u);
+  },
+);
+
+nodeTest(
+  "bytesEqual uses zero-copy Buffer fast path when available and DataView fallback without Buffer",
+  () => {
+    const backing = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const sliceA = backing.subarray(1, 10);
+    const sliceB = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const sliceDiff = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 0]);
+    const origBuffer = globalThis.Buffer;
+    let fastCalls = 0;
+    const origFrom = origBuffer.from.bind(origBuffer);
+    const wrappedBuffer = new Proxy(origBuffer, {
+      get(target, prop): unknown {
+        if (prop === "from") {
+          return (...args: Parameters<typeof origBuffer.from>) => {
+            fastCalls += 1;
+            return origFrom(...args);
+          };
+        }
+        return Reflect.get(target, prop);
+      },
+    });
+    try {
+      Reflect.set(globalThis, "Buffer", wrappedBuffer);
+      assert.equal(bytesEqual(sliceA, sliceB), true);
+      assert.equal(bytesEqual(sliceA, sliceDiff), false);
+      assert.equal(fastCalls, 2);
+      Reflect.set(globalThis, "Buffer", undefined);
+      assert.equal(bytesEqual(new Uint8Array(0), new Uint8Array(0)), true);
+      for (const length of [1, 3, 4, 7, 9]) {
+        const left = backing.subarray(1, 1 + length);
+        const right = new Uint8Array(left);
+        assert.equal(bytesEqual(left, right), true, `equal length ${length}`);
+        right[length - 1] = (right[length - 1] ?? 0) ^ 0xff;
+        assert.equal(bytesEqual(left, right), false, `unequal length ${length}`);
+      }
+    } finally {
+      Reflect.set(globalThis, "Buffer", origBuffer);
+    }
+  },
+);
+
+nodeTest(
+  "isDefinitePreWriteError includes not_found and readRegularFileBytes closes with cleanup context",
+  async (t) => {
+    assert.equal(isDefinitePreWriteError("not_found"), true);
+    const { env, cwd, local } = await setup(t);
+    local.writeFile = async () => ({ ok: false, error: new FileError("not_found", "missing") });
+    const missingWrite = await writeFilesInEnv(env, {
+      files: [{ path: "x.txt", content: "hi", mode: "create" }],
+    });
+    receipt(missingWrite, ["failed"], [], /missing/);
+    const controller = new AbortController();
+    let closeSignal: AbortSignal | undefined = controller.signal;
+    const readerEnv = overrideEnv(local, {
+      openBinaryReader: async (path) => ({
+        ok: true,
+        value: {
+          info: async () => ({
+            ok: true,
+            value: { name: "x.txt", path, kind: "file", size: 4, mtimeMs: 1 },
+          }),
+          read: async () => {
+            controller.abort(new Error("aborted during read"));
+            return { ok: false, error: new FileError("unknown", "primary read boom") };
+          },
+          close: async (ctx) => {
+            closeSignal = ctx.abortSignal;
+            throw new Error("secondary close boom");
+          },
+        },
+      }),
+    });
+    await assert.rejects(
+      readRegularFileBytes(
+        readerEnv,
+        join(cwd, "x.txt"),
+        "x.txt",
+        createDefaultEnvContext(controller.signal),
+      ),
+      /primary read boom/,
+    );
+    assert.equal(closeSignal, undefined);
+  },
+);
+
+nodeTest(
+  "assertRegularFileCurrent treats invalid open errors as file conflicts unless aborted",
+  async (t) => {
+    const { env, cwd, local } = await setup(t);
+    const path = join(cwd, "swap.txt");
+    await writeFile(path, before);
+    const origOpen = local.openBinaryReader.bind(local);
+    const origInfo = local.fileInfo.bind(local);
+    let opens = 0;
+    local.openBinaryReader = async (target, opts, ctx) => {
+      opens += 1;
+      if (opens === 2) {
+        return { ok: false, error: new FileError("invalid", "FIFO device") };
+      }
+      return origOpen(target, opts, ctx);
+    };
+    local.fileInfo = async (target, ctx) => {
+      if (opens === 2) {
+        return { ok: false, error: new FileError("not_found", "fifo") };
+      }
+      return origInfo(target, ctx);
+    };
+    const swapped = await replaceTextInEnv(env, { files: [edit("swap.txt")] });
+    receipt(swapped, ["failed"], [], /File changed on disk during edit/);
+    opens = 0;
+    const controller = new AbortController();
+    local.openBinaryReader = async (target, opts, ctx) => {
+      opens += 1;
+      if (opens === 2) {
+        controller.abort(new Error("cancel during verify"));
+        return { ok: false, error: new FileError("invalid", "FIFO aborted") };
+      }
+      return origOpen(target, opts, ctx);
+    };
+    const aborted = await replaceTextInEnv(
+      env,
+      { files: [edit("swap.txt")] },
+      { context: createDefaultEnvContext(controller.signal) },
+    );
+    receipt(aborted, ["failed"], [], /FIFO aborted/);
+  },
+);
+
+nodeTest(
+  "reports per-index absolutePath failure, reuses resolved paths, skips aborted fallback, caps at MAX_BATCH_FILES, and snapshots cwd once",
+  async (t) => {
+    const { env, cwd, local } = await setup(t);
+    const absCounts = new Map<string, number>();
+    const origAbs = local.absolutePath.bind(local);
+    local.absolutePath = async (raw, ctx) => {
+      absCounts.set(raw, (absCounts.get(raw) ?? 0) + 1);
+      if (raw === "bad.txt") {
+        return { ok: false, error: new FileError("invalid", "bad path") };
+      }
+      return origAbs(raw, ctx);
+    };
+    const failedAbs = await replaceTextInEnv(env, {
+      files: [edit("a.txt"), edit("bad.txt"), edit("c.txt")],
+    });
+    receipt(
+      failedAbs,
+      ["unattempted", "failed", "unattempted"],
+      [],
+      /files\[1\]: bad path\. No changes were written\./,
+    );
+    assert.equal(absCounts.get("a.txt"), 1);
+    assert.equal(absCounts.get("bad.txt"), 1);
+    assert.equal(absCounts.get("c.txt"), 1);
+    assert.equal(failedAbs.details.files[0]?.path, join(cwd, "a.txt"));
+    assert.equal(failedAbs.details.files[2]?.path, join(cwd, "c.txt"));
+
+    absCounts.clear();
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("already canceled"));
+    const abortedResult = await replaceTextInEnv(
+      env,
+      { files: [edit("a.txt"), edit("c.txt")] },
+      { context: createDefaultEnvContext(preAborted.signal) },
+    );
+    receipt(abortedResult, ["unattempted", "unattempted"], [], /already canceled/);
+    assert.equal(absCounts.size, 0);
+
+    absCounts.clear();
+    const hugeMalformed = Array.from({ length: 70 }, (_, index) => ({
+      path: `m${index}.txt`,
+      edits: null,
+    }));
+    const capped = await runEnvToolExecution("replace_text", { files: hugeMalformed }, { env });
+    assert.equal(capped.isError, true);
+    assert.equal(absCounts.size, 64);
+
+    let cwdReads = 0;
+    const altDir = join(cwd, "other");
+    await mkdir(altDir);
+    const snapshotEnv: EnvExecutionEnv = new Proxy(local, {
+      get(target, prop): unknown {
+        if (prop === "cwd") {
+          cwdReads += 1;
+          return cwdReads === 1 ? cwd : altDir;
+        }
+        const value: unknown = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const snapped = await writeFilesInEnv(snapshotEnv, {
+      files: [{ path: "snap.txt", content: "ok\n", mode: "create" }],
+    });
+    receipt(snapped, ["applied"], [join(cwd, "snap.txt")]);
+    assert.equal(cwdReads, 1);
+    assert.match(snapped.summary, /\bsnap\.txt\b/);
+  },
+);
+
+type EnvOverrides = { [K in keyof EnvExecutionEnv]?: EnvExecutionEnv[K] | undefined };
+
+function overrideEnv(base: EnvExecutionEnv, overrides: EnvOverrides): EnvExecutionEnv {
+  return new Proxy(base, {
+    get(target, prop): unknown {
+      if (typeof prop === "string" && Object.hasOwn(overrides, prop)) {
+        return Reflect.get(overrides, prop);
+      }
+      const value: unknown = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+nodeTest(
+  "resolveBatch leaves aborted files unattempted and parentChain/assertMoveDestinationAbsent rethrow non-not_found canonicalPath errors",
+  async (t) => {
+    const { env, cwd, local } = await setup(t);
+    const controller = new AbortController();
+    const origInfo = local.fileInfo.bind(local);
+    local.fileInfo = async (path, ctx) => {
+      controller.abort(new Error("abort in resolve"));
+      return origInfo(path, ctx);
+    };
+    const abortedResolve = await writeFilesInEnv(
+      env,
+      {
+        files: [
+          { path: "one.txt", content: "1", mode: "create" },
+          { path: "two.txt", content: "2", mode: "create" },
+        ],
+      },
+      { context: createDefaultEnvContext(controller.signal) },
+    );
+    receipt(abortedResolve, ["unattempted", "unattempted"], [], /abort in resolve/);
+
+    local.fileInfo = origInfo;
+    await mkdir(join(cwd, "realdir"));
+    await symlink("realdir", join(cwd, "linkdir"));
+    const origCanonical = local.canonicalPath.bind(local);
+    let linkCalls = 0;
+    local.canonicalPath = async (path, ctx) => {
+      if (path === join(cwd, "linkdir")) {
+        linkCalls += 1;
+        if (linkCalls > 1) {
+          return {
+            ok: false,
+            error: new FileError("permission_denied", "parent canonical denied"),
+          };
+        }
+      }
+      return origCanonical(path, ctx);
+    };
+    const parentDenied = await writeFilesInEnv(env, {
+      files: [{ path: "linkdir/new.txt", content: "x", mode: "create" }],
+    });
+    receipt(parentDenied, ["failed"], [], /parent canonical denied/);
+
+    await writeFile(join(cwd, "case.txt"), before);
+    const caseInsensitiveHost = await stat(join(cwd, "CASE.TXT")).then(
+      () => true,
+      () => false,
+    );
+    local.canonicalPath = origCanonical;
+    const caseMount = "/mnt/RespellDeny";
+    const srcPath = `${caseMount}/src.txt`;
+    const dstPath = `${caseMount}/SRC.txt`;
+    const mountDir = {
+      name: "RespellDeny",
+      path: caseMount,
+      kind: "directory" as const,
+      size: 0,
+      mtimeMs: 0,
+    };
+    const srcInfo = { name: "src.txt", path: srcPath, kind: "file" as const, size: 0, mtimeMs: 1 };
+    let dstCanonicalCalls = 0;
+    const mockEnv = overrideEnv(local, {
+      id: "mock:respell-deny",
+      cwd: caseMount,
+      absolutePath: async (raw) => ({
+        ok: true,
+        value: raw.startsWith("/") ? raw : `${caseMount}/${raw}`,
+      }),
+      joinPath: async (parts) => ({ ok: true, value: parts.join("/") }),
+      fileInfo: async (path) => {
+        if (path === caseMount) {
+          return { ok: true, value: mountDir };
+        }
+        if (path === srcPath || path === dstPath) {
+          return { ok: true, value: srcInfo };
+        }
+        return { ok: false, error: new FileError("not_found", "missing") };
+      },
+      canonicalPath: async (path) => {
+        if (path === dstPath) {
+          dstCanonicalCalls += 1;
+          if (dstCanonicalCalls >= 3) {
+            return { ok: false, error: new FileError("permission_denied", "dst canonical denied") };
+          }
+          return { ok: true, value: srcPath };
+        }
+        return { ok: true, value: path };
+      },
+      listDir: async () => ({ ok: true, value: [srcInfo] }),
+    });
+    const dstDenied = await applyPatchInEnv(
+      mockEnv,
+      patch("*** Update File: src.txt\n*** Move to: SRC.txt"),
+    );
+    receipt(dstDenied, ["failed"], [], /dst canonical denied/);
+    assert.equal(typeof caseInsensitiveHost, "boolean");
+  },
+);
+
+nodeTest(
+  "paths: fresh caseCache on lock refresh, authoritative probe sharing, abort/transient error handling, distinct mounts, UNC roots, and unsupported symlink parent",
+  async (t) => {
+    const { env, cwd, local } = await setup(t);
+    // UNC root normalization in normalizeEnvComparisonKey & envDisplayPath
+    assert.equal(
+      normalizeEnvComparisonKey("//server/share", true),
+      normalizeEnvComparisonKey("//server/share/", true),
+    );
+    assert.equal(
+      normalizeEnvComparisonKey("//server/share", true),
+      normalizeEnvComparisonKey("\\\\SERVER\\Share\\", true),
+    );
+    assert.equal(envDisplayPath("//server/share", "//server/share/", true), ".");
+    assert.equal(envDisplayPath("\\\\SERVER\\Share", "//server/share/", true), ".");
+
+    // Distinct case-insensitive mounts /mnt/Disk and /mnt/disk under case-sensitive /mnt
+    const diskUpper = {
+      name: "Disk",
+      path: "/mnt/Disk",
+      kind: "directory" as const,
+      size: 0,
+      mtimeMs: 0,
+    };
+    const diskLower = {
+      name: "disk",
+      path: "/mnt/disk",
+      kind: "directory" as const,
+      size: 0,
+      mtimeMs: 0,
+    };
+    const probeUpper = {
+      name: "Probe",
+      path: "/mnt/Disk/Probe",
+      kind: "file" as const,
+      size: 0,
+      mtimeMs: 0,
+    };
+    const probeLower = {
+      name: "Probe",
+      path: "/mnt/disk/Probe",
+      kind: "file" as const,
+      size: 0,
+      mtimeMs: 0,
+    };
+    const mountEntries = new Map<string, typeof diskUpper | typeof probeUpper>([
+      ["/mnt/Disk", diskUpper],
+      ["/mnt/disk", diskLower],
+      ["/mnt/Disk/Probe", probeUpper],
+      ["/mnt/Disk/probe", probeUpper],
+      ["/mnt/disk/Probe", probeLower],
+      ["/mnt/disk/probe", probeLower],
+    ]);
+    const mountEnv = overrideEnv(local, {
+      id: "mock:two-mounts",
+      os: "linux",
+      cwd: "/mnt",
+      joinPath: async (parts) => ({ ok: true, value: parts.join("/") }),
+      fileInfo: async (path) => {
+        const value = mountEntries.get(path);
+        return value === undefined
+          ? { ok: false, error: new FileError("not_found", "missing") }
+          : { ok: true, value };
+      },
+      canonicalPath: async (path) => ({ ok: true, value: mountEntries.get(path)?.path ?? path }),
+      listDir: async (path) => ({
+        ok: true,
+        value: path === "/mnt/Disk" ? [probeUpper] : [probeLower],
+      }),
+    });
+    const mountCache = new Map<string, boolean>();
+    const ctx = createDefaultEnvContext();
+    const upperNew = await resolveCanonicalEnvPath(mountEnv, "/mnt/Disk/New.txt", ctx, mountCache);
+    const upperLower = await resolveCanonicalEnvPath(
+      mountEnv,
+      "/mnt/Disk/new.txt",
+      ctx,
+      mountCache,
+    );
+    const lowerNew = await resolveCanonicalEnvPath(mountEnv, "/mnt/disk/new.txt", ctx, mountCache);
+    assert.equal(upperNew.targetKey, upperLower.targetKey);
+    assert.notEqual(upperNew.targetKey, lowerNew.targetKey);
+
+    // Authoritative probe sharing: concurrent missing path awaits in-flight authoritative probe without calling listDir
+    let listDirCalls = 0;
+    let releaseProbe = () => {};
+    const probeGate = new Promise<void>((done) => {
+      releaseProbe = done;
+    });
+    const shareEnv = overrideEnv(mountEnv, {
+      id: "mock:share-probe",
+      fileInfo: async (path) => {
+        if (path === "/mnt/Disk/probe") {
+          await probeGate;
+        }
+        return mountEnv.fileInfo(path, ctx);
+      },
+      listDir: async (path, c) => {
+        listDirCalls += 1;
+        return mountEnv.listDir?.(path, c) ?? { ok: true, value: [] };
+      },
+    });
+    const sharedCache = new Map<string, boolean>();
+    const authPromise = resolveCanonicalEnvPath(shareEnv, "/mnt/Disk/Probe", ctx, sharedCache);
+    await delay(5);
+    const fallbackPromise = resolveCanonicalEnvPath(
+      shareEnv,
+      "/mnt/Disk/Missing",
+      ctx,
+      sharedCache,
+    );
+    releaseProbe();
+    const [authRes, fallbackRes] = await Promise.all([authPromise, fallbackPromise]);
+    assert.equal(authRes.caseInsensitive, true);
+    assert.equal(fallbackRes.caseInsensitive, true);
+    assert.equal(listDirCalls, 0);
+
+    // probeCaseFold throws on aborted and does not cache authoritative false on transient errors
+    let transientMode: "aborted" | "denied" | "ok" = "aborted";
+    const probeErrEnv = overrideEnv(mountEnv, {
+      id: "mock:probe-errors",
+      fileInfo: async (path) => {
+        if (path === "/mnt/Disk/probe") {
+          if (transientMode === "aborted") {
+            return { ok: false, error: new FileError("aborted", "probe canceled") };
+          }
+          if (transientMode === "denied") {
+            return { ok: false, error: new FileError("permission_denied", "transient EACCES") };
+          }
+        }
+        return mountEnv.fileInfo(path, ctx);
+      },
+    });
+    const errCache = new Map<string, boolean>();
+    await assert.rejects(
+      resolveCanonicalEnvPath(probeErrEnv, "/mnt/Disk/Probe", ctx, errCache),
+      /probe canceled/,
+    );
+    transientMode = "denied";
+    const duringDenied = await resolveCanonicalEnvPath(
+      probeErrEnv,
+      "/mnt/Disk/Probe",
+      ctx,
+      errCache,
+    );
+    assert.equal(duringDenied.caseInsensitive, false);
+    assert.equal(errCache.has("/mnt/Disk"), false);
+    transientMode = "ok";
+    const afterRecovery = await resolveCanonicalEnvPath(
+      probeErrEnv,
+      "/mnt/Disk/Probe",
+      ctx,
+      errCache,
+    );
+    assert.equal(afterRecovery.caseInsensitive, true);
+    assert.equal(errCache.get("/mnt/Disk"), true);
+
+    // Unsupported canonicalPath on symlink parent reports clear error
+    await mkdir(join(cwd, "target-dir"));
+    await symlink("target-dir", join(cwd, "sym-parent"));
+    const origCanonical = local.canonicalPath.bind(local);
+    local.canonicalPath = async () => ({
+      ok: false,
+      error: new FileError("not_supported", "no realpath"),
+    });
+    await assert.rejects(
+      resolveCanonicalEnvPath(env, join(cwd, "sym-parent", "child.txt"), ctx, new Map()),
+      /Cannot resolve symbolic link parent path because canonicalPath is not supported/,
+    );
+    local.canonicalPath = origCanonical;
+
+    // Fresh caseCache per withEnvMutationQueue resolve pass (re-probes on contended refresh)
+    let probeCount = 0;
+    const retryEnv = overrideEnv(mountEnv, {
+      id: "mock:fresh-cache",
+      absolutePath: async (raw) => ({ ok: true, value: raw }),
+      fileInfo: async (path) => {
+        if (path === "/mnt/Disk/probe") {
+          probeCount += 1;
+        }
+        return mountEnv.fileInfo(path, ctx);
+      },
+    });
+    let queued: Promise<string> | undefined;
+    await withEnvMutationQueue(retryEnv, ["/mnt/Disk/New.txt"], async () => {
+      queued = withEnvMutationQueue(retryEnv, ["/mnt/Disk/New.txt"], async () => "done");
+      await delay(10);
+    });
+    assert.equal(await queued, "done");
+    assert.ok(probeCount >= 3, `expected fresh probe on retry, got ${probeCount}`);
+  },
+);
+
+nodeTest(
+  "move respelling verifies original basename on ambiguous rename failure, narrows pre-write uncertainty, uses cleanup context for verification, and formats Windows forward-slash keptPath",
+  async (t) => {
+    const { cwd, local } = await setup(t);
+    const dir = "/mnt/MoveRespell";
+    const srcPath = `${dir}/src.txt`;
+    const dstPath = `${dir}/SRC.txt`;
+    const srcBytes = new TextEncoder().encode(before);
+    const makeRespellEnv = (
+      overrides: EnvOverrides,
+      onWrite?: (count: number) => Error | null,
+    ): EnvExecutionEnv => {
+      let currentBytes = srcBytes;
+      let writeIndex = 0;
+      const dirInfo = {
+        name: "MoveRespell",
+        path: dir,
+        kind: "directory" as const,
+        size: 0,
+        mtimeMs: 0,
+      };
+      const fileInfoObj = () => ({
+        name: "src.txt",
+        path: srcPath,
+        kind: "file" as const,
+        size: currentBytes.byteLength,
+        mtimeMs: 1,
+        mode: 0o644,
+      });
+      return overrideEnv(local, {
+        id: `mock:move-${Math.random()}`,
+        os: "linux",
+        cwd: dir,
+        absolutePath: async (raw) => ({
+          ok: true,
+          value: raw.startsWith("/") ? raw : `${dir}/${raw}`,
+        }),
+        joinPath: async (parts) => ({ ok: true, value: parts.join("/") }),
+        fileInfo: async (path) => {
+          if (path === dir) {
+            return { ok: true, value: dirInfo };
+          }
+          if (path === srcPath || path === dstPath) {
+            return { ok: true, value: fileInfoObj() };
+          }
+          return { ok: false, error: new FileError("not_found", "missing") };
+        },
+        canonicalPath: async (path) => ({
+          ok: true,
+          value: path === dstPath ? srcPath : path,
+        }),
+        openBinaryReader: async () => {
+          const snap = currentBytes;
+          const info = fileInfoObj();
+          return {
+            ok: true,
+            value: {
+              info: async () => ({ ok: true, value: info }),
+              read: async (offset, length) => ({
+                ok: true,
+                value: snap.subarray(offset, offset + length),
+              }),
+              close: async () => undefined,
+            },
+          };
+        },
+        writeFile: async (_path, content) => {
+          writeIndex += 1;
+          const err = onWrite?.(writeIndex) ?? null;
+          if (err !== null) {
+            return { ok: false, error: new FileError("unknown", err.message) };
+          }
+          currentBytes =
+            typeof content === "string"
+              ? new TextEncoder().encode(content)
+              : new Uint8Array(content);
+          return { ok: true, value: undefined };
+        },
+        flushFile: async () => ({ ok: true, value: undefined }),
+        flushDir: async () => ({ ok: true, value: undefined }),
+        renameFile: async () => ({ ok: true, value: undefined }),
+        listDir: async () => ({ ok: true, value: [{ ...fileInfoObj(), name: "SRC.txt" }] }),
+        ...overrides,
+      });
+    };
+
+    // 1. Ambiguous rename failure when file is already renamed to SRC.txt must NOT revert SRC.txt
+    let writes = 0;
+    const ambiguousEnv = makeRespellEnv(
+      {
+        renameFile: async () => {
+          throw new Error("transport dropped after rename");
+        },
+        listDir: async () => ({
+          ok: true,
+          value: [{ name: "SRC.txt", path: dstPath, kind: "file", size: 1, mtimeMs: 1 }],
+        }),
+      },
+      (count) => {
+        writes = count;
+        return null;
+      },
+    );
+    const ambiguous = await applyPatchInEnv(
+      ambiguousEnv,
+      patch("*** Update File: src.txt\n*** Move to: SRC.txt\n@@\n-old\n+new"),
+    );
+    receipt(ambiguous, ["uncertain"], [], /Original name src\.txt is no longer present/);
+    assert.equal(writes, 1);
+
+    // 1b. Ambiguous rename failure when listDir is unavailable explicitly reports unavailable listDir
+    let noListWrites = 0;
+    const noListAmbiguousEnv = makeRespellEnv(
+      {
+        listDir: undefined,
+        renameFile: async () => {
+          throw new Error("transport dropped without listDir");
+        },
+      },
+      (count) => {
+        noListWrites = count;
+        return null;
+      },
+    );
+    const noListAmbiguous = await applyPatchInEnv(
+      noListAmbiguousEnv,
+      patch("*** Update File: src.txt\n*** Move to: SRC.txt\n@@\n-old\n+new"),
+    );
+    receipt(
+      noListAmbiguous,
+      ["uncertain"],
+      [],
+      /Cannot verify whether original name src\.txt is still present because listDir is unavailable/,
+    );
+    assert.equal(noListWrites, 1);
+
+    // 1c. Definite pre-write rename error with listDir unavailable still restores source cleanly
+    let noListDefiniteWrites = 0;
+    const noListDefiniteEnv = makeRespellEnv(
+      {
+        listDir: undefined,
+        renameFile: async () => ({
+          ok: false,
+          error: new FileError("permission_denied", "rename denied without listDir"),
+        }),
+      },
+      (count) => {
+        noListDefiniteWrites = count;
+        return null;
+      },
+    );
+    const noListDefinite = await applyPatchInEnv(
+      noListDefiniteEnv,
+      patch("*** Update File: src.txt\n*** Move to: SRC.txt\n@@\n-old\n+new"),
+    );
+    receipt(noListDefinite, ["failed"], [], /The original content of src\.txt is intact\./);
+    assert.equal(noListDefiniteWrites, 2);
+
+    // 2. Definite pre-write rename error narrows rollback uncertainty to source only (not destination)
+    const definiteEnv = makeRespellEnv(
+      {
+        renameFile: async () => ({
+          ok: false,
+          error: new FileError("permission_denied", "rename denied"),
+        }),
+        listDir: async () => ({
+          ok: true,
+          value: [{ name: "src.txt", path: srcPath, kind: "file", size: 1, mtimeMs: 1 }],
+        }),
+      },
+      (count) => (count === 2 ? new Error("rollback write failed") : null),
+    );
+    const definite = await applyPatchInEnv(
+      definiteEnv,
+      patch("*** Update File: src.txt\n*** Move to: SRC.txt\n@@\n-old\n+new"),
+    );
+    receipt(definite, ["uncertain"], [], /Uncertain paths: \/mnt\/MoveRespell\/src\.txt$/);
+    assert.doesNotMatch(definite.details.error ?? "", /Uncertain paths:.*SRC\.txt/);
+
+    // 3. verifyMoveRespelling uses cleanup context (abortSignal === undefined) even if aborted in flushDir
+    const controller = new AbortController();
+    let listSignal: AbortSignal | undefined = controller.signal;
+    const cleanupEnv = makeRespellEnv({
+      flushDir: async () => {
+        controller.abort(new Error("aborted after rename"));
+        return { ok: true, value: undefined };
+      },
+      listDir: async (_path, ctx) => {
+        listSignal = ctx.abortSignal;
+        return {
+          ok: true,
+          value: [{ name: "SRC.txt", path: dstPath, kind: "file", size: 1, mtimeMs: 1 }],
+        };
+      },
+    });
+    const verified = await applyPatchInEnv(
+      cleanupEnv,
+      patch("*** Update File: src.txt\n*** Move to: SRC.txt"),
+      false,
+      { context: createDefaultEnvContext(controller.signal) },
+    );
+    receipt(verified, ["applied"], [srcPath, dstPath]);
+    assert.equal(listSignal, undefined);
+
+    // 4. Windows forward-slash keptPath formatting does not insert stray backslash
+    const winDir = "C:/Work";
+    const winSrc = `${winDir}/src.txt`;
+    const winDst = `${winDir}/SRC.txt`;
+    const winEnv = makeRespellEnv({
+      os: "win32",
+      cwd: winDir,
+      absolutePath: async (raw) => ({ ok: true, value: `${winDir}/${raw}` }),
+      joinPath: async (parts) => ({ ok: true, value: parts.join("/") }),
+      fileInfo: async (path) => {
+        if (path === winDir || path === `${winDir}/`) {
+          return {
+            ok: true,
+            value: { name: "Work", path: winDir, kind: "directory", size: 0, mtimeMs: 0 },
+          };
+        }
+        if (path === winSrc || path === winDst) {
+          return {
+            ok: true,
+            value: {
+              name: "src.txt",
+              path: winSrc,
+              kind: "file",
+              size: srcBytes.byteLength,
+              mtimeMs: 1,
+            },
+          };
+        }
+        return { ok: false, error: new FileError("not_found", "missing") };
+      },
+      canonicalPath: async (path) => ({ ok: true, value: path === winDst ? winSrc : path }),
+      listDir: async () => ({
+        ok: true,
+        value: [
+          { name: "src.txt", path: winSrc, kind: "file", size: srcBytes.byteLength, mtimeMs: 1 },
+        ],
+      }),
+    });
+    const keptWin = await applyPatchInEnv(
+      winEnv,
+      patch("*** Update File: src.txt\n*** Move to: SRC.txt"),
+    );
+    receipt(keptWin, ["failed"], [], /The filesystem kept the name C:\/Work\/src\.txt;/);
+    assert.equal(cwd.length > 0, true);
+  },
+);
+
+nodeTest(
+  "withEnvMutationQueue drains active child claims before releasing lock and supports dangling symlinks",
+  { timeout: 5000 },
+  async (t) => {
+    const { env, cwd } = await setup(t);
+    const target = join(cwd, "claim.txt");
+    await writeFile(target, before);
+    const events: string[] = [];
+    let markChildEntered = () => {};
+    const childEntered = new Promise<void>((done) => {
+      markChildEntered = done;
+    });
+    let releaseChild = () => {};
+    const childHold = new Promise<void>((done) => {
+      releaseChild = done;
+    });
+    let childPromise: Promise<void> | undefined;
+    let externalPromise: Promise<void> | undefined;
+    let leakedScope: Parameters<Parameters<typeof withEnvMutationQueue>[2]>[0] | undefined;
+    const parentPromise = withEnvMutationQueue(env, [target], async (scopedContext) => {
+      leakedScope = scopedContext;
+      childPromise = withEnvMutationQueue(
+        env,
+        [target],
+        async () => {
+          events.push("child-start");
+          markChildEntered();
+          await childHold;
+          events.push("child-end");
+        },
+        scopedContext,
+      );
+      await childEntered;
+      externalPromise = withEnvMutationQueue(env, [target], async () => {
+        events.push("external-start");
+      });
+      events.push("parent-exit");
+    });
+    await childEntered;
+    await delay(0);
+    // Parent is now draining child claims with frame revoked; a late caller using the leaked
+    // scoped context must queue behind scope.pending rather than attaching a new claim.
+    assert.notEqual(leakedScope, undefined);
+    const lateScopedPromise = withEnvMutationQueue(
+      env,
+      [target],
+      async () => {
+        events.push("late-scoped-start");
+      },
+      leakedScope,
+    );
+    await delay(0);
+    assert.deepEqual(events, ["child-start", "parent-exit"]);
+    releaseChild();
+    await Promise.all([parentPromise, childPromise, externalPromise, lateScopedPromise]);
+    assert.deepEqual(events.slice(0, 3), ["child-start", "parent-exit", "child-end"]);
+    assert.deepEqual(events.slice(3).sort(), ["external-start", "late-scoped-start"]);
+
+    const dangling = join(cwd, "dangling-link");
+    await symlink("does-not-exist", dangling);
+    const result = await withEnvMutationQueue(env, [dangling], async () => "queued-dangling");
+    assert.equal(result, "queued-dangling");
+  },
+);
+
+nodeTest(
+  "runEnvToolExecution apply_patch rejects non-boolean preview without writing and catches throwing getters",
+  async (t) => {
+    const { env, cwd, publications } = await setup(t);
+    const addPatch = patch("*** Add File: guarded.txt\n+should not write");
+    const stringTrue = await runEnvToolExecution(
+      "apply_patch",
+      { input: addPatch, preview: "true" },
+      { env },
+    );
+    assert.equal(stringTrue.isError, false);
+    assert.equal(stringTrue.details.preview, true);
+    assert.deepEqual(stringTrue.details.modifiedFiles, []);
+    const stringMaybe = await runEnvToolExecution(
+      "apply_patch",
+      { input: addPatch, preview: "maybe" },
+      { env },
+    );
+    assert.equal(stringMaybe.isError, true);
+    assert.match(stringMaybe.details.error ?? "", /preview must be a boolean/);
+    const throwingArgs = {
+      input: addPatch,
+      get preview(): boolean {
+        throw new Error("preview getter boom");
+      },
+    };
+    const getterResult = await runEnvToolExecution("apply_patch", throwingArgs, { env });
+    assert.equal(getterResult.isError, true);
+    assert.match(getterResult.details.error ?? "", /preview getter boom/);
+    assert.deepEqual(publications(), []);
+    await assert.rejects(lstat(join(cwd, "guarded.txt")), { code: "ENOENT" });
   },
 );
