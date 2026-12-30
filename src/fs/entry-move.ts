@@ -835,6 +835,8 @@ class ReplacementMove {
         );
       }
     }
-    this.warnings.push(...issues);
+    for (const issue of issues) {
+      this.warnings.push(issue);
+    }
   }
 }
