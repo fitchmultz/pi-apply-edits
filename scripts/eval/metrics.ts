@@ -309,31 +309,32 @@ function teeWritesFile(tokens: readonly string[]): boolean {
   return false;
 }
 
-function shellReadsStdin(tail: string): boolean {
+function* shellArguments(tail: string): Generator<string, void> {
   const tokens = tokenizeCommandTail(tail);
-  let stdin = false;
-  let endOptions = false;
-  let optionValue = false;
   for (let index = 0; index < tokens.length; index++) {
     const redirect = redirectOutcome(tokens, index);
     if (redirect !== undefined) {
       index = redirect.nextIndex;
-      continue;
+    } else {
+      yield unquoteShellWord(tokens[index] ?? "");
     }
-    if (optionValue) {
-      optionValue = false;
-      continue;
-    }
-    const arg = unquoteShellWord(tokens[index] ?? "");
-    if (endOptions) {
-      return stdin;
-    }
+  }
+}
+
+function shellReadsStdin(tail: string): boolean {
+  const args = shellArguments(tail);
+  let stdin = false;
+  let noexec = false;
+  for (const arg of args) {
     if (/^--?$/u.test(arg)) {
-      endOptions = true;
+      return !noexec && (stdin || args.next().done === true);
+    }
+    if (arg === "--noexec") {
+      noexec = true;
       continue;
     }
     if (!/^[-+][a-zA-Z]+$/u.test(arg)) {
-      return stdin;
+      return stdin && !noexec;
     }
     const enable = arg.startsWith("-");
     if (enable && arg.includes("c")) {
@@ -342,9 +343,17 @@ function shellReadsStdin(tail: string): boolean {
     if (arg.includes("s")) {
       stdin = enable;
     }
-    optionValue = /^[-+][oO]$/u.test(arg);
+    if (arg.includes("n")) {
+      noexec = enable;
+    }
+    if (/[oO]$/u.test(arg)) {
+      const option = args.next().value;
+      if (arg.endsWith("o") && option === "noexec") {
+        noexec = enable;
+      }
+    }
   }
-  return true;
+  return !noexec;
 }
 
 function isSegmentEdit(name: string, tail: string, body: string): boolean {

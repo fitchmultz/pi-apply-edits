@@ -2690,6 +2690,23 @@ nodeTest("shells reading a script from stdin recognize edits in their heredocs",
   }
 });
 
+nodeTest("shell syntax checks do not score heredoc writes unless execution is reenabled", () => {
+  for (const [command, expected] of [
+    ["bash -n <<'SH'\nrm file\nSH", 0],
+    ["bash -n +n <<'SH'\nrm file\nSH", 1],
+    ["bash -en <<'SH'\nrm file\nSH", 0],
+    ["bash -s -en -- arg <<'SH'\nrm file\nSH", 0],
+    ["bash -o noexec <<'SH'\nrm file\nSH", 0],
+    ["bash -eo noexec <<'SH'\nrm file\nSH", 0],
+    ["zsh --noexec <<'SH'\nrm file\nSH", 0],
+    ["bash -n +o noexec <<'SH'\nrm file\nSH", 1],
+    ["bash -o noexec +n <<'SH'\nrm file\nSH", 1],
+    ["bash -n -o pipefail <<'SH'\nrm file\nSH", 0],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
 nodeTest("shell heredoc edit detection bounds nested script analysis", () => {
   let command = "rm file";
   for (let index = 0; index < 128; index++) {
