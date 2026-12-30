@@ -2407,6 +2407,7 @@ nodeTest(
 
       const { default: editingExtension } = await import(${JSON.stringify(extensionUrl)});
       const builtinSource = { path: "builtin", source: "builtin", scope: "builtin", origin: "top-level" };
+      const extSource = { path: "ext", source: "ext", scope: "user", origin: "top-level" };
       function attachSession(initialActive = ["read", "edit", "write"], sharedBranch = []) {
         const tools = new Map();
         const handlers = new Map();
@@ -2414,16 +2415,24 @@ nodeTest(
         const persisted = [];
         let failAppend = false;
         let active = [...initialActive];
-        const allTools = () => [
-          { name: "read", sourceInfo: builtinSource, parameters: {} },
-          { name: "edit", sourceInfo: builtinSource, parameters: {} },
-          { name: "write", sourceInfo: builtinSource, parameters: {} },
-          ...[...tools.values()].map((tool) => ({
-            name: tool.name,
-            sourceInfo: { path: "ext", source: "ext", scope: "user", origin: "top-level" },
-            parameters: tool.parameters,
-          })),
-        ];
+        const allTools = () => {
+          const shadowed = new Set([...tools.values()].map((tool) => tool.name));
+          return [
+            ...[
+              { name: "read", parameters: {} },
+              { name: "edit", parameters: {} },
+              { name: "write", parameters: {} },
+            ]
+              .filter((tool) => !shadowed.has(tool.name))
+              .map((tool) => ({ ...tool, sourceInfo: builtinSource })),
+            ...[...tools.values()].map((tool) => ({
+              name: tool.name,
+              sourceInfo: tool.sourceInfo ?? extSource,
+              parameters: tool.parameters,
+              exposure: tool.exposure,
+            })),
+          ];
+        };
         editingExtension({
           registerFlag() {},
           getFlag() { return false; },
@@ -2550,6 +2559,63 @@ nodeTest(
       const reloadActiveAfterReturn = afterReload.getActive();
       const reloadBranchData = reloadBranch.map((entry) => entry.data);
 
+      // Case 4 (deferred custom-slot handoff): a declarable custom writer replacing a deferred
+      // suppressed edit slot is reactivated alongside eligible built-ins when editing returns,
+      // while a non-declarable custom writer stays inactive.
+      const customDeferred = attachSession();
+      await emit(customDeferred, { type: "session_start", reason: "new" }, ctx);
+      customDeferred.setActive(["read"]);
+      await customDeferred.tools.get("replace_text").execute(
+        "custom-ro-fail",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      customDeferred.tools.set("edit", { name: "edit", parameters: {}, exposure: "direct" });
+      customDeferred.setActive(["read", "replace_text"]);
+      await emit(customDeferred, before, ctx);
+      const customDeferredActive = customDeferred.getActive();
+
+      const gatedDeferred = attachSession();
+      await emit(gatedDeferred, { type: "session_start", reason: "new" }, ctx);
+      gatedDeferred.setActive(["read"]);
+      await gatedDeferred.tools.get("replace_text").execute(
+        "gated-ro-fail",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        ctx,
+      );
+      gatedDeferred.tools.set("edit", { name: "edit", parameters: {}, exposure: "codemode" });
+      gatedDeferred.setActive(["read", "replace_text"]);
+      await emit(gatedDeferred, before, ctx);
+      const gatedDeferredActive = gatedDeferred.getActive();
+
+      const customReloadBranch = [];
+      const customReloadCtx = {
+        cwd: ${JSON.stringify(cwd)},
+        sessionManager: { getBranch: () => customReloadBranch },
+        model: undefined,
+      };
+      const beforeCustomReload = attachSession(["read", "edit", "write"], customReloadBranch);
+      await emit(beforeCustomReload, { type: "session_start", reason: "new" }, customReloadCtx);
+      beforeCustomReload.setActive(["read"]);
+      await beforeCustomReload.tools.get("replace_text").execute(
+        "custom-reload-fail",
+        { files: [{ path: "sample.txt", edits: [{ oldText: "before", newText: "after" }] }] },
+        undefined,
+        undefined,
+        customReloadCtx,
+      );
+      await emit(beforeCustomReload, { type: "session_shutdown", reason: "reload" }, customReloadCtx);
+      const afterCustomReload = attachSession(["read"], customReloadBranch);
+      afterCustomReload.tools.set("edit", { name: "edit", parameters: {}, exposure: "direct" });
+      await emit(afterCustomReload, { type: "session_start", reason: "resume" }, customReloadCtx);
+      afterCustomReload.setActive(["read", "replace_text"]);
+      await emit(afterCustomReload, before, customReloadCtx);
+      const customReloadActiveAfterReturn = afterCustomReload.getActive();
+
       process.stdout.write(JSON.stringify({
         retryActiveAfterFail,
         retryPersistedBeforeRecover,
@@ -2566,6 +2632,9 @@ nodeTest(
         reloadActiveAfterStart,
         reloadActiveAfterReturn,
         reloadBranchData,
+        customDeferredActive,
+        gatedDeferredActive,
+        customReloadActiveAfterReturn,
       }));
     `;
     const { stdout } = await execFile(process.execPath, ["--input-type=module", "-e", script]);
@@ -2602,6 +2671,9 @@ nodeTest(
         { names: ["edit", "write"], restorePending: true },
         { names: [] },
       ],
+      customDeferredActive: ["read", "replace_text", "write", "edit"],
+      gatedDeferredActive: ["read", "replace_text", "write"],
+      customReloadActiveAfterReturn: ["read", "replace_text", "write", "edit"],
     });
   },
 );
@@ -2860,7 +2932,7 @@ nodeTest(
     assert.equal(await readFile(join(other, "a.txt"), "utf8"), "before\n");
 
     // L11-HE-07: fallback queue recovers pinned cwd across structuredClone when an earlier identical
-    // call aborts before preparation.
+    // call aborts before preparation, including when Pi drops optional nulls during validation.
     cwd = ctx.cwd;
     const callsBeforeFallback = getCwd.mock.callCount();
     const sameInput = patch("target.txt");
@@ -2877,6 +2949,33 @@ nodeTest(
     assert.deepEqual(survivorResult.details?.modifiedFiles, [join(ctx.cwd, "target.txt")]);
     assert.equal(await readFile(join(ctx.cwd, "target.txt"), "utf8"), "after\n");
     assert.equal(await readFile(join(other, "target.txt"), "utf8"), "before\n");
+
+    await writeFile(join(ctx.cwd, "null-target.txt"), "before\n");
+    await writeFile(join(other, "null-target.txt"), "before\n");
+    cwd = ctx.cwd;
+    const callsBeforeNullFallback = getCwd.mock.callCount();
+    const rawWithNull = { input: patch("null-target.txt"), preview: null };
+    tracker.start("aborted-null", rawWithNull);
+    tracker.start("survivor-null", rawWithNull);
+    const preparedWithNull = apply.prepareArguments(rawWithNull);
+    assert.equal(Reflect.get(preparedWithNull, "preview"), null);
+    tracker.end("aborted-null");
+    cwd = other;
+    // Pi drops optional null fields during validation, passing a cloned object without `preview`.
+    const validatedWithoutNull = { input: preparedWithNull.input };
+    const nullSurvivorResult = await apply.execute(
+      "survivor-null",
+      validatedWithoutNull,
+      undefined,
+      undefined,
+      ctx,
+    );
+    tracker.end("survivor-null");
+    assert.equal(getCwd.mock.callCount(), callsBeforeNullFallback + 1);
+    assert.equal(nullSurvivorResult.details?.error, undefined);
+    assert.deepEqual(nullSurvivorResult.details?.modifiedFiles, [join(ctx.cwd, "null-target.txt")]);
+    assert.equal(await readFile(join(ctx.cwd, "null-target.txt"), "utf8"), "after\n");
+    assert.equal(await readFile(join(other, "null-target.txt"), "utf8"), "before\n");
 
     // Normal callCwds hit discards its fallback entry so a later unrelated call does not consume it.
     await writeFile(join(ctx.cwd, "clean.txt"), "before\n");

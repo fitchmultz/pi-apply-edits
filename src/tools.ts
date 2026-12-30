@@ -204,9 +204,34 @@ function shiftPendingId(
   return { id, siblingIds };
 }
 
+function canonicalizePreparedValue(value: unknown, active: WeakSet<object>): unknown {
+  if (typeof value !== "object" || value === null) {
+    return value;
+  }
+  if (active.has(value)) {
+    throw new TypeError("Converting circular structure to JSON");
+  }
+  active.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => canonicalizePreparedValue(item, active));
+    }
+    const normalized: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const entry: unknown = Reflect.get(value, key);
+      if (entry !== null && entry !== undefined) {
+        normalized[key] = canonicalizePreparedValue(entry, active);
+      }
+    }
+    return normalized;
+  } finally {
+    active.delete(value);
+  }
+}
+
 function serializePrepared(value: object): string | undefined {
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(canonicalizePreparedValue(value, new WeakSet()));
   } catch {
     return undefined;
   }

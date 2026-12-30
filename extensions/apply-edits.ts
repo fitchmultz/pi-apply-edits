@@ -255,6 +255,20 @@ function readSuppressedWritersEntry(ctx: ExtensionContext): PersistedWriterState
   return { names: [], restorePending: false };
 }
 
+function inheritedCustomWriters(
+  names: readonly string[],
+  active: readonly string[],
+  catalog: readonly ToolInfo[],
+  replaceable: ReadonlySet<string>,
+): string[] {
+  return names.filter(
+    (name) =>
+      !replaceable.has(name) &&
+      !active.includes(name) &&
+      catalog.some((tool) => tool.name === name && isDeclarableExposure(tool)),
+  );
+}
+
 function persistedSuppressedWriters(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -264,8 +278,15 @@ function persistedSuppressedWriters(
   if (entry.names.length === 0) {
     return { names: [], restorePending: false };
   }
-  const replaceable = replaceableWriters(pi.getAllTools());
-  const names = entry.names.filter((name) => replaceable.has(name));
+  const catalog = pi.getAllTools();
+  const replaceable = replaceableWriters(catalog);
+  const names = entry.names.filter(
+    (name) =>
+      replaceable.has(name) ||
+      (entry.restorePending &&
+        (name === "edit" || name === "write") &&
+        catalog.some((tool) => tool.name === name && isDeclarableExposure(tool))),
+  );
   return { names, restorePending: entry.restorePending && names.length > 0 };
 }
 
@@ -303,8 +324,9 @@ function builtinWriterReplacement(
     }
     const eligible = replaceableWriters(catalog);
     const restored = names.filter((name) => !active.includes(name) && eligible.has(name));
-    if (restored.length > 0) {
-      pi.setActiveTools([...active, ...restored]);
+    const custom = inheritedCustomWriters(names, active, catalog, eligible);
+    if (restored.length > 0 || custom.length > 0) {
+      pi.setActiveTools([...active, ...restored, ...custom]);
     }
     return true;
   };
@@ -357,13 +379,7 @@ function builtinWriterReplacement(
     const previous = suppression.kind === "suppressed" ? suppression.names : [];
     // A late registration inherits the inactive slot of the writer we suppressed.
     // Forget that slot even if a peer has since switched to a read-only selection.
-    const custom = previous.filter(
-      (name) =>
-        editing &&
-        !replaceable.has(name) &&
-        !active.includes(name) &&
-        catalog.some((tool) => tool.name === name && isDeclarableExposure(tool)),
-    );
+    const custom = editing ? inheritedCustomWriters(previous, active, catalog, replaceable) : [];
     const suppressBuiltins = editing && !keepBuiltins(pi) && maySupportExistingFileReplacement();
     if (editing && !suppressBuiltins && previous.length > 0) {
       const restored = previous.filter((name) => replaceable.has(name) && !active.includes(name));
