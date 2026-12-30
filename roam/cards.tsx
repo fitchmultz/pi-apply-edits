@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { FileLinks, useFileLink } from "@earendil-works/pi-roam/v1/web/files";
 import type { ToolCall, ToolCard } from "@earendil-works/pi-roam/v1/web/transcript";
-import { type ReactNode, useCallback, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useId, useMemo, useState } from "react";
 import {
   callErrorText,
   createEditingCardWords,
@@ -39,9 +39,12 @@ import {
 } from "./card-words.ts";
 import styles from "./cards.module.css";
 import { APPLY_EDITS_TOOLS, type ApplyEditsTool } from "./contract.ts";
+import { textLines } from "./diff-parser.ts";
 import { messages } from "./messages.ts";
 
 const DEFAULT_COLLAPSED_LINES = 12;
+const NO_COLORS: CodeColors = { from: 0, lines: [] };
+const plainLineTokens = new WeakMap<ParsedDiffLine, HighlightedLines[number]>();
 
 type BadgeTone = "positive" | "negative" | "warning" | "information" | "neutral";
 
@@ -102,7 +105,12 @@ function tokensForLine(
     return undefined;
   }
   if (line.plain) {
-    return [{ content: line.code }];
+    let tokens = plainLineTokens.get(line);
+    if (tokens === undefined) {
+      tokens = [{ content: line.code }];
+      plainLineTokens.set(line, tokens);
+    }
+    return tokens;
   }
   if (line.newIndex !== undefined) {
     return newColors.lines[line.newIndex - newColors.from];
@@ -119,6 +127,9 @@ export function mergeDiffColors(
   newColors: CodeColors,
   shown: ShownLines | undefined,
 ): CodeColors {
+  if (oldColors.lines.length === 0 && newColors.lines.length === 0) {
+    return NO_COLORS;
+  }
   const effectiveShown = effectiveShownLines(shown, visible.lines.length);
   const from = effectiveShown?.from ?? 0;
   const merged: HighlightedLines[number][] = [];
@@ -199,23 +210,34 @@ function LinkedPath({ label, path }: { readonly label: string; readonly path: st
   );
 }
 
-export function DiffGutter({
-  sign,
-  line,
-  oldLine,
-  lineWidth,
+type OpenFile = ReturnType<typeof useFileLink>;
+type LineLabel = (line: number) => string;
+
+function WithFileLink({
   file,
-  linkLines,
+  children,
 }: {
+  readonly file: string;
+  readonly children: (open: OpenFile) => ReactNode;
+}): ReactNode {
+  return children(useFileLink(file));
+}
+
+interface GutterProps {
   readonly sign: string;
   readonly line: number | undefined;
   readonly oldLine: number | undefined;
   readonly lineWidth: number;
-  readonly file: string;
-  readonly linkLines: boolean;
-}): ReactNode {
-  const { t } = useMessages(messages);
-  const open = useFileLink(file);
+}
+
+function GutterLine({
+  sign,
+  line,
+  oldLine,
+  lineWidth,
+  open,
+  label,
+}: GutterProps & { readonly open: OpenFile; readonly label: LineLabel }): ReactNode {
   if (sign.length === 0) {
     return null;
   }
@@ -226,13 +248,13 @@ export function DiffGutter({
   }
   const numberText = String(displayed);
   const pad = " ".repeat(Math.max(0, lineWidth - numberText.length));
-  if (line === undefined || !linkLines || open === undefined) {
+  if (line === undefined || line < 1 || open === undefined) {
     return <span className={styles.gutter}>{`${sign}${pad}${numberText}`}</span>;
   }
   return (
     <span className={styles.gutter}>
       <button
-        aria-label={t("openLine", line)}
+        aria-label={label(line)}
         className={styles.lineLink}
         data-apply-edits-line={line}
         onClick={(event) => {
@@ -249,6 +271,18 @@ export function DiffGutter({
   );
 }
 
+export function DiffGutter({
+  file,
+  linkLines,
+  ...gutter
+}: GutterProps & { readonly file: string; readonly linkLines: boolean }): ReactNode {
+  const { t } = useMessages(messages);
+  const render = (open: OpenFile): ReactNode => (
+    <GutterLine {...gutter} label={(line) => t("openLine", line)} open={open} />
+  );
+  return linkLines ? <WithFileLink file={file}>{render}</WithFileLink> : render(undefined);
+}
+
 function CollapsibleCodeBlock({
   label,
   text,
@@ -259,8 +293,9 @@ function CollapsibleCodeBlock({
   readonly error?: boolean;
 }): ReactNode {
   const { t } = useMessages(messages);
+  const snippetId = useId();
   const [expanded, setExpanded] = useState(false);
-  const lines = useMemo(() => linesOf(text), [text]);
+  const lines = useMemo(() => textLines(text), [text]);
   const cut = lines.length > DEFAULT_COLLAPSED_LINES;
   const visibleText = useMemo(() => {
     if (expanded || !cut) {
@@ -281,11 +316,12 @@ function CollapsibleCodeBlock({
           value={text}
         />
       </div>
-      <CodeSnippet className={styles.snippet} data-apply-edits-state={snippetState}>
+      <CodeSnippet className={styles.snippet} data-apply-edits-state={snippetState} id={snippetId}>
         <span className={styles.lines}>{visibleText}</span>
       </CodeSnippet>
       {cut ? (
         <Button
+          aria-controls={snippetId}
           aria-expanded={expanded}
           className={styles.toggle}
           density="compact"
@@ -314,24 +350,61 @@ function FileContentBlock({ content }: { readonly content: string }): ReactNode 
   return <CollapsibleCodeBlock label={t("content")} text={content} />;
 }
 
+function DiffLines({
+  visible,
+  colors,
+  open,
+  label,
+  onShown,
+}: {
+  readonly visible: ParsedUnifiedDiff;
+  readonly colors: CodeColors;
+  readonly open: OpenFile;
+  readonly label: LineLabel;
+  readonly onShown: (shown: ShownLines) => void;
+}): ReactNode {
+  const lineWidth = useMemo(() => maxLineNumberWidth(visible.lines), [visible.lines]);
+  const renderLine = useCallback(
+    (index: number, content: ReactNode): ReactNode => {
+      const entry = visible.lines[index];
+      return (
+        <span className={styles.diffLine} data-diff={entry?.kind ?? "same"}>
+          <GutterLine
+            label={label}
+            line={entry?.line}
+            lineWidth={lineWidth}
+            oldLine={entry?.oldLine}
+            open={open}
+            sign={entry?.sign ?? ""}
+          />
+          <span className={styles.diffCode}>{content}</span>
+        </span>
+      );
+    },
+    [label, lineWidth, open, visible],
+  );
+  return <CodeLines colors={colors} line={renderLine} lines={visible.contents} onShown={onShown} />;
+}
+
 function FileDiffBlock({
   diffText,
+  parsed,
   filePath,
   labelKey,
   linkLines,
   unapplied,
 }: {
   readonly diffText: string;
+  readonly parsed: ParsedUnifiedDiff;
   readonly filePath: string;
   readonly labelKey: ReturnType<typeof fileSectionLabelKey>;
   readonly linkLines: boolean;
   readonly unapplied: boolean;
 }): ReactNode {
   const { t } = useMessages(messages);
+  const snippetId = useId();
   const [expanded, setExpanded] = useState(false);
   const [shown, setShown] = useState<ShownLines | undefined>(undefined);
-  const allRawLines = useMemo(() => linesOf(diffText), [diffText]);
-  const parsed = useMemo(() => parseUnifiedDiff(allRawLines), [allRawLines]);
   const cut = parsed.lines.length > DEFAULT_COLLAPSED_LINES;
   const visible = useMemo(() => {
     if (expanded || !cut) {
@@ -339,19 +412,22 @@ function FileDiffBlock({
     }
     return sliceParsedDiff(parsed, DEFAULT_COLLAPSED_LINES);
   }, [cut, expanded, parsed]);
-  const lineWidth = useMemo(() => maxLineNumberWidth(visible.lines), [visible.lines]);
   const snippetState = resolveSnippetState(expanded, cut);
 
   const language = codeLanguage(filePath);
   const effectiveShown = effectiveShownLines(shown, visible.lines.length);
   const oldColors = useCodeColors(
     visible.oldText,
-    language,
+    visible.lines.some((entry) => !entry.plain && entry.oldIndex !== undefined)
+      ? language
+      : undefined,
     sideShown(visible, "oldIndex", effectiveShown),
   );
   const newColors = useCodeColors(
     visible.newText,
-    language,
+    visible.lines.some((entry) => !entry.plain && entry.newIndex !== undefined)
+      ? language
+      : undefined,
     sideShown(visible, "newIndex", effectiveShown),
   );
 
@@ -360,25 +436,9 @@ function FileDiffBlock({
     [effectiveShown, newColors, oldColors, visible],
   );
 
-  const renderLine = useCallback(
-    (index: number, content: ReactNode): ReactNode => {
-      const entry = visible.lines[index];
-      const kind = entry?.kind ?? "same";
-      return (
-        <span className={styles.diffLine} data-diff={kind}>
-          <DiffGutter
-            file={filePath}
-            line={entry?.line}
-            oldLine={entry?.oldLine}
-            lineWidth={lineWidth}
-            linkLines={linkLines}
-            sign={entry?.sign ?? ""}
-          />
-          <span className={styles.diffCode}>{content}</span>
-        </span>
-      );
-    },
-    [filePath, lineWidth, linkLines, visible],
+  const label = useCallback((line: number) => t("openLine", line), [t]);
+  const renderLines = (open: OpenFile): ReactNode => (
+    <DiffLines colors={colors} label={label} onShown={setShown} open={open} visible={visible} />
   );
 
   return (
@@ -397,18 +457,19 @@ function FileDiffBlock({
         data-apply-edits-state={snippetState}
         data-apply-edits-unapplied={unapplied ? "" : undefined}
         data-language="diff"
+        id={snippetId}
       >
         <span className={styles.lines} data-apply-edits-lines="">
-          <CodeLines
-            colors={colors}
-            line={renderLine}
-            lines={visible.contents}
-            onShown={setShown}
-          />
+          {linkLines ? (
+            <WithFileLink file={filePath}>{renderLines}</WithFileLink>
+          ) : (
+            renderLines(undefined)
+          )}
         </span>
       </CodeSnippet>
       {cut ? (
         <Button
+          aria-controls={snippetId}
           aria-expanded={expanded}
           className={styles.toggle}
           density="compact"
@@ -491,10 +552,12 @@ function FileMeta({ file }: { readonly file: ParsedFileReceipt }): ReactNode {
 
 function FileBodyContent({
   file,
+  parsed,
   committed,
   warnings,
 }: {
   readonly file: ParsedFileReceipt;
+  readonly parsed: ParsedUnifiedDiff | undefined;
   readonly committed: boolean;
   readonly warnings: readonly string[];
 }): ReactNode {
@@ -503,13 +566,14 @@ function FileBodyContent({
   let body: ReactNode = null;
   if (file.diffTruncated) {
     body = <p className={styles.note}>{t("diffTruncated")}</p>;
-  } else if (file.diff.length > 0) {
+  } else if (parsed !== undefined && parsed.lines.length > 0) {
     body = (
       <FileDiffBlock
         diffText={file.diff}
         filePath={linkTarget}
         labelKey={fileSectionLabelKey(file)}
-        linkLines={committed && !file.requested}
+        linkLines={committed && !file.requested && file.operation !== "delete"}
+        parsed={parsed}
         unapplied={isUnappliedReceipt(file)}
       />
     );
@@ -544,8 +608,17 @@ function FileReceiptItem({
 }): ReactNode {
   const committed = file.status === "applied" && !file.preview;
   const warnings = visibleFileWarnings(file, diagnostics);
+  const { diff, operation, requested } = file;
+  const numbered = !requested || operation === "create";
+  const parsed = useMemo(
+    () => (diff.length === 0 ? undefined : parseUnifiedDiff(linesOf(diff), { numbered })),
+    [diff, numbered],
+  );
   const hasBody =
-    warnings.length > 0 || file.diff.length > 0 || file.diffTruncated || file.content !== undefined;
+    warnings.length > 0 ||
+    (parsed !== undefined && parsed.lines.length > 0) ||
+    file.diffTruncated ||
+    file.content !== undefined;
 
   if (single) {
     return (
@@ -554,7 +627,9 @@ function FileReceiptItem({
           <FilePathHeader display={display} file={file} />
           <FileMeta file={file} />
         </div>
-        <FileBodyContent committed={committed} file={file} warnings={warnings} />
+        {hasBody ? (
+          <FileBodyContent committed={committed} file={file} parsed={parsed} warnings={warnings} />
+        ) : null}
       </div>
     );
   }
@@ -567,7 +642,7 @@ function FileReceiptItem({
       </div>
       {hasBody ? (
         <div className={styles.fileCardBody}>
-          <FileBodyContent committed={committed} file={file} warnings={warnings} />
+          <FileBodyContent committed={committed} file={file} parsed={parsed} warnings={warnings} />
         </div>
       ) : null}
     </article>
@@ -576,16 +651,16 @@ function FileReceiptItem({
 
 function EditBatchDetail({ call }: { readonly call: ToolCall }): ReactNode {
   const { t } = useMessages(messages);
+  const { args, details } = call;
   const tool = APPLY_EDITS_TOOLS.find((name) => name === call.name);
-  const parsed = useMemo(
-    () =>
-      parseBatchDetails(call.details) ??
-      (tool === undefined ? undefined : reconstructBatchDetails(tool, call)),
-    [call, tool],
-  );
+  const parsed = useMemo(() => {
+    const receipt = parseBatchDetails(details);
+    return tool === undefined ? receipt : reconstructBatchDetails(tool, { args }, receipt);
+  }, [details, args, tool]);
   const displayPaths = useMemo(
-    () => (tool === undefined || parsed === undefined ? [] : fileDisplayPaths(tool, call, parsed)),
-    [call, parsed, tool],
+    () =>
+      tool === undefined || parsed === undefined ? [] : fileDisplayPaths(tool, { args }, parsed),
+    [args, parsed, tool],
   );
   const error = callErrorText(call, parsed);
   const hasFiles = parsed !== undefined && parsed.files.length > 0;
