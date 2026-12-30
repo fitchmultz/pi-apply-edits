@@ -1,8 +1,9 @@
-import { validateText } from "../patch/source.ts";
+import { MAX_CHUNKS, validateText } from "../patch/source.ts";
 import {
   MAX_EDITS_PER_FILE,
   MAX_BATCH_FILES,
   errorMessage,
+  isRecord,
   type MutationInput,
   type ReadonlyTargetedEdit,
 } from "./contracts.ts";
@@ -32,7 +33,7 @@ function validateEdits(edits: readonly ReadonlyTargetedEdit[]): void {
   }
   for (const [index, edit] of edits.entries()) {
     const raw: unknown = edit;
-    if (typeof raw !== "object" || raw === null) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
       throw new Error(`edits[${index}] must be an object`);
     }
     validateEdit(edit, index);
@@ -45,6 +46,22 @@ function validateWrite(input: Extract<MutationInput, { readonly kind: "write" }>
   }
   validateText(input.content, "content");
   optionalBoolean(input.preserveFormatting, "preserveFormatting");
+}
+function validatePatch(input: Extract<MutationInput, { readonly kind: "patch" }>): void {
+  const patch: unknown = input.patch;
+  if (!isRecord(patch)) {
+    throw new Error("patch must be an object");
+  }
+  validatePath(patch.path);
+  if (!Array.isArray(patch.chunks)) {
+    throw new Error("patch.chunks must be an array");
+  }
+  if (patch.chunks.length > MAX_CHUNKS) {
+    throw new Error(`patch.chunks cannot contain more than ${MAX_CHUNKS} entries`);
+  }
+  if (patch.moveTo !== undefined) {
+    validatePath(patch.moveTo);
+  }
 }
 function validateMutation(input: MutationInput): void {
   const raw: unknown = input;
@@ -60,11 +77,19 @@ function validateMutation(input: MutationInput): void {
       validateWrite(input);
       return;
     case "patch":
+      validatePatch(input);
+      return;
     case "delete":
       return;
+    default:
+      throw new Error('kind must be "edit", "write", "patch", or "delete"');
   }
 }
 export function validateBatch(files: readonly MutationInput[]): void {
+  const candidate: unknown = files;
+  if (!Array.isArray(candidate)) {
+    throw new Error("files must be an array");
+  }
   if (files.length === 0 || files.length > MAX_BATCH_FILES) {
     throw new Error(`files must contain 1–${MAX_BATCH_FILES} entries`);
   }
