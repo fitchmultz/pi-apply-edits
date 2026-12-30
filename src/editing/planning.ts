@@ -21,7 +21,7 @@ import type {
 } from "../fs/contracts.ts";
 import { assertNewFilePublishable } from "../fs/planning.ts";
 import { isCode } from "../fs/errors.ts";
-import { sameSnapshotStats } from "../fs/observation.ts";
+import { sameIdentity, sameSnapshotStats } from "../fs/observation.ts";
 import { filePathAccessError } from "../fs/snapshot.ts";
 import {
   assertPlannedPathBudget,
@@ -169,25 +169,31 @@ async function entryContent(
     };
   }
   const snapshot = await captureSnapshot(entry.inputPath, !options.preview);
+  const changedMessage = `Entry changed while reading ${displayPath}. No changes were written.`;
   if (
     snapshot === undefined ||
     snapshot.symbolicLink ||
     snapshot.actualPath !== entry.actualPath ||
-    !sameSnapshotStats(entry.stats, snapshot.stats)
+    !sameIdentity(entry.stats, snapshot.stats)
   ) {
-    throw new Error(`Entry changed while reading ${displayPath}. No changes were written.`);
+    throw new Error(changedMessage);
   }
   recordSize(snapshot.bytes.length);
   throwIfAborted(options.signal);
   const originalText = decodeText(snapshot.bytes, displayPath).text;
+  const matchesEntry = sameSnapshotStats(entry.stats, snapshot.stats);
   let result: TextEditResult;
   try {
     result = applyPatchContent(originalText, input.patch);
   } catch (error) {
-    if (error instanceof FileContentPlanError && !options.preview) {
+    if (matchesEntry && error instanceof FileContentPlanError && !options.preview) {
       await assertSafeToReplace(snapshot, options.signal);
     }
     throw error;
+  }
+  // Match against the bytes we read for diagnostics, but never plan a move from stale metadata.
+  if (!matchesEntry) {
+    throw new Error(changedMessage);
   }
   return {
     snapshot,

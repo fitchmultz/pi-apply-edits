@@ -739,9 +739,16 @@ nodeTest("a patch move refuses a source changed after the entry move was planned
       "in-place",
       "permissions",
       "hardlink",
+      "ambiguous-hardlink",
     ] as const) {
       await writeFile(source, "before\n", { mode: 0o600 });
-      const current = change === "in-place" ? "before\nexternal change\n" : "before\n";
+      const ambiguous = change === "ambiguous-hardlink";
+      let current = "before\n";
+      if (change === "in-place") {
+        current += "external change\n";
+      } else if (ambiguous) {
+        current += "before\n";
+      }
       let raced = false;
       const hook = t.mock.method(
         nodeFs.promises,
@@ -757,6 +764,10 @@ nodeTest("a patch move refuses a source changed after the entry move was planned
                 await chmod(source, 0o400);
                 break;
               case "hardlink":
+              case "ambiguous-hardlink":
+                if (ambiguous) {
+                  await writeFile(source, current);
+                }
                 await link(source, saved);
                 break;
               case "missing":
@@ -764,7 +775,7 @@ nodeTest("a patch move refuses a source changed after the entry move was planned
               case "symlink":
                 await rename(source, saved);
                 if (change === "replaced") {
-                  await writeFile(source, "before\n");
+                  await writeFile(source, "before\nbefore\n");
                 } else if (change === "symlink") {
                   await symlink(saved, source);
                 }
@@ -779,10 +790,14 @@ nodeTest("a patch move refuses a source changed after the entry move was planned
           planFile(
             { kind: "patch", path: "source", patch },
             source,
-            { cwd, preview: true },
+            { cwd, preview: !ambiguous },
             () => {},
           ),
-          { message: "Entry changed while reading source. No changes were written." },
+          {
+            message: ambiguous
+              ? /Ambiguous context in chunk 1: matches at lines 1, 2/
+              : "Entry changed while reading source. No changes were written.",
+          },
         );
       } finally {
         hook.mock.restore();
@@ -791,7 +806,7 @@ nodeTest("a patch move refuses a source changed after the entry move was planned
       assert.equal(raced, true);
       const retained = change === "in-place" || change === "permissions" ? source : saved;
       assert.equal(await readFile(retained, "utf8"), current);
-      assert.equal((await lstat(retained)).nlink, change === "hardlink" ? 2 : 1);
+      assert.equal((await lstat(retained)).nlink, change === "hardlink" || ambiguous ? 2 : 1);
       await assert.rejects(readFile(destination), { code: "ENOENT" });
       await rm(source, { force: true });
       await rm(saved, { force: true });
