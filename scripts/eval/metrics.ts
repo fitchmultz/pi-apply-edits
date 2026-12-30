@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { isRecord } from "../../src/editing/contracts.ts";
+import { normalizeStructuredArray } from "../../src/editing/schemas.ts";
 import { isMutationAttempt } from "./environment.ts";
 import type { RunMetrics } from "./types.ts";
 
@@ -22,13 +23,13 @@ const errorPatterns: ReadonlyArray<readonly [string, RegExp]> = [
   ["missing-file", /missing file|does not exist|no such file|\bENOENT\b/iu],
   [
     "conflict",
-    /now exists|existing target|already exists|changed on disk|changed since|overlap|same file/iu,
+    /now exists|existing target|already exists|changed (?:on disk|since|before|during)|appeared before|overlap|same file/iu,
   ],
   ["tool-not-found", /\btool\b[^.\n]*\bnot found\b|unknown tool|no such tool/iu],
   ["missing-match", /could not find|not found|no (?:exact )?match/iu],
   [
     "invalid-input",
-    /invalid|must (?:not |be|contain)|malformed|required|unexpected|\bNUL bytes?\b|\bU\+FEFF\b|\bBOM\b|line[- ]break/iu,
+    /invalid|must (?:not |be|contain)|malformed|required|unexpected|cannot be combined with|\bNUL bytes?\b|\bU\+FEFF\b|\bBOM\b|line[- ]break/iu,
   ],
   ["permission", /permission|denied|\b(?:EPERM|EACCES)\b/iu],
 ];
@@ -100,22 +101,139 @@ function metricPath(cwd: string, target: string): string {
   return resolve(cwd, trimmed);
 }
 
+function metricPaths(cwd: string, targets: readonly unknown[]): readonly string[] {
+  return targets.flatMap((target) =>
+    typeof target === "string" && target.trim() !== "" ? [metricPath(cwd, target)] : [],
+  );
+}
+
 function editTargets(args: Event | undefined, cwd: string): readonly string[] {
   if (args === undefined) {
     return [];
   }
-  const files: readonly unknown[] = Array.isArray(args.files) ? args.files : [args];
-  const paths = files.flatMap((file) =>
-    isRecord(file) && typeof file.path === "string" ? [file.path] : [],
+  const patch = args.input ?? args.patch;
+  if (typeof patch === "string") {
+    return metricPaths(cwd, patchTargets(patch));
+  }
+  const files = normalizeStructuredArray(args.files, isRecord) ?? [args];
+  return metricPaths(
+    cwd,
+    files.map((file) => (isRecord(file) ? file.path : undefined)),
   );
-  const targets = typeof args.input === "string" ? patchTargets(args.input) : paths;
-  return targets.map((target) => metricPath(cwd, target));
 }
 
-const echoOrPrintfPattern =
-  /(?:^|[;&|\n(])\s*(?:printf|echo)\b((?:"[^"]*"|'[^']*'|[^\n;&|)]|(?<=[<>])&|&(?=>)|(?<=>)\|)+)/gu;
-const teePattern =
-  /(?:^|[;&|\n(])\s*tee\b((?:"[^"]*"|'[^']*'|[^\n;&|)]|(?<=[<>])&|&(?=>)|(?<=>)\|)+)/gu;
+const shellRedirectPairs = new Set([">&", ">|", "<&", "&>"]);
+
+function shellLine(command: string, offset: number): { headers: string[]; next: number } {
+  const headers: string[] = [];
+  let quote: string | undefined;
+  let start = offset;
+  let wordStart = true;
+  for (let index = offset; index < command.length; index++) {
+    const char = command.charAt(index);
+    if (char === "\\" && quote !== "'") {
+      index++;
+      if (command.charAt(index) !== "\n") {
+        wordStart = false;
+      }
+    } else if (quote !== undefined) {
+      if (char === quote) {
+        quote = undefined;
+      }
+    } else if (char === "#" && wordStart) {
+      headers.push(command.slice(start, index));
+      const newline = command.indexOf("\n", index);
+      return { headers, next: newline === -1 ? command.length : newline + 1 };
+    } else if (char === '"' || char === "'") {
+      quote = char;
+      wordStart = false;
+    } else if (shellRedirectPairs.has(command.slice(index, index + 2))) {
+      index++; // Part of a redirection, not a command boundary.
+      wordStart = true;
+    } else if (char === "\n") {
+      headers.push(command.slice(start, index));
+      return { headers, next: index + 1 };
+    } else if (/[;&|()]/u.test(char)) {
+      headers.push(command.slice(start, index));
+      start = index + 1;
+      wordStart = true;
+    } else {
+      wordStart = /[ \t<>]/u.test(char);
+    }
+  }
+  headers.push(command.slice(start));
+  return { headers, next: command.length };
+}
+
+function unquoteShellWord(word: string): string {
+  return word.replace(
+    /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/gu,
+    (_match, single: string | undefined, double: string | undefined, escaped: string | undefined) =>
+      single ??
+      double?.replace(/\\([$`"\\])|\\\n/gu, "$1") ??
+      (escaped === "\n" ? "" : (escaped ?? "")),
+  );
+}
+
+function readHeredoc(
+  command: string,
+  start: number,
+  delimiter: string,
+  stripTabs: boolean,
+): { body: string; next: number } {
+  for (let offset = start; offset < command.length;) {
+    const newline = command.indexOf("\n", offset);
+    const end = newline === -1 ? command.length : newline;
+    const line = command.slice(offset, end);
+    const next = newline === -1 ? end : newline + 1;
+    if ((stripTabs ? line.replace(/^\t+/u, "") : line) === delimiter) {
+      return { body: command.slice(start, offset), next };
+    }
+    offset = next;
+  }
+  return { body: command.slice(start), next: command.length };
+}
+
+function* shellSegments(
+  command: string,
+): Generator<{ header: string; body: string; stdinHeredoc: string | undefined }> {
+  for (let offset = 0; offset < command.length;) {
+    const line = shellLine(command, offset);
+    offset = line.next;
+    // Bash reads pending heredocs in operator order after the whole command line.
+    for (const header of line.headers) {
+      let body = "";
+      let stdinHeredoc: string | undefined;
+      const tokens = header.includes("<<") ? tokenizeCommandTail(header) : [];
+      for (let index = 0; index + 1 < tokens.length; index++) {
+        const redirect = redirectOutcome(tokens, index);
+        if (redirect === undefined) {
+          continue;
+        }
+        const token = tokens[index] ?? "";
+        const operator = /^\d*<<(-?)$/u.exec(token);
+        const word = tokens[redirect.nextIndex];
+        let docBody: string | undefined;
+        if (
+          operator !== null &&
+          word !== undefined &&
+          redirectOutcome(tokens, redirect.nextIndex) === undefined
+        ) {
+          const stripTabs = operator[1] === "-";
+          const doc = readHeredoc(command, offset, unquoteShellWord(word), stripTabs);
+          offset = doc.next;
+          docBody = stripTabs ? doc.body.replace(/^\t+/gmu, "") : doc.body;
+          body += docBody;
+        }
+        if (/^(?:0*<|0+>)/u.test(token)) {
+          stdinHeredoc = docBody;
+        }
+        index = redirect.nextIndex;
+      }
+      yield { header, body, stdinHeredoc };
+    }
+  }
+}
 
 function isDevNull(token: string): boolean {
   const unquoted =
@@ -127,7 +245,9 @@ function isDevNull(token: string): boolean {
 
 function tokenizeCommandTail(tail: string): readonly string[] {
   return (
-    tail.match(/"[^"]*"|'[^']*'|&>>?|\d*>&|\d*<&|\d*(?:<<<|<<-|<<|>>|>\||[<>])|[^\s<>&]+/gu) ?? []
+    tail.match(
+      /&>>?|\d*(?:>&|<&|<<<|<<-|<<|>>|>\||[<>])|(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s<>&"'\\])+/gu,
+    ) ?? []
   );
 }
 
@@ -189,41 +309,123 @@ function teeWritesFile(tokens: readonly string[]): boolean {
   return false;
 }
 
-function hasEchoOrPrintfWrite(command: string): boolean {
-  for (const match of command.matchAll(echoOrPrintfPattern)) {
-    if (hasRedirectWrite(tokenizeCommandTail(match[1] ?? ""))) {
-      return true;
+function* shellArguments(tail: string): Generator<string, void> {
+  const tokens = tokenizeCommandTail(tail);
+  for (let index = 0; index < tokens.length; index++) {
+    const redirect = redirectOutcome(tokens, index);
+    if (redirect !== undefined) {
+      index = redirect.nextIndex;
+    } else {
+      yield unquoteShellWord(tokens[index] ?? "");
     }
   }
-  return false;
 }
 
-function hasTeeWrite(command: string): boolean {
-  for (const match of command.matchAll(teePattern)) {
-    if (teeWritesFile(tokenizeCommandTail(match[1] ?? ""))) {
-      return true;
+function shellReadsStdin(tail: string): boolean {
+  const args = shellArguments(tail);
+  let stdin = false;
+  let noexec = false;
+  for (const arg of args) {
+    if (/^--?$/u.test(arg)) {
+      return !noexec && (stdin || args.next().done === true);
+    }
+    if (arg === "--noexec") {
+      noexec = true;
+      continue;
+    }
+    if (!/^[-+][a-zA-Z]+$/u.test(arg)) {
+      return stdin && !noexec;
+    }
+    const enable = arg.startsWith("-");
+    if (enable && arg.includes("c")) {
+      return false;
+    }
+    if (arg.includes("s")) {
+      stdin = enable;
+    }
+    if (arg.includes("n")) {
+      noexec = enable;
+    }
+    if (/[oO]$/u.test(arg)) {
+      const option = args.next().value;
+      if (arg.endsWith("o") && option === "noexec") {
+        noexec = enable;
+      }
     }
   }
-  return false;
+  return !noexec;
 }
 
-/** Recognizes common shell edit fallbacks without treating reads or test commands as edits. */
-function isBashEdit(command: string): boolean {
-  const inplace =
-    /(?:^|[;&|\n(])\s*(?:sed\b[^\n;&|]*\s(?:--in-place\b|-[a-z]*i\w*)|perl\b[^\n;&|]*\s-[a-z]*i\w*)/iu;
-  const fileCommands = /(?:^|[;&|\n(])\s*(?:rm|mv|cp)\s/u;
-  const heredoc = /(?:^|[;&|\n(])\s*cat\b(?=[^\n]*<<)[^\n]*>{1,2}\s*[^\s&|;]/u;
-  const runtime = /(?:^|[;&|\n(])\s*(?:python(?:[23](?:\.\d+)?)?|node)\s/u;
+function isSegmentEdit(name: string, tail: string, body: string): boolean {
   const writes =
     /\b(?:write_text|write_bytes|writeFile(?:Sync)?|appendFile(?:Sync)?|rename(?:Sync)?|unlink(?:Sync)?|createWriteStream)\s*\(|\bopen\s*\([^\n]*,\s*["'][wax][+bt]*["']/u;
-  return (
-    inplace.test(command) ||
-    fileCommands.test(command) ||
-    heredoc.test(command) ||
-    hasEchoOrPrintfWrite(command) ||
-    hasTeeWrite(command) ||
-    (runtime.test(command) && writes.test(command))
-  );
+  switch (name) {
+    case "rm":
+    case "mv":
+    case "cp":
+      return true;
+    case "sed":
+    case "perl": {
+      const inPlace = name === "sed" ? /^(?:-[a-zEH]*i|--in-place(?:=|$))/u : /^-[a-zSTUWX]*i/u;
+      return tokenizeCommandTail(tail).some((token) => inPlace.test(token));
+    }
+    case "cat": {
+      const tokens = tokenizeCommandTail(tail);
+      return tokens.some((token) => /^\d*(?:<<-?|<<<)$/u.test(token)) && hasRedirectWrite(tokens);
+    }
+    case "echo":
+    case "printf":
+      return hasRedirectWrite(tokenizeCommandTail(tail));
+    case "tee":
+      return teeWritesFile(tokenizeCommandTail(tail));
+    default:
+      return (
+        /^(?:python(?:[23](?:\.\d+)?)?|node)$/u.test(name) &&
+        [tail, body].some((source) => writes.test(source))
+      );
+  }
+}
+
+const stdinShells = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const maxShellNesting = 16;
+
+/** Recognizes common shell edit fallbacks without treating reads or test commands as edits. */
+function isBashEdit(command: string, depth = 0): boolean {
+  if (depth >= maxShellNesting) {
+    return false;
+  }
+  for (const { header, body, stdinHeredoc } of shellSegments(command)) {
+    const [, name, tail] = /^\s*([^\s<>&]+)([\s\S]*)$/u.exec(header) ?? [];
+    if (name === undefined || tail === undefined || tail === "") {
+      continue;
+    }
+    if (stdinShells.has(name)) {
+      if (
+        stdinHeredoc !== undefined &&
+        shellReadsStdin(tail) &&
+        isBashEdit(stdinHeredoc, depth + 1)
+      ) {
+        return true;
+      }
+    } else if (isSegmentEdit(name, tail, body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function usageTokens(usage: Event | undefined): number {
+  const reported = number(usage?.totalTokens);
+  return reported > 0
+    ? reported
+    : number(usage?.input) +
+        number(usage?.output) +
+        number(usage?.cacheRead) +
+        number(usage?.cacheWrite);
+}
+
+function usageCost(usage: Event | undefined): number {
+  return isRecord(usage?.cost) ? number(usage.cost.total) : 0;
 }
 
 function assistantError(message: Event): string | undefined {
@@ -254,7 +456,7 @@ export class PiMetrics {
   #assistantMessages = 0;
   #assistantErrors = 0;
   #missingUsage = 0;
-  #streamUsage: unknown;
+  #streamUsage: Event | undefined;
   #awaitingAssistant = false;
   #cacheWriteTokens = 0;
   #firstTryEditCalls = 0;
@@ -332,7 +534,9 @@ export class PiMetrics {
         this.#closeTurn();
         break;
       case "message_update":
-        this.#streamUsage = event.usage;
+        if (isRecord(event.usage)) {
+          this.#streamUsage = event.usage;
+        }
         break;
       case "message_end":
         this.#recordMessage(event.message);
@@ -350,9 +554,9 @@ export class PiMetrics {
     if (this.#awaitingAssistant) {
       this.#missingUsage++;
       this.#recordUsage(this.#streamUsage);
-      this.#streamUsage = undefined;
       this.#awaitingAssistant = false;
     }
+    this.#streamUsage = undefined;
     for (const edit of this.#activeEdits.values()) {
       this.#unfinishedEdits++;
       this.#recordEditFailure(edit, undefined);
@@ -386,32 +590,24 @@ export class PiMetrics {
     if (this.#assistantError !== undefined) {
       this.#assistantErrors++;
     }
-    if (this.#recordUsage(message.usage) === 0) {
+    const usage = isRecord(message.usage) ? message.usage : undefined;
+    if (usageTokens(usage) === 0) {
       this.#missingUsage++;
-      this.#recordUsage(this.#streamUsage);
+      const cost = usageCost(usage);
+      this.#recordUsage(this.#streamUsage, cost > 0 ? cost : usageCost(this.#streamUsage));
+    } else {
+      this.#recordUsage(usage);
     }
     this.#streamUsage = undefined;
   }
 
-  #recordUsage(usage: unknown): number {
-    if (!isRecord(usage)) {
-      return 0;
-    }
-    this.#inputTokens += number(usage.input);
-    this.#outputTokens += number(usage.output);
-    this.#cacheReadTokens += number(usage.cacheRead);
-    this.#cacheWriteTokens += number(usage.cacheWrite);
-    const reported = number(usage.totalTokens);
-    const total =
-      reported > 0
-        ? reported
-        : number(usage.input) +
-          number(usage.output) +
-          number(usage.cacheRead) +
-          number(usage.cacheWrite);
-    this.#totalTokens += total;
-    this.#costUsd += isRecord(usage.cost) ? number(usage.cost.total) : 0;
-    return total;
+  #recordUsage(usage: Event | undefined, cost = usageCost(usage)): void {
+    this.#inputTokens += number(usage?.input);
+    this.#outputTokens += number(usage?.output);
+    this.#cacheReadTokens += number(usage?.cacheRead);
+    this.#cacheWriteTokens += number(usage?.cacheWrite);
+    this.#totalTokens += usageTokens(usage);
+    this.#costUsd += cost;
   }
 
   #startTool(event: Event): void {
@@ -533,12 +729,7 @@ function receiptFiles(result: unknown): readonly unknown[] | undefined {
 const succeededStatuses = new Set(["applied", "unchanged"]);
 
 function entryPaths(entry: Event, cwd: string): readonly string[] {
-  if (typeof entry.path !== "string") {
-    return [];
-  }
-  return typeof entry.moveTo === "string"
-    ? [metricPath(cwd, entry.path), metricPath(cwd, entry.moveTo)]
-    : [metricPath(cwd, entry.path)];
+  return metricPaths(cwd, [entry.path, entry.moveTo]);
 }
 
 function receiptTargetOutcomes(result: unknown, cwd: string): ReceiptTargetOutcomes | undefined {

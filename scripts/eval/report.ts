@@ -269,13 +269,20 @@ function checkModel(
   if (baseline.incompleteUsageRuns + candidate.incompleteUsageRuns > 0) {
     reasons.push("Incomplete provider usage; measured tokens are a lower bound.");
   }
-  const contexts = new Set(
-    runs.map(({ observation }) =>
-      JSON.stringify([observation?.host, observation?.model, observation?.thinking]),
-    ),
-  );
+  const contexts = new Set<string>();
+  let missingObservations = 0;
+  for (const { observation, processError } of runs) {
+    if (observation !== undefined) {
+      contexts.add(JSON.stringify([observation.host, observation.model, observation.thinking]));
+    } else if (processError === undefined) {
+      missingObservations++;
+    }
+  }
   if (contexts.size > 1) {
     reasons.push("Pi host, selected model or thinking level differs across runs.");
+  }
+  if (contexts.size > 0 && missingObservations > 0) {
+    reasons.push(`Missing observation for ${missingObservations} run(s).`);
   }
   if (!isPaired(runs, model)) {
     reasons.push("Baseline and candidate lack matching, unique task runs.");
@@ -323,11 +330,12 @@ function tokens(value: number | null): string {
   return value === null ? "n/a" : value.toFixed(1);
 }
 
+function oneLine(value: string): string {
+  return value.replace(/\r\n?|\n/gu, " ");
+}
+
 function escapeTableCell(value: string): string {
-  return value
-    .replaceAll("\\", "\\\\")
-    .replaceAll("|", "\\|")
-    .replace(/\r\n?|\n/gu, " ");
+  return oneLine(value.replaceAll("\\", "\\\\").replaceAll("|", "\\|"));
 }
 
 function scoreboardRow(
@@ -366,35 +374,52 @@ export function formatScoreboard(report: EvalReport): string {
   ].join("\n");
 }
 
-export function formatGateFailures(report: EvalReport): string {
+function gateFailureLines(report: EvalReport): string[] {
   return report.gate.models
     .filter((model) => !model.passed)
-    .flatMap((model) => model.reasons.map((reason) => `${model.model}: ${reason}`))
-    .join("\n");
+    .flatMap((model) =>
+      model.reasons.map((reason) => `${oneLine(model.model)}: ${oneLine(reason)}`),
+    );
+}
+
+export function formatGateFailures(report: EvalReport): string {
+  return gateFailureLines(report).join("\n");
+}
+
+function inlineCode(value: string): string {
+  const content = oneLine(value);
+  let length = 1;
+  for (const match of content.matchAll(/`+/gu)) {
+    length = Math.max(length, match[0].length + 1);
+  }
+  const fence = "`".repeat(length);
+  const padding = /^`|`$|^ .*[^ ].* $/u.test(content) ? " " : "";
+  return `${fence}${padding}${content}${padding}${fence}`;
 }
 
 function configurationLines(report: EvalReport, metadata: EvalRunMetadata): string[] {
   const { firstTryDropPp, wallTimeIncreasePct, tokenIncreasePct } = report.gate.thresholds;
+  const list = (items: readonly string[]): string => items.map(oneLine).join(", ");
   const armLine = (label: string, name: ArmName): string => {
     const arm = metadata.arms.find((entry) => entry.name === name);
     const environment =
       arm !== undefined && arm.environmentKeys.length > 0
-        ? ` (env: ${arm.environmentKeys.join(", ")})`
+        ? ` (env: ${list(arm.environmentKeys)})`
         : "";
-    return `- ${label}: \`${arm?.extensionPath ?? "n/a"}\`${environment}`;
+    return `- ${label}: ${inlineCode(arm?.extensionPath ?? "n/a")}${environment}`;
   };
   return [
     "## Run configuration",
     "",
     armLine("Baseline", "baseline"),
     armLine("Candidate", "candidate"),
-    `- Models: ${metadata.models.join(", ")}`,
-    `- Tasks: ${metadata.tasks.join(", ")}`,
+    `- Models: ${list(metadata.models)}`,
+    `- Tasks: ${list(metadata.tasks)}`,
     `- Repeats: ${metadata.repeats}`,
     `- Concurrency: ${metadata.concurrency}`,
     `- Timeout: ${metadata.timeoutMs} ms`,
-    `- Thinking: ${metadata.thinking}`,
-    `- Started: ${metadata.startedAt}`,
+    `- Thinking: ${oneLine(metadata.thinking)}`,
+    `- Started: ${oneLine(metadata.startedAt)}`,
     `- Thresholds: first-try drop ≤ ${firstTryDropPp} pp, wall time increase ≤ ${wallTimeIncreasePct}%, tokens increase ≤ ${tokenIncreasePct}%`,
     "",
   ];
@@ -402,8 +427,7 @@ function configurationLines(report: EvalReport, metadata: EvalRunMetadata): stri
 
 export function formatMarkdown(report: EvalReport, metadata: EvalRunMetadata): string {
   const { firstTryDropPp, wallTimeIncreasePct, tokenIncreasePct } = report.gate.thresholds;
-  const failureText = formatGateFailures(report);
-  const failures = failureText === "" ? [] : failureText.split("\n").map((line) => `- ${line}`);
+  const failures = gateFailureLines(report).map((line) => `- ${line}`);
   return [
     "# Pi editing tools A/B evaluation",
     "",

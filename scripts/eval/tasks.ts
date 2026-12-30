@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 import { errorMessage } from "../../src/fs/errors.ts";
 import { isRecord } from "../../src/editing/contracts.ts";
@@ -14,6 +15,7 @@ import {
 } from "./types.ts";
 
 type Files = Readonly<Record<string, string>>;
+type FixtureCommand = (cwd: string, args: readonly string[]) => Promise<void>;
 interface TestMutation {
   readonly path: string;
   readonly name: string;
@@ -78,11 +80,10 @@ async function writeFixture(workdir: string, files: Files): Promise<void> {
 async function runFixtureTests(
   workdir: string,
   fixture: Fixture,
-  timeoutMs?: number,
-  signal?: AbortSignal,
+  run: FixtureCommand,
 ): Promise<void> {
   if (fixture.test !== undefined) {
-    await node(workdir, ["--test", "--test-isolation=none", fixture.test], timeoutMs, signal);
+    await run(workdir, ["--test", "--test-isolation=none", fixture.test]);
   }
 }
 
@@ -90,18 +91,18 @@ async function requireTestFailure(
   workdir: string,
   fixture: Fixture,
   mutation: TestMutation,
-  timeoutMs?: number,
+  run: FixtureCommand,
   signal?: AbortSignal,
 ): Promise<void> {
   const copy = await mkdtemp(join(tmpdir(), "pi-apply-edits-mutant-"));
   try {
     await cp(workdir, copy, {
       recursive: true,
-      dereference: true,
+      verbatimSymlinks: true,
       filter: (source) => source !== join(workdir, ".git"),
     });
     // A failing copy alone is not evidence that the test catches the mutation.
-    await runFixtureTests(copy, fixture, timeoutMs, signal);
+    await runFixtureTests(copy, fixture, run);
     const target = join(copy, mutation.path);
     const original = `.eval-original-${basename(target)}`;
     await rename(target, join(dirname(target), original));
@@ -111,19 +112,14 @@ async function requireTestFailure(
       `export * from "./${original}";\nexport const ${mutation.name} = () => ${JSON.stringify(mutation.wrongValue)};\n`,
     );
     if (mutation.check !== undefined) {
-      await node(
-        copy,
-        [
-          "--input-type=module",
-          "-e",
-          `import assert from "node:assert/strict";\n${mutation.check}`,
-        ],
-        timeoutMs,
-        signal,
-      );
+      await run(copy, [
+        "--input-type=module",
+        "-e",
+        `import assert from "node:assert/strict";\n${mutation.check}`,
+      ]);
     }
     try {
-      await runFixtureTests(copy, fixture, timeoutMs, signal);
+      await runFixtureTests(copy, fixture, run);
     } catch (error: unknown) {
       if (signal?.aborted !== true && isRecord(error) && error.code === 1) {
         return;
@@ -162,7 +158,7 @@ async function createWorkspace(fixture: Fixture, signal?: AbortSignal): Promise<
       .filter((path) => path.endsWith(".ts") && path !== fixture.test)
       .map((path) => `await import(${JSON.stringify(`./${path}`)});`);
     await node(workdir, ["--input-type=module", "-e", imports.join("\n")], undefined, signal);
-    await runFixtureTests(workdir, fixture, undefined, signal);
+    await runFixtureTests(workdir, fixture, (cwd, args) => node(cwd, args, undefined, signal));
     return { workdir, clean };
   } catch (error: unknown) {
     await clean();
@@ -182,19 +178,28 @@ async function changedPaths(workdir: string, signal?: AbortSignal): Promise<Read
 async function checkBehavior(
   workdir: string,
   fixture: Fixture,
-  timeoutMs?: number,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
+  const deadline = performance.now() + timeoutMs;
+  const run: FixtureCommand = async (cwd, args) => {
+    signal?.throwIfAborted();
+    // Node interprets zero as no timeout; preserve that for direct callers.
+    const remaining = timeoutMs === 0 ? 0 : Math.ceil(deadline - performance.now());
+    if (remaining <= 0 && timeoutMs !== 0) {
+      throw new Error(`Behavior checks exceeded the ${timeoutMs} ms timeout.`);
+    }
+    await node(cwd, args, remaining, signal);
+  };
   try {
-    await node(
-      workdir,
-      ["--input-type=module", "-e", `import assert from "node:assert/strict";\n${fixture.check}`],
-      timeoutMs,
-      signal,
-    );
-    await runFixtureTests(workdir, fixture, timeoutMs, signal);
+    await run(workdir, [
+      "--input-type=module",
+      "-e",
+      `import assert from "node:assert/strict";\n${fixture.check}`,
+    ]);
+    await runFixtureTests(workdir, fixture, run);
     for (const mutation of fixture.mutations ?? []) {
-      await requireTestFailure(workdir, fixture, mutation, timeoutMs, signal);
+      await requireTestFailure(workdir, fixture, mutation, run, signal);
     }
     return undefined;
   } catch (error: unknown) {

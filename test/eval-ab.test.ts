@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { symlinkSync } from "node:fs";
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -13,7 +15,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { devNull, homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { promisify } from "node:util";
@@ -386,6 +388,119 @@ nodeTest("a failed string preview does not consume the first mutation attempt", 
   assert.equal(metrics.firstEditFailures, 0);
   assert.equal(metrics.firstTryEditSuccesses, 1);
   assert.equal(metrics.retryCount, 0);
+});
+
+nodeTest("normalized edit argument forms attribute recovery only to the requested paths", () => {
+  for (const [tool, args] of [
+    ["replace_text", { files: JSON.stringify([{ path: "src/a.ts" }]) }],
+    ["write_files", { files: JSON.stringify({ path: "src/a.ts" }) }],
+    ["replace_text", { files: { path: "src/a.ts" } }],
+    ["apply_patch", { patch: "*** Begin Patch\n*** Delete File: src/a.ts\n*** End Patch" }],
+  ] as const) {
+    const metrics = parseMetrics(
+      stream(
+        start("failed", tool, args),
+        end("failed", tool, true),
+        { type: "turn_end" },
+        start("unrelated-read", "read", { path: "src/b.ts" }),
+        start("unrelated-edit", "write", { path: "src/b.ts" }),
+        end("unrelated-edit", "write"),
+        start("target-read", "read", { path: "src/a.ts" }),
+        start("retry", "write", { path: "src/a.ts" }),
+        end("retry", "write"),
+      ),
+    );
+    assert.equal(metrics.postErrorReads, 1, JSON.stringify(args));
+    assert.equal(metrics.retryCount, 1, JSON.stringify(args));
+  }
+  const malformed = parseMetrics(
+    stream(
+      start("malformed", "replace_text", { files: "[" }),
+      end("malformed", "replace_text", true),
+      { type: "turn_end" },
+      start("read", "read", { path: "src/a.ts" }),
+    ),
+  );
+  assert.equal(malformed.postErrorReads, 1);
+});
+
+nodeTest("blank edit targets and receipt paths do not resolve to the working directory", () => {
+  for (const [args, files, expectedReads] of [
+    [{ path: "" }, [], 3],
+    [{ files: [{ path: " \t" }] }, [], 3],
+    [{ input: "*** Update File:  \t" }, [], 3],
+    [{ files: [{ path: "src/a.ts" }] }, [{ path: " \t", status: "failed" }], 1],
+    [{ files: [{ path: "src/a.ts" }] }, [{ path: "src/a.ts", moveTo: "", status: "failed" }], 1],
+  ] as const) {
+    const metrics = parseMetrics(
+      stream(
+        start("failed", "apply_patch", args),
+        {
+          ...end("failed", "apply_patch", true),
+          result: { details: { files } },
+        },
+        { type: "turn_end" },
+        start("unrelated", "read", { path: "src/b.ts" }),
+        start("cwd", "read", { path: "." }),
+        start("target", "read", { path: "src/a.ts" }),
+      ),
+    );
+    assert.equal(metrics.postErrorReads, expectedReads, JSON.stringify({ args, files }));
+  }
+});
+
+nodeTest("streamed usage survives updates without usage and remains a lower bound", () => {
+  const metrics = parseMetrics(
+    stream(
+      { type: "turn_start" },
+      { type: "message_update", usage: { output: 5, cost: { total: 0.3 } } },
+      { type: "message_update" },
+      { type: "message_update", usage: null },
+      { type: "message_end", message: { role: "assistant" } },
+    ),
+  );
+  assert.equal(metrics.totalTokens, 5);
+  assert.equal(metrics.costUsd, 0.3);
+  assert.equal(metrics.missingUsage, 1);
+  assert.equal(metrics.usageComplete, false);
+});
+
+nodeTest("closing a finalized turn discards late streamed usage", () => {
+  const metrics = parseMetrics(
+    stream(
+      { type: "turn_start" },
+      { type: "message_end", message: { role: "assistant", usage: { input: 5 } } },
+      { type: "message_update", usage: { output: 11, cost: { total: 0.7 } } },
+      { type: "turn_end" },
+      { type: "turn_start" },
+      { type: "message_end", message: { role: "assistant" } },
+    ),
+  );
+  assert.equal(metrics.totalTokens, 5);
+  assert.equal(metrics.costUsd, 0);
+  assert.equal(metrics.missingUsage, 1);
+});
+
+nodeTest("zero final tokens use streamed tokens without double-counting final cost", () => {
+  for (const [finalCost, streamedCost, expected] of [
+    [0.8, 0.6, 0.8],
+    [0, 0.6, 0.6],
+    [0.8, 0, 0.8],
+  ]) {
+    const metrics = parseMetrics(
+      stream(
+        { type: "turn_start" },
+        { type: "message_update", usage: { output: 5, cost: { total: streamedCost } } },
+        {
+          type: "message_end",
+          message: { role: "assistant", usage: { totalTokens: 0, cost: { total: finalCost } } },
+        },
+      ),
+    );
+    assert.equal(metrics.totalTokens, 5);
+    assert.equal(metrics.costUsd, expected);
+    assert.equal(metrics.missingUsage, 1);
+  }
 });
 
 nodeTest("Pi NDJSON ties a retry to the failed file across edit tools", () => {
@@ -1670,91 +1785,125 @@ function closeCode(child: ReturnType<typeof spawn>): Promise<number | null> {
   });
 }
 
-nodeTest(
-  "A/B CLI stops active Pi process groups and cleans workspaces on SIGINT",
-  async (context) => {
-    const root = await mkdtemp(join(tmpdir(), "pi-eval-signal-"));
-    context.after(() => rm(root, { recursive: true, force: true }));
-    const temporaryRoot = join(root, "tmp");
-    const bin = join(root, "bin");
-    const pidFile = join(root, "pids.json");
-    const out = join(root, "out");
-    await Promise.all([mkdir(temporaryRoot), mkdir(bin)]);
-    const fakePi = join(bin, "pi");
-    await writeFile(
-      fakePi,
-      `#!/usr/bin/env node
+for (const immediateExit of [false, true]) {
+  nodeTest(
+    immediateExit
+      ? "a second signal kills the active Pi process group before exiting"
+      : "A/B CLI stops active Pi process groups and cleans workspaces on SIGINT",
+    async (context) => {
+      const root = await mkdtemp(join(tmpdir(), "pi-eval-signal-"));
+      context.after(() => rm(root, { recursive: true, force: true }));
+      const temporaryRoot = join(root, "tmp");
+      const bin = join(root, "bin");
+      const pidFile = join(root, "pids.json");
+      const termMarker = join(root, "terminating");
+      const out = join(root, "out");
+      await Promise.all([mkdir(temporaryRoot), mkdir(bin)]);
+      const fakePi = join(bin, "pi");
+      await writeFile(
+        fakePi,
+        `#!/usr/bin/env node
 const { renameSync, writeFileSync } = require("node:fs");
 const { spawn } = require("node:child_process");
-const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-const pidTmp = ${JSON.stringify(`${pidFile}.tmp`)};
-writeFileSync(pidTmp, JSON.stringify({ parent: process.pid, child: child.pid }));
-renameSync(pidTmp, ${JSON.stringify(pidFile)});
+const immediateExit = ${String(immediateExit)};
+const child = spawn(process.execPath, ["-e",
+  (immediateExit ? 'process.on("SIGTERM", () => {});' : "") +
+    'process.send("ready"); setInterval(() => {}, 1000);'
+], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+if (immediateExit) {
+  process.on("SIGTERM", () => writeFileSync(${JSON.stringify(termMarker)}, ""));
+}
+child.once("message", () => {
+  const pidTmp = ${JSON.stringify(`${pidFile}.tmp`)};
+  writeFileSync(pidTmp, JSON.stringify({ parent: process.pid, child: child.pid }));
+  renameSync(pidTmp, ${JSON.stringify(pidFile)});
+});
 setInterval(() => {}, 1000);\n`,
-      { mode: 0o700 },
-    );
-    const child = spawn(
-      process.execPath,
-      [
-        "scripts/eval/ab-harness.ts",
-        "--baseline",
-        "extensions/apply-edits.ts",
-        "--candidate",
-        "extensions/apply-edits.ts",
-        "--models",
-        "test/model",
-        "--tasks",
-        "repeated-block-ambiguity",
-        "--concurrency",
-        "1",
-        "--out",
-        out,
-      ],
-      {
-        env: { ...process.env, PI_HOST_CLI: fakePi, TMPDIR: temporaryRoot },
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-    const stdout: string[] = [];
-    const stderr: string[] = [];
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => stdout.push(chunk));
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => stderr.push(chunk));
-    try {
-      await waitUntil(async () =>
-        lstat(pidFile).then(
-          () => true,
-          () => false,
-        ),
+        { mode: 0o700 },
       );
-      const pids: unknown = JSON.parse(await readFile(pidFile, "utf8"));
-      assert.ok(isRecord(pids));
-      const parentPid = pids.parent;
-      const childPid = pids.child;
-      assert.equal(typeof parentPid, "number");
-      assert.equal(typeof childPid, "number");
-      child.kill("SIGINT");
-      const code = await closeCode(child);
-      assert.equal(code, 130);
-      assert.match(stderr.join(""), /received SIGINT/u);
-      for (const pid of [Number(parentPid), Number(childPid)]) {
-        await waitUntil(async () => {
+      const child = spawn(
+        process.execPath,
+        [
+          "scripts/eval/ab-harness.ts",
+          "--baseline",
+          "extensions/apply-edits.ts",
+          "--candidate",
+          "extensions/apply-edits.ts",
+          "--models",
+          "test/model",
+          "--tasks",
+          "repeated-block-ambiguity",
+          "--concurrency",
+          "1",
+          "--out",
+          out,
+        ],
+        {
+          env: { ...process.env, PI_HOST_CLI: fakePi, TMPDIR: temporaryRoot },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => stdout.push(chunk));
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => stderr.push(chunk));
+      const closing = closeCode(child);
+      let groupPid: number | undefined;
+      try {
+        await waitUntil(async () =>
+          lstat(pidFile).then(
+            () => true,
+            () => false,
+          ),
+        );
+        const pids: unknown = JSON.parse(await readFile(pidFile, "utf8"));
+        assert.ok(isRecord(pids));
+        const parentPid = pids.parent;
+        const childPid = pids.child;
+        assert.equal(typeof parentPid, "number");
+        assert.equal(typeof childPid, "number");
+        groupPid = Number(parentPid);
+        child.kill("SIGINT");
+        if (immediateExit) {
+          await waitUntil(async () =>
+            lstat(termMarker).then(
+              () => true,
+              () => false,
+            ),
+          );
+          child.kill("SIGTERM");
+        }
+        const code = await closing;
+        assert.match(stderr.join(""), /received SIGINT/u);
+        for (const pid of [Number(parentPid), Number(childPid)]) {
+          await waitUntil(
+            async () =>
+              exec("ps", ["-o", "stat=", "-p", String(pid)]).then(
+                ({ stdout: status }) => status.trim().startsWith("Z"),
+                () => true,
+              ),
+            3_000,
+          );
+        }
+        groupPid = undefined;
+        const exit = immediateExit ? { code } : { code, workspaces: await readdir(temporaryRoot) };
+        assert.deepEqual(exit, immediateExit ? { code: 143 } : { code: 130, workspaces: [] });
+      } finally {
+        if (groupPid !== undefined) {
           try {
-            process.kill(pid, 0);
-            return false;
+            process.kill(-groupPid, "SIGKILL");
           } catch {
-            return true;
+            // The group already exited.
           }
-        }, 3_000);
+        }
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await closing;
+        }
       }
-      assert.deepEqual(await readdir(temporaryRoot), []);
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-        await closeCode(child);
-      }
-    }
-  },
-);
+    },
+  );
+}
 
 nodeTest("markdown reports include run configuration and gate failure reasons", () => {
   const report = buildReport(fiveModelRuns(true));
@@ -1784,6 +1933,63 @@ nodeTest("markdown reports include run configuration and gate failure reasons", 
   assert.match(markdown, /- Started: 2026-12-28T00:00:00\.000Z/u);
   assert.match(markdown, /- Thresholds: .*5.*20.*10/u);
   assert.match(formatGateFailures(report), /terra: /u);
+});
+
+nodeTest("markdown keeps multiline metadata and gate failures on their own lines", () => {
+  const model = "test/model\r\n# phantom heading";
+  const report = buildReport([run(model, "baseline", 1, true), run(model, "candidate", 1, true)]);
+  const failing = {
+    ...report,
+    gate: {
+      ...report.gate,
+      passed: false,
+      models: [{ model, passed: false, reasons: ["first reason\r- phantom bullet\ncontinues"] }],
+    },
+  };
+  const markdown = formatMarkdown(failing, {
+    startedAt: "start\r\ntime",
+    thinking: "off\nthen",
+    tools: [],
+    repeats: 1,
+    concurrency: 1,
+    timeoutMs: 100,
+    models: [model],
+    tasks: ["test\rnext"],
+    arms: [{ name: "baseline", extensionPath: "`/tmp/``name\r\n.ts`", environmentKeys: ["A\nB"] }],
+  });
+  const failure = "test/model # phantom heading: first reason - phantom bullet continues";
+  assert.equal(formatGateFailures(failing), failure);
+  assert.ok(markdown.includes(`\n- ${failure}\n`));
+  assert.ok(markdown.includes("\n- Baseline: ``` `/tmp/``name .ts` ``` (env: A B)\n"));
+  assert.ok(markdown.includes("\n- Models: test/model # phantom heading\n- Tasks: test next\n"));
+  assert.ok(markdown.includes("\n- Thinking: off then\n- Started: start time\n"));
+  assert.doesNotMatch(markdown, /\r|^# phantom heading|^- phantom bullet/mu);
+});
+
+nodeTest("model gates distinguish missing observations from different observed contexts", () => {
+  const observation = {
+    host: "pi:host",
+    model: "test/model",
+    thinking: "off",
+    toolsMatch: true,
+    extensionMatch: true,
+    mutationTurns: 1,
+    bypassTurns: 0,
+    unattributedTurns: 0,
+    firstMutationShell: "none" as const,
+    firstMutationTurn: 1,
+  };
+  const observed = { ...run("test/model", "baseline", 1, true), observation };
+  const unobserved = run("test/model", "candidate", 1, true);
+  const reasons = (candidate: RunResult) =>
+    buildReport([observed, candidate]).gate.models[0]?.reasons;
+  assert.deepEqual(reasons(unobserved), ["Missing observation for 1 run(s)."]);
+  assert.deepEqual(reasons({ ...unobserved, processError: "Pi interrupted." }), [
+    "Incomplete runs: 0 baseline, 1 candidate.",
+  ]);
+  assert.deepEqual(reasons({ ...unobserved, observation: { ...observation, thinking: "high" } }), [
+    "Pi host, selected model or thinking level differs across runs.",
+  ]);
 });
 
 nodeTest(
@@ -2010,6 +2216,212 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "fingerprints frame symlinks and distinguish invalid UTF-8 target bytes",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-link-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const symlinkPath = join(root, "a");
+    const directory = join(root, "b");
+    await mkdir(directory);
+    const entry = JSON.stringify([directory, (await lstat(directory)).mode]);
+    await rm(directory, { recursive: true });
+    await symlink(`target${entry}`, symlinkPath);
+    const embeddedEntry = fingerprint(root);
+    await rm(symlinkPath);
+    await symlink("target", symlinkPath);
+    await mkdir(directory);
+    assert.notEqual(fingerprint(root), embeddedEntry);
+
+    await rm(symlinkPath);
+    symlinkSync(Buffer.from([0xff]), symlinkPath);
+    const invalidUtf8 = fingerprint(root);
+    await rm(symlinkPath);
+    symlinkSync(Buffer.from([0xfe]), symlinkPath);
+    assert.notEqual(fingerprint(root), invalidUtf8);
+  },
+);
+
+nodeTest("fingerprints notice root permissions and nested .git mutations only", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-eval-root-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const original = fingerprint(root);
+  await chmod(root, 0o750);
+  assert.notEqual(fingerprint(root), original);
+  await mkdir(join(root, ".git"));
+  await mkdir(join(root, "nested/.git"), { recursive: true });
+  const before = fingerprint(root);
+  await writeFile(join(root, ".git/config"), "ignored");
+  assert.equal(fingerprint(root), before);
+  await writeFile(join(root, "nested/.git/config"), "tracked");
+  assert.notEqual(fingerprint(root), before);
+});
+
+nodeTest("fingerprints survive file and directory access refusals", async (context) => {
+  if (process.getuid?.() === 0) {
+    context.skip("chmod 000 does not deny access to root");
+    return;
+  }
+  const root = await mkdtemp(join(tmpdir(), "pi-eval-unreadable-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "file");
+  const dir = join(root, "directory");
+  await writeFile(file, "content");
+  await mkdir(dir);
+  const before = fingerprint(root);
+  try {
+    await chmod(file, 0o000);
+    await assert.rejects(readFile(file), { code: "EACCES" });
+    const unreadableFile = fingerprint(root);
+    assert.notEqual(unreadableFile, before);
+    await chmod(dir, 0o000);
+    await assert.rejects(readdir(dir), { code: "EACCES" });
+    const unreadableDirectory = fingerprint(root);
+    assert.notEqual(unreadableDirectory, unreadableFile);
+    assert.equal(fingerprint(root), unreadableDirectory);
+  } finally {
+    await chmod(dir, 0o700);
+  }
+});
+
+nodeTest(
+  "fingerprints include every visible name in a non-searchable directory",
+  async (context) => {
+    if (process.getuid?.() === 0) {
+      context.skip("directory search permissions do not deny root access");
+      return;
+    }
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-visible-names-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const sub = join(root, "sub");
+    const first = join(sub, "a.txt");
+    const second = join(sub, "b.txt");
+    await mkdir(sub);
+    await writeFile(first, "same");
+    try {
+      await chmod(sub, 0o600);
+      assert.deepEqual(await readdir(sub), ["a.txt"]);
+      await assert.rejects(lstat(first), { code: "EACCES" });
+      const before = fingerprint(root);
+
+      await chmod(sub, 0o700);
+      await writeFile(second, "same");
+      await chmod(sub, 0o600);
+      assert.deepEqual((await readdir(sub)).toSorted(), ["a.txt", "b.txt"]);
+      await assert.rejects(lstat(second), { code: "EACCES" });
+      assert.notEqual(fingerprint(root), before);
+
+      await chmod(sub, 0o700);
+      await rm(second);
+      await chmod(sub, 0o600);
+      assert.equal(fingerprint(root), before);
+    } finally {
+      await chmod(sub, 0o700);
+    }
+  },
+);
+
+nodeTest("turn observations replace their JSON file instead of truncating it", async (context) => {
+  const out = await mkdtemp(join(tmpdir(), "pi-eval-observe-atomic-"));
+  context.after(() => rm(out, { recursive: true, force: true }));
+  const observation = join(out, "observation.json");
+  const original = join(out, "prior-inode");
+  await writeFile(observation, '{"previous":true}');
+  await link(observation, original);
+  await exec(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+import observe from "./scripts/eval/observe.ts";
+const handlers = new Map();
+observe({
+  on: (event, callback) => handlers.set(event, callback),
+  getActiveTools: () => [],
+  getAllTools: () => [],
+  getThinkingLevel: () => "off",
+});
+handlers.get("turn_start")();
+handlers.get("turn_end")({}, {});
+`,
+    ],
+    { env: { ...process.env, PAE_EVAL_OBSERVATION: out, PAE_EVAL_EXTENSION: out } },
+  );
+  assert.deepEqual(JSON.parse(await readFile(original, "utf8")), { previous: true });
+  const current: unknown = JSON.parse(await readFile(observation, "utf8"));
+  assert.ok(isRecord(current));
+  assert.equal(current.thinking, "off");
+  assert.deepEqual((await readdir(out)).toSorted(), ["observation.json", "prior-inode"]);
+});
+
+nodeTest(
+  "observation directory resolution cannot leave a directory or launch Pi after abort",
+  async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "pi-eval-resolution-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const { stdout } = await exec(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+import assert from "node:assert/strict";
+import cp from "node:child_process";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { runMatrix } from "./scripts/eval/run.ts";
+
+const realpath = fs.realpath;
+const spawn = cp.spawn;
+let launches = 0;
+cp.spawn = (...args) => {
+  launches++;
+  return spawn(...args);
+};
+const definition = {
+  id: "resolution",
+  prompt: "",
+  createWorkspace: async () => ({ workdir: tmpdir(), clean: async () => {} }),
+  verify: async () => { assert.fail("No run to verify"); },
+};
+const cell = {
+  arm: "baseline", model: "test/model", task: definition.id, runIndex: 1, definition,
+  configuration: { name: "baseline", extensionPath: "unused", env: {} },
+};
+const listeners = process.listenerCount("exit");
+const outcomes = [];
+for (const fail of [false, true]) {
+  const controller = new AbortController();
+  fs.realpath = async (path) => {
+    if (path.includes("pi-eval-observe-")) {
+      if (fail) {
+        throw new Error("realpath failed");
+      }
+      controller.abort();
+    }
+    return realpath(path);
+  };
+  syncBuiltinESMExports();
+  const [result] = await runMatrix([cell], "off", 500, 1, {
+    signal: controller.signal,
+    piExecutable: process.execPath,
+  });
+  outcomes.push([result.processError, launches, await fs.readdir(tmpdir()), process.listenerCount("exit") - listeners]);
+}
+process.stdout.write(JSON.stringify(outcomes));
+`,
+      ],
+      { env: { ...process.env, TMPDIR: root } },
+    );
+    assert.deepEqual(JSON.parse(stdout), [
+      ["Pi execution: Interrupted.", 0, [], 0],
+      ["Pi execution: realpath failed", 0, [], 0],
+    ]);
+  },
+);
+
 nodeTest("isMutationAttempt only exempts preview on EDITING_TOOL_NAMES", () => {
   assert.equal(isMutationAttempt("edit", { preview: true }), true);
   assert.equal(isMutationAttempt("write", { preview: true }), true);
@@ -2038,6 +2450,14 @@ nodeTest(
       GIT_CONFIG_VALUE_12: "override",
       GIT_CEILING_DIRECTORIES: "/tmp",
       GIT_DISCOVERY_ACROSS_FILESYSTEM: "1",
+      GIT_CONFIG_SYSTEM: "/tmp/system",
+      GIT_ICASE_PATHSPECS: "1",
+      GIT_LITERAL_PATHSPECS: "1",
+      GIT_NOGLOB_PATHSPECS: "1",
+      GIT_GLOB_PATHSPECS: "1",
+      GIT_ATTR_NOSYSTEM: "1",
+      GIT_OPTIONAL_LOCKS: "0",
+      git_namespace: "custom",
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_CONFIG_NOSYSTEM: "1",
       KEEP_ME: "yes",
@@ -2152,6 +2572,10 @@ nodeTest("Pi NDJSON classifies expanded ambiguity, budget, and invalid-input dia
     ["i2", "content cannot contain NUL bytes"],
     ["i3", "Patch would move or add U+FEFF to the start of a file without a BOM."],
     ["i4", "Patch path contains a line break after working-directory binding"],
+    ["i5", "edits[0].all cannot be combined with endText"],
+    ["c1", "File changed before commit: src/a.ts. No changes were written."],
+    ["c2", "Staged create file changed during publication: src/a.ts."],
+    ["c3", "File appeared before create: src/a.ts. No changes were written."],
   ] as const;
   const events = errors.flatMap(([id, message]) => [
     start(id, "replace_text", {}),
@@ -2161,8 +2585,159 @@ nodeTest("Pi NDJSON classifies expanded ambiguity, budget, and invalid-input dia
   assert.deepEqual(metrics.errorCategories, {
     ambiguity: 1,
     budget: 7,
-    "invalid-input": 4,
+    conflict: 3,
+    "invalid-input": 5,
   });
+});
+
+function shellFallbacks(command: string): number {
+  return parseMetrics(stream(start("shell", "bash", { command }))).bashEditFallbacks;
+}
+
+nodeTest("shell comments do not hide later edits or make commented commands count", () => {
+  for (const [command, expected] of [
+    ["# Let's remove old file\nrm src/a.ts", 1],
+    ["# Don't break formatting\nsed -i 's/a/b/' src/a.ts", 1],
+    ["# Update file's value\necho x > src/a.ts", 1],
+    ["echo hi; # pretend to run; rm src/a.ts", 0],
+    ["echo hi # pretend to write > src/a.ts", 0],
+    ["echo hi |# rm src/a.ts", 0],
+    ["echo hi # comment \\\nrm src/a.ts", 1],
+    ['echo "#" > src/a.ts', 1],
+    ["echo hi#there > src/a.ts", 1],
+    ["echo hi\\ #there > src/a.ts", 1],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
+nodeTest("in-place options can follow uppercase switches that take no argument", () => {
+  for (const [command, expected] of [
+    ["sed -Ei '' 's/a/b/' src/a.ts", 1],
+    ["sed -Ei 's/a/b/' src/a.ts", 1],
+    ["sed -HEi '' 's/a/b/' src/a.ts", 1],
+    ["perl -Wpi -e 's/a/b/' src/a.ts", 1],
+    ["perl -Ilib -e 'print 1'", 0],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
+nodeTest("cat here-strings count only when redirected to a file", () => {
+  for (const [command, expected] of [
+    ["cat <<< 'hello' > src/a.ts", 1],
+    ["cat 0<<< 'hello' >| src/a.ts", 1],
+    ["cat <<< 'hello' > /dev/null", 0],
+    ["cat <<< 'hello' | node -e 'console.log(2 > 1)'", 0],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
+nodeTest("heredoc contents are not interpreted as separate shell edits", () => {
+  for (const [command, expected] of [
+    ["cat <<'EOF'\nrm file\nEOF", 0],
+    ['cat <<"EOF" # discard the quotes below\nrm file\nEOF\nprintf hi', 0],
+    ["cat <<-EOF\n\trm file\n\tEOF", 0],
+    ["cat <<E\\OF\nrm file\nEOF\nprintf hi", 0],
+    ["cat <<A; cat <<'B'\nrm file\nA\nrm another\nB", 0],
+    ["cat <<EOF\ntext > src/a.ts\nEOF", 0],
+    ["cat <<EOF\ntext\nEOF\nrm file", 1],
+    ["cat <<'END DOC'\ntext\nEND DOC\nrm file", 1],
+    ['cat <<"EOF"\ntext\nEOF\nrm file', 1],
+    ["cat <<E\\OF\ntext\nEOF\nrm file", 1],
+    ["cat <<-EOF\ntext\n\tEOF\nrm file", 1],
+    ['echo "literal <<EOF"\nrm file', 1],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
+nodeTest("runtime write detection scans only the heredocs owned by that segment", () => {
+  for (const [command, expected] of [
+    ["python3 <<'PY'\nopen('out', 'w').write('x')\nPY", 1],
+    ["python3 <<-PY\n\topen('out', 'w').write('x')\n\tPY", 1],
+    ["python3 <<'PY' && printf ok\nopen('out', 'w').write('x')\nPY", 1],
+    ["cat <<A | python3 <<'PY'\nrm file\nA\nopen('out', 'w').write('x')\nPY", 1],
+    ["cat <<'EOF' | python3 -c 'print(1)'\nopen('out', 'w').write('x')\nEOF", 0],
+    ["python3 <<PY; cat <<EOF\nprint('hi')\nPY\nopen('out', 'w').write('x')\nEOF", 0],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
+nodeTest("shells reading a script from stdin recognize edits in their heredocs", () => {
+  for (const [command, expected] of [
+    ["bash -s <<'SH'\nrm file\nSH", 1],
+    ["sh <<'SH'\nrm file\nSH", 1],
+    ["zsh <<'SH'\nrm file\nSH", 1],
+    ["dash -s <<'SH'\nrm file\nSH", 1],
+    ["ksh <<'SH'\nrm file\nSH", 1],
+    ["bash -es -- arg 0<<'SH'\nrm file\nSH", 1],
+    ["bash <<'OUTER'\nsh <<'INNER'\nrm file\nINNER\nOUTER", 1],
+    ["bash <<-SH\n\tcat <<DOC\n\trm input\n\tDOC\n\trm file\n\tSH", 1],
+    ["cat <<'EOF'\nrm file\nEOF", 0],
+    ["bash -c 'echo ok' <<'SH'\nrm file\nSH", 0],
+    ["bash -xc 'echo ok' <<'SH'\nrm file\nSH", 0],
+    ["bash '-c' 'echo ok' <<'SH'\nrm file\nSH", 0],
+    ["bash <<'SH' ./script.sh\nrm file\nSH", 0],
+    ["bash 3<<'SH'\nrm file\nSH", 0],
+    ["bash <<'SH' </dev/null\nrm file\nSH", 0],
+    ["bash <<'FIRST' <<'LAST'\nrm file\nFIRST\nprintf hi\nLAST", 0],
+    ["bash <<'SH'\ncat <<'DOC'\nrm input\nDOC\nSH", 0],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
+nodeTest("shell syntax checks do not score heredoc writes unless execution is reenabled", () => {
+  for (const [command, expected] of [
+    ["bash -n <<'SH'\nrm file\nSH", 0],
+    ["bash -n +n <<'SH'\nrm file\nSH", 1],
+    ["bash -en <<'SH'\nrm file\nSH", 0],
+    ["bash -s -en -- arg <<'SH'\nrm file\nSH", 0],
+    ["bash -o noexec <<'SH'\nrm file\nSH", 0],
+    ["bash -eo noexec <<'SH'\nrm file\nSH", 0],
+    ["zsh --noexec <<'SH'\nrm file\nSH", 0],
+    ["bash -n +o noexec <<'SH'\nrm file\nSH", 1],
+    ["bash -o noexec +n <<'SH'\nrm file\nSH", 1],
+    ["bash -n -o pipefail <<'SH'\nrm file\nSH", 0],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
+});
+
+nodeTest("shell heredoc edit detection bounds nested script analysis", () => {
+  let command = "rm file";
+  for (let index = 0; index < 128; index++) {
+    command = `bash <<'SH${index}'\n${command}\nSH${index}`;
+  }
+  assert.equal(shellFallbacks(command), 0);
+});
+
+nodeTest("shell fallbacks detect edits only in the command segment that performs them", () => {
+  for (const [command, expected] of [
+    ["perl -Ilib -e 'print 1'", 0],
+    ["perl -pi -e 's/a/b/' src/a.ts", 1],
+    ["sed -i.bak 's/a/b/' src/a.ts", 1],
+    ["cat <<'EOF' > /dev/null\nhello\nEOF", 0],
+    ["cat <<'EOF' | node -e 'console.log(2 > 1)'\nhello\nEOF", 0],
+    ["cat <<'EOF' >| src/a.ts\nhello\nEOF", 1],
+    ['node --test && grep "writeFileSync(" src/fs.ts', 0],
+    ['node --test || grep "write_text(" src/fs.ts', 0],
+    ['node --test; grep "write_text(" src/fs.ts', 0],
+    ['node --test | grep "write_text(" src/fs.ts', 0],
+    ['node -e \'require("fs").writeFileSync("a", "b")\'', 1],
+    ['echo "a; rm src/a.ts"', 0],
+    ['echo "a; tee src/a.ts"', 0],
+    ['echo "a; cat <<EOF > a"', 0],
+    ['echo "a; node -e writeFileSync("', 0],
+    ["echo a\\; rm src/a.ts", 0],
+    ["echo hi \\> src/a.ts", 0],
+    ['echo "a\\" ; b" > src/a.ts', 1],
+  ] as const) {
+    assert.equal(shellFallbacks(command), expected, command);
+  }
 });
 
 nodeTest(
@@ -2260,4 +2835,45 @@ nodeTest("formatScoreboard escapes backslashes before pipes and normalizes newli
   const lines = formatScoreboard(report).split("\n");
   assert.equal(lines.length, 4);
   assert.equal(lines[2]?.startsWith("| vendor\\\\\\|model line2 line3 line4 |"), true);
+});
+
+nodeTest(
+  "mutation checks preserve dangling and external symlinks in fixture copies",
+  async (context) => {
+    const fixture = fixtureTask("multi-file-coordinated-refactor");
+    const { workdir, clean } = await fixture.createWorkspace();
+    context.after(clean);
+    await coordinated(workdir);
+    await symlink("does-not-exist", join(workdir, "dangling"));
+    await symlink(devNull, join(workdir, "external"));
+    const path = join(workdir, "test/quote.test.ts");
+    await writeFile(
+      path,
+      `${await readFile(path, "utf8")}
+import { readlinkSync } from "node:fs";
+test("symlinks stay verbatim", () => {
+  assert.equal(readlinkSync(new URL("../dangling", import.meta.url)), "does-not-exist");
+  assert.equal(readlinkSync(new URL("../external", import.meta.url)), ${JSON.stringify(devNull)});
+});
+`,
+    );
+    const result = await fixture.verify(workdir);
+    assert.equal(result.behaviorPassed, true, result.behaviorError);
+    assert.deepEqual(result.unexpectedFiles, ["dangling", "external"]);
+  },
+);
+
+nodeTest("sequential behavior and mutation checks share one deadline", async (context) => {
+  const fixture = fixtureTask("multi-file-coordinated-refactor");
+  const { workdir, clean } = await fixture.createWorkspace();
+  context.after(clean);
+  await coordinated(workdir);
+  const path = join(workdir, "test/quote.test.ts");
+  await writeFile(
+    path,
+    `${await readFile(path, "utf8")}\nawait new Promise((resolve) => setTimeout(resolve, 400));\n`,
+  );
+  assert.equal((await fixture.verify(workdir, 1_000)).behaviorPassed, false);
+  const relaxed = await fixture.verify(workdir, 10_000);
+  assert.equal(relaxed.passed, true, relaxed.behaviorError);
 });
