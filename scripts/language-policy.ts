@@ -236,6 +236,21 @@ function addParamBindings(params: readonly ParamPattern[], names: Set<string>): 
   }
 }
 
+function addImportBindings(
+  statement: Extract<ModuleDeclaration, { readonly type: "ImportDeclaration" }>,
+  names: Set<string>,
+): void {
+  if (statement.importKind === "type") {
+    return;
+  }
+  for (const specifier of statement.specifiers) {
+    if (specifier.type === "ImportSpecifier" && specifier.importKind === "type") {
+      continue;
+    }
+    names.add(specifier.local.name);
+  }
+}
+
 function addStatementBindings(
   statement: Directive | Statement | ModuleDeclaration,
   names: Set<string>,
@@ -254,9 +269,7 @@ function addStatementBindings(
     return;
   }
   if (statement.type === "ImportDeclaration") {
-    for (const specifier of statement.specifiers) {
-      names.add(specifier.local.name);
-    }
+    addImportBindings(statement, names);
     return;
   }
   if (statement.type === "ExportNamedDeclaration" && statement.declaration !== null) {

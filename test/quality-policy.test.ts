@@ -353,6 +353,11 @@ for (const source of [
   "export function f(a: number[]) { return Reflect.apply(...([Math.max, null, a] as const)); }",
   "export function f(a: number[], b: number[]) { Reflect.apply(...[a.push, a, b]); }",
   "export function f(a: number[]) { return Reflect.apply(...[Math.max], null, a); }",
+  'import type { Math } from "./types.ts"; export function f(a: number[]) { return Math.max(...a); }',
+  'import { type Math } from "./types.ts"; export function f(a: number[]) { return Math.max(...a); }',
+  'import type { Reflect } from "./types.ts"; export function f(a: number[]) { return Reflect.apply(Math.max, null, a); }',
+  'import { type Reflect } from "./types.ts"; export function f(a: number[]) { return Reflect.apply(Math.max, null, a); }',
+  'import { type globalThis } from "./types.ts"; export function f(a: number[]) { return globalThis.Math.min(...a); }',
 ]) {
   nodeTest(`runtime source forbids call-stack argument spreads: ${source}`, () => {
     assert.deepEqual(checkSourceProfiles("test/probe.ts", source), []);
@@ -496,6 +501,32 @@ nodeTest(
       `${indent}/*\n${indent} * ${body}\n${indent} */\n`,
     );
     assert.deepEqual(checkSuppressions(path, blockSource), []);
+    const wrappedBody = body.replace("oxlint-disable-next-line ", "oxlint-disable-next-line\n");
+    const wrappedSource = source.replace(lineDirective[0], `${indent}/* ${wrappedBody} */\n`);
+    assert.deepEqual(checkSuppressions(path, wrappedSource), []);
+    const starWrappedBody = body.replace(
+      "oxlint-disable-next-line ",
+      `oxlint-disable-next-line\n${indent} * `,
+    );
+    const starWrappedSource = source.replace(
+      lineDirective[0],
+      `${indent}/*\n${indent} * ${starWrappedBody}\n${indent} */\n`,
+    );
+    assert.deepEqual(checkSuppressions(path, starWrappedSource), []);
+    const smuggledSource = source.replace(
+      lineDirective[0],
+      `${indent}/*\n${indent} * ${starWrappedBody}\n${indent} * oxlint-disable no-console\n${indent} */\n`,
+    );
+    assert.deepEqual(
+      checkSuppressions(path, smuggledSource).map((finding) => finding.message),
+      [unauthorized],
+    );
+    assert.deepEqual(
+      checkSuppressions("src/probe.ts", `/* ${wrappedBody} */\nexport const value = 1;\n`).map(
+        (finding) => [finding.line, finding.message],
+      ),
+      [[1, unauthorized]],
+    );
   },
 );
 
