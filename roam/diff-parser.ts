@@ -15,12 +15,24 @@ const GIT_EXTENDED_HEADER_PREFIXES = [
   "new mode ",
 ] as const;
 
-function isFileHeader(raw: string): boolean {
-  return raw.startsWith("--- ") || raw.startsWith("+++ ");
-}
+const INDEX_UNDERLINE = /^={67}\r?$/u;
 
-function isGitExtendedHeader(raw: string): boolean {
-  return GIT_EXTENDED_HEADER_PREFIXES.some((prefix) => raw.startsWith(prefix));
+function metadataLength(
+  raw: string,
+  next: string | undefined,
+  state: { readonly inHunk: boolean; readonly headerlessBody: boolean },
+): number {
+  if (state.inHunk || state.headerlessBody) {
+    return 0;
+  }
+  if (GIT_EXTENDED_HEADER_PREFIXES.some((prefix) => raw.startsWith(prefix))) {
+    return 1;
+  }
+  return next !== undefined &&
+    ((raw.startsWith("--- ") && next.startsWith("+++ ")) ||
+      (raw.startsWith("Index: ") && INDEX_UNDERLINE.test(next)))
+    ? 2
+    : 0;
 }
 
 export interface ParsedDiffLine {
@@ -49,7 +61,22 @@ export function linesOf(text: string): readonly string[] {
   return trimmed.split("\n");
 }
 
-export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff {
+export function hasTrailingNewline(text: string): boolean {
+  return text.endsWith("\n") || text.endsWith("\r");
+}
+
+export function textLines(text: string): readonly string[] {
+  const lines = text.split(/\r\n|\n|\r/u);
+  if (lines.at(-1) === "") {
+    lines.pop();
+  }
+  return lines;
+}
+
+export function parseUnifiedDiff(
+  rawLines: readonly string[],
+  { numbered = true }: { readonly numbered?: boolean } = {},
+): ParsedUnifiedDiff {
   const lines: ParsedDiffLine[] = [];
   const contents: string[] = [];
   const oldLines: string[] = [];
@@ -95,7 +122,8 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
     }
   };
 
-  const pushHunk = (raw: string, match: RegExpExecArray | null): void => {
+  const pushHunk = (raw: string): void => {
+    const match = numbered ? HUNK_HEADER.exec(raw) : null;
     state.inHunk = true;
     state.seenHunk = true;
     state.headerlessBody = false;
@@ -171,9 +199,8 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
     finishIfCountedHunkComplete();
   };
 
-  const pushContext = (raw: string): void => {
+  const pushContext = (code: string): void => {
     markBodyStarted();
-    const code = raw.slice(1);
     const oldIndex = oldLines.length;
     const newIndex = newLines.length;
     oldLines.push(code);
@@ -203,21 +230,22 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
     finishIfCountedHunkComplete();
   };
 
-  for (const raw of rawLines) {
+  for (let index = 0; index < rawLines.length; index++) {
+    const raw = rawLines[index];
+    if (raw === undefined) {
+      continue;
+    }
     if (!state.headerlessBody && raw.startsWith("diff --git ")) {
       state.inHunk = false;
       continue;
     }
-    if (!state.inHunk && !state.headerlessBody && (isFileHeader(raw) || isGitExtendedHeader(raw))) {
-      continue;
-    }
-    const hunkMatch = HUNK_HEADER.exec(raw);
-    if (hunkMatch !== null) {
-      pushHunk(raw, hunkMatch);
+    const skipped = metadataLength(raw, rawLines[index + 1], state);
+    if (skipped > 0) {
+      index += skipped - 1;
       continue;
     }
     if (raw.startsWith("@@")) {
-      pushHunk(raw, null);
+      pushHunk(raw);
       continue;
     }
     if (raw.startsWith("+")) {
@@ -228,7 +256,11 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
       pushRemove(raw);
       continue;
     }
-    if (raw.startsWith(" ") || (state.inHunk && raw === "")) {
+    if (raw.startsWith(" ")) {
+      pushContext(raw.slice(1));
+      continue;
+    }
+    if (state.inHunk && (raw === "" || raw === "\r")) {
       pushContext(raw);
       continue;
     }
@@ -248,6 +280,12 @@ export function parseUnifiedDiff(rawLines: readonly string[]): ParsedUnifiedDiff
 }
 
 export function sliceParsedDiff(diff: ParsedUnifiedDiff, maxLines: number): ParsedUnifiedDiff {
+  if (maxLines <= 0) {
+    return { lines: [], contents: [], oldText: "", newText: "" };
+  }
+  if (maxLines >= diff.lines.length) {
+    return diff;
+  }
   const lines = diff.lines.slice(0, maxLines);
   const contents = diff.contents.slice(0, maxLines);
   const oldLines: string[] = [];

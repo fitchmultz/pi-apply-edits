@@ -92,7 +92,7 @@ import {
   visibleFileWarnings,
 } from "../roam/card-words.ts";
 import type {
-  DiffGutter as DiffGutterComponent,
+  APPLY_EDITS_CARDS as ApplyEditsCards,
   effectiveShownLines as EffectiveShownLinesFn,
   mergeDiffColors as MergeDiffColorsFn,
   sideShown as SideShownFn,
@@ -3450,16 +3450,27 @@ nodeTest(
 );
 
 interface CompiledCardsModule {
-  readonly DiffGutter: typeof DiffGutterComponent;
+  readonly APPLY_EDITS_CARDS: typeof ApplyEditsCards;
   readonly effectiveShownLines: typeof EffectiveShownLinesFn;
   readonly sideShown: typeof SideShownFn;
   readonly mergeDiffColors: typeof MergeDiffColorsFn;
+  readonly cardTrace: {
+    readonly links: string[];
+    readonly messages: unknown[];
+    readonly colors: { readonly text: string; readonly language: string | undefined }[];
+    readonly memo: { readonly dependencies: readonly unknown[]; readonly result: unknown }[];
+  };
 }
 
 function isCompiledCardsModule(value: unknown): value is CompiledCardsModule {
   return (
     isRecord(value) &&
-    typeof value.DiffGutter === "function" &&
+    Array.isArray(value.APPLY_EDITS_CARDS) &&
+    isRecord(value.cardTrace) &&
+    Array.isArray(value.cardTrace.links) &&
+    Array.isArray(value.cardTrace.messages) &&
+    Array.isArray(value.cardTrace.colors) &&
+    Array.isArray(value.cardTrace.memo) &&
     typeof value.effectiveShownLines === "function" &&
     typeof value.sideShown === "function" &&
     typeof value.mergeDiffColors === "function"
@@ -3478,7 +3489,10 @@ async function loadCompiledCardsModule(t: nodeTest.TestContext): Promise<Compile
   ]);
   const outFile = join(scratch, "cards.mjs");
   await esbuild({
-    entryPoints: [join(REPO_ROOT, "roam", "cards.tsx")],
+    stdin: {
+      contents: 'export * from "./roam/cards.tsx"; export { cardTrace } from "test-card-trace";',
+      resolveDir: REPO_ROOT,
+    },
     outfile: outFile,
     bundle: true,
     format: "esm",
@@ -3493,6 +3507,8 @@ async function loadCompiledCardsModule(t: nodeTest.TestContext): Promise<Compile
           const anyFilter = new RegExp(".*");
           const filesFilter = new RegExp("^@earendil-works/pi-roam/v1/web/files$");
           const webFilter = new RegExp("^@earendil-works/pi-roam/v1/web$");
+          const traceFilter = new RegExp("^test-card-trace$");
+          const reactFilter = new RegExp("^react$");
           const externalFilter = new RegExp(
             "^(?:react(?:/jsx-runtime)?|@earendil-works/(?:elanor-react|pi-roam/v1))$",
           );
@@ -3505,14 +3521,41 @@ async function loadCompiledCardsModule(t: nodeTest.TestContext): Promise<Compile
               "export default new Proxy({}, { get: (_target, prop) => typeof prop === 'string' ? prop : '' });",
             loader: "js",
           }));
+          pluginBuild.onResolve({ filter: traceFilter }, (args) => ({
+            path: args.path,
+            namespace: "trace-stub",
+          }));
+          pluginBuild.onLoad({ filter: anyFilter, namespace: "trace-stub" }, () => ({
+            contents: "export const cardTrace = { links: [], messages: [], colors: [], memo: [] };",
+            loader: "js",
+          }));
+          pluginBuild.onResolve({ filter: reactFilter }, (args) =>
+            args.importer === join(REPO_ROOT, "roam", "cards.tsx")
+              ? { path: args.path, namespace: "react-trace" }
+              : undefined,
+          );
+          pluginBuild.onLoad({ filter: anyFilter, namespace: "react-trace" }, () => ({
+            contents: [
+              'export * from "react";',
+              'import { useMemo as realUseMemo } from "react";',
+              'import { cardTrace } from "test-card-trace";',
+              "export function useMemo(calculate, dependencies) {",
+              "  const result = realUseMemo(calculate, dependencies);",
+              "  cardTrace.memo.push({ dependencies, result });",
+              "  return result;",
+              "}",
+            ].join("\n"),
+            loader: "js",
+          }));
           pluginBuild.onResolve({ filter: filesFilter }, (args) => ({
             path: args.path,
             namespace: "files-stub",
           }));
           pluginBuild.onLoad({ filter: anyFilter, namespace: "files-stub" }, () => ({
             contents: [
+              'import { cardTrace } from "test-card-trace";',
               "export function FileLinks({ children }) { return children; }",
-              "export function useFileLink() { return () => {}; }",
+              "export function useFileLink(path) { cardTrace.links.push(path); return () => {}; }",
             ].join("\n"),
             loader: "js",
           }));
@@ -3522,16 +3565,22 @@ async function loadCompiledCardsModule(t: nodeTest.TestContext): Promise<Compile
           }));
           pluginBuild.onLoad({ filter: anyFilter, namespace: "web-stub" }, () => ({
             contents: [
+              'import { cardTrace } from "test-card-trace";',
               "export function useMessages(catalog) {",
+              "  cardTrace.messages.push(catalog);",
               "  return { t: (key, ...params) => catalog.render(catalog.message(key, ...params)) };",
               "}",
-              "export function codeLanguage() { return undefined; }",
-              "export function useCodeColors() { return { from: 0, lines: [] }; }",
+              'export function codeLanguage() { return "typescript"; }',
+              "export function useCodeColors(text, language) {",
+              "  cardTrace.colors.push({ text, language });",
+              "  return { from: 0, lines: [] };",
+              "}",
               "export function CodeLines({ lines, line }) {",
-              "  return lines.map((content, index) => (line ? line(index, content) : content));",
+              "  return lines.map((content, index) => createElement(Fragment, { key: index }, line(index, content)));",
               "}",
               "export function ExpandLessIcon() { return null; }",
               "export function ExpandMoreIcon() { return null; }",
+              'import { createElement, Fragment } from "react";',
             ].join("\n"),
             loader: "js",
           }));
@@ -3552,38 +3601,37 @@ async function loadCompiledCardsModule(t: nodeTest.TestContext): Promise<Compile
 }
 
 nodeTest(
-  "DiffGutter wraps sign+pad and lineNumber inside one inline span within lineLink button (#089)",
+  "the transcript diff gutter wraps sign, padding, and number together in each lineLink (#089)",
   async (t) => {
-    const { DiffGutter } = await loadCompiledCardsModule(t);
-
-    const contextMarkup = renderToStaticMarkup(
-      createElement(DiffGutter, {
-        sign: " ",
-        line: 7,
-        oldLine: 7,
-        lineWidth: 2,
-        file: "src/a.ts",
-        linkLines: true,
-      }),
+    const cards = await loadCompiledCardsModule(t);
+    const markup = renderCardDetail(
+      cards,
+      makeToolCall(
+        "apply_patch",
+        {},
+        {
+          details: {
+            files: [
+              {
+                path: "src/a.ts",
+                operation: "patch",
+                status: "applied",
+                diff: "@@ -7,5 +7,6 @@\n seven\n eight\n nine\n ten\n eleven\n+twelve",
+              },
+            ],
+          },
+        },
+      ),
     );
-    assert.equal(
-      contextMarkup,
-      '<span class="gutter"><button aria-label="Open line 7" class="lineLink" data-apply-edits-line="7" type="button"><span>  <span class="lineNumber">7</span></span></button></span>',
+    assert.ok(
+      markup.includes(
+        '<span class="gutter"><button aria-label="Open line 7" class="lineLink" data-apply-edits-line="7" type="button"><span>  <span class="lineNumber">7</span></span></button></span>',
+      ),
     );
-
-    const addedMarkup = renderToStaticMarkup(
-      createElement(DiffGutter, {
-        sign: "+",
-        line: 12,
-        oldLine: undefined,
-        lineWidth: 2,
-        file: "src/a.ts",
-        linkLines: true,
-      }),
-    );
-    assert.equal(
-      addedMarkup,
-      '<span class="gutter"><button aria-label="Open line 12" class="lineLink" data-apply-edits-line="12" type="button"><span>+<span class="lineNumber">12</span></span></button></span>',
+    assert.ok(
+      markup.includes(
+        '<span class="gutter"><button aria-label="Open line 12" class="lineLink" data-apply-edits-line="12" type="button"><span>+<span class="lineNumber">12</span></span></button></span>',
+      ),
     );
   },
 );
@@ -4205,5 +4253,529 @@ nodeTest(
     });
     assert.equal(parsedBlank.oldText, "const a = 1;\n\nconst b = 2;\nconst c = 4;");
     assert.equal(parsedBlank.newText, "const a = 1;\n\nconst b = 3;\nconst c = 4;");
+  },
+);
+
+nodeTest("diff metadata is paired, and a bare CR consumes one context line (L12-HE-01–03)", () => {
+  assert.deepEqual(parseUnifiedDiff(["+++ heading", "--- rule"]).contents, [
+    "++ heading",
+    "-- rule",
+  ]);
+  assert.deepEqual(parseUnifiedDiff(["--- rule", "+heading"]).contents, ["-- rule", "heading"]);
+
+  const underline = "=".repeat(67);
+  assert.deepEqual(
+    parseUnifiedDiff([
+      underline,
+      "Index: x.ts",
+      `${underline}\r`,
+      "--- x.ts",
+      "+++ x.ts",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+    ]).contents,
+    [underline, "@@ -1 +1 @@", "a", "b"],
+  );
+  const body = ["Index: literal content", underline];
+  assert.deepEqual(parseUnifiedDiff(["+start", ...body]).contents, ["start", ...body]);
+  assert.deepEqual(parseUnifiedDiff(["@@", ...body]).contents, ["@@", ...body]);
+  assert.deepEqual(parseUnifiedDiff(["Index: unpaired", "+start"]).contents, [
+    "Index: unpaired",
+    "start",
+  ]);
+
+  const parsed = parseUnifiedDiff([
+    "@@ -10,2 +20,2 @@\r",
+    "\r",
+    "-before\r",
+    "+after\r",
+    "--- a/next.ts\r",
+    "+++ b/next.ts\r",
+  ]);
+  assert.deepEqual(
+    parsed.lines.map(({ kind, code, oldLine, line }) => [kind, code, oldLine, line]),
+    [
+      ["hunk", "@@ -10,2 +20,2 @@\r", undefined, undefined],
+      ["same", "\r", 10, 20],
+      ["remove", "before\r", 11, undefined],
+      ["add", "after\r", undefined, 21],
+    ],
+  );
+  assert.equal(parsed.oldText, "\r\nbefore\r");
+  assert.equal(parsed.newText, "\r\nafter\r");
+});
+
+nodeTest("diff anchors can be unnumbered and slices preserve full results (L12-HE-04–05)", () => {
+  const raw = ["@@ -10,4 +20,5 @@ anchor", "-before", "+after"];
+  const numbered = parseUnifiedDiff(raw);
+  const unnumbered = parseUnifiedDiff(raw, { numbered: false });
+  assert.equal(numbered.lines[1]?.oldLine, 10);
+  assert.equal(numbered.lines[2]?.line, 20);
+  assert.deepEqual(unnumbered.contents, numbered.contents);
+  assert.equal(unnumbered.lines[1]?.oldLine, undefined);
+  assert.equal(unnumbered.lines[2]?.line, undefined);
+  assert.deepEqual(sliceParsedDiff(numbered, -1), parseUnifiedDiff([]));
+  assert.deepEqual(sliceParsedDiff(numbered, 0), parseUnifiedDiff([]));
+  assert.equal(sliceParsedDiff(numbered, raw.length), numbered);
+  assert.equal(sliceParsedDiff(numbered, raw.length + 1), numbered);
+});
+
+nodeTest("description paths are replaced once at Unicode boundaries (L12-HE-06–07)", () => {
+  const words = createEditingCardWords("write_files");
+  const call = makeToolCall(
+    "write_files",
+    {
+      files: ["pkg/a", "a", "b", "b:more"].map((path) => ({ path, content: "" })),
+    },
+    {
+      output:
+        "Updated /ws/pkg/a, pkg/a, /ws/b:more, /ws/b, /ws/bé.ts, /ws/b\u0301.ts, and /ws/b.猫.",
+      details: {
+        files: ["/ws/pkg/a", "pkg/a", "/ws/b", "/ws/b:more"].map((path) => ({
+          path,
+          status: "applied",
+        })),
+      },
+    },
+  );
+  assert.equal(
+    words.description?.(call),
+    "Updated pkg/a, a, b:more, b, /ws/bé.ts, /ws/b\u0301.ts, and /ws/b.猫.",
+  );
+});
+
+nodeTest("only warnings already surfaced as warnings are hidden (L12-HE-08–09)", () => {
+  const warnings = ["First warning", "Second warning"];
+  const output = "Updated x.ts. Warning: First warning. Second warning.";
+  const call = makeToolCall(
+    "replace_text",
+    {},
+    {
+      output,
+      details: { files: [{ path: "x.ts", status: "applied", warnings }] },
+      diagnostics: [
+        { severity: "warn", code: "edit_warning", message: "First warning" },
+        { severity: "error", code: "edit_error", message: "Second warning" },
+      ],
+    },
+  );
+  const words = createEditingCardWords("replace_text");
+  const describe = words.description;
+  assert.ok(describe);
+  assert.equal(describe(call), output);
+  const file = parseBatchDetails(call.details)?.files[0];
+  assert.ok(file);
+  assert.deepEqual(visibleFileWarnings(file, call.diagnostics), ["Second warning"]);
+  assert.equal(
+    describe({
+      ...call,
+      diagnostics: warnings.map((message) => ({ severity: "warn", code: "edit_warning", message })),
+    }),
+    "Updated x.ts.",
+  );
+});
+
+nodeTest("path shortening uses the receipt's path style (L12-HE-10)", () => {
+  const { file: cardFile } = createEditingCardWords("write_files");
+  assert.ok(cardFile);
+  for (const [path, fullPath, expected] of [
+    ["~backup.txt", "/ws/~backup.txt", "~backup.txt"],
+    ["a:b.ts", "/ws/a:b.ts", "a:b.ts"],
+    ["~/x.ts", "/ws/~/x.ts", "/ws/~/x.ts"],
+    ["/src/x.ts", "/ws/src/x.ts", "/ws/src/x.ts"],
+    ["C:a.ts", "C:\\ws\\C:a.ts", "C:\\ws\\C:a.ts"],
+    ["~\\x.ts", "C:\\ws\\~\\x.ts", "C:\\ws\\~\\x.ts"],
+    ["src/x.ts", "C:\\ws\\src\\x.ts", "src/x.ts"],
+  ] as const) {
+    const call = makeToolCall(
+      "write_files",
+      { files: [{ path, content: "" }] },
+      {
+        details: { files: [{ path: fullPath, status: "applied" }] },
+      },
+    );
+    const parsed = parseBatchDetails(call.details);
+    assert.ok(parsed);
+    assert.equal(fileDisplayPaths("write_files", call, parsed)[0]?.path, expected);
+    assert.equal(cardFile(call), expected);
+  }
+});
+
+nodeTest(
+  "discarded files cannot shift labels or turn a batch into a single target (L12-HE-11)",
+  () => {
+    const { file: cardFile } = createEditingCardWords("write_files");
+    assert.ok(cardFile);
+    const args = {
+      files: [
+        { path: "a.ts", content: "" },
+        { path: "src/a.ts", content: "" },
+      ],
+    };
+    const file = { path: "/ws/src/a.ts", status: "applied" };
+    const droppedReceipt = makeToolCall("write_files", args, { details: { files: [null, file] } });
+    const droppedArgs = makeToolCall(
+      "write_files",
+      { files: [null, args.files[0] ?? null] },
+      { details: { files: [file] } },
+    );
+    for (const call of [droppedReceipt, droppedArgs]) {
+      const parsed = parseBatchDetails(call.details);
+      assert.ok(parsed);
+      assert.deepEqual(fileDisplayPaths("write_files", call, parsed), [
+        { path: file.path, moveTo: undefined },
+      ]);
+    }
+    assert.equal(cardFile(droppedReceipt), undefined);
+    assert.equal(cardFile(droppedArgs), file.path);
+    assert.equal(
+      cardFile(makeToolCall("write_files", { files: [null, ...args.files.slice(0, 1)] })),
+      undefined,
+    );
+  },
+);
+
+nodeTest(
+  "blank errors fall back to diagnostics, and a canceled applied receipt keeps its error (L12-HE-12–14)",
+  () => {
+    const call = makeToolCall(
+      "write_files",
+      {},
+      {
+        status: "error",
+        output: "\n \t",
+        details: { error: "\t\r ", files: [{ path: " ", status: "failed" }] },
+        diagnostics: [{ severity: "error", code: "failed", message: "Write failed" }],
+      },
+    );
+    const parsed = parseBatchDetails(call.details);
+    assert.equal(callErrorText(call, undefined), "Write failed");
+    assert.equal(parsed?.error, undefined);
+    assert.equal(parsed?.files[0]?.path, " ");
+    assert.equal(callErrorText(call, parsed), "Write failed");
+    const canceled = makeToolCall(
+      "write_files",
+      {},
+      {
+        status: "cancelled",
+        details: {
+          error: "Stopped after publication",
+          modifiedFiles: [],
+          files: [{ path: "/ws/a.ts", status: "applied" }],
+        },
+      },
+    );
+    assert.equal(
+      callErrorText(canceled, parseBatchDetails(canceled.details)),
+      "Stopped after publication",
+    );
+  },
+);
+
+nodeTest(
+  "replacement previews detect every line ending without normalizing the input again (L12-HE-15)",
+  (t) => {
+    const oldText = "before\r\n";
+    const newText = "after\r";
+    const call = makeToolCall("replace_text", {
+      files: [{ path: "x.ts", edits: [{ oldText, newText }] }],
+    });
+    const normalize = t.mock.method(String.prototype, "replaceAll");
+    const request = reconstructBatchDetails("replace_text", call);
+    normalize.mock.restore();
+    assert.equal(normalize.mock.callCount(), 0);
+    assert.equal(request?.files[0]?.diff, "@@\n-before\n+after");
+    const noEnding = makeToolCall("replace_text", {
+      files: [{ path: "x.ts", edits: [{ oldText: "before\n", newText: "after" }] }],
+    });
+    assert.equal(
+      reconstructBatchDetails("replace_text", noEnding)?.files[0]?.diff,
+      "@@\n-before\n+after\n\\ No newline at end of file",
+    );
+  },
+);
+
+function renderCardDetail(cards: CompiledCardsModule, call: ToolCall): string {
+  const detail = cards.APPLY_EDITS_CARDS.find(({ tool }) => tool === call.name)?.card.detail;
+  assert.ok(detail);
+  return renderToStaticMarkup(createElement(detail, { call }));
+}
+
+nodeTest("diff colors reuse plain tokens and the empty result (L12-HE-16–17)", async (t) => {
+  const { mergeDiffColors } = await loadCompiledCardsModule(t);
+  const parsed = parseUnifiedDiff([
+    "@@ -1 +1 @@",
+    "-before",
+    "+after",
+    "\\ No newline at end of file",
+  ]);
+  const oldColors = { from: 0, lines: [[{ content: "before" }]] };
+  const newColors = { from: 0, lines: [[{ content: "after" }]] };
+  const merged = mergeDiffColors(parsed, oldColors, newColors, undefined);
+  const recolored = mergeDiffColors(
+    parsed,
+    oldColors,
+    { from: 0, lines: [[{ content: "after" }]] },
+    undefined,
+  );
+  assert.deepEqual(merged.lines[0], [{ content: "@@ -1 +1 @@" }]);
+  assert.equal(merged.lines[0], recolored.lines[0]);
+  assert.deepEqual(merged.lines[3], [{ content: "\\ No newline at end of file" }]);
+  assert.equal(merged.lines[3], recolored.lines[3]);
+
+  const empty = { from: 0, lines: [] };
+  const noColors = mergeDiffColors(parsed, empty, empty, undefined);
+  assert.deepEqual(noColors, empty);
+  assert.equal(mergeDiffColors(parsed, empty, empty, { from: 1, to: 2 }), noColors);
+});
+
+nodeTest(
+  "diff links subscribe once per file and empty sides skip highlighting (L12-HE-18–19)",
+  async (t) => {
+    const cards = await loadCompiledCardsModule(t);
+    const path = "/ws/a.ts";
+    const render = (diff: string, preview = false): string => {
+      cards.cardTrace.links.length = 0;
+      cards.cardTrace.messages.length = 0;
+      cards.cardTrace.colors.length = 0;
+      return renderCardDetail(
+        cards,
+        makeToolCall(
+          "apply_patch",
+          {},
+          {
+            details: {
+              preview,
+              files: [{ path, operation: "patch", status: "applied", preview, diff }],
+            },
+          },
+        ),
+      );
+    };
+
+    const short = render("@@ -0,0 +7,1 @@\n+a");
+    assert.match(short, /data-apply-edits-line="7"/u);
+    const shortCatalogReads = cards.cardTrace.messages.length;
+    assert.deepEqual(cards.cardTrace.links, [path, path]);
+
+    const longer = render("@@ -0,0 +7,3 @@\n+a\n+b\n+c");
+    assert.match(longer, /data-apply-edits-line="9"/u);
+    assert.deepEqual(cards.cardTrace.links, [path, path]);
+    assert.equal(cards.cardTrace.messages.length, shortCatalogReads);
+    assert.deepEqual(cards.cardTrace.colors, [
+      { text: "", language: undefined },
+      { text: "a\nb\nc", language: "typescript" },
+    ]);
+
+    const preview = render("@@ -7,1 +0,0 @@\n-", true);
+    assert.doesNotMatch(preview, /data-apply-edits-line=/u);
+    assert.deepEqual(cards.cardTrace.links, [path]);
+    assert.deepEqual(cards.cardTrace.colors, [
+      { text: "", language: "typescript" },
+      { text: "", language: undefined },
+    ]);
+  },
+);
+
+nodeTest(
+  "requested patch anchors don't number lines, while requested creates do (L12-HE-04)",
+  async (t) => {
+    const cards = await loadCompiledCardsModule(t);
+    const markup = renderCardDetail(
+      cards,
+      makeToolCall("apply_patch", {
+        input: [
+          "*** Begin Patch",
+          "*** Update File: existing.ts",
+          "@@ -10,4 +20,5 @@",
+          "-before",
+          "+after",
+          "*** Add File: new.ts",
+          "+created",
+          "*** End Patch",
+        ].join("\n"),
+      }),
+    );
+    assert.match(markup, /class="gutter">-<\/span><span class="diffCode">before/u);
+    assert.match(markup, /class="gutter">\+<\/span><span class="diffCode">after/u);
+    assert.match(markup, /class="gutter">\+1<\/span><span class="diffCode">created/u);
+  },
+);
+
+nodeTest(
+  "header-only receipts have no diff snippet, and deleted or zero lines can't link (L12-HE-20–21)",
+  async (t) => {
+    const cards = await loadCompiledCardsModule(t);
+    const rename = {
+      path: "/ws/old.ts",
+      moveTo: "/ws/new.ts",
+      operation: "move",
+      status: "applied",
+      diff: "diff --git a/old.ts b/new.ts\nsimilarity index 100%\nrename from old.ts\nrename to new.ts\n",
+    };
+    const removed = {
+      path: "/ws/deleted.ts",
+      operation: "delete",
+      status: "applied",
+      diff: "@@ -1,2 +1,1 @@\n-removed\n retained context\n",
+    };
+    const renamed = renderCardDetail(
+      cards,
+      makeToolCall("apply_patch", {}, { details: { files: [rename] } }),
+    );
+    assert.match(renamed, /Moved/u);
+    assert.doesNotMatch(renamed, /data-language="diff"|>Changes</u);
+
+    cards.cardTrace.links.length = 0;
+    const batch = renderCardDetail(
+      cards,
+      makeToolCall("apply_patch", {}, { details: { files: [rename, removed] } }),
+    );
+    assert.equal([...batch.matchAll(/data-language="diff"/gu)].length, 1);
+    assert.match(batch, /retained context/u);
+    assert.doesNotMatch(batch, /data-apply-edits-line=/u);
+    assert.deepEqual(cards.cardTrace.links, [rename.moveTo]);
+
+    const zero = renderCardDetail(
+      cards,
+      makeToolCall(
+        "apply_patch",
+        {},
+        {
+          details: {
+            files: [
+              {
+                path: rename.moveTo,
+                operation: "patch",
+                status: "applied",
+                diff: "@@ -0,0 +0,2 @@\n+zero\n+one",
+              },
+            ],
+          },
+        },
+      ),
+    );
+    assert.match(zero, /<span class="gutter">\+0<\/span><span class="diffCode">zero/u);
+    assert.doesNotMatch(zero, /data-apply-edits-line="0"/u);
+    assert.match(zero, /data-apply-edits-line="1"/u);
+  },
+);
+
+nodeTest(
+  "error-only receipts recover requested files without replacing receipt metadata (L12-HE-22)",
+  async (t) => {
+    const cards = await loadCompiledCardsModule(t);
+    const tool = "write_files";
+    const { file: cardFile } = createEditingCardWords(tool);
+    assert.ok(cardFile);
+    const files = [{ path: "new.ts", content: "Requested content" }];
+    const details = {
+      preview: false,
+      modifiedFiles: ["/ws/already.ts"],
+      files: [],
+      error: "Write could not finish",
+    };
+    const call = makeToolCall(tool, { files, preview: true }, { status: "error", details });
+    const receipt = reconstructBatchDetails(tool, call, parseBatchDetails(details));
+    assert.ok(receipt);
+    assert.equal(receipt.error, details.error);
+    assert.deepEqual(receipt.modifiedFiles, details.modifiedFiles);
+    assert.equal(receipt.preview, false);
+    const requestedFile = receipt.files[0];
+    assert.ok(requestedFile);
+    assert.equal(requestedFile.preview, false);
+    assert.equal(requestedFile.status, undefined);
+    assert.equal(cardFile(call), "new.ts");
+    const markup = renderCardDetail(cards, call);
+    assert.match(markup, /Write could not finish/u);
+    assert.match(markup, /Requested content/u);
+    assert.match(markup, /Create requested/u);
+    assert.doesNotMatch(markup, /Read-only preview/u);
+
+    const preview = makeToolCall(
+      tool,
+      { files },
+      { status: "error", details: { ...details, preview: true } },
+    );
+    assert.equal(cardFile(preview), undefined);
+    assert.match(renderCardDetail(cards, preview), /Would create/u);
+  },
+);
+
+nodeTest(
+  "code and diff toggles control their own snippets, including mixed line endings (L12-HE-23–24)",
+  async (t) => {
+    const cards = await loadCompiledCardsModule(t);
+    const text = Array.from(
+      { length: 13 },
+      (_, index) => `err-${index + 1}${index === 5 ? "\r\n" : "\r"}`,
+    ).join("");
+    const diff = [
+      "@@ -0,0 +1,13 @@",
+      ...Array.from({ length: 13 }, (_, index) => `+added-${index + 1}`),
+    ].join("\n");
+    const call = makeToolCall(
+      "apply_patch",
+      {},
+      {
+        status: "error",
+        details: { error: text, files: [{ path: "/ws/a.ts", status: "failed", diff }] },
+      },
+    );
+    const markup = renderCardDetail(cards, call);
+    const controlled = [...markup.matchAll(/aria-controls="([^"]+)" aria-expanded="false"/gu)].map(
+      (match) => match[1],
+    );
+    const snippets = [...markup.matchAll(/ id="([^"]+)" data-code-snippet/gu)].map(
+      (match) => match[1],
+    );
+    assert.equal(controlled.length, 2);
+    assert.equal(new Set(controlled).size, 2);
+    assert.deepEqual(controlled, snippets);
+    assert.match(markup, /Show all 13 lines/u);
+    assert.match(markup, /Show all 14 lines/u);
+    const visible = [...markup.matchAll(/<code\b[^>]*>(.*?)<\/code>/gsu)]
+      .map((match) => match[1])
+      .join("\n");
+    assert.match(visible, /err-12/u);
+    assert.doesNotMatch(visible, /err-13|added-12/u);
+    assert.ok(markup.includes(`data-elanor-copy-value="${text}"`));
+    assert.ok(markup.includes(`data-elanor-copy-value="${diff}"`));
+  },
+);
+
+nodeTest(
+  "transcript status and diagnostic updates leave receipt memo inputs unchanged (L12-HE-25)",
+  async (t) => {
+    const cards = await loadCompiledCardsModule(t);
+    const call = makeToolCall(
+      "write_files",
+      { files: [{ path: "a.ts", content: "new" }] },
+      {
+        details: { files: [{ path: "/ws/a.ts", status: "applied" }] },
+      },
+    );
+    const render = (current: ToolCall): CompiledCardsModule["cardTrace"]["memo"] => {
+      cards.cardTrace.memo.length = 0;
+      renderCardDetail(cards, current);
+      return cards.cardTrace.memo.slice(0, 2);
+    };
+    const [receipt, paths] = render(call);
+    const [statusReceipt, statusPaths] = render({
+      ...call,
+      status: "error",
+      output: "Warning in a later call update",
+      diagnostics: [
+        { severity: "warn", code: "edit_warning", message: "Warning in a later call update" },
+      ],
+    });
+    assert.ok(receipt && paths && statusReceipt && statusPaths);
+    assert.deepEqual(receipt.dependencies, [call.details, call.args, call.name]);
+    assert.deepEqual(statusReceipt.dependencies, receipt.dependencies);
+    assert.equal(statusReceipt.dependencies[0], receipt.dependencies[0]);
+    assert.equal(statusReceipt.dependencies[1], receipt.dependencies[1]);
+    assert.deepEqual(paths.dependencies, [call.args, receipt.result, call.name]);
+    assert.deepEqual(statusPaths.dependencies, [call.args, statusReceipt.result, call.name]);
   },
 );

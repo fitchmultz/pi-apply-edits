@@ -12,9 +12,10 @@ import {
   normalizeStructuredArray,
   previewRequested,
 } from "../src/editing/schemas.ts";
-import { readPatch } from "../src/patch/parser.ts";
+import { isWindowsPathStyle, readPatch } from "../src/patch/parser.ts";
 import type { ReadonlyPatchChunk } from "../src/patch/source.ts";
 import type { ApplyEditsTool } from "./contract.ts";
+import { hasTrailingNewline, textLines } from "./diff-parser.ts";
 import { messages } from "./messages.ts";
 
 const FILE_STATUSES = new Set<string>([
@@ -44,6 +45,7 @@ interface ParsedBatchDetails {
   readonly preview: boolean;
   readonly modifiedFiles: readonly string[];
   readonly files: readonly ParsedFileReceipt[];
+  readonly fileCount: number;
   readonly error: string | undefined;
 }
 
@@ -201,6 +203,10 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+function nonBlankString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
@@ -247,7 +253,8 @@ export function parseBatchDetails(details: unknown): ParsedBatchDetails | undefi
     preview: details.preview === true,
     modifiedFiles: stringList(details.modifiedFiles),
     files,
-    error: nonEmptyString(details.error),
+    fileCount: details.files.length,
+    error: nonBlankString(details.error),
   };
 }
 
@@ -264,19 +271,7 @@ interface RequestedFile {
 interface RequestedBatch {
   readonly preview: boolean;
   readonly files: readonly RequestedFile[];
-}
-
-function textLines(text: string): readonly string[] {
-  if (text.length === 0) {
-    return [];
-  }
-  const normalized = text.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
-  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
-  return trimmed.split("\n");
-}
-
-function hasTrailingNewline(text: string): boolean {
-  return text.replaceAll("\r\n", "\n").replaceAll("\r", "\n").endsWith("\n");
+  readonly fileCount: number;
 }
 
 function signedReplacementDiff(oldText: string, newText: string): string {
@@ -394,7 +389,7 @@ function parsePatchRequest(
         }
       }
     }
-    return { preview: previewRequested(normalized.preview), files };
+    return { preview: previewRequested(normalized.preview), files, fileCount: files.length };
   } catch {
     return undefined;
   }
@@ -473,20 +468,23 @@ function parseRequestedBatch(
     tool === "replace_text"
       ? requestedReplacements(entries, includeDisplay)
       : requestedWrites(entries, includeDisplay);
-  return { preview: previewRequested(args.preview), files };
+  return { preview: previewRequested(args.preview), files, fileCount: entries.length };
 }
 
 export type FileDisplayPaths = { readonly path: string; readonly moveTo: string | undefined };
 
 function trailingPathMatch(fullPath: string, relativePath: string): string | undefined {
-  if (relativePath.length === 0 || /^(?:[/\\~]|[A-Za-z]:)/u.test(relativePath)) {
+  const windows = isWindowsPathStyle(fullPath);
+  const rooted = windows ? /^(?:[/\\]|~(?:[/\\]|$)|[A-Za-z]:)/u : /^(?:\/|~(?:\/|$))/u;
+  if (relativePath.length === 0 || rooted.test(relativePath)) {
     return undefined;
   }
-  const relative = relativePath.split(/[\\/]/u).filter((part) => part.length > 0 && part !== ".");
+  const separator = windows ? /[\\/]/u : "/";
+  const relative = relativePath.split(separator).filter((part) => part.length > 0 && part !== ".");
   if (relative.length === 0 || relative.includes("..")) {
     return undefined;
   }
-  const full = fullPath.split(/[\\/]/u).filter((part) => part.length > 0 && part !== ".");
+  const full = fullPath.split(separator).filter((part) => part.length > 0 && part !== ".");
   const offset = full.length - relative.length;
   return relative.every((segment, index) => full[offset + index] === segment)
     ? relativePath
@@ -502,15 +500,26 @@ function matchedPath(
   return candidate === undefined ? fullPath : (trailingPathMatch(fullPath, candidate) ?? fullPath);
 }
 
+function alignedRequestedFiles(
+  tool: ApplyEditsTool,
+  args: ToolCall["args"],
+  parsed: ParsedBatchDetails,
+): readonly RequestedFile[] | undefined {
+  if (args.kind !== "object" || parsed.files.length !== parsed.fileCount) {
+    return undefined;
+  }
+  const requested = parseRequestedBatch(tool, args.value, false);
+  return requested?.fileCount === parsed.fileCount && requested.files.length === requested.fileCount
+    ? requested.files
+    : undefined;
+}
+
 export function fileDisplayPaths(
   tool: ApplyEditsTool,
-  call: ToolCall,
+  { args }: Pick<ToolCall, "args">,
   parsed: ParsedBatchDetails,
 ): readonly FileDisplayPaths[] {
-  const requested =
-    call.args.kind === "object"
-      ? parseRequestedBatch(tool, call.args.value, false)?.files
-      : undefined;
+  const requested = alignedRequestedFiles(tool, args, parsed);
   return parsed.files.map((file, index) => {
     const requestedFile = requested?.[index];
     return {
@@ -521,22 +530,28 @@ export function fileDisplayPaths(
   });
 }
 
+function shouldReconstructBatch(parsed: ParsedBatchDetails | undefined): boolean {
+  return parsed === undefined || (parsed.files.length === 0 && parsed.error !== undefined);
+}
+
 export function reconstructBatchDetails(
   tool: ApplyEditsTool,
-  call: ToolCall,
+  { args }: Pick<ToolCall, "args">,
+  parsed?: ParsedBatchDetails,
 ): ParsedBatchDetails | undefined {
-  if (call.args.kind !== "object") {
-    return undefined;
+  if (!shouldReconstructBatch(parsed) || args.kind !== "object") {
+    return parsed;
   }
-  const requested = parseRequestedBatch(tool, call.args.value, true);
+  const requested = parseRequestedBatch(tool, args.value, true);
   if (requested === undefined || requested.files.length === 0) {
-    return undefined;
+    return parsed;
   }
+  const preview = parsed?.preview ?? requested.preview;
   const files: ParsedFileReceipt[] = requested.files.map((file) => ({
     path: file.path,
     operation: file.operation,
     status: undefined,
-    preview: requested.preview,
+    preview,
     moveTo: file.moveTo,
     addedLines: undefined,
     deletedLines: undefined,
@@ -547,10 +562,11 @@ export function reconstructBatchDetails(
     requested: true,
   }));
   return {
-    preview: requested.preview,
-    modifiedFiles: [],
+    ...requested,
+    modifiedFiles: parsed?.modifiedFiles ?? [],
     files,
-    error: undefined,
+    preview,
+    error: parsed?.error,
   };
 }
 
@@ -634,6 +650,12 @@ export function fileSectionLabelKey(
     : "changes";
 }
 
+function surfacedWarnings(diagnostics: ToolCall["diagnostics"]): Set<string> {
+  return new Set(
+    diagnostics.filter(({ severity }) => severity === "warn").map(({ message }) => message),
+  );
+}
+
 export function visibleFileWarnings(
   file: ParsedFileReceipt,
   diagnostics: ToolCall["diagnostics"],
@@ -641,7 +663,7 @@ export function visibleFileWarnings(
   if (file.warnings.length === 0 || diagnostics.length === 0) {
     return file.warnings;
   }
-  const shown = new Set(diagnostics.map((item) => item.message));
+  const shown = surfacedWarnings(diagnostics);
   return file.warnings.filter((warning) => !shown.has(warning));
 }
 
@@ -754,10 +776,8 @@ function stripSurfacedWarnings(
   if (warnings.length === 0 || diagnostics.length === 0) {
     return line;
   }
-  const surfaced = new Set(
-    diagnostics.filter((item) => item.severity === "warn").map((item) => item.message),
-  );
-  if (!warnings.some((warning) => surfaced.has(warning))) {
+  const surfaced = surfacedWarnings(diagnostics);
+  if (!warnings.every((warning) => surfaced.has(warning))) {
     return line;
   }
   const displayed = warnings.slice(0, 4);
@@ -781,7 +801,10 @@ export function callErrorText(
     call.status === "cancelled" &&
     (parsed === undefined ||
       (parsed.modifiedFiles.length === 0 &&
-        !parsed.files.some((file) => file.status === "uncertain" || file.status === "failed")))
+        !parsed.files.some(
+          (file) =>
+            file.status === "applied" || file.status === "uncertain" || file.status === "failed",
+        )))
   ) {
     return undefined;
   }
@@ -791,7 +814,7 @@ export function callErrorText(
   if (!callFailed(call.status)) {
     return undefined;
   }
-  if (call.output.length > 0) {
+  if (call.output.trim().length > 0) {
     return call.output;
   }
   const errors = call.diagnostics
@@ -830,23 +853,33 @@ function buildLabel(tool: ApplyEditsTool, call: CardCall, running: boolean): Lab
   return { kind: "edit", verb: messages.message(key) };
 }
 
-function parsedSingleTargetPath(parsed: ParsedBatchDetails): string | undefined {
-  const only = parsed.files.length === 1 ? parsed.files[0] : undefined;
-  return only === undefined ? undefined : filePathRules(only).primaryPath;
+function parsedSingleTargetPath(
+  parsed: ParsedBatchDetails,
+  tool: ApplyEditsTool,
+  args: ToolCall["args"],
+): string | undefined {
+  const only = parsed.fileCount === 1 ? parsed.files[0] : undefined;
+  if (only === undefined) {
+    return undefined;
+  }
+  const { primaryPath } = filePathRules(only);
+  return primaryPath === undefined
+    ? undefined
+    : matchedPath(
+        primaryPath,
+        alignedRequestedFiles(tool, args, parsed)?.[0],
+        primaryPath === only.moveTo ? "moveTo" : "path",
+      );
 }
 
-function requestedSingleTargetPath(requested: RequestedBatch): string | undefined {
-  const only = requested.files.length === 1 ? requested.files[0] : undefined;
+function requestedSingleTargetPath(
+  requested: RequestedBatch,
+  preview: boolean,
+): string | undefined {
+  const only = requested.fileCount === 1 ? requested.files[0] : undefined;
   return only === undefined
     ? undefined
-    : filePathRules({
-        path: only.path,
-        operation: only.operation,
-        status: undefined,
-        preview: requested.preview,
-        moveTo: only.moveTo,
-        requested: true,
-      }).primaryPath;
+    : filePathRules({ ...only, status: undefined, preview, requested: true }).primaryPath;
 }
 
 function targetSinglePath(target: TargetInfo): string | undefined {
@@ -886,36 +919,16 @@ function targetSinglePath(target: TargetInfo): string | undefined {
 
 function buildSingleTargetPath(tool: ApplyEditsTool, call: ToolCall): string | undefined {
   const parsed = parseBatchDetails(call.details);
-  if (parsed !== undefined) {
-    const primaryPath = parsedSingleTargetPath(parsed);
-    if (primaryPath === undefined) {
-      return undefined;
-    }
-    if (call.args.kind !== "object") {
-      return primaryPath;
-    }
-    const only = parsed.files[0];
-    const requestedFile = parseRequestedBatch(tool, call.args.value, false)?.files[0];
-    if (only === undefined || requestedFile === undefined) {
-      return primaryPath;
-    }
-    let candidate: string | undefined;
-    if (only.moveTo !== undefined && primaryPath === only.moveTo) {
-      candidate = requestedFile.moveTo;
-    } else if (primaryPath === only.path) {
-      candidate = requestedFile.path;
-    }
-    return candidate === undefined
-      ? primaryPath
-      : (trailingPathMatch(primaryPath, candidate) ?? primaryPath);
+  if (parsed !== undefined && !shouldReconstructBatch(parsed)) {
+    return parsedSingleTargetPath(parsed, tool, call.args);
   }
   if (call.args.kind === "object") {
     const requested = parseRequestedBatch(tool, call.args.value, false);
     if (requested !== undefined) {
-      return requestedSingleTargetPath(requested);
+      return requestedSingleTargetPath(requested, parsed?.preview ?? requested.preview);
     }
   }
-  return targetSinglePath(extractTargetInfo(tool, call));
+  return parsed === undefined ? targetSinglePath(extractTargetInfo(tool, call)) : undefined;
 }
 
 function formatPartialFailurePrefix(parsed: ParsedBatchDetails): string | undefined {
@@ -949,32 +962,30 @@ function replaceDisplayPaths(
   parsed: ParsedBatchDetails,
   displayPaths: readonly FileDisplayPaths[],
 ): string {
-  const pairs: Array<[string, string]> = [];
+  const paths = new Map<string, string>();
+  const add = (from: string | undefined, to: string | undefined): void => {
+    if (from !== undefined && to !== undefined && from !== to && !paths.has(from)) {
+      paths.set(from, to);
+    }
+  };
   for (const [index, file] of parsed.files.entries()) {
     const display = displayPaths[index];
-    if (display === undefined) {
-      continue;
-    }
-    if (file.path !== display.path) {
-      pairs.push([file.path, display.path]);
-    }
-    if (
-      file.moveTo !== undefined &&
-      display.moveTo !== undefined &&
-      file.moveTo !== display.moveTo
-    ) {
-      pairs.push([file.moveTo, display.moveTo]);
-    }
+    add(file.path, display?.path);
+    add(file.moveTo, display?.moveTo);
   }
-  let result = text;
-  for (const [from, to] of pairs.sort((a, b) => b[0].length - a[0].length)) {
-    const pattern = new RegExp(
-      `(?<![\\w./\\\\-])${from.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?![\\w/\\\\-]|\\.[\\w-])`,
-      "gu",
-    );
-    result = result.replace(pattern, () => to);
+  if (paths.size === 0) {
+    return text;
   }
-  return result;
+  const alternatives = [...paths.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map((path) => path.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
+    .join("|");
+  const word = "\\p{L}\\p{M}\\p{N}_";
+  const pattern = new RegExp(
+    `(?<![${word}./\\\\-])(?:${alternatives})(?![${word}/\\\\-]|\\.[${word}-])`,
+    "gu",
+  );
+  return text.replace(pattern, (path) => paths.get(path) ?? path);
 }
 
 function batchDescription(
