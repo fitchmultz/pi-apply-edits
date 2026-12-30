@@ -1,6 +1,8 @@
 import { PublicationError, errorMessage } from "../editing/contracts.ts";
+import { isWindowsPathStyle, windowsRootLength } from "../patch/parser.ts";
 import {
   createCleanupContext,
+  isAbortFileError,
   throwIfEnvAborted,
   type EnvBinaryReader,
   type EnvContext,
@@ -56,7 +58,7 @@ export function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   if (left.byteLength !== right.byteLength) {
     return false;
   }
-  if (left === right) {
+  if (left === right || left.byteLength === 0) {
     return true;
   }
   const fast = tryBufferEquals(left, right);
@@ -137,8 +139,13 @@ async function readErrorForOpen(
       const classified = await env.fileInfo(absPath, context);
       if (classified.ok) {
         info = classified.value;
+      } else if (classified.error.code === "aborted") {
+        throw classified.error;
       }
-    } catch {
+    } catch (error) {
+      if (isAbortFileError(error)) {
+        throw error;
+      }
       // Fall back to the open error detail when metadata is unavailable.
     }
     if (info?.kind === "symlink") {
@@ -189,17 +196,13 @@ async function readWholeFileBytes(
       break;
     }
     const nextTotal = totalBytes + chunk.byteLength;
-    if (nextTotal > MAX_ENV_FILE_BYTES) {
-      throw new FileReadConflict(
-        `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit: ${displayPath}. No changes were written.`,
-      );
-    }
     if (nextTotal > expectedSize) {
       throw new FileReadConflict(
         `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
       );
     }
     if (totalBytes === 0 && chunk.byteLength === expectedSize) {
+      throwIfEnvAborted(context.abortSignal);
       return { bytes: chunk, totalBytes: nextTotal };
     }
     bytes ??= new Uint8Array(expectedSize);
@@ -209,12 +212,62 @@ async function readWholeFileBytes(
   return { bytes: bytes ?? new Uint8Array(0), totalBytes };
 }
 
+async function verifyPathInfoUnchanged(
+  env: EnvExecutionEnv,
+  absPath: string,
+  displayPath: string,
+  expected: EnvFileInfo,
+  context: EnvContext,
+): Promise<void> {
+  throwIfEnvAborted(context.abortSignal);
+  const pathInfo = await env.fileInfo(absPath, context);
+  if (!pathInfo.ok) {
+    if (pathInfo.error.code === "not_found") {
+      throw new FileReadConflict(
+        `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
+        { cause: pathInfo.error },
+      );
+    }
+    if (pathInfo.error.code === "not_directory") {
+      throw new FileReadConflict(
+        `Cannot access ${displayPath}: a parent path is not a directory. No changes were written.`,
+        { cause: pathInfo.error },
+      );
+    }
+    throw pathInfo.error;
+  }
+  if (!sameFileInfo(expected, pathInfo.value)) {
+    throw new FileReadConflict(
+      `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
+    );
+  }
+}
+
+function assertReadableInitialInfo(info: EnvFileInfo, displayPath: string): void {
+  if (info.kind !== "file") {
+    throw new FileReadConflict(
+      `Target is not a regular file: ${displayPath}. No changes were written.`,
+    );
+  }
+  if (!Number.isSafeInteger(info.size) || info.size < 0) {
+    throw new FileReadConflict(
+      `Invalid file size (${info.size}) for ${displayPath}. No changes were written.`,
+    );
+  }
+  if (info.size > MAX_ENV_FILE_BYTES) {
+    throw new FileReadConflict(
+      `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${info.size} bytes): ${displayPath}. No changes were written.`,
+    );
+  }
+}
+
 export async function readRegularFileBytes(
   env: EnvExecutionEnv,
   absPath: string,
   displayPath: string,
   context: EnvContext,
 ): Promise<EnvFileSnapshot | undefined> {
+  throwIfEnvAborted(context.abortSignal);
   const opened = await env.openBinaryReader(absPath, { noFollow: true }, context);
   if (!opened.ok) {
     if (opened.error.code === "not_found") {
@@ -232,26 +285,19 @@ export async function readRegularFileBytes(
   const reader = opened.value;
   let failed = false;
   try {
+    throwIfEnvAborted(context.abortSignal);
     const initial = await reader.info(context);
     if (!initial.ok) {
       throw initial.error;
     }
-    if (initial.value.kind !== "file") {
-      throw new FileReadConflict(
-        `Target is not a regular file: ${displayPath}. No changes were written.`,
-      );
-    }
-    if (initial.value.size > MAX_ENV_FILE_BYTES) {
-      throw new FileReadConflict(
-        `File exceeds the ${MAX_ENV_FILE_BYTES}-byte limit (${initial.value.size} bytes): ${displayPath}. No changes were written.`,
-      );
-    }
+    assertReadableInitialInfo(initial.value, displayPath);
     const { bytes, totalBytes } = await readWholeFileBytes(
       reader,
       initial.value.size,
       displayPath,
       context,
     );
+    throwIfEnvAborted(context.abortSignal);
     const after = await reader.info(context);
     if (!after.ok) {
       throw after.error;
@@ -261,6 +307,7 @@ export async function readRegularFileBytes(
         `File changed while it was being read: ${displayPath}. Re-read and retry. No changes were written.`,
       );
     }
+    await verifyPathInfoUnchanged(env, absPath, displayPath, after.value, context);
     return { info: after.value, bytes };
   } catch (error) {
     failed = true;
@@ -304,16 +351,72 @@ export async function inspectEntryInfo(
 const UNSUPPORTED_DIRECTORY_SYNC =
   "The edit was committed, but directory sync (flushDir) is not supported by this environment.";
 
+function directoryFlushKey(path: string, windows: boolean): string {
+  if (!windows) {
+    const doubleSlash = path.startsWith("//") && !path.startsWith("///");
+    const collapsed = doubleSlash
+      ? `//${path.slice(2).replace(/\/+/gu, "/")}`
+      : path.replace(/\/+/gu, "/");
+    let min = 0;
+    if (doubleSlash) {
+      min = 2;
+    } else if (collapsed.startsWith("/")) {
+      min = 1;
+    }
+    let end = collapsed.length;
+    while (end > min && collapsed[end - 1] === "/") {
+      end--;
+    }
+    return collapsed.slice(0, end);
+  }
+  const unified = path.replace(/\//gu, "\\");
+  const isUnc = unified.startsWith("\\\\");
+  const body = isUnc
+    ? `\\\\${unified.slice(2).replace(/\\+/gu, "\\")}`
+    : unified.replace(/\\+/gu, "\\");
+  const rootLength = windowsRootLength(body);
+  let end = body.length;
+  while (end > rootLength && body[end - 1] === "\\") {
+    end--;
+  }
+  const stripped = body.slice(0, end);
+  const normalized =
+    rootLength > 0 && stripped.length === rootLength && !stripped.endsWith("\\")
+      ? `${stripped}\\`
+      : stripped;
+  return normalized.toLowerCase().normalize("NFC");
+}
+
+function uniqueDirectoryPaths(
+  env: EnvExecutionEnv,
+  directories: readonly string[],
+  windows?: boolean,
+): readonly string[] {
+  const isWindows =
+    windows ?? (env.os !== undefined ? env.os === "win32" : directories.some(isWindowsPathStyle));
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const dirPath of directories) {
+    const key = directoryFlushKey(dirPath, isWindows);
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(dirPath);
+    }
+  }
+  return unique;
+}
+
 export async function flushDirectories(
   env: EnvExecutionEnv,
   directories: readonly string[],
   uncertainPaths: readonly string[],
   displayPath: string,
   context: EnvContext,
+  windows?: boolean,
 ): Promise<string[]> {
   const cleanup = createCleanupContext(context);
   let unsupported = false;
-  for (const dirPath of new Set(directories)) {
+  for (const dirPath of uniqueDirectoryPaths(env, directories, windows)) {
     try {
       const flushed = await env.flushDir(dirPath, cleanup);
       if (!flushed.ok) {
