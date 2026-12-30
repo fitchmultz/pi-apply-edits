@@ -1910,6 +1910,7 @@ nodeTest("resolveFiles bounds concurrency and aborts promptly between windows", 
     const names = Array.from({ length: 10 }, (_, index) => `file-${index}.txt`);
     await Promise.all(names.map((name) => writeFile(join(directory, name), "old\n")));
     const originalRealpath = nodeFs.promises.realpath;
+    const firstResolution = new Set<string>();
     let inFlight = 0;
     let maxInFlight = 0;
     const seen = new Set<string>();
@@ -1922,7 +1923,10 @@ nodeTest("resolveFiles bounds concurrency and aborts promptly between windows", 
           "realpath",
           async (...args: Readonly<Parameters<typeof originalRealpath>>) => {
             const name = basename(filePath(args[0]));
-            if (name.startsWith("file-")) {
+            // Count only the first realpath per target (resolveFiles); host queue adapters such
+            // as withFileMutationQueues may later resolve all queued keys in parallel.
+            if (name.startsWith("file-") && !firstResolution.has(name)) {
+              firstResolution.add(name);
               inFlight++;
               maxInFlight = Math.max(maxInFlight, inFlight);
               try {
@@ -1945,9 +1949,10 @@ nodeTest("resolveFiles bounds concurrency and aborts promptly between windows", 
           directory,
         );
         assert.equal(result.details.error, undefined, result.summary);
+        assert.equal(firstResolution.size, names.length);
         assert(
-          maxInFlight <= FILE_IO_CONCURRENCY,
-          `expected <= ${FILE_IO_CONCURRENCY} concurrent resolutions, saw ${maxInFlight}`,
+          maxInFlight > 0 && maxInFlight <= FILE_IO_CONCURRENCY,
+          `expected 1..${FILE_IO_CONCURRENCY} concurrent resolutions, saw ${maxInFlight}`,
         );
       },
     );

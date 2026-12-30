@@ -17,15 +17,15 @@ export class PublicationError extends Error {
   }
 }
 
-function errorLabel(error: Error, fallback: string): string {
+function aggregateLabel(error: AggregateError): string {
   if (error.message.length > 0) {
     return error.message;
   }
-  return error.name.length > 0 ? error.name : fallback;
+  return error.name.length > 0 ? error.name : "AggregateError";
 }
 
 function formatAggregateError(error: AggregateError, seen: Set<unknown>): string {
-  const label = errorLabel(error, "AggregateError");
+  const label = aggregateLabel(error);
   if (seen.has(error)) {
     return label;
   }
@@ -36,7 +36,7 @@ function formatAggregateError(error: AggregateError, seen: Set<unknown>): string
         .map((item: unknown) => formatErrorMessage(item, seen))
         .filter((message) => message.length > 0)
     : [];
-  return nested.length > 0 ? `${label}: ${nested.join("; ")}` : label;
+  return nested.length > 0 ? `${label}: ${nested.join("; ")}` : error.message;
 }
 
 function formatErrorMessage(error: unknown, seen: Set<unknown>): string {
@@ -44,7 +44,7 @@ function formatErrorMessage(error: unknown, seen: Set<unknown>): string {
     return formatAggregateError(error, seen);
   }
   if (error instanceof Error) {
-    return errorLabel(error, "Error");
+    return error.message;
   }
   if (typeof error === "string") {
     return error;

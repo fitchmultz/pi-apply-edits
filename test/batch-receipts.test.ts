@@ -2925,21 +2925,24 @@ nodeTest(
   },
 );
 
-nodeTest("errorMessage formats AggregateError members and empty-message Error names", () => {
-  assert.equal(
-    errorMessage(new AggregateError([new Error("e1"), new Error("e2")])),
-    "AggregateError: e1; e2",
-  );
-  assert.equal(
-    errorMessage(new AggregateError([new Error("e1"), new Error("e2")], "outer")),
-    "outer: e1; e2",
-  );
-  assert.equal(errorMessage(new AggregateError([])), "AggregateError");
-  assert.equal(errorMessage(new Error("")), "Error");
-  assert.equal(errorMessage(new TypeError()), "TypeError");
-  assert.equal(errorMessage(Object.assign(new Error(""), { name: "" })), "Error");
+nodeTest(
+  "errorMessage formats AggregateError members while preserving empty Error messages",
+  () => {
+    assert.equal(
+      errorMessage(new AggregateError([new Error("e1"), new Error("e2")])),
+      "AggregateError: e1; e2",
+    );
+    assert.equal(
+      errorMessage(new AggregateError([new Error("e1"), new Error("e2")], "outer")),
+      "outer: e1; e2",
+    );
+    assert.equal(errorMessage(new AggregateError([], "outer")), "outer");
+    assert.equal(errorMessage(new AggregateError([])), "");
+    assert.equal(errorMessage(new Error("")), "");
+    assert.equal(errorMessage(new TypeError()), "");
 
-  const cyclic = new AggregateError([]);
-  cyclic.errors.push(cyclic);
-  assert.equal(errorMessage(cyclic), "AggregateError: AggregateError");
-});
+    const cyclic = new AggregateError([]);
+    cyclic.errors.push(cyclic);
+    assert.equal(errorMessage(cyclic), "AggregateError: AggregateError");
+  },
+);
