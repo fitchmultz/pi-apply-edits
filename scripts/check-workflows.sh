@@ -4,6 +4,7 @@ set -euo pipefail
 shellcheck_bin="$(command -v shellcheck)"
 "$shellcheck_bin" --version >/dev/null
 "$shellcheck_bin" -x "$0" scripts/check-size.sh
+command -v jq >/dev/null
 
 version=.github/workflows/npm-version.yml
 yq -e '.concurrency.queue == "max"' "$version" >/dev/null
@@ -40,6 +41,7 @@ yaml_to_json() {
 bad=0
 for file in "${all_workflows[@]}"; do
   json="$(yaml_to_json "$file")"
+  uses_list="$(printf '%s\n' "$json" | jq -r '.. | objects | .uses? | strings')"
   while IFS= read -r val; do
     [[ -n $val ]] || continue
     if [[ $val =~ ^\./\.github/workflows/[^[:space:]]+$ ]]; then
@@ -53,16 +55,9 @@ for file in "${all_workflows[@]}"; do
     fi
     printf '%s: unpinned uses: %s (expected 40-char lowercase hex commit SHA)\n' "$file" "$val" >&2
     bad=1
-  done < <(printf '%s\n' "$json" | jq -r '.. | objects | .uses? | strings')
+  done <<< "$uses_list"
 
-  while IFS= read -r img; do
-    [[ -n $img ]] || continue
-    if [[ $img =~ @sha256:[0-9a-f]{64}$ ]]; then
-      continue
-    fi
-    printf '%s: unpinned container image: %s (expected @sha256:<64-hex> digest)\n' "$file" "$img" >&2
-    bad=1
-  done < <(
+  img_list="$(
     printf '%s\n' "$json" | jq -r '
       .. | objects | (
         (.container? | strings),
@@ -70,6 +65,14 @@ for file in "${all_workflows[@]}"; do
         (.services? | objects | .[]? | objects | .image? | strings)
       )
     '
-  )
+  )"
+  while IFS= read -r img; do
+    [[ -n $img ]] || continue
+    if [[ $img =~ @sha256:[0-9a-f]{64}$ ]]; then
+      continue
+    fi
+    printf '%s: unpinned container image: %s (expected @sha256:<64-hex> digest)\n' "$file" "$img" >&2
+    bad=1
+  done <<< "$img_list"
 done
 exit "$bad"
