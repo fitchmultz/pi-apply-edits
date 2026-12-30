@@ -34,6 +34,7 @@ import { applyTargetedEdits } from "../src/editing/targeted.ts";
 import { validateBatch } from "../src/editing/validation.ts";
 import { applyPatchUpdate, parsePatch } from "../src/patch.ts";
 import { inTemporaryDirectory } from "./editing-support.ts";
+import { withRacingEditing } from "./racing.ts";
 
 function errorMessageOf(run: () => unknown): string {
   let caught: unknown;
@@ -811,6 +812,60 @@ nodeTest("a patch move refuses a source changed after the entry move was planned
       await rm(source, { force: true });
       await rm(saved, { force: true });
     }
+  });
+});
+
+nodeTest("failed chunk matching on a raced move leaves the sibling edit unattempted", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const cwd = await realpath(directory);
+    const source = join(cwd, "source");
+    const sibling = join(cwd, "sibling");
+    await writeFile(source, "x\n");
+    await writeFile(sibling, "before\n");
+    const open = nodeFs.promises.open;
+    let raced = false;
+    await withRacingEditing(
+      (mock) => {
+        mock.method(nodeFs.promises, "open", async (...args: Readonly<Parameters<typeof open>>) => {
+          if (args[0] === source && !raced) {
+            raced = true;
+            await writeFile(source, "x\nx\n");
+          }
+          return open(...args);
+        });
+      },
+      async (editing) => {
+        const result = await editing.applyPatchToFiles(
+          "*** Begin Patch\n*** Update File: sibling\n@@\n-before\n+after\n" +
+            "*** Update File: source\n*** Move to: moved\n@@\n-x\n+y\n*** End Patch",
+          cwd,
+          false,
+        );
+        assert.equal(raced, true);
+        assert.equal(await readFile(sibling, "utf8"), "before\n");
+        assert.equal(await readFile(source, "utf8"), "x\nx\n");
+        await assert.rejects(readFile(join(cwd, "moved")), { code: "ENOENT" });
+        assert.match(
+          result.details.error ?? "",
+          /Ambiguous context in chunk 1: matches at lines 1, 2/,
+        );
+        assert.match(
+          result.details.error ?? "",
+          /Entry changed while reading source\. No changes were written\./,
+        );
+        assert.deepEqual(result.details.modifiedFiles, []);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["unattempted", "failed"],
+        );
+        assert.partialDeepStrictEqual(result.details.files[1], {
+          operation: "move",
+          editsRequested: 1,
+          bytesBefore: 4,
+        });
+        assert.equal(Object.hasOwn(result.details.files[1] ?? {}, "bytesAfter"), false);
+      },
+    );
   });
 });
 

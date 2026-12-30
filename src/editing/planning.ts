@@ -186,8 +186,14 @@ async function entryContent(
   try {
     result = applyPatchContent(originalText, input.patch);
   } catch (error) {
-    if (matchesEntry && error instanceof FileContentPlanError && !options.preview) {
-      await assertSafeToReplace(snapshot, options.signal);
+    if (error instanceof FileContentPlanError) {
+      if (!matchesEntry) {
+        // A source race must stop the batch even when matching also failed.
+        throw new Error(`${error.message}\n${changedMessage}`, { cause: error });
+      }
+      if (!options.preview) {
+        await assertSafeToReplace(snapshot, options.signal);
+      }
     }
     throw error;
   }
