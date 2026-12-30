@@ -14,9 +14,12 @@ import {
   type DiagnosticScope,
 } from "./diagnostics.ts";
 
-const trimEnd = (text: string): string => text.replace(/\p{White_Space}+$/u, "");
+function trimEnd(text: string): string {
+  const last = text.charCodeAt(text.length - 1);
+  return last > 32 && last < 127 ? text : text.replace(/\p{White_Space}+$/u, "");
+}
 function typography(text: string): string {
-  return trimWhitespace(normalizeTypography(text));
+  return /[^\x00-\x7f]/.test(text) ? trimWhitespace(normalizeTypography(text)) : text.trim();
 }
 
 function prefixTable(pattern: readonly string[]): Uint32Array {
@@ -47,10 +50,15 @@ function scanOccurrences(
   pattern: readonly string[],
   range: ScanRange,
   onMatch: (index: number) => void,
+  normalize?: (text: string) => string,
 ): void {
   const first = range.eof ? Math.max(range.start, range.end - pattern.length) : range.start;
+  const size = range.end - first;
+  if (pattern.length === 0 || size < pattern.length) {
+    return;
+  }
   if (pattern.length === 1) {
-    const target = pattern[0];
+    const target = normalizedTarget(pattern, 0, normalize);
     for (let i = first; i < range.end; i++) {
       if (source(i) === target) {
         onMatch(i);
@@ -58,17 +66,46 @@ function scanOccurrences(
     }
     return;
   }
-  const prefix = prefixTable(pattern);
-  for (let i = first, j = 0; i < range.end; i++) {
+  if (size === pattern.length) {
+    for (let offset = 0; offset < pattern.length; offset++) {
+      if (source(first + offset) !== normalizedTarget(pattern, offset, normalize)) {
+        return;
+      }
+    }
+    onMatch(first);
+    return;
+  }
+  const targets = normalize === undefined ? pattern : pattern.map(normalize);
+  scanOverlappingWindows(source, targets, first, range.end, onMatch);
+}
+
+function normalizedTarget(
+  pattern: readonly string[],
+  offset: number,
+  normalize: ((text: string) => string) | undefined,
+): string {
+  const line = pattern[offset] ?? "";
+  return normalize === undefined ? line : normalize(line);
+}
+
+function scanOverlappingWindows(
+  source: SourceLineAt,
+  targets: readonly string[],
+  first: number,
+  end: number,
+  onMatch: (index: number) => void,
+): void {
+  const prefix = prefixTable(targets);
+  for (let i = first, j = 0; i < end; i++) {
     const line = source(i);
-    while (j > 0 && line !== pattern[j]) {
+    while (j > 0 && line !== targets[j]) {
       j = prefix[j - 1] ?? 0;
     }
-    if (line === pattern[j]) {
+    if (line === targets[j]) {
       j++;
     }
-    if (j === pattern.length) {
-      onMatch(i - pattern.length + 1);
+    if (j === targets.length) {
+      onMatch(i - targets.length + 1);
       j = prefix[j - 1] ?? 0;
     }
   }
@@ -120,7 +157,7 @@ const passes: readonly NormalizationPass[] = [
   { normalize: typography, strategy: "typography" },
 ];
 
-function patternWithinCorrectionLimits(pattern: readonly string[]): boolean {
+export function patternWithinCorrectionLimits(pattern: readonly string[]): boolean {
   if (pattern.length > FUZZY_PATTERN_LINES) {
     return false;
   }
@@ -174,16 +211,20 @@ export class PatchMatcher {
 
   /** Returns all hits from the highest-precedence matching pass, or undefined when none match. */
   findCandidates(pattern: readonly string[], scope: MatchScope): MatchCandidates | undefined {
+    if (pattern.length === 0 || this.#source.length - scope.start < pattern.length) {
+      return undefined;
+    }
     // Include the scoped character budget as well as the suffix and EOF constraint:
     // identical patterns can have different correction eligibility. Chunk and anchor
     // metadata affect only diagnostics, which are never shared across probes.
     const patternKey =
       pattern.length === 1 ? `1:${pattern[0] ?? ""}` : `n:${JSON.stringify(pattern)}`;
-    const key = `${scope.start}:${scope.scopedChars}:${Number(scope.eof)}:${patternKey}`;
+    const effective = this.effectiveScope(pattern, scope);
+    const key = `${effective.start}:${effective.scopedChars}:${Number(scope.eof)}:${patternKey}`;
     if (this.#results.has(key)) {
       return this.#results.get(key);
     }
-    const result = this.search(pattern, scope);
+    const result = this.search(pattern, effective);
     this.#results.set(key, result);
     return result;
   }
@@ -276,6 +317,17 @@ export class PatchMatcher {
     end: number,
     pass: NormalizationPass,
   ): number | undefined {
+    const line = pattern[0];
+    if (pattern.length === 1 && line !== undefined) {
+      const source = this.lineReader(pass);
+      const target = pass.normalize(line);
+      for (let index = end - 1; index >= 0; index--) {
+        if (source(index) === target) {
+          return index;
+        }
+      }
+      return undefined;
+    }
     let latest: number | undefined;
     this.scan(pattern, { start: 0, end, eof: false }, pass, (index) => {
       latest = index;
@@ -289,21 +341,43 @@ export class PatchMatcher {
     pass: NormalizationPass,
     onMatch: (index: number) => void,
   ): void {
+    scanOccurrences(
+      this.lineReader(pass),
+      pattern,
+      range,
+      onMatch,
+      pass.strategy === "exact" ? undefined : pass.normalize,
+    );
+  }
+
+  private lineReader(pass: NormalizationPass): SourceLineAt {
     if (pass.strategy === "exact") {
-      scanOccurrences(this.#exact, pattern, range, onMatch);
-      return;
+      return this.#exact;
     }
     let source = this.#normalized.get(pass);
     if (source === undefined) {
-      // Cache by pass (trim and trimEnd are distinct), and touch only lines in scope.
-      const normalized: string[] = [];
+      // Dense on either side of the first probe. Isolated reads don't fill out-of-scope gaps.
+      let base: number | undefined;
+      const after: string[] = [];
+      const before: string[] = [];
       source = (index) => {
-        normalized[index] ??= pass.normalize(this.#exact(index));
-        return normalized[index];
+        base ??= index;
+        const offset = index - base;
+        const lines = offset >= 0 ? after : before;
+        const position = offset >= 0 ? offset : -offset - 1;
+        const cached = lines[position];
+        if (cached !== undefined) {
+          return cached;
+        }
+        const normalized = pass.normalize(this.#exact(index));
+        if (position === lines.length) {
+          lines.push(normalized);
+        }
+        return normalized;
       };
       this.#normalized.set(pass, source);
     }
-    scanOccurrences(source, pattern.map(pass.normalize), range, onMatch);
+    return source;
   }
 
   private normalizationAllowed(pattern: readonly string[], scope: MatchScope): boolean {
@@ -315,18 +389,20 @@ export class PatchMatcher {
     pattern: readonly string[],
     scope: MatchScope,
   ): { readonly pattern: boolean; readonly scope: boolean } {
+    const { start, scopedChars } = this.effectiveScope(pattern, scope);
+    return {
+      pattern: !patternWithinCorrectionLimits(pattern),
+      scope: this.#source.length - start > FUZZY_CONTENT_LINES || scopedChars > FUZZY_CONTENT_CHARS,
+    };
+  }
+
+  private effectiveScope(pattern: readonly string[], scope: MatchScope): MatchScope {
     const start = scope.eof
       ? Math.max(scope.start, this.#source.length - pattern.length)
       : scope.start;
-    const lines = this.#source.length - start;
-    let chars = scope.scopedChars;
-    if (start !== scope.start && this.#charsFromLine !== undefined) {
-      chars = this.#charsFromLine(start);
-    }
-    return {
-      pattern: !patternWithinCorrectionLimits(pattern),
-      scope: lines > FUZZY_CONTENT_LINES || chars > FUZZY_CONTENT_CHARS,
-    };
+    return start === scope.start
+      ? scope
+      : { ...scope, start, scopedChars: this.#charsFromLine?.(start) ?? scope.scopedChars };
   }
 
   private matchesBom(
