@@ -1,5 +1,6 @@
 import { PublicationError, errorMessage } from "../editing/contracts.ts";
-import { isWindowsPathStyle, windowsRootLength } from "../patch/parser.ts";
+import { isWindowsPathStyle } from "../patch/parser.ts";
+import { normalizeEnvComparisonKey } from "./path-keys.ts";
 import {
   createCleanupContext,
   isAbortFileError,
@@ -351,42 +352,6 @@ export async function inspectEntryInfo(
 const UNSUPPORTED_DIRECTORY_SYNC =
   "The edit was committed, but directory sync (flushDir) is not supported by this environment.";
 
-function directoryFlushKey(path: string, windows: boolean): string {
-  if (!windows) {
-    const doubleSlash = path.startsWith("//") && !path.startsWith("///");
-    const collapsed = doubleSlash
-      ? `//${path.slice(2).replace(/\/+/gu, "/")}`
-      : path.replace(/\/+/gu, "/");
-    let min = 0;
-    if (doubleSlash) {
-      min = 2;
-    } else if (collapsed.startsWith("/")) {
-      min = 1;
-    }
-    let end = collapsed.length;
-    while (end > min && collapsed[end - 1] === "/") {
-      end--;
-    }
-    return collapsed.slice(0, end);
-  }
-  const unified = path.replace(/\//gu, "\\");
-  const isUnc = unified.startsWith("\\\\");
-  const body = isUnc
-    ? `\\\\${unified.slice(2).replace(/\\+/gu, "\\")}`
-    : unified.replace(/\\+/gu, "\\");
-  const rootLength = windowsRootLength(body);
-  let end = body.length;
-  while (end > rootLength && body[end - 1] === "\\") {
-    end--;
-  }
-  const stripped = body.slice(0, end);
-  const normalized =
-    rootLength > 0 && stripped.length === rootLength && !stripped.endsWith("\\")
-      ? `${stripped}\\`
-      : stripped;
-  return normalized.toLowerCase().normalize("NFC");
-}
-
 function uniqueDirectoryPaths(
   env: EnvExecutionEnv,
   directories: readonly string[],
@@ -397,7 +362,7 @@ function uniqueDirectoryPaths(
   const seen = new Set<string>();
   const unique: string[] = [];
   for (const dirPath of directories) {
-    const key = directoryFlushKey(dirPath, isWindows);
+    const key = normalizeEnvComparisonKey(dirPath, isWindows);
     if (!seen.has(key)) {
       seen.add(key);
       unique.push(dirPath);

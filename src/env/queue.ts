@@ -33,6 +33,8 @@ interface LockFrame {
   readonly claims: Map<string, Map<LockKey, Promise<void>>>;
   /** Inherited-key claims this frame currently holds on ancestors, covering its descendants. */
   readonly heldClaims: Map<string, Set<LockKey>>;
+  /** Ancestor frames on which this frame currently holds an active claim (ref-counted). */
+  readonly claimedFrames: Map<LockFrame, number>;
   /** Normalized host-queue keys currently held by this frame, keyed by (host, envId). */
   readonly heldHostKeys: Map<unknown, Map<string, Set<string>>>;
   active: boolean;
@@ -66,6 +68,7 @@ function createRootFrame(): LockFrame {
     owned: new Map(),
     claims: new Map(),
     heldClaims: new Map(),
+    claimedFrames: new Map(),
     heldHostKeys: new Map(),
     active: true,
   };
@@ -92,6 +95,7 @@ function createChildFrame(parent: LockFrame): LockFrame {
     owned: new Map(),
     claims: new Map(),
     heldClaims: new Map(),
+    claimedFrames: new Map(),
     heldHostKeys: new Map(),
     active: true,
   };
@@ -184,11 +188,33 @@ function addHeldClaims(frame: LockFrame, envId: string, keys: readonly LockKey[]
   };
 }
 
+function addClaimedFrames(frame: LockFrame, targets: readonly LockFrame[]): () => void {
+  for (const target of targets) {
+    frame.claimedFrames.set(target, (frame.claimedFrames.get(target) ?? 0) + 1);
+  }
+  return () => {
+    for (const target of targets) {
+      const next = (frame.claimedFrames.get(target) ?? 0) - 1;
+      if (next <= 0) {
+        frame.claimedFrames.delete(target);
+      } else {
+        frame.claimedFrames.set(target, next);
+      }
+    }
+  };
+}
+
 function isHostKeyHeld(frame: LockFrame, host: unknown, envId: string, key: string): boolean {
+  const covered = new Set<LockFrame>();
   let current: LockFrame | undefined = frame;
   while (current !== undefined) {
-    if (current.active && current.heldHostKeys.get(host)?.get(envId)?.has(key) === true) {
-      return true;
+    if (current.active || covered.has(current)) {
+      if (current.heldHostKeys.get(host)?.get(envId)?.has(key) === true) {
+        return true;
+      }
+      for (const target of current.claimedFrames.keys()) {
+        covered.add(target);
+      }
     }
     current = current.parent;
   }
@@ -476,6 +502,13 @@ async function withEnvMutationLocks<T>(
     freshKeys.length === 0 ? () => undefined : addOwnedKeys(frame, env.id, freshKeys);
   const untrackClaims =
     claimedKeys.length === 0 ? () => undefined : addHeldClaims(frame, env.id, claimedKeys);
+  const untrackClaimedFrames =
+    claimTargets.length === 0
+      ? () => undefined
+      : addClaimedFrames(
+          frame,
+          claimTargets.map((target) => target.frame),
+        );
   let retainFrame = false;
   try {
     throwIfEnvAborted(signal);
@@ -491,6 +524,7 @@ async function withEnvMutationLocks<T>(
     try {
       await drainFrameClaims(frame, env.id);
     } finally {
+      untrackClaimedFrames();
       cleanup();
       if (retainFrame && wasActive) {
         frame.active = true;

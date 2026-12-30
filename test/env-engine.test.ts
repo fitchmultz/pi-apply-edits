@@ -42,6 +42,7 @@ import {
   readRegularFileBytes,
 } from "../src/env/fs-io.ts";
 import {
+  MAX_CHILD_CASE_PROBES,
   assertEnvFileAddress,
   decodeRawFileUrlPath,
   envBaseName,
@@ -5170,5 +5171,184 @@ nodeTest(
     assert.deepEqual(await extractEnvTraversalPrefixes(local, "//share/../file", "/", false, ctx), [
       "//share",
     ]);
+  },
+);
+
+nodeTest(
+  "two queued withEnvRefreshedLocks siblings keep parent host coverage during parent drain without deadlocking",
+  async (t) => {
+    const { cwd, local } = await setup(t);
+    const target = join(cwd, "queued-siblings.txt");
+    await writeFile(target, before);
+
+    // Strict exclusive host queue — re-entering while parent holds it would deadlock forever.
+    let hostTail = Promise.resolve();
+    let hostCalls = 0;
+    const events: string[] = [];
+    const hostQueue: HostFileMutationQueues = async (_env, _paths, fn) => {
+      hostCalls += 1;
+      const prev = hostTail;
+      let release = () => {};
+      hostTail = new Promise<void>((done) => {
+        release = done;
+      });
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    };
+
+    let releaseChild1 = () => {};
+    const child1Gate = new Promise<void>((done) => {
+      releaseChild1 = done;
+    });
+    let child1Started = () => {};
+    const child1Running = new Promise<void>((done) => {
+      child1Started = done;
+    });
+    let child2Queued = () => {};
+    const child2Registered = new Promise<void>((done) => {
+      child2Queued = done;
+    });
+
+    const lockPlan = async () => ({
+      state: undefined,
+      pathKeys: [target],
+      hostPaths: [target],
+      needsCreateLock: false,
+    });
+
+    let child1Done: Promise<void> | undefined;
+    let child2Done: Promise<void> | undefined;
+    const parentDone = withEnvRefreshedLocks(
+      local,
+      lockPlan,
+      async (_state, scopedContext) => {
+        events.push("parent-enter");
+        child1Done = withEnvRefreshedLocks(
+          local,
+          lockPlan,
+          async () => {
+            events.push("child1-enter");
+            child1Started();
+            await child1Gate;
+            events.push("child1-exit");
+          },
+          scopedContext,
+          hostQueue,
+        );
+        await child1Running;
+        child2Done = withEnvRefreshedLocks(
+          local,
+          async () => {
+            const plan = await lockPlan();
+            // Yield a microtask after resolve returns so child2 registers on parent.claims before parent exits.
+            queueMicrotask(child2Queued);
+            return plan;
+          },
+          async () => {
+            events.push("child2-enter");
+            events.push("child2-exit");
+          },
+          scopedContext,
+          hostQueue,
+        );
+        await child2Registered;
+        await delay(5);
+        events.push("parent-return");
+      },
+      createDefaultEnvContext(),
+      hostQueue,
+    );
+
+    // Wait until parent has returned and entered drainFrameClaims (parent.active === false)
+    await delay(15);
+    let hostWriterStarted = false;
+    const hostWriter = hostQueue(
+      local,
+      [target],
+      async () => {
+        hostWriterStarted = true;
+        events.push("unwrapped-host-writer");
+      },
+      createDefaultEnvContext(),
+    );
+    await delay(15);
+    assert.equal(hostWriterStarted, false);
+
+    // Release child1: child2 must wake up during parent drain, keep parent host coverage, and finish cleanly.
+    releaseChild1();
+    await Promise.all([parentDone, child1Done, child2Done, hostWriter]);
+    assert.equal(hostCalls, 2);
+    assert.deepEqual(events, [
+      "parent-enter",
+      "child1-enter",
+      "parent-return",
+      "child1-exit",
+      "child2-enter",
+      "child2-exit",
+      "unwrapped-host-writer",
+    ]);
+  },
+);
+
+nodeTest(
+  "listChildFold bounds eligible child probes to MAX_CHILD_CASE_PROBES without crossing mounts",
+  async (t) => {
+    const { local } = await setup(t);
+    const ctx = createDefaultEnvContext();
+    const dir = "/mnt/LargeMount";
+    let flippedProbes = 0;
+    let parentMountProbed = false;
+
+    const entries = [
+      { name: "LinkOnly", path: `${dir}/LinkOnly`, kind: "symlink" as const, size: 0, mtimeMs: 0 },
+      { name: "12345", path: `${dir}/12345`, kind: "file" as const, size: 1, mtimeMs: 1 },
+      ...Array.from({ length: 20 }, (_, index) => {
+        const name = `File${String(index).padStart(2, "0")}`;
+        return { name, path: `${dir}/${name}`, kind: "file" as const, size: 1, mtimeMs: 1 };
+      }),
+    ];
+    const largeDirEnv = overrideEnv(local, {
+      id: "mock:bounded-child-probes",
+      os: "linux",
+      cwd: dir,
+      joinPath: async (parts) => ({ ok: true, value: parts.join("/") }),
+      fileInfo: async (path) => {
+        if (path === "/mnt" || path === dir) {
+          return {
+            ok: true,
+            value: { name: envBaseName(path, false), path, kind: "directory", size: 0, mtimeMs: 0 },
+          };
+        }
+        if (path === "/mnt/largeMount") {
+          parentMountProbed = true;
+          return {
+            ok: true,
+            value: { name: "LargeMount", path, kind: "directory", size: 0, mtimeMs: 0 },
+          };
+        }
+        if (path.startsWith(`${dir}/file`)) {
+          flippedProbes += 1;
+          return { ok: false, error: new FileError("permission_denied", "no access") };
+        }
+        return { ok: false, error: new FileError("not_found", "missing") };
+      },
+      canonicalPath: async (path) => ({ ok: true, value: path }),
+      listDir: async (path) => {
+        if (path === dir) {
+          return { ok: true, value: entries };
+        }
+        return { ok: false, error: new FileError("not_found", "missing") };
+      },
+    });
+    const cache = new Map<string, boolean>();
+    const resolved = await resolveCanonicalEnvPath(largeDirEnv, `${dir}/New.txt`, ctx, cache);
+    assert.equal(flippedProbes, MAX_CHILD_CASE_PROBES);
+    assert.equal(parentMountProbed, false);
+    assert.equal(resolved.caseInsensitive, false);
+    assert.equal(cache.has(dir), false);
   },
 );
