@@ -13,12 +13,18 @@ import {
   type TargetedEdit,
 } from "../src/apply-edits.ts";
 import { matchExcerpt } from "../src/editing/ambiguity.ts";
-import { FUZZY_CONTENT_LINES, FUZZY_PATTERN_BYTES } from "../src/editing/contracts.ts";
+import {
+  FUZZY_CONTENT_CHARS,
+  FUZZY_CONTENT_LINES,
+  FUZZY_PATTERN_BYTES,
+  MAX_REPLACEMENTS,
+} from "../src/editing/contracts.ts";
 import { CorrectionLines } from "../src/editing/correction-lines.ts";
 import { missingEditMessage } from "../src/editing/diagnostics.ts";
-import { prepareIndentLine } from "../src/editing/indentation.ts";
+import { prepareIndentLine, reindentReplacement } from "../src/editing/indentation.ts";
 import { MatchingDocument, toReplacement } from "../src/editing/matching.ts";
 import { normalizeForSimilarity } from "../src/editing/similarity.ts";
+import { applyReplacements } from "../src/editing/replacements.ts";
 import { findOccurrences, foldName, isBlankLine, utf8ByteLength } from "../src/editing/text.ts";
 
 import { execFile, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
@@ -215,6 +221,215 @@ nodeTest("ordered edits see prior replacements", () => {
     ["exact", "exact"],
   );
 });
+
+nodeTest("exact insert-after uses the last ending inside an unterminated match", () => {
+  const tail = "start\r\nmiddle\rlast";
+  const original = "head\n".repeat(8) + tail;
+  const result = applyTargetedEdits(
+    original,
+    [{ oldText: tail, newText: "\nadded\n", insert: "after" }],
+    "file",
+  );
+  assert.equal(result.matches[0]?.strategy, "exact");
+  assert.equal(result.text, original + "\radded\r");
+});
+
+nodeTest("exact insert-after recognizes a CRLF whose LF starts the match", () => {
+  const original = "header\nbefore\r\nlast";
+  const result = applyTargetedEdits(
+    original,
+    [{ oldText: "\nlast", newText: "\nadded\n", insert: "after" }],
+    "file",
+  );
+  assert.equal(result.matches[0]?.strategy, "exact");
+  assert.equal(result.text, original + "\r\nadded\r\n");
+});
+
+nodeTest("replace-all inserts at distinct points even when CRLF widens adjacent anchors", () => {
+  const original = "\r\nvalue\r\nvalue\r\n";
+  for (const [insert, expected] of [
+    ["before", "!\r\nvalue!\r\nvalue\r\n"],
+    ["after", "\r\nvalue\r\n!value\r\n!"],
+  ] as const) {
+    const result = applyTargetedEdits(
+      original,
+      [{ oldText: "\nvalue\r", newText: "!", insert, all: true }],
+      "file",
+    );
+    assert.equal(result.text, expected);
+    assert.equal(result.matches[0]?.replacements, 2);
+  }
+});
+
+nodeTest(
+  "ordered count, overlap, no-change and reindent errors identify the in-memory state",
+  () => {
+    for (const [body, edit, reason] of [
+      ["x".repeat(MAX_REPLACEMENTS + 1), { oldText: "x", newText: "y" }, /matched more than/],
+      [
+        "\r\nvalue\r\nvalue\r\n",
+        { oldText: "\nvalue\r", newText: "\nX\n", all: true },
+        /has overlapping matches/,
+      ],
+      [
+        "“value”\n",
+        { oldText: '"value"', newText: "“value”" },
+        /already produces the requested text/,
+      ],
+      [
+        "\t@echo before\n",
+        { oldText: "      @echo before", newText: "\t@echo after" },
+        /Cannot preserve tab indentation/,
+      ],
+    ] satisfies readonly (readonly [string, TargetedEdit, RegExp])[]) {
+      const original = `seed\n${body}`;
+      const expectedNote =
+        " This issue was found after preceding edits in memory. Keep preceding edits when retrying the complete ordered request.";
+      assert.throws(
+        () => applyTargetedEdits(original, [edit], "file"),
+        (single: unknown) => {
+          assert(single instanceof Error);
+          assert.match(single.message, reason);
+          assert.doesNotMatch(single.message, /preceding edits/);
+          assert.throws(
+            () =>
+              applyTargetedEdits(original, [{ oldText: "seed", newText: "ready" }, edit], "file"),
+            {
+              message: single.message
+                .replace("edits[0]", "edits[1]")
+                .replace(" No changes were written.", `${expectedNote} No changes were written.`),
+            },
+          );
+          return true;
+        },
+      );
+    }
+  },
+);
+
+nodeTest(
+  "replacement assembly orders inserts before replacements at their start and rejects invalid spans",
+  () => {
+    const span = (start: number, end: number, text: string) =>
+      toReplacement({ start, end, text, line: 1 });
+    const replace = span(1, 3, "R");
+    assert.equal(
+      applyReplacements("abcd", [replace, span(1, 1, "I"), span(3, 3, "J")], 100),
+      "aIRJd",
+    );
+    for (const invalid of [span(-1, 0, ""), span(2, 1, ""), span(4, 5, ""), span(2, 4, "")]) {
+      assert.throws(
+        () => applyReplacements("abcd", [replace, invalid], 100),
+        /Invalid replacement range/,
+      );
+    }
+  },
+);
+
+nodeTest("tab evidence survives a conflicting depth without allowing edits at that depth", () => {
+  const candidates = ["\tfirst", "    second"];
+  assert.equal(
+    reindentReplacement("        deeper", ["first", "second"], candidates),
+    "\t\t\tdeeper",
+  );
+  assert.throws(
+    () => reindentReplacement("same depth", ["first", "second"], candidates),
+    /mix tabs and spaces/,
+  );
+});
+
+nodeTest("over-budget mixed-EOL anchors match verbatim bodies and retain physical offsets", () => {
+  const prefix = "x".repeat(FUZZY_CONTENT_CHARS) + "\n";
+  const original = prefix + "pre start\r\nmiddle\rlast!";
+  const edits = [{ oldText: "start\nmiddle\nlast", newText: "done" }];
+  const large = applyTargetedEdits(original, edits, "file");
+  assert.equal(large.text, prefix + "pre done!");
+  assert.deepEqual(large.matches, [{ index: 0, strategy: "exact", replacements: 1, lines: [2] }]);
+  const literal = applyTargetedEdits(original + "\nstart\nmiddle\nlast", edits, "file");
+  assert.equal(literal.text, original + "\ndone");
+});
+
+nodeTest(
+  "mixed-EOL exact matches beat whole-line correction on both sides of the size budget",
+  () => {
+    const suffix = "pre start\r\nmiddle\rlast!\nstart  \r\nmiddle\rlast";
+    const expected = "pre done!\nstart  \r\nmiddle\rlast";
+    const edits = [{ oldText: "start\nmiddle\nlast", newText: "done" }];
+    for (const [prefix, line] of [
+      ["", 1],
+      ["x".repeat(FUZZY_CONTENT_CHARS - suffix.length - 1) + "\n", 2],
+      ["x".repeat(FUZZY_CONTENT_CHARS - suffix.length) + "\n", 2],
+    ] as const) {
+      const result = applyTargetedEdits(prefix + suffix, edits, "file");
+      assert.equal(result.text, prefix + expected);
+      assert.deepEqual(result.matches, [
+        { index: 0, strategy: "exact", replacements: 1, lines: [line] },
+      ]);
+    }
+  },
+);
+
+nodeTest("correction probes favor literal tokens over separator-heavy lines", (t) => {
+  const at = t.mock.method(CorrectionLines.prototype, "at");
+  const dash = "- ".repeat(44) + "-";
+  const header = "begin\n".repeat(100);
+  const body = `begin\n${dash}\nlong_unique_token\nend`;
+  const result = applyTargetedEdits(
+    header + body + "  \n",
+    [{ oldText: `${body}\n`, newText: "fixed\n" }],
+    "file",
+  );
+  const calls = at.mock.callCount();
+  at.mock.restore();
+  assert.equal(result.text, header + "fixed\n");
+  assert(calls < 25, `literal probe prepared ${calls} rows`);
+});
+
+nodeTest(
+  "newline-free exact and corrected replacements never populate an ending conversion cache",
+  (t) => {
+    const sets = t.mock.method(Map.prototype, "set");
+    const exact = applyTargetedEdits(
+      "target\r\nend",
+      [{ oldText: "target", newText: "done" }],
+      "file",
+    );
+    const corrected = applyTargetedEdits(
+      "‘target’  \rend",
+      [{ oldText: "'target'", newText: "done" }],
+      "file",
+    );
+    const endings = sets.mock.calls.filter(
+      ({ arguments: [key] }) => key === "\r\n" || key === "\r" || key === "\n",
+    );
+    sets.mock.restore();
+    assert.equal(exact.text, "done\r\nend");
+    assert.equal(corrected.text, "done\rend");
+    assert.equal(endings.length, 0);
+  },
+);
+
+nodeTest(
+  "a fully prepared correction index skips new literal scans and updates an inline row",
+  (t) => {
+    const content = "Alpha\nBeta\nGamma\n";
+    const lines = new CorrectionLines(content);
+    for (let index = 0; index < lines.length; index++) {
+      lines.at(index);
+    }
+    const at = t.mock.method(CorrectionLines.prototype, "at");
+    const before = lines.candidates({ literal: "Beta", key: "Beta", offset: 0 }, 0, 2);
+    const updated = lines.update("Alpha\nNew Beta\nGamma\n", [
+      toReplacement({ start: 6, end: 6, text: "New ", line: 2 }),
+    ]);
+    const after = updated?.candidates({ literal: "New", key: "New Beta", offset: 0 }, 0, 2);
+    const scans = at.mock.callCount();
+    at.mock.restore();
+    assert.deepEqual(before, [1]);
+    assert.deepEqual(after, [1]);
+    assert.equal(scans, 1);
+  },
+);
 
 nodeTest("range edits replace both anchors inclusively and stay ordered", () => {
   const result = applyTargetedEdits(
@@ -1113,11 +1328,15 @@ for (const fixture of [
     forbidden: [/Above line/i],
   },
   {
-    name: "many matches still refuse the edit when context exceeds the diagnostic budget",
+    name: "many exact matches still refuse the edit but show unique context within budget",
     original: Array.from({ length: 10_000 }, (_, i) => `heading ${i + 1}\ntarget\n`).join(""),
     edits: [{ oldText: "target", newText: "changed" }],
-    expected: [/oldText matched 10000 locations/, /Line 2: nothing unique/, /9996 more matches/],
-    forbidden: [/Retry for line/],
+    expected: [
+      /oldText matched 10000 locations/,
+      /Retry for line 2: "heading 1\\ntarget"/,
+      /9996 more matches/,
+    ],
+    forbidden: [/Retry for line 10:/],
   },
   {
     name: "insert before shows distinguishing context and labels usable suffix retries",
@@ -1247,6 +1466,24 @@ for (const fixture of [
       insert: "after",
     }),
     expected: "one\r\nfirst\r\nlast\nadded\ntwo\r\nfirst\r\nlast\n",
+  },
+  {
+    name: "keeps the CRLF when an unterminated insert-after match starts on its LF",
+    original: "one\nlast\ntwo\r\nlast",
+    initial: {
+      oldText: "\nlast",
+      newText: "\nadded\n",
+      insert: "after",
+    } satisfies TargetedEdit,
+    guidance: /Use a retry string as oldText with insert: "after" without changing newText/,
+    label: "Retry for line 3: ",
+    anchor: "two\r\nlast",
+    retry: (anchor: string): TargetedEdit => ({
+      oldText: anchor,
+      newText: "\nadded\n",
+      insert: "after",
+    }),
+    expected: "one\nlast\ntwo\r\nlast\r\nadded\r\n",
   },
 ]) {
   nodeTest(`ambiguous text retry: ${fixture.name}`, async () => {

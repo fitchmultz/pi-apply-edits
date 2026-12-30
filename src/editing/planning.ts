@@ -21,6 +21,7 @@ import type {
 } from "../fs/contracts.ts";
 import { assertNewFilePublishable } from "../fs/planning.ts";
 import { isCode } from "../fs/errors.ts";
+import { sameIdentity, sameSnapshotStats } from "../fs/observation.ts";
 import { filePathAccessError } from "../fs/snapshot.ts";
 import {
   assertPlannedPathBudget,
@@ -90,12 +91,12 @@ async function assertMissingMoveDestination(
   const moveDisplay = displayPathFor(destinationPath, options.cwd);
   assertPlannedPathBudget(moveDisplay, [destinationPath]);
   const destinationPlan = await planNewFile(destinationPath, !options.preview);
+  assertCreatePathBudget(destinationPlan, moveDisplay);
   if (await targetExists(destinationPlan.targetPath)) {
     throw new Error(
       `Move destination already exists: ${destinationPlan.inputPath}. No changes were written.`,
     );
   }
-  assertCreatePathBudget(destinationPlan, moveDisplay);
 }
 async function planEntry(
   input: EntryMutationInput,
@@ -105,6 +106,7 @@ async function planEntry(
 ): Promise<Draft> {
   const displayPath = displayPathFor(inputPath, options.cwd);
   const entry = await captureEntrySnapshot(inputPath, !options.preview);
+  throwIfAborted(options.signal);
   if (entry === undefined) {
     if (input.kind === "patch") {
       await assertMissingMoveDestination(input.patch.moveTo, options);
@@ -127,7 +129,8 @@ async function planEntry(
           options.preview,
         )
       : undefined;
-  const content = await entryContent(input, inputPath, options, recordSize);
+  throwIfAborted(options.signal);
+  const content = await entryContent(input, entry, displayPath, options, recordSize);
   const planned = {
     inputPath,
     displayPath,
@@ -145,7 +148,8 @@ function chunkCount(input: EntryMutationInput): number {
 }
 async function entryContent(
   input: EntryMutationInput,
-  path: string,
+  entry: ReadonlyEntrySnapshot,
+  displayPath: string,
   options: ExecutionOptions,
   recordSize: (bytes: number) => void,
 ): Promise<{
@@ -155,21 +159,47 @@ async function entryContent(
   readonly nextBytes: Buffer;
   readonly matches: TextEditResult["matches"];
 }> {
-  const snapshot =
-    chunkCount(input) > 0 ? await captureSnapshot(path, !options.preview) : undefined;
-  if (snapshot === undefined || input.kind !== "patch") {
-    return { snapshot, originalText: "", nextText: "", nextBytes: Buffer.alloc(0), matches: [] };
+  if (input.kind !== "patch" || chunkCount(input) === 0) {
+    return {
+      snapshot: undefined,
+      originalText: "",
+      nextText: "",
+      nextBytes: Buffer.alloc(0),
+      matches: [],
+    };
+  }
+  const snapshot = await captureSnapshot(entry.inputPath, !options.preview);
+  const changedMessage = `Entry changed while reading ${displayPath}. No changes were written.`;
+  if (
+    snapshot === undefined ||
+    snapshot.symbolicLink ||
+    snapshot.actualPath !== entry.actualPath ||
+    !sameIdentity(entry.stats, snapshot.stats)
+  ) {
+    throw new Error(changedMessage);
   }
   recordSize(snapshot.bytes.length);
-  const originalText = decodeText(snapshot.bytes, displayPathFor(path, options.cwd)).text;
+  throwIfAborted(options.signal);
+  const originalText = decodeText(snapshot.bytes, displayPath).text;
+  const matchesEntry = sameSnapshotStats(entry.stats, snapshot.stats);
   let result: TextEditResult;
   try {
     result = applyPatchContent(originalText, input.patch);
   } catch (error) {
-    if (error instanceof FileContentPlanError && !options.preview) {
-      await assertSafeToReplace(snapshot, options.signal);
+    if (error instanceof FileContentPlanError) {
+      if (!matchesEntry) {
+        // A source race must stop the batch even when matching also failed.
+        throw new Error(`${error.message}\n${changedMessage}`, { cause: error });
+      }
+      if (!options.preview) {
+        await assertSafeToReplace(snapshot, options.signal);
+      }
     }
     throw error;
+  }
+  // Match against the bytes we read for diagnostics, but never plan a move from stale metadata.
+  if (!matchesEntry) {
+    throw new Error(changedMessage);
   }
   return {
     snapshot,
@@ -251,6 +281,7 @@ async function planContent(
   if (bytesBefore !== undefined) {
     recordSize(bytesBefore);
   }
+  throwIfAborted(options.signal);
   assertExistingSourceMode(input, bytesBefore !== undefined, displayPath);
   const original =
     snapshot === undefined
@@ -259,10 +290,13 @@ async function planContent(
   const update = await computeContentUpdate(input, original, snapshot, displayPath, options);
   const createPlan =
     snapshot === undefined ? await planNewFile(inputPath, !options.preview) : undefined;
-  if (createPlan !== undefined && (await targetExists(createPlan.targetPath))) {
-    throw new FileContentPlanError(
-      `Create mode refuses to overwrite an existing target: ${displayPath}. No changes were written.`,
-    );
+  if (createPlan !== undefined) {
+    assertCreatePathBudget(createPlan, displayPath);
+    if (await targetExists(createPlan.targetPath)) {
+      throw new FileContentPlanError(
+        `Create mode refuses to overwrite an existing target: ${displayPath}. No changes were written.`,
+      );
+    }
   }
   const nextBytes = Buffer.from(update.text, "utf8");
   throwIfAborted(options.signal);
@@ -287,6 +321,7 @@ function assertPlanPathBudget(plan: PlannedMutation): void {
     case "delete":
       assertEntryDeletePathBudget(plan.entry.actualPath, plan.displayPath);
       return;
+    case "create":
     case "no_change":
       return;
     case "move":
@@ -295,9 +330,6 @@ function assertPlanPathBudget(plan: PlannedMutation): void {
         plan.movePlan.destination,
         plan.displayPath,
       );
-      return;
-    case "create":
-      assertCreatePathBudget(plan.createPlan, plan.displayPath);
       return;
     case "edit":
     case "rewrite":

@@ -5,6 +5,7 @@ import {
   findOccurrences,
   hasFinalLineEnding,
   lineEndingsAt,
+  lastLineEndingWithin,
   lineStartAt,
   normalizeLine,
   splitLines,
@@ -22,6 +23,8 @@ function replacementTextUnavailable(item: Replacement): boolean {
 export const LISTED_MATCHES = 4;
 export const EXCERPT_LINES = 8;
 export const EXCERPT_BYTES = 1_200;
+/** These exact matches use physical offsets that span whole line endings. */
+export const LINE_ENDING_EXACT = Symbol("line-ending-agnostic exact match");
 
 export interface MatchExcerpt {
   readonly text: string;
@@ -231,6 +234,7 @@ interface TargetedScope {
   readonly offset: number;
   readonly prefixLimit: number;
   readonly mode: AmbiguityMode;
+  readonly uniqueExact: (item: Replacement, length: number, trailing: boolean) => boolean;
 }
 
 /** Nearest physical line first, followed by at most eight whole lines above it. */
@@ -244,7 +248,8 @@ function contextStarts(scope: TargetedScope, offset: number): number[] {
       starts.length === 0 &&
       !/[\r\n]/.test(scope.content.slice(floor, cursor))
     ) {
-      start = floor;
+      const code = scope.content.charCodeAt(floor);
+      start = floor + Number(code >= 0xdc00 && code <= 0xdfff);
     }
     if (start === undefined) {
       break;
@@ -275,19 +280,97 @@ function normalizedContext(
   return above.reverse().map((line) => normalize(line.body));
 }
 
-function uniqueExactContext(
-  scope: TargetedScope,
-  match: MatchResult,
+function contextOffset(
+  content: string,
   item: Replacement,
-  extra: string,
   trailing: boolean,
-): boolean {
+  alignHalf: boolean,
+): number {
+  const adjacent = trailing ? item.matchEnd : item.matchStart - 1;
+  const crlf = trailing ? adjacent - 2 : adjacent + 1;
+  if (alignHalf && content[crlf] === "\r" && content[crlf + 1] === "\n") {
+    return adjacent + (trailing ? -1 : 1);
+  }
+  return adjacent;
+}
+
+function exactContextVerifier(
+  content: string,
+  offset: number,
+  match: MatchResult,
+): TargetedScope["uniqueExact"] {
   // Every occurrence of the extended anchor contains the original exact anchor. The
   // matcher already found all its offsets, including overlapping and line-ending retries.
-  return !match.replacements.some((other) => {
-    const start = trailing ? other.matchEnd : other.matchStart - extra.length;
-    return other !== item && start >= scope.offset && scope.content.startsWith(extra, start);
-  });
+  const prefixes = new Map<Replacement, ExactConflicts>();
+  const suffixes = new Map<Replacement, ExactConflicts>();
+  const mixed = LINE_ENDING_EXACT in match;
+  let remaining = EDIT_DIAGNOSTIC_WORK;
+  function sharedWidth(at: number, adjacent: number, step: number, from: number, length: number) {
+    for (let depth = from; depth < length; depth++) {
+      const index = adjacent + step * depth;
+      if (index < offset || index >= content.length) {
+        return depth;
+      }
+      if (remaining === 0) {
+        return;
+      }
+      remaining--;
+      if (content[at + step * depth] !== content[index]) {
+        return depth;
+      }
+    }
+    return length;
+  }
+  return (item, length, trailing) => {
+    const contexts = trailing ? suffixes : prefixes;
+    let state = contexts.get(item);
+    if (state === undefined) {
+      state = {
+        conflicts: match.replacements.filter((other) => other !== item),
+        checked: 0,
+        shared: 0,
+      };
+      contexts.set(item, state);
+    }
+    if (length <= state.shared || (length <= state.checked && state.conflicts.length > 0)) {
+      return false;
+    }
+    if (state.conflicts.length === 0) {
+      return true;
+    }
+    if (remaining <= 0) {
+      return false;
+    }
+    const at = contextOffset(content, item, trailing, false);
+    const step = trailing ? 1 : -1;
+    // A literal retry on mixed EOLs can consume only the LF or CR of a CRLF that
+    // the fallback treated as one logical ending. Check context next to that half.
+    const half = trailing ? content[item.matchEnd - 1] === "\r" : content[item.matchStart] === "\n";
+    const alignHalf = mixed && half;
+    let kept = 0;
+    for (const other of state.conflicts) {
+      const adjacent = contextOffset(content, other, trailing, alignHalf);
+      const depth = sharedWidth(at, adjacent, step, state.checked, length);
+      if (depth === undefined) {
+        // Do not certify any new anchors from a partially updated conflict set.
+        return false;
+      }
+      if (depth === length) {
+        state.conflicts[kept++] = other;
+      } else {
+        state.shared = Math.max(state.shared, depth);
+      }
+    }
+    state.conflicts.length = kept;
+    state.checked = length;
+    return kept === 0;
+  };
+}
+
+interface ExactConflicts {
+  readonly conflicts: Replacement[];
+  checked: number;
+  shared: number;
 }
 
 interface VerifiedAnchor {
@@ -307,18 +390,18 @@ function verifiedAnchor(
     return undefined;
   }
   const anchor = scope.content.slice(start, end);
+  const encoded = JSON.stringify(anchor);
+  if (utf8ByteLength(encoded) > EXCERPT_BYTES) {
+    return undefined;
+  }
   const trailing = end > item.matchEnd;
-  const extra = trailing
-    ? scope.content.slice(item.matchEnd, end)
-    : scope.content.slice(start, item.matchStart);
   // Corrected hits don't enumerate substring matches. Verify the exact retry
   // in the original scope, which is already size-limited for correction.
   const unique =
     match.strategy === "exact"
-      ? uniqueExactContext(scope, match, item, extra, trailing)
+      ? scope.uniqueExact(item, trailing ? end - item.matchEnd : item.matchStart - start, trailing)
       : findOccurrences(scope.content.slice(scope.offset), anchor, 2).length === 1;
-  const encoded = JSON.stringify(anchor);
-  return unique && utf8ByteLength(encoded) <= EXCERPT_BYTES ? { encoded, start, end } : undefined;
+  return unique ? { encoded, start, end } : undefined;
 }
 
 function trailingCodePointWidth(text: string, end: number, lower: number): number {
@@ -400,7 +483,12 @@ function boundedAnchorEnd(scope: TargetedScope, item: Replacement, upper: number
   return end;
 }
 
-function retryReplacementIsFaithful(content: string, start: number, newText: string): boolean {
+function retryReplacementIsFaithful(
+  content: string,
+  start: number,
+  newText: string,
+  fallback?: () => ReturnType<typeof lastLineEndingWithin>,
+): boolean {
   if (!/[\r\n]/.test(newText)) {
     return true;
   }
@@ -408,7 +496,7 @@ function retryReplacementIsFaithful(content: string, start: number, newText: str
   if (uniform === undefined) {
     return true;
   }
-  const local = lineEndingsAt(content, [start])[0] ?? "\n";
+  const local = lineEndingsAt(content, [start], fallback)[0] ?? "\n";
   return uniform === local;
 }
 
@@ -450,7 +538,11 @@ function prefixRetryIsFaithful(
   }
   const endingOffset =
     scope.mode === "insert-after" ? Math.max(anchor.start, anchor.end - 1) : anchor.start;
-  return retryReplacementIsFaithful(scope.content, endingOffset, newText);
+  const fallback =
+    scope.mode === "insert-after"
+      ? () => lastLineEndingWithin(scope.content, anchor.start, anchor.end)
+      : undefined;
+  return retryReplacementIsFaithful(scope.content, endingOffset, newText, fallback);
 }
 
 function suffixRetryIsFaithful(
@@ -504,7 +596,7 @@ function suffixAnchor(
 
 interface AmbiguityHint {
   readonly text: string;
-  readonly hasRetry: boolean;
+  readonly retryKind?: "prefix" | "suffix";
 }
 
 function prefixHint(
@@ -577,13 +669,24 @@ function formatPrefix(
   anchor: string,
 ): AmbiguityHint {
   const line = item.line;
-  const prefix = rawPrefix.replace(/(?:\r\n|\n|\r)$/, "");
-  const heading =
+  const displayPrefix =
+    rawPrefix.endsWith("\r") && scope.content[item.matchStart] === "\n"
+      ? rawPrefix.slice(0, -1)
+      : rawPrefix;
+  const lastBreak = Math.max(displayPrefix.lastIndexOf("\r"), displayPrefix.lastIndexOf("\n"));
+  const inline = displayPrefix.slice(lastBreak + 1);
+  const inlineContext = `Before the match on line ${line}:\n${inline}`;
+  const above = displayPrefix
+    .slice(0, lastBreak + 1)
+    .replace(/\r\n?|\n/g, "\n")
+    .slice(0, -1);
+  const range = depth === 1 ? `line ${line - 1}` : `lines ${line - depth}-${line - 1}`;
+  const context =
     depth === 0
-      ? `Before the match on line ${line}`
-      : `Above line ${line} (${depth === 1 ? `line ${line - 1}` : `lines ${line - depth}-${line - 1}`})`;
+      ? inlineContext
+      : `Above line ${line} (${range}):\n${above}${inline === "" ? "" : `\n${inlineContext}`}`;
   if (scope.mode === "insert-before") {
-    return { text: `${heading}:\n${prefix}`, hasRetry: false };
+    return { text: context };
   }
   const retry = `Retry for line ${line}: ${anchor}`;
   const recipe =
@@ -591,10 +694,10 @@ function formatPrefix(
       ? `${retry}\n${boundedNewTextRecipe(match, line, prefixedReplacement(scope.content, item, rawPrefix), "prefix")}`
       : retry;
   const text =
-    depth === 0 || utf8ByteLength(prefix) + utf8ByteLength(anchor) > EXCERPT_BYTES
+    depth === 0 || utf8ByteLength(displayPrefix) + utf8ByteLength(anchor) > EXCERPT_BYTES
       ? recipe
-      : `${heading}:\n${prefix}\n${recipe}`;
-  return { text, hasRetry: true };
+      : `${context}\n${recipe}`;
+  return { text, retryKind: "prefix" };
 }
 
 function missingPrefix(
@@ -608,24 +711,23 @@ function missingPrefix(
       ? `Line ${item.line}: nothing unique above it inside the search scope within the excerpt budget.`
       : `Line ${item.line}: nothing unique within ${EXCERPT_LINES} lines above it.`;
   if (scope.mode === "insert-before") {
-    return { text: missing, hasRetry: false };
+    return { text: missing };
   }
   const suffix = suffixAnchor(scope, match, item);
   if (suffix === undefined) {
-    return { text: missing, hasRetry: false };
+    return { text: missing };
   }
   if (scope.mode === "replace") {
     const rawSuffix = scope.content.slice(item.matchEnd, suffix.end);
     const newText = suffixedReplacement(scope.content, item, rawSuffix);
     return {
       text: `${missing}\nSuffix retry for line ${item.line}: ${suffix.encoded}\n${boundedNewTextRecipe(match, item.line, newText, "suffix")}`,
-      hasRetry: true,
+      retryKind: "suffix",
     };
   }
   // A suffix would shift a range start, range end, or insert-after position.
   return {
     text: `${missing}\nContext for line ${item.line} (not a retry string): ${suffix.encoded}`,
-    hasRetry: false,
   };
 }
 
@@ -644,8 +746,8 @@ function missingRetryGuidance(mode: AmbiguityMode): string {
   }
 }
 
-function ambiguityGuidance(mode: AmbiguityMode, hasRetry: boolean): string {
-  if (!hasRetry) {
+function ambiguityGuidance(mode: AmbiguityMode, prefix: boolean, suffix: boolean): string {
+  if (!prefix && !suffix) {
     return missingRetryGuidance(mode);
   }
   switch (mode) {
@@ -656,8 +758,14 @@ function ambiguityGuidance(mode: AmbiguityMode, hasRetry: boolean): string {
     case "insert-before":
       return 'Prepending context to insert: "before" would move the insertion point before the added prefix; add trailing context after oldText instead, or use a plain replacement or apply_patch:';
     case "range-start":
-    case "replace":
       return "Use a retry string as oldText and keep the added prefix in newText:";
+    case "replace": {
+      let side = "suffix";
+      if (prefix) {
+        side = suffix ? "prefix or suffix" : "prefix";
+      }
+      return `Use a retry string as oldText and keep the added ${side} in newText:`;
+    }
   }
 }
 
@@ -681,8 +789,17 @@ export function targetedAmbiguity(
   const more = match.replacements.length - listed.length;
   // Bound prefix comparisons and line scanning even when the matcher reports thousands of hits.
   const comparisons = listed.length * (EXCERPT_LINES + 1) * match.replacements.length * 2;
-  const prefixLimit = Math.min(EXCERPT_BYTES, Math.floor(EDIT_DIAGNOSTIC_WORK / comparisons));
-  const scope = { content, offset, prefixLimit, mode };
+  const prefixLimit =
+    match.strategy === "exact"
+      ? EXCERPT_BYTES
+      : Math.min(EXCERPT_BYTES, Math.floor(EDIT_DIAGNOSTIC_WORK / comparisons));
+  const scope = {
+    content,
+    offset,
+    prefixLimit,
+    mode,
+    uniqueExact: exactContextVerifier(content, offset, match),
+  };
   const context =
     match.strategy === "exact"
       ? []
@@ -699,12 +816,11 @@ export function targetedAmbiguity(
     if (replacementTextUnavailable(item)) {
       return {
         text: `Line ${item.line}: cannot reindent newText for this match.`,
-        hasRetry: false,
       };
     }
     const suffix = suffixes[index];
     if (suffixOnly && suffix !== undefined) {
-      return { text: insertBeforeRetry(item, suffix), hasRetry: true };
+      return { text: insertBeforeRetry(item, suffix), retryKind: "suffix" };
     }
     const lines = context[index];
     const minimumDepth =
@@ -718,12 +834,13 @@ export function targetedAmbiguity(
     const hint = prefixHint(scope, match, item, minimumDepth);
     return suffix === undefined
       ? hint
-      : { text: `${hint.text}\n${insertBeforeRetry(item, suffix)}`, hasRetry: true };
+      : { text: `${hint.text}\n${insertBeforeRetry(item, suffix)}`, retryKind: "suffix" };
   });
-  const hasRetry = hints.some((hint) => hint.hasRetry);
-  let guidance = suffixOnly ? insertBeforeGuidance(true) : ambiguityGuidance(mode, hasRetry);
+  const prefix = hints.some((hint) => hint.retryKind === "prefix");
+  const suffix = hints.some((hint) => hint.retryKind === "suffix");
+  let guidance = suffixOnly ? insertBeforeGuidance(true) : ambiguityGuidance(mode, prefix, suffix);
   if (!suffixOnly && hasSuffix && mode === "insert-before") {
-    guidance = `${ambiguityGuidance(mode, hasRetry)}\n${insertBeforeGuidance(false)}`;
+    guidance = `${guidance}\n${insertBeforeGuidance(false)}`;
   }
   return (
     `\n${guidance}\n${hints.map((hint) => hint.text).join("\n")}` +

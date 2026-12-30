@@ -512,6 +512,15 @@ nodeTest(
       assert.deepEqual(healthy, expected);
       const replacement = batch.patch(input, bytes);
       await yieldImmediate();
+      const concurrent = Array.from({ length: 4 }, () => batch.patch(input, bytes));
+      const completed = await withTimeout(
+        Promise.all(concurrent),
+        "additional requests must use the healthy slot while replacement waits",
+      );
+      assert.deepEqual(
+        completed,
+        Array.from({ length: concurrent.length }, () => expected),
+      );
       assert.equal(spawned.length, 2);
       assert.equal(peak, 2);
       assert.equal(targetExited, false);
@@ -710,6 +719,9 @@ nodeTest(
     const { cwd, files, paths } = await fixture(t, 2);
     const [first, second] = files;
     assert(first && second);
+    const firstBefore = "alpha\n".repeat(2100) + "beta\n".repeat(2100);
+    const firstAfter = "beta\n".repeat(2100) + "alpha\n".repeat(2100);
+    await writeFile(first.path, firstBefore);
     const workers: Worker[] = [];
     const observe = (worker: Worker) => {
       workers.push(worker);
@@ -721,7 +733,7 @@ nodeTest(
     const result = await writeFiles(
       {
         files: [
-          { ...first, content: "large\n".repeat(5000) },
+          { ...first, content: firstAfter },
           { ...second, path: "missing" },
         ],
         preview: true,
@@ -744,7 +756,7 @@ nodeTest(
       [-1],
     );
     assert.deepEqual(await Promise.all(paths.map((path) => readFile(path, "utf8"))), [
-      "before 0\n",
+      firstBefore,
       "before 1\n",
     ]);
   },
@@ -1423,3 +1435,64 @@ nodeTest(
     }
   },
 );
+
+nodeTest("a failed worker dispatch attempts the synchronous fallback only once", async (t) => {
+  const workers: Worker[] = [];
+  const observe = (worker: Worker) => {
+    workers.push(worker);
+  };
+  process.on("worker", observe);
+  t.after(() => {
+    process.off("worker", observe);
+  });
+  await using batch = new BatchDiffs();
+  const oldText = "same\n".repeat(1000);
+  const newText = oldText + "addition\n";
+  const bytes = oldText.length + newText.length;
+  for (const path of ["first", "second"]) {
+    await batch.patch({ path, oldText, newText }, bytes);
+  }
+  assert.equal(workers.length, 2);
+  for (const worker of workers) {
+    t.mock.method(worker, "postMessage", () => {
+      queueMicrotask(() => worker.emit("messageerror", new Error("injected IPC fault")));
+    });
+  }
+  const failure = new Error("failed to read fallback input path");
+  let attempts = 0;
+  await assert.rejects(
+    batch.patch(
+      {
+        get path(): string {
+          attempts++;
+          throw failure;
+        },
+        oldText,
+        newText,
+      },
+      bytes,
+    ),
+    (error: unknown) => error === failure,
+  );
+  assert.equal(attempts, 1);
+});
+
+nodeTest("full rewrites are omitted before a diff worker starts", async (t) => {
+  const workers: Worker[] = [];
+  const observe = (worker: Worker) => {
+    workers.push(worker);
+  };
+  process.on("worker", observe);
+  t.after(() => {
+    process.off("worker", observe);
+  });
+  await using batch = new BatchDiffs();
+  const oldText = "before\r\n".repeat(2600);
+  const newText = "after\r\n".repeat(2600);
+  const result = await batch.patch(
+    { path: "file", oldText, newText },
+    oldText.length + newText.length,
+  );
+  assert.deepEqual(result, { diff: "", diffTruncated: true });
+  assert.deepEqual(workers, []);
+});

@@ -42,7 +42,10 @@ export function precheckDiff(input: DiffInput, bytes: number): BoundedPatch | nu
     return OMITTED_DIFF;
   }
   const lines = countTextLines(oldText) + countTextLines(newText);
-  if (lines > MAX_DIFF_LINES) {
+  if (
+    lines > MAX_DIFF_LINES ||
+    (lines > PATCH_OPTIONS.maxEditLength && exceedsMaxEditLength(oldText, newText))
+  ) {
     return OMITTED_DIFF;
   }
   return lines;
@@ -76,9 +79,6 @@ function countDiffTokens(text: string): {
 
 /** Exact O(N) multiset lower bound on Myers edit distance for `diffLines` tokenization. */
 function exceedsMaxEditLength(oldText: string, newText: string): boolean {
-  if (countTextLines(oldText) + countTextLines(newText) <= PATCH_OPTIONS.maxEditLength) {
-    return false;
-  }
   const { counts, total } = countDiffTokens(oldText);
   let remainingOld = total;
   let unmatchedNew = 0;
@@ -102,10 +102,8 @@ function exceedsMaxEditLength(oldText: string, newText: string): boolean {
   return remainingOld + unmatchedNew > PATCH_OPTIONS.maxEditLength;
 }
 
+/** Compute a patch after precheckDiff has screened the input, including before worker dispatch. */
 export function computeDiff({ path, newPath, oldText, newText }: DiffInput): BoundedPatch {
-  if (exceedsMaxEditLength(oldText, newText)) {
-    return OMITTED_DIFF;
-  }
   const patch = structuredPatch(
     path,
     newPath ?? path,

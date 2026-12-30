@@ -24,46 +24,81 @@ export function windowScorer(
   lines: readonly string[],
   length: number,
 ): (start: number, bestScore: number) => number {
-  if (length === 1 || wanted.length < 2 || /[^\x00-\x7f]/.test(wanted)) {
+  const normalize = normalizedLineAt(lines);
+  if (length === 1 || wanted.length < 2) {
     const score = diceSimilarityTo(wanted);
     return (start, best) => {
-      const text =
-        length === 1 ? (lines[start] ?? "") : lines.slice(start, start + length).join("\n");
-      return score(normalizeForSimilarity(text), best);
+      const text = length === 1 ? normalize(start) : normalizedWindowText(normalize, start, length);
+      return score(text, best);
     };
   }
-  const { text, offsets } = normalizedText(lines);
-  const remaining = asciiCounts(wanted);
-  let previousStart = 0;
+  const remaining = pairCounts(wanted);
+  let head = -1;
+  let tail = -1;
+  let size = 0;
   let previousEnd = 0;
-  let lastOverlap = 0;
+  let overlap = 0;
+  const changePair = (left: number, right: number, delta: 1 | -1) => {
+    const pair = packedPair(left, right);
+    const count = remaining.get(pair);
+    if (count !== undefined) {
+      remaining.set(pair, count - delta);
+      if (delta === 1 ? count > 0 : count >= 0) {
+        overlap += delta;
+      }
+    }
+  };
+  const changeLine = (line: string, delta: 1 | -1) => {
+    for (let index = 1; index < line.length; index++) {
+      changePair(line.charCodeAt(index - 1), line.charCodeAt(index), delta);
+    }
+  };
+  const changeSeparator = (left: string, right: string, delta: 1 | -1) => {
+    changePair(left.charCodeAt(left.length - 1), 32, delta);
+    changePair(32, right.charCodeAt(0), delta);
+  };
   return (start, bestScore) => {
-    const first = offsets[start] ?? 0;
-    // Half-open interval of *pair starts*, excluding the final separator.
-    const end = Math.max(first, (offsets[start + length] ?? 0) - 2);
-    const total = wanted.length - 1 + end - first;
-    if ((2 * Math.min(wanted.length - 1, end - first)) / total <= bestScore) {
+    if (bestScore >= 1) {
       return 0;
     }
-    // Only advance the counter for scored windows. A pruned gap can be wider than one window.
-    let overlap = lastOverlap;
-    const removeEnd = Math.min(first, previousEnd);
-    for (let index = previousStart; index < removeEnd; index++) {
-      const pair = asciiPair(text.charCodeAt(index), text.charCodeAt(index + 1));
-      const count = (remaining[pair] ?? 0) + 1;
-      remaining[pair] = count;
-      overlap -= Number(count > 0);
+    const end = start + length;
+    while (head !== -1 && head < start) {
+      const body = normalize(head);
+      changeLine(body, -1);
+      size -= body.length;
+      if (head === tail) {
+        head = -1;
+        tail = -1;
+      } else {
+        // The previous window still has a nonempty line at tail.
+        do {
+          head++;
+        } while (normalize(head) === "");
+        changeSeparator(body, normalize(head), -1);
+        size--;
+      }
     }
-    for (let index = Math.max(first, previousEnd); index < end; index++) {
-      const pair = asciiPair(text.charCodeAt(index), text.charCodeAt(index + 1));
-      const count = (remaining[pair] ?? 0) - 1;
-      remaining[pair] = count;
-      overlap += Number(count >= 0);
+    for (let index = Math.max(start, previousEnd); index < end; index++) {
+      const body = normalize(index);
+      if (body === "") {
+        continue;
+      }
+      if (tail === -1) {
+        head = index;
+      } else {
+        changeSeparator(normalize(tail), body, 1);
+        size++;
+      }
+      changeLine(body, 1);
+      size += body.length;
+      tail = index;
     }
-    lastOverlap = overlap;
-    previousStart = first;
     previousEnd = end;
-    return (2 * overlap) / total;
+    const pairs = Math.max(0, size - 1);
+    const total = wanted.length - 1 + pairs;
+    return (2 * Math.min(wanted.length - 1, pairs)) / total <= bestScore
+      ? 0
+      : (2 * overlap) / total;
   };
 }
 
@@ -85,7 +120,7 @@ export function diceSimilarityTo(left: string): DiceScorer {
   const overlap = /[^\x00-\x7f]/.test(left) ? unicodeOverlap(left) : asciiOverlap(left);
   return (right, bestScore = 0) => {
     if (left === right) {
-      return 1;
+      return bestScore < 1 ? 1 : 0;
     }
     const total = left.length + right.length - 2;
     const maximum = Math.min(left.length, right.length) - 1;
@@ -96,22 +131,45 @@ export function diceSimilarityTo(left: string): DiceScorer {
   };
 }
 
-function normalizedText(lines: readonly string[]): {
-  readonly offsets: Uint32Array;
-  readonly text: string;
-} {
-  const bodies: string[] = [];
-  const offsets = new Uint32Array(lines.length + 1);
-  let offset = 0;
-  for (let index = 0; index < lines.length; index++) {
-    const body = normalizeForSimilarity(lines[index] ?? "");
-    if (body.length > 0) {
-      bodies.push(body);
-      offset += body.length + 1;
+export function normalizedLineAt(lines: readonly string[]): (index: number) => string {
+  const normalized: (string | undefined)[] = [];
+  return (index) => {
+    const prior = normalized[index];
+    if (prior !== undefined) {
+      return prior;
     }
-    offsets[index + 1] = offset;
+    const line = normalizeForSimilarity(lines[index] ?? "");
+    normalized[index] = line;
+    return line;
+  };
+}
+
+export function normalizedWindowText(
+  normalize: (index: number) => string,
+  start: number,
+  length: number,
+): string {
+  let text = "";
+  for (let index = start; index < start + length; index++) {
+    const line = normalize(index);
+    if (line.length > 0) {
+      text = text === "" ? line : text + " " + line;
+    }
   }
-  return { text: bodies.join(" "), offsets };
+  return text;
+}
+
+function packedPair(a: number, b: number): number {
+  return a * 65536 + b;
+}
+
+function pairCounts(left: string): Map<number, number> {
+  const counts = new Map<number, number>();
+  for (let index = 1; index < left.length; index++) {
+    const pair = packedPair(left.charCodeAt(index - 1), left.charCodeAt(index));
+    counts.set(pair, (counts.get(pair) ?? 0) + 1);
+  }
+  return counts;
 }
 
 function asciiPair(a: number, b: number): number {
@@ -128,8 +186,49 @@ function asciiCounts(left: string): Int32Array {
   return available;
 }
 
+// Scorers run synchronously; each call gets a generation in the shared ASCII scratch space.
+const ASCII_REMAINING = new Uint32Array(128 * 128 + 1);
+const ASCII_STAMPS = new Uint32Array(ASCII_REMAINING.length);
+let asciiGeneration = 0;
+
 function asciiOverlap(left: string): (right: string) => number {
-  const available = asciiCounts(left);
+  const dense = left.length >= 4096 ? asciiCounts(left) : undefined;
+  const sparse = dense === undefined ? new Map<number, number>() : undefined;
+  if (sparse !== undefined) {
+    for (let index = 1; index < left.length; index++) {
+      const pair = asciiPair(left.charCodeAt(index - 1), left.charCodeAt(index));
+      sparse.set(pair, (sparse.get(pair) ?? 0) + 1);
+    }
+  }
+  return (right) => {
+    if (++asciiGeneration > 0xffff_ffff) {
+      ASCII_STAMPS.fill(0);
+      asciiGeneration = 1;
+    }
+    let overlap = 0;
+    for (let index = 0; index < right.length - 1; index++) {
+      const pair = asciiPair(right.charCodeAt(index), right.charCodeAt(index + 1));
+      const count =
+        (ASCII_STAMPS[pair] === asciiGeneration
+          ? ASCII_REMAINING[pair]
+          : (dense?.[pair] ?? sparse?.get(pair))) ?? 0;
+      if (count > 0) {
+        ASCII_STAMPS[pair] = asciiGeneration;
+        ASCII_REMAINING[pair] = count - 1;
+        overlap++;
+      }
+    }
+    return overlap;
+  };
+}
+
+function unicodeOverlap(left: string): (right: string) => number {
+  const counts = pairCounts(left);
+  const available = Uint32Array.from(counts.values());
+  const slots = new Map<number, number>();
+  for (const pair of counts.keys()) {
+    slots.set(pair, slots.size);
+  }
   const remaining = new Uint32Array(available.length);
   const stamps = new Uint32Array(available.length);
   let generation = 0;
@@ -140,33 +239,15 @@ function asciiOverlap(left: string): (right: string) => number {
     }
     let overlap = 0;
     for (let index = 0; index < right.length - 1; index++) {
-      const pair = asciiPair(right.charCodeAt(index), right.charCodeAt(index + 1));
-      const count = (stamps[pair] === generation ? remaining[pair] : available[pair]) ?? 0;
-      if (count > 0) {
-        stamps[pair] = generation;
-        remaining[pair] = count - 1;
-        overlap++;
+      const slot = slots.get(packedPair(right.charCodeAt(index), right.charCodeAt(index + 1)));
+      if (slot === undefined) {
+        continue;
       }
-    }
-    return overlap;
-  };
-}
-
-function unicodeOverlap(left: string): (right: string) => number {
-  const available = new Map<string, number>();
-  for (let index = 0; index < left.length - 1; index++) {
-    const pair = left.slice(index, index + 2);
-    available.set(pair, (available.get(pair) ?? 0) + 1);
-  }
-  return (right) => {
-    const matched = new Map<string, number>();
-    let overlap = 0;
-    for (let index = 0; index < right.length - 1; index++) {
-      const pair = right.slice(index, index + 2);
-      const count = matched.get(pair) ?? 0;
-      if (count < (available.get(pair) ?? 0)) {
+      const count = (stamps[slot] === generation ? remaining[slot] : available[slot]) ?? 0;
+      if (count > 0) {
+        stamps[slot] = generation;
+        remaining[slot] = count - 1;
         overlap++;
-        matched.set(pair, count + 1);
       }
     }
     return overlap;

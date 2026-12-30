@@ -1,4 +1,4 @@
-import { LISTED_MATCHES } from "./ambiguity.ts";
+import { LINE_ENDING_EXACT, LISTED_MATCHES } from "./ambiguity.ts";
 import {
   FUZZY_CONTENT_CHARS,
   FUZZY_PATTERN_BYTES,
@@ -23,13 +23,13 @@ import {
   convertLineEndings,
   lineNumbersAt,
   lineEndingsAt,
+  lastLineEndingWithin,
   normalizeLine,
   trimStartSpacesAndTabs,
   hasFinalLineEnding,
   lazyLineEnding,
   utf8ByteLength,
   type LineEnding,
-  type TextLine,
 } from "./text.ts";
 import { applyReplacements, throwExpansionError } from "./replacements.ts";
 import { CorrectionLines } from "./correction-lines.ts";
@@ -52,9 +52,9 @@ export function toReplacement(
   }
   return { start, end, matchStart: start, matchEnd: end, text, line };
 }
-function convertedReplacements(text: string): (ending: LineEnding) => string {
-  if (/[\r\n]/.test(text) && uniformLineEnding(text) === undefined) {
-    return () => text;
+function convertedReplacements(text: string): ((ending: LineEnding) => string) | undefined {
+  if (!/[\r\n]/.test(text) || uniformLineEnding(text) === undefined) {
+    return;
   }
   const cache = new Map<LineEnding, string>();
   return (ending) => {
@@ -67,19 +67,77 @@ function convertedReplacements(text: string): (ending: LineEnding) => string {
     return converted;
   };
 }
+export class MatchPlanningError extends Error {}
+
 function assertMatchCount(count: number, field: string, corrected = false): void {
   if (count > MAX_REPLACEMENTS) {
-    throw new Error(
+    throw new MatchPlanningError(
       `${corrected ? "Corrected " : ""}${field} matched more than ${MAX_REPLACEMENTS.toLocaleString()} locations. Add surrounding context instead. No changes were written.`,
     );
   }
 }
-function exactMatches(content: string, search: EditSearch, presence = false): Replacement[] {
+interface ExactRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+function exactReplacements(
+  content: string,
+  search: EditSearch,
+  ranges: readonly ExactRange[],
+  presence: boolean,
+): Replacement[] {
+  if (!presence) {
+    assertMatchCount(ranges.length, search.field ?? "oldText");
+  }
+  const lines = lineNumbersAt(
+    content,
+    ranges.map(({ start }) => start),
+  );
+  const newText = presence ? "" : search.newText;
+  const replacement = convertedReplacements(newText);
+  const after = search.insert === "after";
+  const fallback =
+    replacement !== undefined && after && /[\r\n]/.test(search.oldText)
+      ? (index: number) => {
+          const { start, end } = required(ranges[index]);
+          return lastLineEndingWithin(content, start, end);
+        }
+      : undefined;
+  const endings =
+    replacement === undefined
+      ? undefined
+      : lineEndingsAt(
+          content,
+          ranges.map(({ start, end }) => (after ? end - 1 : start)),
+          fallback,
+        );
+  return ranges.map(({ start, end }, index) =>
+    toReplacement(
+      {
+        start,
+        end,
+        text: replacement?.(endings?.[index] ?? "\n") ?? newText,
+        line: lines[index] ?? 1,
+      },
+      presence ? undefined : search.insert,
+    ),
+  );
+}
+
+function exactMatches(
+  content: string,
+  search: EditSearch,
+  presence: boolean,
+): FoundMatch | undefined {
   let matched = search.oldText;
   const limit = presence ? PRESENCE_LINE_LIMIT : MAX_REPLACEMENTS + 1;
   let offsets = findOccurrences(content, matched, limit);
   if (offsets.length === 0 && /[\r\n]/.test(matched)) {
     const ending = uniformLineEnding(content);
+    if (ending === undefined && content.includes("\r")) {
+      return mixedEndingMatches(content, search, presence, limit);
+    }
     const converted = ending === undefined ? matched : convertLineEndings(matched, ending);
     if (converted !== matched) {
       matched = converted;
@@ -87,44 +145,61 @@ function exactMatches(content: string, search: EditSearch, presence = false): Re
     }
   }
   if (offsets.length === 0) {
-    return [];
+    return;
   }
-  if (!presence) {
-    assertMatchCount(offsets.length, search.field ?? "oldText");
-  }
-  const lines = lineNumbersAt(content, offsets);
-  if (presence) {
-    return offsets.map((start, index) =>
-      toReplacement({
-        start,
-        end: start + matched.length,
-        text: "",
-        line: lines[index] ?? 1,
-      }),
-    );
-  }
-  const endings = lineEndingsAt(
-    content,
-    search.insert === "after" ? offsets.map((start) => start + matched.length - 1) : offsets,
-  );
-  const replacement = convertedReplacements(search.newText);
-  return offsets.map((start, index) =>
-    toReplacement(
-      {
-        start,
-        end: start + matched.length,
-        text: replacement(endings[index] ?? "\n"),
-        line: lines[index] ?? 1,
-      },
-      search.insert,
+  return {
+    strategy: "exact",
+    replacements: exactReplacements(
+      content,
+      search,
+      offsets.map((start) => ({ start, end: start + matched.length })),
+      presence,
     ),
-  );
+  };
+}
+
+/** Map normalized boundaries back to physical offsets. Only CRLF changes text length. */
+function physicalOffsets(content: string): (offset: number) => number {
+  let removed = 0;
+  let crlf = content.indexOf("\r\n");
+  return (offset) => {
+    while (crlf !== -1 && crlf < offset + removed) {
+      removed++;
+      crlf = content.indexOf("\r\n", crlf + 2);
+    }
+    return offset + removed;
+  };
+}
+
+function mixedEndingMatches(
+  content: string,
+  search: EditSearch,
+  presence: boolean,
+  limit: number,
+): FoundMatch | undefined {
+  const needle = convertLineEndings(search.oldText, "\n");
+  const offsets = findOccurrences(convertLineEndings(content, "\n"), needle, limit);
+  if (offsets.length === 0) {
+    return;
+  }
+  const startOffset = physicalOffsets(content);
+  const endOffset = physicalOffsets(content);
+  const ranges = offsets.map((offset) => ({
+    start: startOffset(offset),
+    end: endOffset(offset + needle.length),
+  }));
+  return {
+    strategy: "exact",
+    replacements: exactReplacements(content, search, ranges, presence),
+    [LINE_ENDING_EXACT]: true,
+  };
 }
 interface MatchFailure {
   readonly strategy: "missing";
   readonly correctionSkipped: boolean;
 }
-export type MatchAttempt = MatchResult | MatchFailure;
+type FoundMatch = MatchResult & { readonly [LINE_ENDING_EXACT]?: true };
+export type MatchAttempt = FoundMatch | MatchFailure;
 interface SearchLines {
   readonly content: CorrectionLines;
   readonly bodies: readonly string[];
@@ -173,8 +248,8 @@ export class MatchingDocument {
 
   private findMatches(search: EditSearch, presence: boolean): MatchAttempt {
     const exact = exactMatches(this.text, search, presence);
-    if (exact.length > 0) {
-      return { strategy: "exact", replacements: exact };
+    if (exact !== undefined) {
+      return exact;
     }
     if (
       this.text.length > FUZZY_CONTENT_CHARS ||
@@ -254,11 +329,17 @@ function literalProbe(bodies: readonly string[], offsets: readonly number[]) {
 function selectProbeOffsets(lines: readonly string[]): readonly number[] {
   const last = lines.length - 1;
   let longest = 0;
-  let longestLength = -1;
-  for (let index = 0; index < lines.length; index++) {
-    const length = lines[index]?.trim().length ?? 0;
-    if (length > longestLength) {
-      longestLength = length;
+  let longestToken = -1;
+  let longestLine = -1;
+  for (let index = 1; index < last; index++) {
+    const line = required(lines[index]);
+    const token = normalizeLine(line)
+      .split(/["' \t-]+/)
+      .reduce((length, part) => Math.max(length, part.length), 0);
+    const length = line.trim().length;
+    if (token > longestToken || (token === longestToken && length > longestLine)) {
+      longestToken = token;
+      longestLine = length;
       longest = index;
     }
   }
@@ -279,7 +360,7 @@ interface BlockSearch extends SearchLines {
   readonly includeFinalEnding: boolean;
   readonly fallbackEnding: () => LineEnding;
   readonly search: EditSearch;
-  readonly replacement: (ending: LineEnding) => string;
+  readonly replacement: ((ending: LineEnding) => string) | undefined;
 }
 interface WindowCheck {
   readonly matched: boolean;
@@ -354,23 +435,26 @@ function matchIndentedWindow(block: BlockSearch, start: number, budget: number):
 }
 function windowReplacement(block: BlockSearch, match: Replacement, ambiguous = false): Replacement {
   const start = match.line - 1;
-  const window = block.bodies.map((_, offset) => block.content.line(start + offset));
-  const hasEnding = (line: TextLine): boolean => line.ending !== "";
-  const ending = (
-    block.search.insert === "after" ? window.findLast(hasEnding) : window.find(hasEnding)
-  )?.ending;
-  const local = block.replacement(
-    ending === undefined || ending === "" ? block.fallbackEnding() : ending,
-  );
+  let local = block.search.newText;
+  if (block.replacement !== undefined) {
+    const after = block.search.insert === "after";
+    let ending: LineEnding | "" = "";
+    for (let offset = 0; offset < block.size && ending === ""; offset++) {
+      ending = block.content.line(start + (after ? block.size - 1 - offset : offset)).ending;
+    }
+    local = block.replacement(ending === "" ? block.fallbackEnding() : ending);
+  }
   if (block.search.insert !== undefined || !block.ignoreBaseIndent) {
     return { ...match, text: local };
   }
-  const bodies = window.map((line) => line.body);
+  const bodies = block.bodies.map((_, offset) => block.content.line(start + offset).body);
   try {
     return { ...match, text: reindentReplacement(local, block.bodies, bodies) };
   } catch (error) {
     if (!ambiguous) {
-      throw error;
+      throw new MatchPlanningError(error instanceof Error ? error.message : String(error), {
+        cause: error,
+      });
     }
     const unavailable = { ...match, [REPLACEMENT_TEXT_UNAVAILABLE]: true };
     return unavailable;

@@ -10,6 +10,7 @@ export class CorrectionLines {
   private readonly prepared: (CandidateLine | undefined)[] = [];
   private readonly rows = new Map<string, Set<number>>();
   private readonly scanned = new Set<string>();
+  private preparedCount = 0;
   private content: string;
 
   constructor(content: string) {
@@ -65,6 +66,7 @@ export class CorrectionLines {
     const { body } = this.line(index);
     const candidate = prepareCorrectionLine(body);
     this.prepared[index] = candidate;
+    this.preparedCount++;
     const key = trimStartSpacesAndTabs(candidate.normalized);
     const rows = this.rows.get(key);
     if (rows === undefined) {
@@ -82,7 +84,7 @@ export class CorrectionLines {
     last: number,
   ): number[] {
     const { literal, key, offset } = probe;
-    if (!this.scanned.has(literal) && !this.scanned.has("")) {
+    if (this.preparedCount < this.length && !this.scanned.has(literal) && !this.scanned.has("")) {
       this.scan(literal);
       this.scanned.add(literal);
     }
@@ -158,6 +160,7 @@ export class CorrectionLines {
     const previous = this.prepared[row];
     if (previous !== undefined) {
       this.rows.get(trimStartSpacesAndTabs(previous.normalized))?.delete(row);
+      this.preparedCount--;
     }
     this.prepared[row] = undefined;
     this.content = content;

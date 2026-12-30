@@ -7,9 +7,14 @@ import {
   MAX_EDIT_EXPANSION_CHARS,
 } from "../src/editing/contracts.ts";
 import {
+  convertLineEndings,
   countTextLines,
   detectLineEnding,
+  foldName,
+  isBlankLine,
   lineNumbersAt,
+  normalizeTypography,
+  truncateUtf8,
   utf8ByteLength,
 } from "../src/editing/text.ts";
 import { applyPatchUpdate } from "../src/patch.ts";
@@ -311,4 +316,86 @@ nodeTest("unrendered edit and chunk failures still count", () => {
     () => applyPatchUpdate("text", repeatedUpdate(10, "missing")),
     /6 additional chunk failures omitted/,
   );
+});
+
+nodeTest("splice detection skips windows without a valid starting character", (t) => {
+  const oldText = "[TARGET]";
+  const original = "leftXright then " + oldText;
+  const edits = [
+    { oldText: "X", newText: "[changed output given enough space" },
+    { oldText, newText: "done" },
+  ];
+  const indexOf = t.mock.method(String.prototype, "indexOf");
+  const result = runEdits(original, edits);
+  const concatenatedSearches = indexOf.mock.calls.filter(
+    ({ this: value, arguments: [needle] }) => needle === oldText && value !== original,
+  ).length;
+  indexOf.mock.restore();
+  assert.deepEqual(result, compareEdits(original, edits));
+  assert("text" in result);
+  assert.equal(result.text, "left[changed output given enough spaceright then done");
+  assert.equal(concatenatedSearches, 0);
+});
+
+nodeTest("UTF-8 truncation skips short inputs and reuses the counting scratch buffer", (t) => {
+  const encode = t.mock.method(TextEncoder.prototype, "encodeInto");
+  const unlimited = truncateUtf8("短🙂", Number.POSITIVE_INFINITY);
+  const short = truncateUtf8("abc", 9);
+  const byteLength = utf8ByteLength("🙂");
+  const clipped = truncateUtf8("A🙂Z", 4);
+  const exact = truncateUtf8("A🙂Z", 5);
+  const buffers = encode.mock.calls.map(({ arguments: [, dest] }) => dest.buffer);
+  encode.mock.restore();
+  assert.deepEqual(unlimited, { text: "短🙂", truncated: false });
+  assert.deepEqual(short, { text: "abc", truncated: false });
+  assert.equal(byteLength, 4);
+  assert.deepEqual(clipped, { text: "A", truncated: true });
+  assert.deepEqual(exact, { text: "A🙂", truncated: true });
+  assert.equal(buffers.length, 3);
+  assert(buffers.every((buffer) => buffer === buffers[0]));
+});
+
+nodeTest("blank, ASCII typography and filename checks avoid Unicode transformations", (t) => {
+  const replaces = t.mock.method(String.prototype, "replace");
+  const normalizes = t.mock.method(String.prototype, "normalize");
+  const blank = isBlankLine("\t \u00a0\u1680\u200a\u202f\u205f\u3000");
+  const nonBlank = isBlankLine("\u00a0\uFEFF");
+  const typography = normalizeTypography(`ASCII punctuation: " ' - \t`);
+  const name = foldName("ASCII.TS");
+  const replaceCalls = replaces.mock.callCount();
+  const normalizeCalls = normalizes.mock.callCount();
+  replaces.mock.restore();
+  normalizes.mock.restore();
+  assert.equal(blank, true);
+  assert.equal(nonBlank, false);
+  assert.equal(typography, `ASCII punctuation: " ' - \t`);
+  assert.equal(name, "ascii.ts");
+  assert.equal(replaceCalls, 0);
+  assert.equal(normalizeCalls, 0);
+  assert.equal(normalizeTypography("‘Ogham’\u1680—"), "'Ogham' -");
+  assert.equal(foldName("STRAẞE"), "strasse");
+});
+
+nodeTest("EOL detection preserves mixed-ending ties without separate index scans", (t) => {
+  const indexOf = t.mock.method(String.prototype, "indexOf");
+  const endings = ["x\n", "\r\r\n\n", "\r\r", "\n\r", "x"].map(detectLineEnding);
+  const scans = indexOf.mock.calls.filter(
+    ({ arguments: [needle] }) => needle === "\n" || needle === "\r",
+  ).length;
+  indexOf.mock.restore();
+  assert.deepEqual(endings, ["\n", "\r\n", "\r", "\n", "\n"]);
+  assert.equal(scans, 0);
+});
+
+nodeTest("EOL conversion does not run replacements for already-LF or newline-free text", (t) => {
+  const replace = t.mock.method(String.prototype, "replace");
+  const output = [
+    convertLineEndings("one\ntwo\n", "\n"),
+    convertLineEndings("single", "\r"),
+    convertLineEndings("one\r\ntwo\nthree\r", "\r\n"),
+  ];
+  const calls = replace.mock.callCount();
+  replace.mock.restore();
+  assert.deepEqual(output, ["one\ntwo\n", "single", "one\r\ntwo\r\nthree\r\n"]);
+  assert.equal(calls, 1);
 });

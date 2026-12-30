@@ -13,7 +13,9 @@ const UTF8_CHUNK_CODE_UNITS = 16 * 1024;
 // Even when every code unit encodes to three bytes, the chunk fits in one call.
 const UTF8_SCRATCH = new Uint8Array(3 * UTF8_CHUNK_CODE_UNITS);
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const UNICODE_SPACES = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g;
+const UNICODE_SPACES = "\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000";
+const TYPOGRAPHIC_SPACES = new RegExp(`[${UNICODE_SPACES}]`, "g");
+const BLANK_LINE = new RegExp(`^[ \t${UNICODE_SPACES}]*$`);
 const LONG_OCCURRENCE_NEEDLE = 256;
 export function splitLines(text: string): TextLine[] {
   const lines: TextLine[] = [];
@@ -47,6 +49,9 @@ export function splitLines(text: string): TextLine[] {
 }
 /** APFS-faithful case folding for respelling checks and mutation queue keys. */
 export function foldName(name: string): string {
+  if (!/[^\x00-\x7f]/.test(name)) {
+    return name.toLowerCase();
+  }
   return Array.from(name.normalize("NFD"))
     .map((character) => {
       // APFS distinguishes dotless i; both sharp-S spellings fold to ss.
@@ -64,11 +69,14 @@ export function foldName(name: string): string {
 
 /** Normalize typographic punctuation and spaces without trimming content. */
 export function normalizeTypography(text: string): string {
+  if (!/[^\x00-\x7f]/.test(text)) {
+    return text;
+  }
   return text
     .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
     .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
     .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/g, "-")
-    .replace(UNICODE_SPACES, " ");
+    .replace(TYPOGRAPHIC_SPACES, " ");
 }
 /** Strip only matching spaces so content such as U+FEFF is never silently deleted. */
 export function normalizeLine(line: string): string {
@@ -78,7 +86,7 @@ export function trimStartSpacesAndTabs(line: string): string {
   return line.replace(/^[ \t]+/, "");
 }
 export function isBlankLine(line: string): boolean {
-  return /^[ \t]*$/.test(normalizeTypography(line));
+  return BLANK_LINE.test(line);
 }
 export function hasFinalLineEnding(text: string): boolean {
   return text.endsWith("\n") || text.endsWith("\r");
@@ -198,11 +206,15 @@ export function lineNumbersAt(content: string, offsets: readonly number[]): numb
   }
   return lines;
 }
-export function lineEndingsAt(content: string, offsets: readonly number[]): LineEnding[] {
+export function lineEndingsAt(
+  content: string,
+  offsets: readonly number[],
+  preferredFallback?: (index: number) => LineEnding | undefined,
+): LineEnding[] {
   const endings: LineEnding[] = [];
   const fallback = lazyLineEnding(content);
   let cursor = 0;
-  for (const offset of offsets) {
+  for (const [index, offset] of offsets.entries()) {
     if (content[offset] === "\n" && content[offset - 1] === "\r") {
       endings.push("\r\n");
       continue;
@@ -215,10 +227,25 @@ export function lineEndingsAt(content: string, offsets: readonly number[]): Line
     if (char === "\r") {
       endings.push(content[cursor + 1] === "\n" ? "\r\n" : "\r");
     } else {
-      endings.push(char === "\n" ? "\n" : fallback());
+      endings.push(char === "\n" ? "\n" : (preferredFallback?.(index) ?? fallback()));
     }
   }
   return endings;
+}
+export function lastLineEndingWithin(
+  content: string,
+  start: number,
+  end: number,
+): LineEnding | undefined {
+  for (let index = end - 1; index >= start; index--) {
+    if (content[index] === "\n") {
+      return index > 0 && content[index - 1] === "\r" ? "\r\n" : "\n";
+    }
+    if (content[index] === "\r") {
+      return "\r";
+    }
+  }
+  return undefined;
 }
 export function uniformLineEnding(text: string): LineEnding | undefined {
   let cr = text.indexOf("\r");
@@ -239,20 +266,21 @@ export function uniformLineEnding(text: string): LineEnding | undefined {
   return "\r\n";
 }
 export function detectLineEnding(text: string): LineEnding {
-  if (!text.includes("\r")) {
-    return "\n";
-  }
   let crlf = 0;
   let cr = 0;
-  for (let i = text.indexOf("\r"); i !== -1; i = text.indexOf("\r", i + 1)) {
-    if (text[i + 1] === "\n") {
+  let lf = 0;
+  const endings = /\r\n?|\n/g;
+  while (endings.test(text)) {
+    const last = endings.lastIndex - 1;
+    if (text[last] === "\r") {
+      cr++;
+    } else if (text[last - 1] === "\r") {
       crlf++;
     } else {
-      cr++;
+      lf++;
     }
   }
-  const lf = countLf(text) - crlf;
-  if (crlf >= lf && crlf >= cr) {
+  if (crlf > 0 && crlf >= lf && crlf >= cr) {
     return "\r\n";
   }
   return cr > lf ? "\r" : "\n";
@@ -266,6 +294,9 @@ export function lazyLineEnding(text: string): () => LineEnding {
   };
 }
 export function convertLineEndings(text: string, ending: LineEnding): string {
+  if ((ending === "\n" && !text.includes("\r")) || !/[\r\n]/.test(text)) {
+    return text;
+  }
   return text.replace(/\r\n|\r|\n/g, ending);
 }
 export function countLeadingBomCharacters(text: string): number {
@@ -324,7 +355,13 @@ export function truncateUtf8(
   value: string,
   maxBytes: number,
 ): { readonly text: string; readonly truncated: boolean } {
-  const { read } = UTF8_ENCODER.encodeInto(value, new Uint8Array(Math.max(0, maxBytes)));
+  if (value.length * 3 <= maxBytes) {
+    return { text: value, truncated: false };
+  }
+  const size = Math.max(0, maxBytes);
+  const buffer =
+    size <= UTF8_SCRATCH.byteLength ? UTF8_SCRATCH.subarray(0, size) : new Uint8Array(size);
+  const { read } = UTF8_ENCODER.encodeInto(value, buffer);
   return read === value.length
     ? { text: value, truncated: false }
     : { text: value.slice(0, read), truncated: true };

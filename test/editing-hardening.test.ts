@@ -1,13 +1,30 @@
 import assert from "node:assert/strict";
+import nodeFs from "node:fs";
+import {
+  chmod,
+  link,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { join, relative } from "node:path";
 import { performance } from "node:perf_hooks";
 import { test as nodeTest } from "node:test";
 import { matchExcerpt } from "../src/editing/ambiguity.ts";
-import type {
-  MutationInput,
-  ReadonlyEditingExecution,
-  TargetedEdit,
+import {
+  MAX_BATCH_FILES,
+  type MutationInput,
+  type ReadonlyEditingExecution,
+  type TargetedEdit,
 } from "../src/editing/contracts.ts";
 import { missingEditMessage } from "../src/editing/diagnostics.ts";
+import { replaceTextInFiles, writeFiles } from "../src/apply-edits.ts";
+import { planFile } from "../src/editing/planning.ts";
 import {
   buildEditingSubject,
   formatEditingReceipt,
@@ -16,6 +33,8 @@ import {
 import { applyTargetedEdits } from "../src/editing/targeted.ts";
 import { validateBatch } from "../src/editing/validation.ts";
 import { applyPatchUpdate, parsePatch } from "../src/patch.ts";
+import { inTemporaryDirectory } from "./editing-support.ts";
+import { withRacingEditing } from "./racing.ts";
 
 function errorMessageOf(run: () => unknown): string {
   let caught: unknown;
@@ -43,6 +62,7 @@ nodeTest("#026 suffixedReplacement drops consumed LF on CRLF-half suffix retries
   );
   const anchor = parseLineJson(error, "Suffix retry for line 2: ");
   const newText = parseLineJson(error, "newText for line 2: ");
+  assert.match(error, /keep the added prefix or suffix in newText:/);
   assert.equal(anchor, "TARGET\r\nONE");
   assert.equal(newText, "REPLACED\r\nONE");
   const retried = applyTargetedEdits(original, [{ oldText: anchor, newText }], "crlf.txt");
@@ -630,5 +650,372 @@ nodeTest(
       formatEditingReceipt(writeFailed).structuredReceipt.summary,
       "Editing failed (0 verified committed paths). files[0] failed. Inspect error before retrying.",
     );
+  },
+);
+
+nodeTest("exact ambiguity never returns a retry split at an emoji", () => {
+  const original = "😺ptarget\n" + "qtarget\n".repeat(9999);
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(original, [{ oldText: "target", newText: "done" }], "file"),
+  );
+  const oldText = parseLineJson(error, "Retry for line 1: ");
+  const newText = parseLineJson(error, "newText for line 1: ");
+  assert(oldText.isWellFormed() && newText.isWellFormed());
+  assert.equal(
+    applyTargetedEdits(original, [{ oldText, newText }], "file").text,
+    original.replace("😺ptarget", "😺pdone"),
+  );
+});
+
+nodeTest(
+  "oversized encoded retry anchors are rejected before searching for their occurrences",
+  (t) => {
+    const heading = `one${'"'.repeat(750)}`;
+    const source = `${heading}\n“target”\ntwo${'"'.repeat(750)}\n“target”\n`;
+    const indexOf = t.mock.method(String.prototype, "indexOf");
+    const error = errorMessageOf(() =>
+      applyTargetedEdits(source, [{ oldText: '"target"', newText: "done" }], "file"),
+    );
+    const checked = indexOf.mock.calls.some(
+      ({ arguments: [text] }) => text === heading + "\n“target”",
+    );
+    indexOf.mock.restore();
+    assert.match(error, /matched 2 locations/);
+    assert.doesNotMatch(error, /Retry for line 2: "one/);
+    assert.equal(checked, false);
+  },
+);
+
+nodeTest("ambiguity separates the mid-line prefix from above-line CR context", () => {
+  const source = "one\rsame\rpre target\rtwo\rsame\rpre target\r";
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(source, [{ oldText: "target", newText: "done" }], "file"),
+  );
+  assert.match(error, /Above line 3 \(lines 1-2\):\none\nsame\nBefore the match on line 3:\npre /);
+  assert.doesNotMatch(error, /\r/);
+  const oldText = parseLineJson(error, "Retry for line 3: ");
+  const newText = parseLineJson(error, "newText for line 3: ");
+  assert.equal(
+    applyTargetedEdits(source, [{ oldText, newText }], "file").text,
+    "one\rsame\rpre done\rtwo\rsame\rpre target\r",
+  );
+});
+
+nodeTest("mixed prefix and suffix ambiguity recipes tell callers to keep either side", () => {
+  const source = "TARGET one\nheading\nTARGET two\n";
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(source, [{ oldText: "TARGET", newText: "done" }], "file"),
+  );
+  assert.match(error, /keep the added prefix or suffix in newText:/);
+  assert.equal(parseLineJson(error, "Suffix retry for line 1: "), "TARGET one");
+  assert.equal(parseLineJson(error, "Retry for line 3: "), "heading\nTARGET");
+});
+
+nodeTest("suffix-only ambiguity recipes tell callers to keep the suffix", () => {
+  const heading = "same\n".repeat(9);
+  const source = `${heading}TARGET one\n${heading}TARGET two\n`;
+  const error = errorMessageOf(() =>
+    applyTargetedEdits(source, [{ oldText: "TARGET", newText: "done" }], "file"),
+  );
+  assert.match(error, /keep the added suffix in newText:/);
+  assert.equal(parseLineJson(error, "Suffix retry for line 10: "), "TARGET one");
+  assert.equal(parseLineJson(error, "Suffix retry for line 20: "), "TARGET two");
+});
+
+nodeTest("a patch move refuses a source changed after the entry move was planned", async (t) => {
+  await inTemporaryDirectory(async (directory) => {
+    const cwd = await realpath(directory);
+    const source = join(cwd, "source");
+    const saved = join(cwd, "saved");
+    const destination = join(cwd, "destination");
+    const patch = parsePatch(
+      "*** Begin Patch\n*** Update File: source\n*** Move to: destination\n@@\n-before\n+after\n*** End Patch",
+    ).operations[0];
+    assert(patch?.kind === "update");
+    const lstat = nodeFs.promises.lstat;
+    for (const change of [
+      "missing",
+      "replaced",
+      "symlink",
+      "in-place",
+      "permissions",
+      "hardlink",
+      "ambiguous-hardlink",
+    ] as const) {
+      await writeFile(source, "before\n", { mode: 0o600 });
+      const ambiguous = change === "ambiguous-hardlink";
+      let current = "before\n";
+      if (change === "in-place") {
+        current += "external change\n";
+      } else if (ambiguous) {
+        current += "before\n";
+      }
+      let raced = false;
+      const hook = t.mock.method(
+        nodeFs.promises,
+        "lstat",
+        async (...args: Parameters<typeof lstat>) => {
+          if (args[0] === destination && !raced) {
+            raced = true;
+            switch (change) {
+              case "in-place":
+                await writeFile(source, current);
+                break;
+              case "permissions":
+                await chmod(source, 0o400);
+                break;
+              case "hardlink":
+              case "ambiguous-hardlink":
+                if (ambiguous) {
+                  await writeFile(source, current);
+                }
+                await link(source, saved);
+                break;
+              case "missing":
+              case "replaced":
+              case "symlink":
+                await rename(source, saved);
+                if (change === "replaced") {
+                  await writeFile(source, "before\nbefore\n");
+                } else if (change === "symlink") {
+                  await symlink(saved, source);
+                }
+            }
+          }
+          return lstat(...args);
+        },
+      );
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(
+          planFile(
+            { kind: "patch", path: "source", patch },
+            source,
+            { cwd, preview: !ambiguous },
+            () => {},
+          ),
+          {
+            message: ambiguous
+              ? /Ambiguous context in chunk 1: matches at lines 1, 2/
+              : "Entry changed while reading source. No changes were written.",
+          },
+        );
+      } finally {
+        hook.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal(raced, true);
+      const retained = change === "in-place" || change === "permissions" ? source : saved;
+      assert.equal(await readFile(retained, "utf8"), current);
+      assert.equal((await lstat(retained)).nlink, change === "hardlink" || ambiguous ? 2 : 1);
+      await assert.rejects(readFile(destination), { code: "ENOENT" });
+      await rm(source, { force: true });
+      await rm(saved, { force: true });
+    }
+  });
+});
+
+nodeTest("failed chunk matching on a raced move leaves the sibling edit unattempted", async () => {
+  await inTemporaryDirectory(async (directory) => {
+    const cwd = await realpath(directory);
+    const source = join(cwd, "source");
+    const sibling = join(cwd, "sibling");
+    await writeFile(source, "x\n");
+    await writeFile(sibling, "before\n");
+    const open = nodeFs.promises.open;
+    let raced = false;
+    await withRacingEditing(
+      (mock) => {
+        mock.method(nodeFs.promises, "open", async (...args: Readonly<Parameters<typeof open>>) => {
+          if (args[0] === source && !raced) {
+            raced = true;
+            await writeFile(source, "x\nx\n");
+          }
+          return open(...args);
+        });
+      },
+      async (editing) => {
+        const result = await editing.applyPatchToFiles(
+          "*** Begin Patch\n*** Update File: sibling\n@@\n-before\n+after\n" +
+            "*** Update File: source\n*** Move to: moved\n@@\n-x\n+y\n*** End Patch",
+          cwd,
+          false,
+        );
+        assert.equal(raced, true);
+        assert.equal(await readFile(sibling, "utf8"), "before\n");
+        assert.equal(await readFile(source, "utf8"), "x\nx\n");
+        await assert.rejects(readFile(join(cwd, "moved")), { code: "ENOENT" });
+        assert.match(
+          result.details.error ?? "",
+          /Ambiguous context in chunk 1: matches at lines 1, 2/,
+        );
+        assert.match(
+          result.details.error ?? "",
+          /Entry changed while reading source\. No changes were written\./,
+        );
+        assert.deepEqual(result.details.modifiedFiles, []);
+        assert.deepEqual(
+          result.details.files.map((file) => file.status),
+          ["unattempted", "failed"],
+        );
+        assert.partialDeepStrictEqual(result.details.files[1], {
+          operation: "move",
+          editsRequested: 1,
+          bytesBefore: 4,
+        });
+        assert.equal(Object.hasOwn(result.details.files[1] ?? {}, "bytesAfter"), false);
+      },
+    );
+  });
+});
+
+nodeTest(
+  "deep symlink destinations are budgeted before canonical existence checks",
+  {
+    skip: !["darwin", "linux", "android"].includes(process.platform),
+  },
+  async () => {
+    const limit = process.platform === "darwin" ? 1024 : 4096;
+    await inTemporaryDirectory(async (directory) => {
+      const cwd = await realpath(directory);
+      let deep = cwd;
+      while (deep.length < limit - 124) {
+        deep = join(deep, "d".repeat(Math.min(160, limit - 125 - deep.length)));
+        await mkdir(deep);
+      }
+      await symlink(relative(cwd, deep), join(cwd, "alias"));
+      const path = `alias/${"f".repeat(150)}`;
+      const patchText = `*** Begin Patch\n*** Update File: missing\n*** Move to: ${path}\n*** End Patch`;
+      const patch = parsePatch(patchText).operations[0];
+      assert(patch?.kind === "update");
+      await assert.rejects(
+        planFile(
+          { kind: "patch", path: "missing", patch },
+          join(cwd, "missing"),
+          { cwd, preview: true },
+          () => {},
+        ),
+        /planned staging and cleanup require.*PATH_MAX/,
+      );
+      await assert.rejects(
+        planFile(
+          { kind: "write", mode: "create", path, content: "new" },
+          join(cwd, path),
+          { cwd, preview: true },
+          () => {},
+        ),
+        /planned staging and cleanup require.*PATH_MAX/,
+      );
+      await assert.rejects(readFile(join(deep, "f")), { code: "ENOENT" });
+    });
+  },
+);
+
+nodeTest(
+  "planning observes cancellation after reading a snapshot and before decoding it",
+  async () => {
+    await inTemporaryDirectory(async (cwd) => {
+      const path = join(cwd, "file");
+      const invalid = Uint8Array.of(0xff);
+      await writeFile(path, invalid);
+      const controller = new AbortController();
+      await assert.rejects(
+        planFile(
+          { kind: "edit", path, edits: [{ oldText: "old", newText: "new" }] },
+          path,
+          { cwd, preview: true, signal: controller.signal },
+          () => controller.abort(),
+        ),
+        /Operation aborted before file content was committed/,
+      );
+      assert.deepEqual(await readFile(path), Buffer.from(invalid));
+    });
+  },
+);
+
+nodeTest("batch parsing uses the same getter values for validation and mutation", async () => {
+  await inTemporaryDirectory(async (cwd) => {
+    const path = join(cwd, "file");
+    const other = join(cwd, "other");
+    await writeFile(path, "before");
+    await writeFile(other, "before");
+    let reads = 0;
+    const first = (value: string, next: string) => (++reads <= 1 ? value : next);
+    let oldReads = 0;
+    let newReads = 0;
+    const edited = await replaceTextInFiles(
+      {
+        files: [
+          {
+            get path() {
+              return first(path, other);
+            },
+            get edits() {
+              return [
+                {
+                  get oldText() {
+                    return ++oldReads === 1 ? "before" : "wrong";
+                  },
+                  get newText() {
+                    return ++newReads === 1 ? "after" : "wrong";
+                  },
+                },
+              ];
+            },
+          },
+        ],
+      },
+      cwd,
+    );
+    assert.equal(edited.details.error, undefined);
+    assert.equal(edited.details.files[0]?.status, "applied");
+    assert.equal(await readFile(path, "utf8"), "after");
+    assert.equal(await readFile(other, "utf8"), "before");
+    let contentReads = 0;
+    const written = await writeFiles(
+      {
+        files: [
+          {
+            path,
+            mode: "replace",
+            get content() {
+              return ++contentReads === 1 ? "fresh" : "wrong";
+            },
+          },
+        ],
+      },
+      cwd,
+    );
+    assert.equal(written.details.error, undefined);
+    assert.equal(written.details.files[0]?.status, "applied");
+    assert.equal(await readFile(path, "utf8"), "fresh");
+    assert.equal(contentReads, 1);
+  });
+});
+
+nodeTest(
+  "oversized batches retain all unreached evidence without reading edit getters",
+  async () => {
+    let reads = 0;
+    const files = Array.from({ length: MAX_BATCH_FILES + 1 }, (_, index) => ({
+      path: `file-${index}`,
+      get edits(): TargetedEdit[] {
+        reads++;
+        throw new Error("batch capacity must be checked before this getter");
+      },
+    }));
+    await inTemporaryDirectory(async (cwd) => {
+      const result = await replaceTextInFiles({ files, preview: true }, cwd);
+      assert.match(result.details.error ?? "", /files must contain 1–64 entries/);
+      assert.equal(result.details.preview, true);
+      assert.deepEqual(result.details.modifiedFiles, []);
+      assert.equal(result.details.files.length, files.length);
+      assert(
+        result.details.files.every(
+          (file) => file.status === "unattempted" && file.editsRequested === 0,
+        ),
+      );
+      assert.equal(reads, 0);
+    });
   },
 );
