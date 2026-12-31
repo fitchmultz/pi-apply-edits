@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  cp,
   lstat,
   mkdir,
   mkdtemp,
@@ -175,7 +176,7 @@ nodeTest(
 nodeTest(
   "Chord stages, compiles, and evaluates server, worker, and web facets from both local checkout and packed npm tarball",
   async (t) => {
-    const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-chord-build-")));
+    const scratch = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-chord-build-"));
     t.after(() => rm(scratch, { recursive: true, force: true }));
 
     const localRoot = join(scratch, "local-root");
@@ -281,80 +282,60 @@ nodeTest(
     );
 
     await t.test(
-      "packed package exports resolve for standard Node and TypeScript consumers",
+      "packed exports load on the host and root declarations pass strict checking",
       async () => {
-        await mkdir(join(scratch, "node_modules", "@fitchmultz"), { recursive: true });
-        await mkdir(join(scratch, "node_modules", "@earendil-works"), { recursive: true });
-        await symlink(
+        const consumerRoot = join(scratch, "consumer");
+        const consumerNodeModules = join(consumerRoot, "node_modules");
+        await mkdir(join(consumerNodeModules, "@fitchmultz"), { recursive: true });
+        await mkdir(join(consumerNodeModules, "@earendil-works"), { recursive: true });
+        await mkdir(join(consumerNodeModules, "@types"), { recursive: true });
+        await cp(
           join(tarballRoot, "pi-apply-edits"),
-          join(scratch, "node_modules", "@fitchmultz", "pi-apply-edits"),
-          "junction",
+          join(consumerNodeModules, "@fitchmultz", "pi-apply-edits"),
+          { recursive: true },
         );
         for (const peer of ["chord", "pi-durable", "pi-roam"]) {
           await symlink(
             await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", peer)),
-            join(scratch, "node_modules", "@earendil-works", peer),
+            join(consumerNodeModules, "@earendil-works", peer),
             "junction",
           );
         }
-        const consumer = join(scratch, "packed-consumer.mts");
-        await writeFile(
-          consumer,
-          `import { applyPatchToFiles, type ReplaceTextRequest } from "@fitchmultz/pi-apply-edits";
-import {
-  createApplyEditsExtension,
-  withEnvMutationQueue,
-  type EnvExecutionEnv,
-} from "@fitchmultz/pi-apply-edits/durable";
-import {
-  APPLY_EDITS_TOOLS,
-  ApplyEditsSwitches,
-  ApplyEditsToolsKind,
-  messages,
-  type ApplyEditsTool,
-} from "@fitchmultz/pi-apply-edits/roam/contract";
-import type { ThingKind, ThingValue } from "@earendil-works/pi-roam/v1";
-
-const tools: readonly ApplyEditsTool[] = APPLY_EDITS_TOOLS;
-// @ts-expect-error not an Apply Edits tool
-const wrongTool: ApplyEditsTool = "not_a_tool";
-const kind: ThingKind = ApplyEditsToolsKind;
-const switches: ThingValue<typeof ApplyEditsToolsKind, string[]> = ApplyEditsSwitches;
-const request: ReplaceTextRequest = {
-  files: [{ path: "a.txt", edits: [{ oldText: "a", newText: "b" }] }],
-};
-const env: EnvExecutionEnv | undefined = undefined;
-console.log(
-  JSON.stringify({
-    root: typeof applyPatchToFiles,
-    durable: typeof createApplyEditsExtension,
-    queue: typeof withEnvMutationQueue,
-    tools,
-    kind: kind.name,
-    kindContract: kind.contract.name,
-    switches: switches.name,
-    messages: messages.namespace,
-  }),
-);
-`,
+        await symlink(
+          await realpath(join(REPO_ROOT, "node_modules", "@types", "node")),
+          join(consumerNodeModules, "@types", "node"),
+          "junction",
         );
         await writeFile(
-          join(scratch, "tsconfig.json"),
+          join(consumerRoot, "package.json"),
+          JSON.stringify({
+            name: "pi-apply-edits-packed-consumer",
+            private: true,
+            type: "module",
+          }),
+        );
+        const consumer = join(consumerRoot, "packed-consumer.test-d.ts");
+        for (const file of ["packed-root.test-d.ts", "packed-consumer.test-d.ts"]) {
+          await cp(join(import.meta.dirname, file), join(consumerRoot, file));
+        }
+        await writeFile(
+          join(consumerRoot, "tsconfig.json"),
           JSON.stringify({
             compilerOptions: {
               strict: true,
+              exactOptionalPropertyTypes: true,
               target: "ES2024",
               module: "NodeNext",
               moduleResolution: "NodeNext",
               noEmit: true,
-              skipLibCheck: true,
-              types: [],
+              skipLibCheck: false,
+              types: ["node"],
             },
-            files: ["packed-consumer.mts"],
+            files: ["packed-root.test-d.ts"],
           }),
         );
         const runtime = spawnSync(process.execPath, [consumer], {
-          cwd: scratch,
+          cwd: consumerRoot,
           encoding: "utf8",
           env: { ...process.env, PI_OFFLINE: "1" },
         });
@@ -375,9 +356,13 @@ console.log(
           [
             join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc"),
             "-p",
-            join(scratch, "tsconfig.json"),
+            join(consumerRoot, "tsconfig.json"),
           ],
-          { encoding: "utf8" },
+          {
+            cwd: consumerRoot,
+            encoding: "utf8",
+            env: { ...process.env, PI_OFFLINE: "1" },
+          },
         );
         assert.equal(typecheck.error, undefined);
         assert.equal(
@@ -386,76 +371,6 @@ console.log(
           `stderr:\n${typecheck.stderr}\nstdout:\n${typecheck.stdout}`,
         );
         assert.equal(typecheck.stdout.trim(), "");
-
-        await mkdir(join(scratch, "node_modules", "@types"), { recursive: true });
-        await symlink(
-          await realpath(join(REPO_ROOT, "node_modules", "@types", "node")),
-          join(scratch, "node_modules", "@types", "node"),
-          "junction",
-        );
-        const strictRootConsumer = join(scratch, "packed-root-strict-consumer.mts");
-        await writeFile(
-          strictRootConsumer,
-          `import {
-  applyPatchToFiles,
-  formatEditingReceipt,
-  replaceTextInFiles,
-  writeFiles,
-  type EditingExecution,
-  type ReplaceTextRequest,
-  type WriteFilesRequest,
-} from "@fitchmultz/pi-apply-edits";
-
-const replaceRequest: ReplaceTextRequest = {
-  files: [{ path: "a.txt", edits: [{ oldText: "a", newText: "b" }] }],
-};
-const writeRequest: WriteFilesRequest = {
-  files: [{ path: "b.txt", content: "hello", mode: "create" }],
-};
-const execution: EditingExecution | undefined = undefined;
-void [
-  applyPatchToFiles,
-  formatEditingReceipt,
-  replaceTextInFiles,
-  writeFiles,
-  replaceRequest,
-  writeRequest,
-  execution,
-];
-`,
-        );
-        await writeFile(
-          join(scratch, "tsconfig.root-strict.json"),
-          JSON.stringify({
-            compilerOptions: {
-              strict: true,
-              exactOptionalPropertyTypes: true,
-              target: "ES2024",
-              module: "NodeNext",
-              moduleResolution: "NodeNext",
-              noEmit: true,
-              skipLibCheck: false,
-              types: ["node"],
-            },
-            files: ["packed-root-strict-consumer.mts"],
-          }),
-        );
-        const strictRootTypecheck = spawnSync(
-          process.execPath,
-          [
-            join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc"),
-            "-p",
-            join(scratch, "tsconfig.root-strict.json"),
-          ],
-          { encoding: "utf8" },
-        );
-        assert.equal(strictRootTypecheck.error, undefined);
-        assert.equal(
-          strictRootTypecheck.status,
-          0,
-          `stderr:\n${strictRootTypecheck.stderr}\nstdout:\n${strictRootTypecheck.stdout}`,
-        );
-        assert.equal(strictRootTypecheck.stdout.trim(), "");
       },
     );
   },
@@ -705,7 +620,7 @@ nodeTest(
 nodeTest(
   "roam prompt section checks real installed tool ownership end-to-end through Roam AgentParts, Installs, and installedTool",
   async (t) => {
-    const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-owner-")));
+    const scratch = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-roam-owner-"));
     const harnesses: Array<Awaited<ReturnType<typeof testHarness>>> = [];
     const state: { server: Awaited<ReturnType<typeof testServer>> | undefined } = {
       server: undefined,
@@ -892,7 +807,7 @@ nodeTest(
   "roam worker switch gating removes disabled tools and refuses previously captured calls with forbidden",
   async (t) => {
     const { server } = await createApplyEditsWorld(t);
-    const workdir = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-switch-")));
+    const workdir = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-roam-switch-"));
     t.after(() => rm(workdir, { recursive: true, force: true }));
 
     const sessionId = ids.session("s-switch");
@@ -963,7 +878,7 @@ nodeTest(
   "roam worker refuses previously captured tools when superseded by a nearer thing or when use grant is revoked",
   async (t) => {
     const { server } = await createApplyEditsWorld(t);
-    const workdir = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-gate-")));
+    const workdir = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-roam-gate-"));
     t.after(() => rm(workdir, { recursive: true, force: true }));
 
     const sessionId = ids.session("s-gate");
@@ -1143,7 +1058,7 @@ nodeTest(
   "roam worker direct tools execute write_files, replace_text, and apply_patch against real NodeExecutionEnv and Proxy env with strict JSON receipts",
   async (t) => {
     const { server } = await createApplyEditsWorld(t);
-    const workdir = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-exec-")));
+    const workdir = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-roam-exec-"));
     t.after(() => rm(workdir, { recursive: true, force: true }));
 
     const sessionId = ids.session("s-exec");
@@ -1419,7 +1334,7 @@ nodeTest(
   "roam worker thingHarness refuses to offer tools on grant skew when held.granted lacks 'use' even while ref still grants 'use' (#093b)",
   async (t) => {
     const { server } = await createApplyEditsWorld(t);
-    const workdir = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-skew-")));
+    const workdir = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-roam-skew-"));
     t.after(() => rm(workdir, { recursive: true, force: true }));
 
     const sessionId = ids.session("s-grant-skew");

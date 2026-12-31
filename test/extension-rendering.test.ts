@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import os, { tmpdir } from "node:os";
 import { join, parse, sep } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -22,7 +22,13 @@ import {
   sanitizeTerminalText,
 } from "../src/tool-rendering.ts";
 import { toolResult } from "../src/tool-results.ts";
-import { firstStructuredFile, harness, patch, renderContext } from "./extension-harness.ts";
+import {
+  firstStructuredFile,
+  harness,
+  patch,
+  renderContext,
+  sessionWorkspace,
+} from "./extension-harness.ts";
 
 const EXPAND_HINT = "(app.tools.expand to expand)";
 
@@ -190,10 +196,10 @@ nodeTest(
 nodeTest(
   "preview rendering preserves unchanged, planned, failed, and unattempted file outcomes without writes",
   async (t) => {
-    const directory = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-preview-")));
-    t.after(() => rm(directory, { recursive: true, force: true }));
+    const workspace = await sessionWorkspace(t, "pi-edit-preview-");
+    const directory = workspace.root;
     const [apply, , write] = createEditingTools();
-    const fixture = await harness(t, EDITING_TOOL_NAMES, false, directory);
+    const fixture = await harness(t, EDITING_TOOL_NAMES, false, workspace);
     const ctx = fixture.session.extensionRunner.createToolContext(
       "preview",
       fixture.session.extensionRunner.createContext().signal,
@@ -423,14 +429,14 @@ for (const name of ["replace_text", "apply_patch"]) {
 nodeTest(
   "tools return bounded preview text, full expanded diffs, and truthful receipts",
   async (t) => {
-    const directory = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-tools-")));
-    t.after(() => rm(directory, { recursive: true, force: true }));
+    const workspace = await sessionWorkspace(t, "pi-edit-tools-");
+    const directory = workspace.root;
     const [apply, replace, write] = createEditingTools();
     const fixture = await harness(
       t,
       ["read", "edit", "write", ...EDITING_TOOL_NAMES],
       false,
-      directory,
+      workspace,
     );
     const ctx = fixture.session.extensionRunner.createToolContext(
       "fixture",
@@ -691,9 +697,9 @@ nodeTest("render headers mirror host preview coercion", async (t) => {
 });
 
 nodeTest("a collapsed card names the expand key when expanding shows more", async (t) => {
-  const directory = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-hint-")));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const { tools, session } = await harness(t, EDITING_TOOL_NAMES, false, directory);
+  const workspace = await sessionWorkspace(t, "pi-edit-hint-");
+  const directory = workspace.root;
+  const { tools, session } = await harness(t, EDITING_TOOL_NAMES, false, workspace);
   const write = tools.get("write_files");
   const replace = tools.get("replace_text");
   assert(write);

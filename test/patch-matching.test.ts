@@ -212,7 +212,7 @@ nodeTest("exhaustive scoring does not copy a whole source already scoped at zero
 });
 
 nodeTest("grouped ambiguities keep every location and give retry guidance once", async (t) => {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-group-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-patch-group-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const source = "a\nx\nb\nx\nc\ny\nd\ny\n";
   await writeFile(join(cwd, "first"), source);
@@ -246,7 +246,7 @@ nodeTest("grouped ambiguities keep every location and give retry guidance once",
 });
 
 nodeTest("an ambiguity error names lines that select each match when added", async (t) => {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-recovery-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-patch-recovery-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const path = join(cwd, "file.txt");
   const original = "function load() {\n  check();\n}\nfunction save() {\n  check();\n}\n";
@@ -281,7 +281,7 @@ nodeTest("an ambiguity error names lines that select each match when added", asy
 });
 
 nodeTest("patch recovery does not reject a numeric-looking literal source anchor", async (t) => {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-recovery-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-patch-recovery-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const path = join(cwd, "file.txt");
   await writeFile(path, "-1 +1 @@\nold\n");

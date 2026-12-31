@@ -24,7 +24,7 @@ nodeTest(
   "a single-key host cannot deadlock if a missing file appears under a directory symlink",
   { timeout: 5000 },
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-create-race-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-create-race-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     await symlink(".", join(cwd, "alias"), "dir");
     const target = join(cwd, "file");
@@ -56,7 +56,7 @@ nodeTest(
 );
 
 async function runSelfReferentialLinkEntry(t: TestContext, patchEntry: string): Promise<string> {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-queue-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-queue-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const path = join(cwd, "loop");
   await symlink("loop", path);
@@ -78,7 +78,7 @@ nodeTest("entry move queues a self-referential link without resolving its target
 });
 
 nodeTest("a later create waits for deletion of an unresolvable link entry", async (t) => {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-order-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-order-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   await symlink("loop", join(cwd, "loop"));
   let deletion: ReturnType<typeof applyPatchToFiles> | undefined;
@@ -95,7 +95,7 @@ nodeTest("a later create waits for deletion of an unresolvable link entry", asyn
 });
 
 async function runCreateThenEntry(t: TestContext, path: string, entry: string): Promise<string> {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-create-order-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-create-order-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const creation = writeFiles({ files: [{ path, content: "created\n", mode: "create" }] }, cwd);
   const mutation = applyPatchToFiles(`*** Begin Patch\n${entry}\n*** End Patch`, cwd);
@@ -122,7 +122,7 @@ nodeTest(
   "missing entry errors identify the failed operation and commit valid sibling files only outside preview",
   async (t) => {
     async function runMissingEntry(entry: string, preview: boolean) {
-      const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-missing-")));
+      const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-missing-"));
       t.after(() => rm(cwd, { recursive: true, force: true }));
       const first = join(cwd, "first");
       await writeFile(first, "before\n");
@@ -168,7 +168,7 @@ nodeTest(
 nodeTest(
   "an unverified deletion reports source uncertainty and keeps the retained entry",
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-unverified-delete-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-unverified-delete-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const source = join(cwd, "source");
     await writeFile(source, "retained\n");
@@ -215,7 +215,7 @@ nodeTest(
   "an unverified linked move reports destination uncertainty and retains its source",
   { skip: process.platform === "android" },
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-unverified-move-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-unverified-move-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const source = join(cwd, "source");
     const destination = join(cwd, "destination");
@@ -254,7 +254,7 @@ nodeTest(
 nodeTest(
   "partial move text exposes its verified destination even when source removal fails",
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-partial-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-partial-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const source = join(cwd, "source");
     const destination = join(cwd, "destination");
@@ -296,7 +296,7 @@ nodeTest(
 );
 
 nodeTest("success summaries distinguish create, delete, and move", async (t) => {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-summary-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-summary-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const created = await applyPatchToFiles(
     "*** Begin Patch\n*** Add File: file\n+content\n*** End Patch",
@@ -322,7 +322,7 @@ nodeTest(
   },
   async (t) => {
     async function verifyQueuedAlias(preview: boolean): Promise<void> {
-      const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-entry-alias-")));
+      const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-entry-alias-"));
       t.after(() => rm(cwd, { recursive: true, force: true }));
       await writeFile(join(cwd, "target"), "before\n");
       await writeFile(join(cwd, "unrelated"), "unchanged\n");

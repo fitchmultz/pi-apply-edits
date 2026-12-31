@@ -65,7 +65,7 @@ const skip =
     : !(await supportsExistingFileReplacement()) && "existing-file replacement is unavailable";
 
 async function fixture(t: TestContext): Promise<string> {
-  const path = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-no-links-")));
+  const path = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-no-links-"));
   t.after(() => rm(path, { recursive: true, force: true }));
   await writeFile(join(path, "code.py"), "print('hello')\n");
   return path;

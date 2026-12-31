@@ -23,6 +23,7 @@ import {
 import { errorMessage, PublicationError, throwIfAborted } from "./errors.ts";
 import {
   assertPreparedFileCurrent,
+  ignoreCloseRejection,
   lstatIfExists,
   readStableRegularEntry,
   sameLinkedSnapshot,
@@ -128,9 +129,7 @@ async function createProbeEntry(
   try {
     return await handle.stat({ bigint: true });
   } finally {
-    await handle.close().catch(() => {
-      // Probe descriptor close failure must not mask stat or probe cleanup outcomes.
-    });
+    await ignoreCloseRejection(handle.close());
   }
 }
 

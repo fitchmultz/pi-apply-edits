@@ -14,6 +14,7 @@ import { assertDirectoryWritableForPublish } from "./planning.ts";
 import { assertPublicationFilesystem } from "./volume-support.ts";
 import { isCode, throwIfAborted } from "./errors.ts";
 import {
+  optionalOpenFlag,
   sameIdentity,
   sameLinkedSnapshot,
   sameSnapshotStats,
@@ -24,10 +25,6 @@ import {
   readPreservableAndroidMetadata,
   replacementSupportInfo,
 } from "./platform.ts";
-
-function optionalOpenFlag(flag: number | undefined): number {
-  return flag ?? 0;
-}
 
 const SNAPSHOT_OPEN_FLAGS =
   constants.O_RDONLY |

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtempDisposable, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -25,14 +25,30 @@ export interface ExtensionHarness {
   readonly session: AgentSession;
 }
 
+/** Dispose sessions before their working directory, even when setup fails. */
+export async function sessionWorkspace(
+  t: TestContext,
+  prefix: string,
+): Promise<{
+  readonly root: string;
+  readonly cleanup: AsyncDisposableStack;
+}> {
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
+  const { path: root } = cleanup.use(
+    await mkdtempDisposable(join(await realpath(tmpdir()), prefix)),
+  );
+  return { root, cleanup };
+}
+
 /** A real SDK session with the editing extension; only tool selection and provenance are mocked. */
 export async function harness(
   t: TestContext,
   active: readonly string[] = ["read", "edit", "write", ...EDITING_TOOL_NAMES],
   flag = false,
-  cwd?: string,
+  workspace?: Awaited<ReturnType<typeof sessionWorkspace>>,
 ): Promise<ExtensionHarness> {
-  const root = cwd ?? (await realpath(await mkdtemp(join(tmpdir(), "pi-edit-extension-"))));
+  const { root, cleanup } = workspace ?? (await sessionWorkspace(t, "pi-edit-extension-"));
   const sources = new Map<string, SourceInfo>();
   const tools = new Map<string, ToolDefinition<TSchema, unknown, unknown>>();
   const state = { active: [...active] };
@@ -87,12 +103,7 @@ export async function harness(
     settingsManager: settings,
     sessionManager: SessionManager.inMemory(root),
   });
-  t.after(async () => {
-    session.dispose();
-    if (cwd === undefined) {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+  cleanup.defer(() => session.dispose());
   for (const registered of session.extensionRunner.getAllRegisteredTools()) {
     tools.set(registered.definition.name, registered.definition);
   }

@@ -138,6 +138,28 @@ export function createAbortError(signal: AbortSignal, fallbackMessage: string): 
   return new Error(fallbackMessage);
 }
 
+/** Stop waiting without cancelling work still owned by another caller. */
+export function waitForPromiseOrAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  message: string,
+): Promise<T> {
+  if (signal === undefined) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal, message));
+  }
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = (): void => {
+    aborted.reject(createAbortError(signal, message));
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  return Promise.race([promise, aborted.promise]).finally(() =>
+    signal.removeEventListener("abort", onAbort),
+  );
+}
+
 export function throwIfEnvAborted(
   signal: AbortSignal | undefined,
   fallbackMessage = "Operation aborted before file content was committed",

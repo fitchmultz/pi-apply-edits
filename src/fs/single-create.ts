@@ -25,6 +25,7 @@ import {
 import { publishExclusiveCreate } from "./exclusive-create.ts";
 import {
   assertPreparedFileCurrent,
+  ignoreCloseRejection,
   readStableRegularEntry,
   sameLinkedSnapshot,
   samePublishedState,
@@ -360,9 +361,7 @@ class SingleCreation {
   }
 
   private async cleanupUncommitted(failure: unknown): Promise<void> {
-    await this.handle?.close().catch(() => {
-      // Descriptor-close failure must not replace the publication and identity-cleanup outcome.
-    });
+    await ignoreCloseRejection(this.handle?.close());
     if (this.sourceCleanup !== "pending") {
       if (failure !== undefined && this.warnings.length > 0) {
         throw this.receipt(

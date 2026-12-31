@@ -25,7 +25,7 @@ import type { clonePrivateFile } from "../src/fs/platform.ts";
 import type { runWithUnsupportedFilesystemHandler } from "../src/fs/support.ts";
 
 export async function fixture(t: TestContext): Promise<string> {
-  const path = await realpath(await mkdtemp(join(tmpdir(), "pi-fs-hardening-")));
+  const path = await mkdtemp(join(await realpath(tmpdir()), "pi-fs-hardening-"));
   t.after(() => rm(path, { recursive: true, force: true }));
   return path;
 }

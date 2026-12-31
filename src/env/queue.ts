@@ -1,3 +1,4 @@
+import { sameKeySet } from "../editing/contracts.ts";
 import { inspectEntryInfo } from "./fs-io.ts";
 import {
   isWindowsEnv,
@@ -7,10 +8,10 @@ import {
   type EnvTarget,
 } from "./paths.ts";
 import {
-  createAbortError,
   createDefaultEnvContext,
   isAbortFileError,
   throwIfEnvAborted,
+  waitForPromiseOrAbort,
   type EnvContext,
   type EnvExecutionEnv,
   type EnvFileInfo,
@@ -298,33 +299,6 @@ function orderLockKeys(pathKeys: readonly string[], needsCreateLock: boolean): L
   return ordered;
 }
 
-function waitForGateOrAbort(gate: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
-  if (signal === undefined) {
-    return gate;
-  }
-  if (signal.aborted) {
-    return Promise.reject(
-      createAbortError(signal, "Operation aborted while waiting for file lock"),
-    );
-  }
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(createAbortError(signal, "Operation aborted while waiting for file lock"));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    void gate.then(
-      () => {
-        signal.removeEventListener("abort", onAbort);
-        resolve();
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
 interface ClaimTarget {
   readonly frame: LockFrame;
   readonly map: Map<LockKey, Promise<void>>;
@@ -461,12 +435,7 @@ async function withEnvMutationLocks<T>(
   const previous = [...freshPrevious, ...claimPrevious];
   const waited = previous.length > 0;
   const gate = waited ? Promise.all(previous).then(() => undefined) : Promise.resolve();
-  let release = (): void => {
-    // Replaced synchronously by the Promise executor below.
-  };
-  const done = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: done, resolve: release }: PromiseWithResolvers<void> = Promise.withResolvers();
   const tail = gate.then(
     () => done,
     () => done,
@@ -476,7 +445,7 @@ async function withEnvMutationLocks<T>(
     releaseSlots(envId, scope, freshKeys, claimTargets, tail, release);
   };
   try {
-    await waitForGateOrAbort(gate, signal);
+    await waitForPromiseOrAbort(gate, signal, "Operation aborted while waiting for file lock");
   } catch (error) {
     // Keep this waiter's slot occupied until prior writers finish so later waiters cannot bypass them.
     gate.then(cleanup, cleanup).catch((cleanupError: unknown) => {
@@ -525,15 +494,6 @@ type QueueAttemptResult<TState, TResult> =
   | { readonly refreshed: true; readonly nextPlan: EnvLockPlan<TState> }
   | { readonly refreshed: false; readonly value: TResult };
 
-function samePathSet(left: readonly string[], right: readonly string[]): boolean {
-  const orderedLeft = [...new Set(left)].sort(compareStrings);
-  const orderedRight = [...new Set(right)].sort(compareStrings);
-  return (
-    orderedLeft.length === orderedRight.length &&
-    orderedLeft.every((item, index) => item === orderedRight[index])
-  );
-}
-
 function normalizedHostKeys(
   env: EnvExecutionEnv,
   hostPaths: readonly string[] | undefined,
@@ -554,8 +514,8 @@ function locksCover(
     return false;
   }
   return (
-    samePathSet(held.pathKeys, needed.pathKeys) &&
-    samePathSet(normalizedHostKeys(env, held.hostPaths), normalizedHostKeys(env, needed.hostPaths))
+    sameKeySet(held.pathKeys, needed.pathKeys) &&
+    sameKeySet(normalizedHostKeys(env, held.hostPaths), normalizedHostKeys(env, needed.hostPaths))
   );
 }
 

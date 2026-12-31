@@ -10,22 +10,16 @@ import { writeFiles, replaceTextInFiles, resolveInputPath } from "../src/apply-e
 import { registerMutation, setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
 
 import { withRacingFileSystem, withRacingEditing } from "./racing.ts";
-import { filePath, singleDetails, assertFailure, inTemporaryDirectory } from "./editing-support.ts";
+import {
+  caseInsensitiveDirectory,
+  filePath,
+  singleDetails,
+  assertFailure,
+  inTemporaryDirectory,
+} from "./editing-support.ts";
 
 setDefaultMutationQueueAdapter(pi);
 const { createEditTool, withFileMutationQueue } = pi;
-
-async function caseInsensitiveDirectory(directory: string): Promise<boolean> {
-  const probe = join(directory, "CaseProbe.tmp");
-  await writeFile(probe, "");
-  try {
-    return nodeFs.statSync(probe).ino === nodeFs.statSync(join(directory, "caseprobe.tmp")).ino;
-  } catch {
-    return false;
-  } finally {
-    await nodeFs.promises.unlink(probe);
-  }
-}
 
 async function withTimeout<T>(promise: Promise<T>, label: string, milliseconds = 3000): Promise<T> {
   const controller = new AbortController();

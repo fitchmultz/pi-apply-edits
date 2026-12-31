@@ -20,7 +20,7 @@ import { applyPatchToFiles, replaceTextInFiles, writeFiles } from "../src/apply-
 import { withRacingEditing } from "./racing.ts";
 
 async function fixture(t: TestContext): Promise<string> {
-  const path = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-contract-")));
+  const path = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-contract-"));
   t.after(() => rm(path, { recursive: true, force: true }));
   return path;
 }

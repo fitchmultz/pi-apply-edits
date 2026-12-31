@@ -41,7 +41,7 @@ async function withTimeout<T>(promise: Promise<T>, message: string, ms = 10000):
 }
 
 async function fixture(t: TestContext, count: number, parentCount = 1) {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-batch-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-batch-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const parents = Array.from({ length: parentCount }, (_, index) => join(cwd, `dir-${index}`));
   await Promise.all(parents.map((parent) => mkdir(parent)));

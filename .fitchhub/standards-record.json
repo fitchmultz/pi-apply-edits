@@ -3,42 +3,20 @@
   "standards": [
     {
       "slug": "agent-baseline",
-      "version": "v1.8",
-      "url": "https://fitchhub.com/standards/agent-baseline/v1.8.md"
+      "version": "v1.9",
+      "url": "https://fitchhub.com/standards/agent-baseline/v1.9.md"
     },
     {
       "slug": "oxlint-oxfmt",
-      "version": "v6.4",
-      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md"
+      "version": "v6.5",
+      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md"
     },
     {
       "slug": "c23",
-      "version": "v1.4",
-      "url": "https://fitchhub.com/standards/c23/v1.4.md"
+      "version": "v1.4.2",
+      "url": "https://fitchhub.com/standards/c23/v1.4.2.md"
     }
   ],
-  "waivers": [
-    {
-      "id": "W-TS-SKIPLIBCHECK",
-      "rule": "oxlint-oxfmt/v6.4#4.2-skip-lib-check",
-      "scope": "tsconfig.json",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "reason": "Upstream @earendil-works/pi-roam, @earendil-works/chord, and UI peer declarations fail tsc --skipLibCheck false in tsconfig.json and inherited tsconfig.build.json (247 / 193 errors across 9 node_modules packages, 0 owned repo errors: exactOptionalPropertyTypes TS2344 in pi-roam/chord, DOM globals in UI/genai deps, missing @types/ws).",
-      "compensatingCheck": "Zero handwritten .d.ts files enforced by scripts/check-policy.ts; dedicated packed-tarball consumer typecheck verifies the root '.' entrypoint with skipLibCheck: false and exactOptionalPropertyTypes: true.",
-      "expiresOn": "2027-06-30",
-      "removalCommand": "test -x ./node_modules/.bin/tsc || exit 2; active=0; for config in tsconfig.json tsconfig.build.json; do\n  output=$(./node_modules/.bin/tsc -p \"$config\" --noEmit --skipLibCheck false --pretty false 2>&1) && continue\n  case $? in 1|2) ;; *) exit 2 ;; esac\n  printf '%s\\n' \"$output\" | awk '/^(\\.\\/)?node_modules\\/.+\\.[cm]?tsx?\\([0-9]+,[0-9]+\\): error TS[0-9]+:/ { upstream=1; next } /^[^[:space:]]/ { broken=1 } END { exit !(upstream && !broken) }' || exit 2\n  active=1\ndone; exit \"$active\""
-    },
-    {
-      "id": "W-CI-FIRST-PARTY-MAIN",
-      "rule": "agent-baseline/v1.8#8-sha-pin-secret-reusable-workflows",
-      "scope": ".github/workflows",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "reason": "First-party fitchmultz/.github reusable release workflows must follow @main fleet-wide so release-coverage.mjs automationRef qualification receipt reuse stays aligned with the shared automation repo.",
-      "compensatingCheck": "All third-party GitHub Actions are strictly 40-char commit-SHA pinned and verified by scripts/check-workflows.sh; fitchmultz/.github is single-owner first-party automation.",
-      "expiresOn": "2027-06-30"
-    }
-  ],
+  "waivers": [],
   "sizeOverrides": []
 }

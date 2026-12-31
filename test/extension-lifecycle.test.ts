@@ -23,7 +23,7 @@ import {
   maySupportExistingFileReplacement,
   supportsExistingFileReplacement,
 } from "../src/file-system.ts";
-import { harness, patch } from "./extension-harness.ts";
+import { harness, patch, sessionWorkspace } from "./extension-harness.ts";
 
 type StartOptions = Readonly<Pick<BuildSystemPromptOptions, "cwd">>;
 type TriggerStartEmitter = (
@@ -384,7 +384,7 @@ const execFile = promisify(execFileCallback);
 nodeTest(
   "startup loads the editing engine once and defers native addons and probes until first edit",
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-lazy-start-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-lazy-start-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     await writeFile(join(cwd, "sample.txt"), "before\n");
     const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
@@ -805,7 +805,7 @@ nodeTest(
   "initial and cached probe refusals restore built-in writers only in the executing session",
   { skip: !new Set(["darwin", "linux"]).has(process.platform) },
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-lazy-restore-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-lazy-restore-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     await writeFile(join(cwd, "sample.txt"), "before\n");
     const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
@@ -929,7 +929,7 @@ nodeTest(
   "failed restore persist-clear retries on later suppress and read-only restore defers built-ins",
   { skip: !new Set(["darwin", "linux"]).has(process.platform) },
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-restore-retry-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-restore-retry-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     await writeFile(join(cwd, "sample.txt"), "before\n");
     const extensionUrl = new URL("../extensions/apply-edits.ts", import.meta.url).href;
@@ -1242,7 +1242,7 @@ nodeTest(
 nodeTest(
   "editing guidance treats codemode-exposed grep as visible only when codemode is active, grep is not hidden, and callers allow tools",
   async (t) => {
-    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-codemode-grep-")));
+    const { root, cleanup } = await sessionWorkspace(t, "pi-edit-codemode-grep-");
     const state = { active: ["read", "codemode", ...EDITING_TOOL_NAMES] };
     let grepExposure: "codemode" | "direct" | "hidden" | "model-only" = "codemode";
     let grepCallers: readonly string[] | undefined;
@@ -1329,10 +1329,7 @@ nodeTest(
       settingsManager: settings,
       sessionManager: SessionManager.inMemory(root),
     });
-    t.after(async () => {
-      session.dispose();
-      await rm(root, { recursive: true, force: true });
-    });
+    cleanup.defer(() => session.dispose());
 
     const runner = session.extensionRunner;
     const { cwd } = runner.createContext();
@@ -1376,8 +1373,8 @@ nodeTest(
 nodeTest(
   "isDirectoryOwner deduplicates candidate directories and memoizes manifest reads per instance",
   async (t) => {
-    const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-dir-owner-")));
-    t.after(() => rm(dir, { recursive: true, force: true }));
+    const workspace = await sessionWorkspace(t, "pi-edit-dir-owner-");
+    const dir = workspace.root;
     const manifestPath = join(dir, "package.json");
     await writeFile(manifestPath, JSON.stringify({ name: "@fitchmultz/pi-change-working-dir" }));
     let manifestReads = 0;
@@ -1401,7 +1398,12 @@ nodeTest(
       origin: "top-level" as const,
     };
     try {
-      const first = await harness(t, ["read", "edit", "write", ...EDITING_TOOL_NAMES], false, dir);
+      const first = await harness(
+        t,
+        ["read", "edit", "write", ...EDITING_TOOL_NAMES],
+        false,
+        workspace,
+      );
       first.sources.set("edit", wrappedSource);
       first.sources.set("write", wrappedSource);
       const firstRunner = first.session.extensionRunner;
@@ -1415,7 +1417,12 @@ nodeTest(
       });
       assert.equal(manifestReads, 1);
 
-      const second = await harness(t, ["read", "edit", "write", ...EDITING_TOOL_NAMES], false, dir);
+      const second = await harness(
+        t,
+        ["read", "edit", "write", ...EDITING_TOOL_NAMES],
+        false,
+        workspace,
+      );
       second.sources.set("edit", wrappedSource);
       second.sources.set("write", wrappedSource);
       await second.session.extensionRunner.emit({ type: "session_start", reason: "new" });

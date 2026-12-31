@@ -143,7 +143,7 @@ function sse(reply: Reply, sequence: number): Response {
 }
 
 async function fixture(t: TestContext, api: Api) {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-transport-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-transport-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const network = t.mock.method(globalThis, "fetch", async () => {
     throw new Error("Unexpected network request");

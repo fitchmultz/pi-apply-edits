@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, mkdtempDisposable, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +10,27 @@ import type {
   ReadonlyApplyEditsBatchDetails,
   ReadonlyApplyEditsDetails,
 } from "../src/editing/contracts.ts";
+
+import { lstatIfExists } from "../src/fs/observation.ts";
+
+export async function inCanonicalTemporaryDirectory(
+  run: (directory: string) => Promise<void>,
+): Promise<void> {
+  await using directory = await mkdtempDisposable(join(await realpath(tmpdir()), "pi-entry-test-"));
+  await run(directory.path);
+}
+
+export async function caseInsensitiveDirectory(directory: string): Promise<boolean> {
+  const probe = join(directory, "CaseProbe.tmp");
+  await writeFile(probe, "");
+  try {
+    const entry = await lstatIfExists(probe);
+    assert(entry);
+    return entry.ino === (await lstatIfExists(join(directory, "caseprobe.tmp")))?.ino;
+  } finally {
+    await unlink(probe);
+  }
+}
 
 export const execFile = promisify(execFileCallback);
 

@@ -33,7 +33,7 @@ function validateEdits(edits: readonly ReadonlyTargetedEdit[]): void {
   }
   for (const [index, edit] of edits.entries()) {
     const raw: unknown = edit;
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    if (!isRecord(raw)) {
       throw new Error(`edits[${index}] must be an object`);
     }
     validateEdit(edit, index);
@@ -65,7 +65,7 @@ function validatePatch(input: Extract<MutationInput, { readonly kind: "patch" }>
 }
 function validateMutation(input: MutationInput): void {
   const raw: unknown = input;
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+  if (!isRecord(raw)) {
     throw new Error("File mutation input must be an object");
   }
   validatePath(input.path);

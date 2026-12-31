@@ -11,7 +11,7 @@ const REPO_ROOT = resolve(import.meta.dirname, "..");
 nodeTest(
   "built Node entries share queue state and one diff worker while staying lazy at startup",
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-built-graph-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-built-graph-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const oldText = Array.from({ length: 1300 }, (_, index) => `before ${index}\n`).join("");
     await writeFile(join(cwd, "big.txt"), oldText);

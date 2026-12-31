@@ -18,7 +18,13 @@ import {
   linuxAddon,
   tryAndroidMove,
 } from "./linux-fs.ts";
-import { lstatIfExists, sameIdentity, sameSnapshotStats, volumeCacheKey } from "./observation.ts";
+import {
+  ignoreCloseRejection,
+  lstatIfExists,
+  sameIdentity,
+  sameSnapshotStats,
+  volumeCacheKey,
+} from "./observation.ts";
 import { notifyUnsupportedFilesystem } from "./support.ts";
 
 type SupportedReplacement = Exclude<ReplacementSupport, { readonly supported: false }>;
@@ -571,10 +577,7 @@ export async function clonePrivateFile(
     );
     return created;
   } finally {
-    await handle.close().catch(() => {
-      // Nothing is written through this pinning descriptor; closing it must not replace the
-      // copy outcome, including a substitution that cleanup has to preserve.
-    });
+    await ignoreCloseRejection(handle.close());
   }
 }
 

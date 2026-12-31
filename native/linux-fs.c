@@ -126,13 +126,7 @@ cleanup:
 }
 
 // Node-API defines node_api_module_get_api_version_v1 without a prior prototype.
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wmissing-prototypes"
-#elif defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmissing-prototypes"
-#endif
+NAPI_MODULE_EXPORT int32_t NODE_API_MODULE_GET_API_VERSION(void);
 NAPI_MODULE_INIT() {
     napi_value digest = nullptr;
     if (napi_create_string_utf8(env, PI_APPLY_EDITS_SOURCE_DIGEST, NAPI_AUTO_LENGTH, &digest) !=
@@ -154,8 +148,3 @@ failed:
     napi_throw_error(env, nullptr, "Could not initialize Linux filesystem addon");
     return nullptr;
 }
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#elif defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif

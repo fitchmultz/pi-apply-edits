@@ -1,5 +1,5 @@
 import { throwIfAborted } from "./errors.ts";
-import { hasNativeAddonShape, loadNativeAddon, nativeSystemError } from "./native-addon.ts";
+import { hasNativeAddonDigest, loadNativeAddon, nativeSystemError } from "./native-addon.ts";
 
 interface MacosAddon {
   readonly sourceDigest: string;
@@ -24,10 +24,18 @@ export function macosAddon(): MacosAddon {
   return addon;
 }
 
-const MACOS_ADDON_METHODS = ["copyAcl", "inheritAcl", "linkEntry", "copyFile"] as const;
-
 function isMacosAddon(value: unknown): value is MacosAddon {
-  return hasNativeAddonShape(value, MACOS_ADDON_METHODS);
+  return (
+    hasNativeAddonDigest(value) &&
+    "copyAcl" in value &&
+    typeof value.copyAcl === "function" &&
+    "inheritAcl" in value &&
+    typeof value.inheritAcl === "function" &&
+    "linkEntry" in value &&
+    typeof value.linkEntry === "function" &&
+    "copyFile" in value &&
+    typeof value.copyFile === "function"
+  );
 }
 
 export const macosSystemError = nativeSystemError;
