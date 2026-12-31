@@ -148,6 +148,20 @@ nodeTest("suppression policy identifies directive lines within actual block comm
   ]);
 });
 
+nodeTest("suppression policy rejects U+FEFF before expected errors in negative type tests", () => {
+  const path = "test/probe.test-d.ts";
+  const description = "@ts-expect-error: value must be a literal";
+  const message = "Compiler suppressions preceded by U+FEFF are forbidden";
+  assert.deepEqual(checkSuppressions(path, `// \ufeff${description}\nconst value: 1 = 2;`), [
+    { path, line: 1, message },
+  ]);
+  assert.deepEqual(checkSuppressions(path, `/*\n * \ufeff${description} */\nconst value: 1 = 2;`), [
+    { path, line: 2, message },
+  ]);
+  const source = `// Documents \ufeff${description}\nconst fixture = ${JSON.stringify(`// \ufeff${description}`)};`;
+  assert.deepEqual(checkSuppressions(path, source), []);
+});
+
 nodeTest(
   "every maintained language needs project-wide checking and new source fails closed",
   () => {

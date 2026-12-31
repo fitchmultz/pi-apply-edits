@@ -1,20 +1,22 @@
 # Development
 
-Use Node `>=24.22.3 <25 || >=26.13.1`, Git, and the npm version in `package.json`. CI qualifies Node 26.
+Use Git, the npm version in `package.json`, and Node 26.15.1 or later for full verification. CI qualifies Node 26; see the [runtime requirements](reference.md#requirements) for consumer support.
 
 ## Install and verify
 
 ```sh
-npm ci
+npm ci --ignore-scripts
 PI_OFFLINE=1 npm run check:compat
 ```
 
-`npm ci` installs the published `@fitchmultz/pi-change-working-dir` companion under the `pi-change-working-dir` alias alongside pinned `@earendil-works/pi-coding-agent`, `@earendil-works/pi-durable`, and `@earendil-works/pi-roam` dev dependencies.
+The install skips the `prepare` lifecycle build because the verification command builds explicitly. For standalone commands that need `dist/`, run `npm run build` first.
 
-`npm run check:compat` runs both phases of `scripts/check.ts`:
+`npm run check:compat` combines both phases of `scripts/check.ts` with one explicit build:
 
-- `npm run check:static` checks native C formatting, banned C APIs, and prebuild exports/ELF constraints (`readelf`/`llvm-readelf` for Linux/Android and `nm` on macOS), then runs `policy:check`, `check:size` (`scripts/check-size.sh`), `build`, `check:waivers` (`node scripts/check-waivers.mjs --probe`), `lint`, `format:check`, `quality:probes`, and `pack:check` (`npm pack --dry-run`) once.
-- `npm run check:runtime` runs native C23 checks on macOS and Linux (standalone headers, `-Wvla`, Clang Static Analyzer, fatal ASan/UBSan, forced compatibility fallback, `-O2 -DNDEBUG` release fixtures, and Clang TSan), then executes gates in order: `build`, `typecheck`, `check:roam` (required in CI; locally skips only the CLI check and its CLI subtest on Node `< 26.15.1`), and finally the runtime test suites (`test/*.test.ts` excluding `quality*.test.ts`, ordered largest-first and run concurrently). Run `PI_OFFLINE=1 npm run check:compat` on Node `>=26.15.1` for full Roam CLI validation.
+- `npm run check:static` checks native sources and prebuilds, repository policy, file sizes, waivers, type-aware lint, formatting, and quality probes. `pack:check` lists package contents with `npm pack --dry-run`.
+- `npm run check:runtime` runs C23 checks on macOS and Linux, type-checks the host programs through the build and `typecheck`, runs `check:roam`, and runs the non-quality test files concurrently. Those tests include the packed runtime and strict root declaration checks. On older supported Node versions, a local run skips the Roam CLI check and its CLI subtest; CI requires them.
+
+CI also runs the [strict external consumer](quality-qualification.md#declaration-qualification) against every typed export. To reproduce with a checkout of the same Fitch Pi revision and its local SDK set (`scripts/pack-packages.mjs --include-roam --out .artifacts/sdk` in that checkout), run `node scripts/check-packed.ts <fork> <fork>/.artifacts/sdk/manifest.json <package.tgz>`. This check installs the tarball and real peers in a temporary project and needs registry access.
 
 Use `npm run lint:agent`, `npm run lint:fix`, `npm run format`, and `npm run check:roam` (`pi-roam plugin check .`) during iteration.
 
@@ -22,26 +24,26 @@ Use `npm run lint:agent`, `npm run lint:fix`, `npm run format`, and `npm run che
 
 `npm run build` (`node scripts/build.mjs`) cleans `dist/` and emits one shared Node graph, two isolated platform-neutral entries, and TypeScript declarations:
 
-1. **Node graph (`dist/index.js`, `dist/extensions/apply-edits.js`, `dist/diff-worker.js`, and shared `dist/chunk-*.js`)**: Node ESM (`target: "node24"`, `splitting: true`, `packages: "external"`) with named entries for the root `.` package export, the Pi coding-agent extension, and the diff worker. Both entries import the same shared chunks, so mutation queue and adapter state is one module instance and the diff runner resolves `./diff-worker.js` from the shared chunk to `dist/diff-worker.js`.
+1. **Node graph (`dist/index.js`, `dist/extensions/apply-edits.js`, `dist/diff-worker.js`, and shared `dist/chunk-*.js`)**: Node ESM (`target: "node24"`, `splitting: true`, `packages: "external"`) with named entries for the root `.` package export, the Pi coding-agent extension, and the diff worker. The root and extension entries share mutation queue and adapter state through the shared chunks.
 2. **`dist/durable/index.js`**: platform-neutral ESM (`platform: "neutral"`, `target: "es2024"`, external dependencies) for the `./durable` export.
 3. **`dist/roam/contract.js`**: platform-neutral ESM with the same external settings for the public `./roam/contract` export.
-4. **Type declarations**: `tsc -p tsconfig.build.json` with `rootDir: "."` emits declarations for `src/index.ts`, `src/durable/index.ts`, and `roam/contract.ts` to `dist/src/...`, `dist/src/durable/...`, and `dist/roam/...`; package `exports` `types` conditions point to those emitted paths.
+4. **Type declarations**: `tsc -p tsconfig.build.json` emits `dist/src/index.d.ts`, `dist/src/durable/index.d.ts`, and `dist/roam/contract.d.ts` for the three typed exports.
 
 `npm run prepare` (`scripts/prepare.mjs`) runs `scripts/build.mjs` directly when `esbuild` and `typescript` are present, or installs them into a disposable temporary prefix for devDependency-free Git installs.
 
 `tsconfig.json` maps `@earendil-works/pi-ai` to `pi-coding-agent/dist/core/extensions/pi-ai-extension-view.d.ts`, matching the view Pi's loader provides to extensions.
 
-`npm run policy:check` compares maintained files with the actual lint command's `--debug=files` output and validates both `tsconfig.json` and `tsconfig.build.json` effective options and import closure. Check [quality qualification](quality-qualification.md) when changing source ownership, test helpers, or tool versions. The [automatic npm release workflow](https://github.com/fitchmultz/.github/blob/main/docs/npm-releases.md) verifies the packed extension on both hosts.
+`npm run policy:check` compares maintained files with the lint command's `--debug=files` output and validates effective compiler options and import closure. See [quality qualification](quality-qualification.md) when changing source ownership, test helpers, or tool versions. The [npm release workflow](../.github/workflows/npm-release.yml) qualifies the packed extension on the official and fork hosts.
 
 ## Platform and host prerequisites
 
-- **Apple Silicon macOS:** Uses `native/darwin-arm64.node` (`clonefile(2)` with a `copyfile(3)` fallback). Rebuild with Apple Clang 21 or newer and `npm run build:macos`. Temp directories inherited from `/tmp` may need the user's primary group for permission-bit tests.
-- **Linux:** Metadata tests require GNU `cp`, `attr`, `acl`, `libcap` (`getcap`), and a C23 compiler for `test/fixtures/reject-xattr.c`. Use Clang 19+ with compiler-rt or GCC 14+ and install binutils for `readelf`.
-- **Android/Termux:** Requires `coreutils` (GNU `mv --exchange` and `--no-clobber`), `attr`, and `libacl`.
+- **Apple Silicon macOS:** `native/darwin-arm64.node` uses `clonefile(2)` with a `copyfile(3)` fallback. Rebuild with Apple Clang 21 or later, Apple Silicon Node, and `npm run build:macos`. Temp directories inherited from `/tmp` may need the user's primary group for permission-bit tests.
+- **Linux x64:** Build `native/linux-x64.node` with `npm run build:linux` on glibc 2.35 or use a matching sysroot. Metadata tests require GNU `cp`, `attr`, `acl`, `getcap`, and a C23 compiler. Install binutils for `readelf` and Clang 19 or later for static analysis and sanitizer fixtures.
+- **Android arm64:** Build `native/android-arm64.node` for Bionic API 24 with 16 KiB ELF load alignment. `npm run build:linux` uses the current host and Node headers; for a cross-build use the [Linux/Android recipe](../scripts/build-linux-addon.mjs) with the Android toolchain, matching sysroot, and target Node headers. See the [Termux runtime tools](reference.md#requirements) for local execution.
 
-For Linux x64 (glibc 2.35) and Android arm64 (Bionic API 24), run `npm run build:linux` on each target with Clang and the running Node's headers, or cross-compile with the matching sysroot and target Node headers. Use the flags and `sourceDigest()` from the [build recipe](../scripts/build-linux-addon.mjs). Commit the affected binaries together. The digest covers each platform's C source, private headers, builder, and shared `scripts/native.mjs`. Consumers do not compile addons.
+Preserve the build recipe's flags and `sourceDigest()` when cross-compiling. The digest covers the target's C source, applicable headers, builder, and shared `scripts/native.mjs`. Verify rebuilt addons on their targets and commit the affected binaries together. Neither `build` nor `check:compat` regenerates the tracked prebuilds; consumers do not need a compiler.
 
-`npm run check:static` requires clang-format 23.1.8, checks banned C APIs, and verifies tracked prebuild exports and ELF/glibc constraints. `npm run check:runtime` runs standalone header and `-Wvla` checks, analyzes the C sources with Clang Static Analyzer and Node headers, then runs fatal ASan/UBSan, forced compatibility fallback (`-DCOMPAT_C23_FORCE_FALLBACK`), `-O2 -DNDEBUG` release, and Clang TSan fixtures on macOS and Linux. `npm run check:native` combines these native checks. Set `CC` to select another supported compiler. On Termux, include the Clang runtime in `LD_LIBRARY_PATH` when running native checks.
+`npm run check:native` combines C source and prebuild checks with native fixtures. Use the CI `clang-format` version (23.1.8) and set `CC` to select a supported compiler. The macOS and Linux runtime checks exercise standalone headers, `-Wvla`, Clang Static Analyzer, fatal ASan/UBSan and TSan, forced compatibility fallback, and `-O2 -DNDEBUG` release fixtures. Android ELF inspection is not a substitute for a Termux run.
 
 ```sh
 npm run check:native
@@ -52,9 +54,9 @@ npm run check:roam
 node --test test/macos-acl.test.ts test/linux-fs.test.ts test/native-metadata.test.ts
 ```
 
-`npm run check:workflows` (`bash scripts/check-workflows.sh`) requires actionlint, ShellCheck, `yq`, and `jq`. It runs `shellcheck -x` on `scripts/check-workflows.sh` and `scripts/check-size.sh`, checks `concurrency.queue: max` in `npm-version.yml` before ignoring actionlint's unsupported-key diagnostic (`rhysd/actionlint#657`) for that file alone, runs strict actionlint on every other `.yml` and `.yaml` workflow, and enforces 40-character lowercase hex commit SHA pinning for every third-party `uses:` entry. The `fitchmultz/.github/.github/workflows/*@main` waiver in `.fitchhub/standards-record.json` applies only to job-level reusable workflow calls.
+`npm run check:workflows` requires actionlint, ShellCheck, `yq`, and `jq`. Update the shared automation pin across the compatibility, release, and version workflows together. See [workflow policy](quality-qualification.md#workflow-policy).
 
-Platform skips are not platform qualification. The `@earendil-works/pi-coding-agent`, `@earendil-works/pi-durable`, and `@earendil-works/pi-roam` dev dependencies set the local development versions and the declared official target in CI. CI also tests the latest official release and `fitchmultz/pi`. See the [host requirements](reference.md#requirements) for the supported runtime floor.
+The pinned `@earendil-works/pi-coding-agent` dev dependency selects the declared official Pi target in CI. CI also tests the latest official release and `fitchmultz/pi`.
 
 ## A/B evaluation harness
 
@@ -74,4 +76,4 @@ Run with `--help` for model, repeat, timeout, and gate flags. The default suite 
 
 ## Standards record and waivers
 
-[`.fitchhub/standards-record.json`](../.fitchhub/standards-record.json) pins the adopted FitchHub standards, standing waivers, and `sizeOverrides`. `npm run check:waivers` (`node scripts/check-waivers.mjs --probe`) validates the schema, checks waiver expiry dates and tracked scopes, and probes active `removalCommand` checks so resolved waivers fail CI instead of lingering. Run `npm run build` first when invoking the waiver check directly in a fresh checkout: the TypeScript probe checks tests that import the built package exports. See [`quality-qualification.md`](quality-qualification.md) for the repository's verification architecture.
+[`.fitchhub/standards-record.json`](../.fitchhub/standards-record.json) pins the adopted FitchHub standards and records any standing waivers or size overrides. `npm run check:waivers` validates the record against the pinned format, checks expiry and tracked scopes, and runs any recorded removal probes.

@@ -1182,7 +1182,7 @@ for (const fixture of [
   },
 ]) {
   nodeTest(`patch recovery: ${fixture.name}`, async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-recovery-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-patch-recovery-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const path = join(cwd, "file.txt");
     await writeFile(path, fixture.original);
@@ -1250,7 +1250,7 @@ for (const fixture of [
   },
 ]) {
   nodeTest(`patch applies: ${fixture.name}`, async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-apply-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-patch-apply-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const path = join(cwd, "file.txt");
     await writeFile(path, fixture.original);
@@ -1265,7 +1265,7 @@ for (const fixture of [
 nodeTest(
   "a refused addition-only numeric hunk leaves its target untouched while valid sibling files apply",
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-recovery-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-patch-recovery-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const path = join(cwd, "file.txt");
     await writeFile(path, "section\nold\n");
@@ -1521,7 +1521,7 @@ for (const fixture of [
   },
 ]) {
   nodeTest(`suggested @@ anchor ${fixture.name}`, async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-anchor-replay-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-patch-anchor-replay-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const path = join(cwd, "file.txt");
     await writeFile(path, fixture.original);
@@ -1559,7 +1559,7 @@ for (const fixture of [
 nodeTest(
   "suggested @@ anchors skip bare delimiters and numeric headers and stack after existing anchors",
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-anchor-hints-")));
+    const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-patch-anchor-hints-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const path = join(cwd, "file.ts");
 
@@ -1622,7 +1622,7 @@ nodeTest(
 );
 
 nodeTest("below-match ambiguity context starts after the full multi-line match", async (t) => {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-patch-below-multiline-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-patch-below-multiline-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const path = join(cwd, "file.txt");
 

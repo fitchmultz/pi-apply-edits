@@ -7,6 +7,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  mkdtempDisposable,
   readFile,
   readdir,
   realpath,
@@ -609,7 +610,8 @@ nodeTest(
 );
 
 nodeTest("A/B CLI rejects an unwritable output directory before invoking Pi", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-eval-out-"));
+  await using temporary = await mkdtempDisposable(join(tmpdir(), "pi-eval-out-"));
+  const root = temporary.path;
   const out = join(root, "out");
   await mkdir(out);
   await chmod(out, 0o555);
@@ -637,7 +639,6 @@ nodeTest("A/B CLI rejects an unwritable output directory before invoking Pi", as
     );
   } finally {
     await chmod(out, 0o755);
-    await rm(root, { recursive: true, force: true });
   }
   assert.ok(isRecord(failure));
   assert.equal(failure["code"], 1);

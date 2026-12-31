@@ -33,7 +33,7 @@ function resetQueues(): void {
 
 nodeTest("an atomic host reserves both spellings of a prospective create", async (t) => {
   resetQueues();
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-atomic-create-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-atomic-create-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   await symlink(".", join(cwd, "alias"), "dir");
   const target = join(cwd, "file");
@@ -48,7 +48,7 @@ nodeTest("an atomic host reserves both spellings of a prospective create", async
 
 nodeTest("two link entries sharing a target reserve one physical queue", async (t) => {
   resetQueues();
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-link-queue-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-link-queue-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const target = join(cwd, "target");
   await writeFile(target, "unchanged");
@@ -73,7 +73,7 @@ for (const first of ["batch", "native edit"]) {
     { timeout: 5000 },
     async (t) => {
       resetQueues();
-      const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-atomic-queue-")));
+      const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-atomic-queue-"));
       t.after(() => rm(cwd, { recursive: true, force: true }));
       const plain = join(cwd, "A B.txt");
       const wide = join(cwd, "A\u3000B.txt");

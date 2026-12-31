@@ -12,7 +12,7 @@ import {
   prospectiveTarget,
   relativePath,
 } from "../native-path.ts";
-import { required } from "./contracts.ts";
+import { required, sameKeySet } from "./contracts.ts";
 import { foldName } from "./text.ts";
 
 export interface MutationQueueAdapter {
@@ -144,37 +144,32 @@ async function probeMountRootEntries(
   directory: string,
   device: bigint,
 ): Promise<boolean | undefined> {
-  const dir = await opendir(directory);
-  try {
-    for (let entry = await dir.read(); entry !== null; entry = await dir.read()) {
-      if (flipComponentCase(entry.name) === entry.name) {
-        continue;
-      }
-      const stats = await lstat(join(directory, entry.name), { bigint: true }).catch(
-        (error: unknown) => {
-          if (isMissingPathError(error)) {
-            return;
-          }
-          throw error;
-        },
-      );
-      if (
-        stats === undefined ||
-        stats.isSymbolicLink() ||
-        stats.dev !== device ||
-        (!stats.isDirectory() && stats.nlink > 1n)
-      ) {
-        continue;
-      }
-      const probed = await probeFlippedCase(directory, entry.name, stats);
-      if (probed !== undefined) {
-        return probed;
-      }
+  for await (const entry of await opendir(directory)) {
+    if (flipComponentCase(entry.name) === entry.name) {
+      continue;
     }
-    return;
-  } finally {
-    await dir.close();
+    const stats = await lstat(join(directory, entry.name), { bigint: true }).catch(
+      (error: unknown) => {
+        if (isMissingPathError(error)) {
+          return;
+        }
+        throw error;
+      },
+    );
+    if (
+      stats === undefined ||
+      stats.isSymbolicLink() ||
+      stats.dev !== device ||
+      (!stats.isDirectory() && stats.nlink > 1n)
+    ) {
+      continue;
+    }
+    const probed = await probeFlippedCase(directory, entry.name, stats);
+    if (probed !== undefined) {
+      return probed;
+    }
   }
+  return;
 }
 async function probeCaseInsensitivity(existing: {
   readonly path: string;
@@ -464,22 +459,6 @@ function reserve<K, T>(
     pending.set(key, settled);
   }
   return run;
-}
-
-function compareStrings(left: string, right: string): number {
-  if (left < right) {
-    return -1;
-  }
-  return left > right ? 1 : 0;
-}
-
-function sameKeySet(left: readonly string[], right: readonly string[]): boolean {
-  const orderedLeft = [...new Set(left)].sort(compareStrings);
-  const orderedRight = [...new Set(right)].sort(compareStrings);
-  return (
-    orderedLeft.length === orderedRight.length &&
-    orderedLeft.every((item, index) => item === orderedRight[index])
-  );
 }
 
 function planFromTargets(targets: readonly QueueTarget[], queueKeys?: readonly string[]): LockPlan {

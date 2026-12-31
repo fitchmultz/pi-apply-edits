@@ -272,6 +272,12 @@ export interface ExecutionOptions {
   /** Recovery advice when two entries name one file; defaults to combining entries. */
   readonly duplicateTargetHint?: string | undefined;
 }
+/** Lock plans cover the same paths regardless of input order and aliases. */
+export function sameKeySet(left: readonly string[], right: readonly string[]): boolean {
+  const a = new Set(left);
+  const b = new Set(right);
+  return a.size === b.size && a.isSubsetOf(b);
+}
 export function required<T>(value: T | undefined): T {
   if (value === undefined) {
     throw new Error("Internal editing invariant");

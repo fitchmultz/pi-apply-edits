@@ -10,7 +10,7 @@ import {
   stripTrailingSeparators,
 } from "./path-keys.ts";
 import {
-  createAbortError,
+  waitForPromiseOrAbort,
   throwIfEnvAborted,
   type EnvContext,
   type EnvExecutionEnv,
@@ -356,44 +356,16 @@ function foldStateFor(cache: Map<string, boolean>): FoldProbeState {
   return state;
 }
 
-function waitForPromiseOrAbort<T>(
-  promise: Promise<T>,
-  signal: AbortSignal | undefined,
-): Promise<T> {
-  if (signal === undefined) {
-    return promise;
-  }
-  if (signal.aborted) {
-    return Promise.reject(
-      createAbortError(signal, "Operation aborted while probing filesystem case sensitivity"),
-    );
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(
-        createAbortError(signal, "Operation aborted while probing filesystem case sensitivity"),
-      );
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    void promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
 async function awaitPendingFold(
   pending: PendingFoldProbe,
   signal: AbortSignal | undefined,
 ): Promise<{ readonly ok: true; readonly value: boolean } | { readonly ok: false }> {
   try {
-    const value = await waitForPromiseOrAbort(pending.promise, signal);
+    const value = await waitForPromiseOrAbort(
+      pending.promise,
+      signal,
+      "Operation aborted while probing filesystem case sensitivity",
+    );
     return value === undefined ? { ok: false } : { ok: true, value };
   } catch {
     throwIfEnvAborted(signal);

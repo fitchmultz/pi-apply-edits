@@ -19,14 +19,14 @@ jobs:
     permissions:
       contents: write
     if: vars.NPM_RELEASE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.repository_owner == 'fitchmultz'
-    uses: fitchmultz/.github/.github/workflows/npm-release-plan.yml@main
+    uses: fitchmultz/.github/.github/workflows/npm-release-plan.yml@63f87eb29a342d2751a7579a45035077687bc426
 
   prepare:
     needs: plan
     if: needs.plan.outputs.release == 'true'
     permissions:
       contents: write
-    uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@main
+    uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@63f87eb29a342d2751a7579a45035077687bc426
     with:
       automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
@@ -41,7 +41,7 @@ jobs:
       actions: read
       contents: read
       pull-requests: read
-    uses: fitchmultz/.github/.github/workflows/npm-release-coverage.yml@main
+    uses: fitchmultz/.github/.github/workflows/npm-release-coverage.yml@63f87eb29a342d2751a7579a45035077687bc426
     with:
       automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
@@ -84,6 +84,32 @@ jobs:
           node-version: '26'
           check-latest: true
           package-manager-cache: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          path: extension
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fitchmultz/pi
+          ref: ${{ needs.plan.outputs.fork-ref }}
+          path: fork
+          persist-credentials: false
+      - name: Cache the local SDK separately from the public coding host
+        id: sdk-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fork/.artifacts/sdk
+          key: packed-sdk-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.fork-ref }}
+      - name: Build the local SDK including Roam
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        working-directory: fork
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm --prefix packages/ai run generate-models:snapshot
+          node scripts/pack-packages.mjs --offline-model-data --include-roam --out .artifacts/sdk
+          git diff --exit-code
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-candidate-${{ needs.plan.outputs.source }}
@@ -92,6 +118,8 @@ jobs:
         with:
           name: npm-fork-host-${{ needs.plan.outputs.source }}
           path: ${{ runner.temp }}/fork-package
+      - name: Check every retained declaration against the installed SDK
+        run: node extension/scripts/check-packed.ts fork fork/.artifacts/sdk/manifest.json "$RUNNER_TEMP"/npm-candidate/*.tgz
       - name: Check shipped native addons and bind qualification to the retained candidate
         env:
           SOURCE_REF: ${{ needs.plan.outputs.source }}
@@ -122,7 +150,7 @@ jobs:
       actions: read
       contents: write
       id-token: write
-    uses: fitchmultz/.github/.github/workflows/npm-release-qualified.yml@main
+    uses: fitchmultz/.github/.github/workflows/npm-release-qualified.yml@63f87eb29a342d2751a7579a45035077687bc426
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:

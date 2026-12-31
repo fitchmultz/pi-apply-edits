@@ -287,7 +287,7 @@ export interface ApplyEditsWorld {
 }
 
 export async function createApplyEditsWorld(t: nodeTest.TestContext): Promise<ApplyEditsWorld> {
-  const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-roam-world-")));
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-roam-world-"));
   const state: { server: KindServer<typeof ApplyEditsToolsKind> | undefined } = {
     server: undefined,
   };
@@ -515,7 +515,7 @@ function isCompiledCardsModule(value: unknown): value is CompiledCardsModule {
 export async function loadCompiledCardsModule(
   t: nodeTest.TestContext,
 ): Promise<CompiledCardsModule> {
-  const scratch = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-cards-test-")));
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-cards-test-"));
   t.after(() => rm(scratch, { recursive: true, force: true }));
 
   const externalMap = new Map<string, string>([

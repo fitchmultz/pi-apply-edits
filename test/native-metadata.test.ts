@@ -1048,7 +1048,7 @@ nodeTest(
             );
             assert.equal(await readFile(path, "utf8"), "before\n");
           },
-          { native: false },
+          { native: false, coldStart: true },
         );
       } finally {
         if (prefix !== undefined) {

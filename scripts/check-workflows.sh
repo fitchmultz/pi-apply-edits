@@ -7,11 +7,14 @@ shellcheck_bin="$(command -v shellcheck)"
 command -v jq >/dev/null
 
 version=.github/workflows/npm-version.yml
-yq -e '.concurrency.queue == "max"' "$version" >/dev/null
-# Approved narrow path-scoped exception (rhysd/actionlint#657): actionlint does
-# not yet recognize concurrency.queue: max, verified via yq above for this file only.
+if ! yq -e '.concurrency | (.queue == "max") and ((.["cancel-in-progress"] // false) == false)' "$version" >/dev/null; then
+  printf '%s: expected concurrency.queue: max without cancel-in-progress\n' "$version" >&2
+  exit 1
+fi
+# Remove this file-specific exception once actionlint handles concurrency.queue (rhysd/actionlint#657).
 actionlint -shellcheck "$shellcheck_bin" \
-  -ignore 'unexpected key "queue" for "concurrency" section' "$version"
+  -ignore '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$' \
+  "$version"
 
 shopt -s nullglob dotglob
 all_workflows=(.github/workflows/*.{yml,yaml})
@@ -33,11 +36,10 @@ yaml_to_json() {
   fi
 }
 
-# Enforce 40-char lowercase hex commit SHA pinning for all third-party actions
-# and @sha256 digest pinning for container/service images via parsed YAML AST.
-# Local workflows (./.github/workflows/...) are permitted. Waiver
-# W-CI-FIRST-PARTY-MAIN allows @main only for first-party reusable workflow jobs.
+# External actions and reusable workflows require full commit SHAs, and
+# container and service images require digests. Relative workflows use the caller commit.
 bad=0
+automation_ref=''
 for file in "${all_workflows[@]}"; do
   json="$(yaml_to_json "$file")"
   uses_list="$(jq -r '
@@ -52,9 +54,15 @@ for file in "${all_workflows[@]}"; do
       continue
     fi
     if [[ $val =~ ^[^[:space:]@]+@[0-9a-f]{40}$ ]]; then
-      continue
-    fi
-    if [[ $kind == job && $val =~ ^fitchmultz/\.github/\.github/workflows/[^/@[:space:]]+\.ya?ml@main$ ]]; then
+      if [[ $kind == job && $val =~ ^fitchmultz/\.github/\.github/workflows/(npm-release-[^/@]+|resolve-hosts)\.ya?ml@ ]]; then
+        ref="${val##*@}"
+        if [[ -z $automation_ref ]]; then
+          automation_ref="$ref"
+        elif [[ $ref != "$automation_ref" ]]; then
+          printf '%s: inconsistent automation pin: %s (expected @%s)\n' "$file" "$val" "$automation_ref" >&2
+          bad=1
+        fi
+      fi
       continue
     fi
     printf '%s: unpinned uses: %s (expected 40-char lowercase hex commit SHA)\n' "$file" "$val" >&2

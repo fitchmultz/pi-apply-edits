@@ -6,16 +6,12 @@ export function loadNativeAddon(moduleUrl: string): unknown {
   return createRequire(moduleUrl)(nativeAddonSpecifier(moduleUrl));
 }
 
-export function hasNativeAddonShape(value: unknown, methods: readonly string[]): boolean {
+export function hasNativeAddonDigest(value: unknown): value is { readonly sourceDigest: string } {
   return (
     typeof value === "object" &&
     value !== null &&
     "sourceDigest" in value &&
-    typeof value.sourceDigest === "string" &&
-    methods.every(
-      (name) =>
-        name in value && typeof (value as Readonly<Record<string, unknown>>)[name] === "function",
-    )
+    typeof value.sourceDigest === "string"
   );
 }
 

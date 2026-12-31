@@ -28,6 +28,8 @@ import { isRecord } from "../src/editing/contracts.ts";
 import { maySupportExistingFileReplacement } from "../src/fs/support.ts";
 import { createEditingTools, EDITING_TOOL_NAMES, type WriteFilesParameters } from "../src/tools.ts";
 
+import { sessionWorkspace } from "./extension-harness.ts";
+
 async function offlineRuntime(root: string): Promise<ModelRuntime> {
   const runtime = await ModelRuntime.create({
     authPath: join(root, "auth.json"),
@@ -162,8 +164,7 @@ for (const [scenario, factories] of [
   ],
 ] as const) {
   nodeTest(`writer selection: ${scenario}`, async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-peer-")));
-    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const { root: cwd, cleanup } = await sessionWorkspace(t, "pi-edit-peer-");
     const runtime = await offlineRuntime(cwd);
     const model = runtime.getModel("offline-test", "scripted");
     assert(model);
@@ -192,7 +193,7 @@ for (const [scenario, factories] of [
       resourceLoader: loader,
       sessionManager: SessionManager.inMemory(cwd),
     });
-    t.after(() => session.dispose());
+    cleanup.defer(() => session.dispose());
     const initial = session.getActiveToolNames();
     assert(
       initial.includes("edit") && initial.includes("write") && initial.includes("apply_patch"),
@@ -219,8 +220,7 @@ for (const [scenario, factories] of [
 nodeTest(
   "Gemini 4 receives replace_text-first guidance across model switches without changing active tools",
   async (t) => {
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-model-switch-")));
-    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const { root: cwd, cleanup } = await sessionWorkspace(t, "pi-edit-model-switch-");
     const runtime = await offlineRuntime(cwd);
     const openai = runtime.getModel("offline-test", "gpt-6.1-terra");
     const gemini = runtime.getModel("offline-test", "gemini-4-neon");
@@ -248,7 +248,7 @@ nodeTest(
       tools,
       sessionManager: SessionManager.inMemory(cwd),
     });
-    t.after(() => session.dispose());
+    cleanup.defer(() => session.dispose());
 
     const prompts: string[] = [];
     session.subscribe((event) => {
@@ -320,7 +320,7 @@ nodeTest(
   "native codemode scripts read full receipts and output selected fields",
   { timeout: 30_000 },
   async (t) => {
-    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-codemode-")));
+    const { root, cleanup } = await sessionWorkspace(t, "pi-edit-codemode-");
     const cwd = join(root, "project");
     await mkdir(cwd);
     await writeFile(join(cwd, "other.txt"), "other\n");
@@ -358,10 +358,7 @@ nodeTest(
       sessionManager: manager,
       settingsManager: settings,
     });
-    t.after(async () => {
-      session.dispose();
-      await rm(root, { recursive: true, force: true });
-    });
+    cleanup.defer(() => session.dispose());
     await session.bindExtensions({ mode: "print" });
     const code = String.raw`
 const content = "line\n".repeat(3000) + "NESTED-TAIL\n";
@@ -546,7 +543,7 @@ nodeTest(
   "macOS edit calls in one Pi agent run preserve source and inherited ACLs",
   { skip: process.platform !== "darwin", timeout: 30_000 },
   async (t) => {
-    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-edit-runtime-acl-")));
+    const { root, cleanup } = await sessionWorkspace(t, "pi-edit-runtime-acl-");
     execFileSync("/bin/chmod", ["+a", "user:_www allow read,file_inherit", root]);
     const runtime = await offlineRuntime(root);
     const model = runtime.getModel("offline-test", "scripted");
@@ -577,10 +574,7 @@ nodeTest(
       sessionManager: SessionManager.inMemory(root),
       settingsManager: settings,
     });
-    t.after(async () => {
-      session.dispose();
-      await rm(root, { recursive: true, force: true });
-    });
+    cleanup.defer(() => session.dispose());
     await session.bindExtensions({ mode: "print" });
     await writeFile(join(root, "edited.txt"), "before\n");
     const edits = [{ oldText: "before", newText: "after" }];
@@ -1291,7 +1285,7 @@ nodeTest(
   "active change_dir directory governs summaries, diffs, tilde expansion, and direct execute calls",
   { timeout: 30_000 },
   async (t) => {
-    const root = await realpath(await mkdtemp(join(tmpdir(), "pi-apply-edits-cwd-")));
+    const root = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-cwd-"));
     const workspace = join(root, "workspace");
     const pkgA = join(workspace, "packages", "pkg-a");
     const outside = join(root, "outside");

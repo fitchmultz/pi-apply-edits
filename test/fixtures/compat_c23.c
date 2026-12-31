@@ -38,7 +38,13 @@ int main(void) {
 
     constexpr size_t alignment = 64u;
     constexpr size_t allocation = 128u;
+#if defined(__BIONIC__) && __ANDROID_API__ < 28
+    // Bionic exposes aligned_alloc starting at API 28. The API 24 fallback calls free.
+    void *aligned = nullptr;
+    CHECK(posix_memalign(&aligned, alignment, allocation) == 0);
+#else
     void *aligned = aligned_alloc(alignment, allocation);
+#endif
     CHECK(aligned != nullptr);
     compat_c23_free_aligned(aligned, alignment, allocation);
     compat_c23_free_aligned(nullptr, alignment, allocation);

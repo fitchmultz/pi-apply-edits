@@ -3,7 +3,7 @@ import { lstat, open, stat, type FileHandle } from "node:fs/promises";
 import { FILE_IO_CONCURRENCY, type DeferParentSync, type FileState } from "./contracts.ts";
 import { errorMessage, isCode, isMissingPathError } from "./errors.ts";
 
-function optionalOpenFlag(flag: number | undefined): number {
+export function optionalOpenFlag(flag: number | undefined): number {
   return flag ?? 0;
 }
 
@@ -12,6 +12,15 @@ const DIRECTORY_OPEN_FLAGS =
   optionalOpenFlag(constants.O_DIRECTORY) |
   optionalOpenFlag(constants.O_NONBLOCK);
 const FILE_TYPE_MASK = BigInt(constants.S_IFMT);
+
+/** Ignore a secondary close rejection without catching throws from the invocation. */
+export function ignoreCloseRejection(
+  closing: Promise<void> | undefined,
+): Promise<void> | undefined {
+  return closing?.catch(() => {
+    // Preserve the operation and cleanup outcome.
+  });
+}
 
 export async function closeHandleQuietly(handle: FileHandle): Promise<void> {
   try {

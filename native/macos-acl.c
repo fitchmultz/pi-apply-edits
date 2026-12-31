@@ -227,8 +227,7 @@ cleanup:
 }
 
 // Node-API defines node_api_module_get_api_version_v1 without a prior prototype.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wmissing-prototypes"
+NAPI_MODULE_EXPORT int32_t NODE_API_MODULE_GET_API_VERSION(void);
 NAPI_MODULE_INIT() {
     napi_value digest = nullptr;
     if (napi_create_string_utf8(env, PI_APPLY_EDITS_SOURCE_DIGEST, NAPI_AUTO_LENGTH, &digest) !=
@@ -251,5 +250,4 @@ NAPI_MODULE_INIT() {
     }
     return exports;
 }
-#pragma clang diagnostic pop
 #endif

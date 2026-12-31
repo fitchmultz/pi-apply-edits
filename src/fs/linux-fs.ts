@@ -1,7 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { constants } from "node:os";
 import { throwIfAborted } from "./errors.ts";
-import { hasNativeAddonShape, loadNativeAddon, nativeSystemError } from "./native-addon.ts";
+import { hasNativeAddonDigest, loadNativeAddon, nativeSystemError } from "./native-addon.ts";
 
 export interface LinuxAddon {
   readonly sourceDigest: string;
@@ -12,7 +12,17 @@ export interface LinuxAddon {
 }
 
 function isLinuxAddon(value: unknown): value is LinuxAddon {
-  return hasNativeAddonShape(value, ["getXattr", "listXattrs", "exchange", "noReplace"]);
+  return (
+    hasNativeAddonDigest(value) &&
+    "getXattr" in value &&
+    typeof value.getXattr === "function" &&
+    "listXattrs" in value &&
+    typeof value.listXattrs === "function" &&
+    "exchange" in value &&
+    typeof value.exchange === "function" &&
+    "noReplace" in value &&
+    typeof value.noReplace === "function"
+  );
 }
 
 export function linuxAddon(): LinuxAddon | undefined {

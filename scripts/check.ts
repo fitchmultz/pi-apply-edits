@@ -16,7 +16,6 @@ if (phase === undefined || phase === "static") {
   gates.push(
     "policy:check",
     "check:size",
-    // The waiver typechecks tests that import the built package exports.
     "build",
     "check:waivers",
     "lint",
@@ -214,7 +213,12 @@ function checkNativeSyntax(
     execFileSync(analyzer, [...cFlags, ...analyzerFlags, ...file, "-o", "/dev/null"], {
       stdio: "inherit",
     });
-    execFileSync(compiler, [...cFlags, "-Wvla", "-fsyntax-only", ...file], { stdio: "inherit" });
+    // These translation units have no variable-bound array parameters.
+    for (const mode of [[], ["-O2", "-DNDEBUG"], ["-DCOMPAT_C23_FORCE_FALLBACK"]]) {
+      execFileSync(compiler, [...cFlags, "-Werror=vla", "-fsyntax-only", ...mode, ...file], {
+        stdio: "inherit",
+      });
+    }
   }
   for (const flags of [
     ["native/compat_c23.h"],
@@ -223,7 +227,7 @@ function checkNativeSyntax(
   ]) {
     execFileSync(
       compiler,
-      [...cFlags, "-x", "c", "-fsyntax-only", "-include", ...flags, "/dev/null"],
+      [...cFlags, "-Werror=vla", "-x", "c", "-fsyntax-only", "-include", ...flags, "/dev/null"],
       {
         stdio: "inherit",
       },

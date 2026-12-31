@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import type { FileState } from "./contracts.ts";
 import { errorMessage, isCode, isMissingPathError } from "./errors.ts";
 import {
+  ignoreCloseRejection,
+  optionalOpenFlag,
   readStableFile,
   readStableRegularEntry,
   sameIdentity,
@@ -258,10 +260,6 @@ export async function assertPublishedDirectoriesCurrent(
   }
 }
 
-function optionalOpenFlag(flag: number | undefined): number {
-  return flag ?? 0;
-}
-
 export async function chmodOwnedDirectory(
   path: string,
   expected: BigIntStats | undefined,
@@ -289,9 +287,7 @@ export async function chmodOwnedDirectory(
     }
     await handle.chmod(mode);
   } catch (error) {
-    await handle.close().catch(() => {
-      // Report the identity or chmod failure rather than a secondary close error.
-    });
+    await ignoreCloseRejection(handle.close());
     throw error;
   }
   await handle.close();

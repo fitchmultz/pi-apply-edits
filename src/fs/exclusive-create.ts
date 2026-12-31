@@ -3,7 +3,12 @@ import { lstat, open } from "node:fs/promises";
 import type { ReadonlyNewFilePlan } from "./contracts.ts";
 import { unlinkIncompleteCreate, unlinkOwnedPath, type CleanupOutcome } from "./cleanup.ts";
 import { errorMessage, isCode, throwIfAborted } from "./errors.ts";
-import { readStableRegularEntry, samePublishedState, sameSnapshotStats } from "./observation.ts";
+import {
+  ignoreCloseRejection,
+  readStableRegularEntry,
+  samePublishedState,
+  sameSnapshotStats,
+} from "./observation.ts";
 import { assertNewFilePlanCurrent } from "./planning.ts";
 
 export type ExclusiveCreateOutcome =
@@ -69,9 +74,7 @@ class ExclusiveCreation {
       } catch (recoveryError) {
         failure = recoveryError;
       } finally {
-        await this.handle?.close().catch(() => {
-          // Preserve the write and identity-checked cleanup outcome.
-        });
+        await ignoreCloseRejection(this.handle?.close());
       }
       return this.failureOutcome(failure);
     }

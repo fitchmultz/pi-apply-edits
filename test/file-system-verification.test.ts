@@ -5,7 +5,6 @@ import {
   link as hardLink,
   lstat,
   mkdir,
-  mkdtemp,
   open,
   readFile,
   readdir,
@@ -17,7 +16,6 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { promisify } from "node:util";
@@ -30,10 +28,12 @@ import {
   publishNewFile,
 } from "../src/file-system.ts";
 import { FILE_IO_CONCURRENCY } from "../src/fs/contracts.ts";
+import { inCanonicalTemporaryDirectory as fixture } from "./editing-support.ts";
 import { PrivateEntryChangedError } from "../src/fs/errors.ts";
 import {
   assertPreparedFileCurrent,
   DirtyParentSyncTracker,
+  lstatIfExists,
   readStableFile,
   readStableRegularEntry,
   sameIdentity,
@@ -59,16 +59,6 @@ async function withFsMocks(t: TestContext, run: () => Promise<void>): Promise<vo
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
-  }
-}
-
-async function fixture(run: (directory: string) => Promise<void>): Promise<void> {
-  const temporary = await mkdtemp(join(tmpdir(), "pi-entry-test-"));
-  const directory = await realpath(temporary);
-  try {
-    await run(directory);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
   }
 }
 
@@ -749,7 +739,7 @@ nodeTest(
       const unrelated = join(directory, "unrelated-link");
       await symlink("missing", source);
       await symlink("missing", unrelated);
-      if (!(await lstat(alternate).catch(() => undefined))) {
+      if (!(await lstatIfExists(alternate))) {
         t.skip("requires a case-insensitive temporary directory");
         return;
       }

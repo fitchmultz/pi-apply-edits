@@ -14,7 +14,12 @@ import type {
 } from "./contracts.ts";
 import { assertCreatedDirectoryOwner, currentOwnedPath, rmdirOwnedPath } from "./cleanup.ts";
 import { errorMessage, isCode, PrivateEntryChangedError, throwIfAborted } from "./errors.ts";
-import { samePreservedMetadata, samePublishedState, syncDirectory } from "./observation.ts";
+import {
+  ignoreCloseRejection,
+  samePreservedMetadata,
+  samePublishedState,
+  syncDirectory,
+} from "./observation.ts";
 import {
   assertNewFilePlanCurrent,
   assertNewFilePublishable,
@@ -161,9 +166,7 @@ abstract class NestedStaging {
       }
       return this;
     } catch (error) {
-      await this.#handle?.close().catch(() => {
-        // Preserve preparation failure while private staging cleanup runs.
-      });
+      await ignoreCloseRejection(this.#handle?.close());
       try {
         await this.discard();
       } catch (cleanupError) {

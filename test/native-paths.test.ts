@@ -32,7 +32,7 @@ import { createEditingTools } from "../src/tools.ts";
 setDefaultMutationQueueAdapter(pi);
 
 async function fixture(t: nodeTest.TestContext) {
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-native-paths-")));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-native-paths-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   await mkdir(join(cwd, "actual", "inner"), { recursive: true });
   await symlink("actual/inner", join(cwd, "link"));
@@ -481,7 +481,7 @@ nodeTest(
   "leading ~ and ~/ expand to the home directory across apply_patch, replace_text, and write_files",
   async (t) => {
     const cwd = await fixture(t);
-    const home = await realpath(await mkdtemp(join(tmpdir(), "pi-tilde-home-")));
+    const home = await mkdtemp(join(await realpath(tmpdir()), "pi-tilde-home-"));
     const previousHome = process.env["HOME"];
     process.env["HOME"] = home;
     t.after(async () => {

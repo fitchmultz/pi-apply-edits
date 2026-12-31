@@ -6,12 +6,10 @@ import {
   chmod,
   lstat,
   mkdir,
-  mkdtemp,
   open,
   readFile,
   readdir,
   readlink,
-  realpath,
   rename,
   rm,
   stat,
@@ -19,7 +17,6 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { promisify } from "node:util";
@@ -37,7 +34,9 @@ import {
   publishPreparedNestedFiles,
   publishReplacement,
 } from "../src/file-system.ts";
+import { inCanonicalTemporaryDirectory as fixture } from "./editing-support.ts";
 import { PrivateEntryChangedError } from "../src/fs/errors.ts";
+import { lstatIfExists } from "../src/fs/observation.ts";
 import { clonePrivateFile } from "../src/fs/platform.ts";
 import { preparePrivateCopy } from "../src/fs/preparation.ts";
 
@@ -53,16 +52,6 @@ async function withFsMocks(t: TestContext, run: () => Promise<void>): Promise<vo
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
-  }
-}
-
-async function fixture(run: (directory: string) => Promise<void>): Promise<void> {
-  const temporary = await mkdtemp(join(tmpdir(), "pi-entry-test-"));
-  const directory = await realpath(temporary);
-  try {
-    await run(directory);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
   }
 }
 
@@ -546,7 +535,7 @@ nodeTest("pure respelling preserves a symbolic-link entry", async (t) => {
     const source = join(directory, "link");
     const target = join(directory, "LINK");
     await symlink("missing", source);
-    if (!(await lstat(target).catch(() => undefined))) {
+    if (!(await lstatIfExists(target))) {
       t.skip("requires a case-insensitive temporary directory");
       return;
     }
@@ -569,7 +558,7 @@ nodeTest(
       const source = join(directory, "link");
       const alternate = join(directory, "LINK");
       await symlink("missing", source);
-      if (!(await lstat(alternate).catch(() => undefined))) {
+      if (!(await lstatIfExists(alternate))) {
         t.skip("requires a case-insensitive temporary directory");
         return;
       }
@@ -659,7 +648,7 @@ nodeTest("pure respelling applies APFS sharp-S case folding", async (t) => {
     await writeFile(source, "source\n");
     const entry = await captureEntrySnapshot(source);
     assert.ok(entry);
-    const folded = await lstat(target, { bigint: true }).catch(() => undefined);
+    const folded = await lstatIfExists(target);
     if (!folded || folded.ino !== entry.stats.ino) {
       t.skip("requires a filesystem that folds sharp-S case like APFS");
       return;
@@ -680,7 +669,7 @@ nodeTest("edited move accepts a case variant of its source path", async (t) => {
     const target = join(directory, "moved.txt");
     await writeFile(canonical, "before\n");
     const canonicalStats = await lstat(canonical, { bigint: true });
-    const folded = await lstat(input, { bigint: true }).catch(() => undefined);
+    const folded = await lstatIfExists(input);
     if (!folded || folded.dev !== canonicalStats.dev || folded.ino !== canonicalStats.ino) {
       t.skip("requires a case-insensitive temporary directory");
       return;

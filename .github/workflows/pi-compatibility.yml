@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   hosts:
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@63f87eb29a342d2751a7579a45035077687bc426
     with:
       automation-ref: ${{ inputs.automation-ref }}
       official-version: ${{ inputs.official-version }}
@@ -181,12 +181,17 @@ jobs:
           name: ${{ inputs.fork-artifact }}
           path: ${{ runner.temp }}/fork-package
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.fork-artifact == ''
         with:
           repository: fitchmultz/pi
           ref: ${{ needs.hosts.outputs.fork-ref }}
           path: fork
           persist-credentials: false
+      - name: Cache the local SDK separately from the public coding host
+        id: sdk-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fork/.artifacts/sdk
+          key: packed-sdk-${{ runner.os }}-${{ runner.arch }}-${{ needs.hosts.outputs.fork-ref }}
       - name: Cache built fork package
         if: inputs.fork-artifact == ''
         id: fork-cache
@@ -214,17 +219,31 @@ jobs:
           bash automation/scripts/apt-install.sh attr acl libcap2-bin
           clang --version
       - name: Build the checked-out fork
+        if: steps.sdk-cache.outputs.cache-hit != 'true' || (inputs.fork-artifact == '' && steps.fork-cache.outputs.cache-hit != 'true')
+        working-directory: fork
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm --prefix packages/ai run generate-models:snapshot
+          git diff --exit-code
+          npm run build:offline
+          git diff --exit-code
+      - name: Pack the coding host
         if: inputs.fork-artifact == '' && steps.fork-cache.outputs.cache-hit != 'true'
         working-directory: fork
         env:
           FORK_REF: ${{ needs.hosts.outputs.fork-ref }}
         run: |
           set -euo pipefail
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run hydrate:model-data
-          git diff --exit-code
-          npm run build:offline
           node ../automation/scripts/pack-fork.mjs . "$RUNNER_TEMP/fork-package" "$FORK_REF"
+          git diff --exit-code
+      - name: Pack the local SDK including Roam
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        working-directory: fork
+        run: |
+          set -euo pipefail
+          npm run build -w apps/roam
+          node scripts/pack-packages.mjs --skip-build --include-roam --out .artifacts/sdk
           git diff --exit-code
       - name: Qualify fork and Git consumer
         env:
@@ -236,6 +255,8 @@ jobs:
           GITHUB_STEP_SUMMARY='' node automation/scripts/qualify.mjs --repo pi-apply-edits --runtime-only \
             --source "$GITHUB_WORKSPACE/extension" --host fork \
             --target "$RUNNER_TEMP/fork-package" --output "$RUNNER_TEMP/qualification"
+      - name: Check every published type against the installed SDK
+        run: node extension/scripts/check-packed.ts fork fork/.artifacts/sdk/manifest.json "$RUNNER_TEMP"/qualification/*.tgz
       - name: Retain qualification evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

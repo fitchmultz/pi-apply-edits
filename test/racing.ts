@@ -87,6 +87,8 @@ async function probeTemporaryFilesystem(source: string): Promise<void> {
 
 interface PrivateSourceOptions {
   readonly native?: boolean | undefined;
+  /** Install the interception before the first platform and volume capability checks. */
+  readonly coldStart?: boolean;
 }
 
 async function withPrivateSources(
@@ -111,7 +113,9 @@ async function withPrivateSources(
         "junction",
       );
     }
-    await probeTemporaryFilesystem(join(directory, "src"));
+    if (options.coldStart !== true) {
+      await probeTemporaryFilesystem(join(directory, "src"));
+    }
     patch(mock);
     syncBuiltinESMExports();
     await run(join(directory, "src"));

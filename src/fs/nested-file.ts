@@ -20,6 +20,7 @@ import {
 } from "./errors.ts";
 import {
   assertPreparedFileCurrent,
+  ignoreCloseRejection,
   readStableFile,
   readStableRegularEntry,
   sameLinkedSnapshot,
@@ -95,9 +96,7 @@ class NestedFilePublication {
       await this.verify();
     } catch (error) {
       if (this.copyHandle) {
-        await this.closeCopyHandle().catch(() => {
-          // Preserve publication failure and the target's verified/uncertain receipt.
-        });
+        await ignoreCloseRejection(this.closeCopyHandle());
       }
       throw new PublicationError(
         errorMessage(error),
