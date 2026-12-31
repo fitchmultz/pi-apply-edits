@@ -67,6 +67,7 @@
     "build": "node scripts/build.mjs",
     "prepare": "node scripts/prepare.mjs",
     "test": "npm run build && node --test test/*.test.ts",
+    "test:shard": "node scripts/check.ts shard",
     "typecheck": "tsc --noEmit",
     "build:macos": "node scripts/build-macos-addon.mjs",
     "build:linux": "node scripts/build-linux-addon.mjs",

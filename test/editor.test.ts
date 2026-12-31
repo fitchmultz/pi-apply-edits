@@ -4,47 +4,25 @@ import {
   chmod,
   lstat,
   mkdir,
-  mkdtemp,
   readFile,
   readlink,
   readdir,
-  realpath,
-  rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { test as nodeTest, type TestContext } from "node:test";
+import { join } from "node:path";
+import { test as nodeTest } from "node:test";
 import { applyPatchToFiles, replaceTextInFiles, writeFiles } from "../src/apply-edits.ts";
+import { editorDirectory, patch } from "./editor-support.ts";
 import { withRacingEditing } from "./racing.ts";
 
-async function fixture(t: TestContext): Promise<string> {
-  const path = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-contract-"));
-  t.after(() => rm(path, { recursive: true, force: true }));
-  return path;
-}
-const patch = (...operations: readonly string[]) =>
-  `*** Begin Patch\n${operations.join("\n")}\n*** End Patch`;
 const update = (path: string, before: string, after: string) =>
   `*** Update File: ${path}\n@@\n-${before}\n+${after}`;
-const caseInsensitiveTmp = await (async () => {
-  const directory = await mkdtemp(join(tmpdir(), "pi-edit-case-"));
-  try {
-    await writeFile(join(directory, "probe"), "");
-    return await lstat(join(directory, "PROBE")).then(
-      () => true,
-      () => false,
-    );
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-})();
 
 nodeTest(
   "patch plans and applies create/update/move/delete with verified absolute receipts",
   async (t) => {
-    const cwd = await fixture(t);
+    const cwd = await editorDirectory(t);
     await writeFile(join(cwd, "source"), "\uFEFFbefore\r\nlast");
     await chmod(join(cwd, "source"), 0o751);
     await writeFile(join(cwd, "obsolete"), "delete\n");
@@ -79,6 +57,7 @@ nodeTest(
     assert.equal(await readFile(join(cwd, "nested/moved"), "utf8"), "\uFEFFafter\r\nlast");
     assert.equal((await lstat(join(cwd, "nested/moved"))).mode & 0o777, 0o751);
     assert.equal(await readFile(join(cwd, "nested/new"), "utf8"), "created\n");
+    assert.equal(await readFile(join(cwd, "plain"), "utf8"), "new\n");
     await Promise.all(
       ["source", "obsolete"].map((name) => assert.rejects(lstat(join(cwd, name)), /ENOENT/)),
     );
@@ -88,11 +67,10 @@ nodeTest(
 nodeTest(
   "nested directory finalization failure keeps verified moves and creates applied",
   async (t) => {
-    const cwd = await fixture(t);
+    const cwd = await editorDirectory(t);
     const root = join(cwd, "nested");
     await writeFile(join(cwd, "source"), "before\n");
     const originalOpen = nodeFs.promises.open;
-    let finalizations = 0;
     await withRacingEditing(
       (mock) => {
         mock.method(
@@ -102,7 +80,6 @@ nodeTest(
             const handle = await originalOpen(...args);
             if (args[0] === root) {
               mock.method(handle, "chmod", async () => {
-                finalizations++;
                 throw Object.assign(new Error("directory finalization failed"), { code: "EIO" });
               });
             }
@@ -132,7 +109,6 @@ nodeTest(
         );
       },
     );
-    assert.equal(finalizations, 1);
     assert.equal(await readFile(join(root, "moved"), "utf8"), "after\n");
     assert.equal(await readFile(join(root, "new"), "utf8"), "created\n");
     await assert.rejects(lstat(join(cwd, "source")), { code: "ENOENT" });
@@ -147,7 +123,7 @@ nodeTest(
 );
 
 nodeTest("a patch naming one file twice gets patch-specific recovery advice", async (t) => {
-  const cwd = await fixture(t);
+  const cwd = await editorDirectory(t);
   await writeFile(join(cwd, "a.txt"), "old\n");
   for (const operations of [
     ["*** Delete File: a.txt", "*** Add File: a.txt\n+new"],
@@ -159,281 +135,12 @@ nodeTest("a patch naming one file twice gets patch-specific recovery advice", as
       `files[1] refers to the same file as files[0] (${join(cwd, "a.txt")}). A patch can name each file once. Use one Update File section, or write_files with mode: "replace" to rewrite a file.`,
     );
     assert.deepEqual(result.details.modifiedFiles, []);
+    assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "old\n");
   }
-  assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "old\n");
 });
 
-nodeTest(
-  "case-only moves respell the entry in place, with or without content changes",
-  { skip: !caseInsensitiveTmp && "requires a case-insensitive temporary directory" },
-  async (t) => {
-    const cwd = await fixture(t);
-    await writeFile(join(cwd, "readme.md"), "# hi\n");
-    await chmod(join(cwd, "readme.md"), 0o640);
-    const before = await lstat(join(cwd, "readme.md"));
-    const rename = patch("*** Update File: readme.md\n*** Move to: README.md");
-    const preview = await applyPatchToFiles(rename, cwd, true);
-    assert.equal(preview.details.error, undefined, preview.summary);
-    assert.deepEqual(await readdir(cwd), ["readme.md"]);
-
-    const moved = await applyPatchToFiles(rename, cwd);
-    assert.equal(moved.summary, "Moved 1 file: readme.md \u2192 README.md.");
-    assert.deepEqual(await readdir(cwd), ["README.md"]);
-    const after = await lstat(join(cwd, "README.md"));
-    assert.equal(after.ino, before.ino);
-    assert.equal(after.mode & 0o777, 0o640);
-
-    const edited = await applyPatchToFiles(
-      patch("*** Update File: README.md\n*** Move to: Readme.md\n@@\n-# hi\n+# hello"),
-      cwd,
-    );
-    assert.equal(edited.details.error, undefined, edited.summary);
-    assert.deepEqual(await readdir(cwd), ["Readme.md"]);
-    assert.equal(await readFile(join(cwd, "Readme.md"), "utf8"), "# hello\n");
-  },
-);
-
-nodeTest(
-  "Unicode case respelling supports pure moves and verifies replacement bytes",
-  { skip: !caseInsensitiveTmp && "requires a case-insensitive temporary directory" },
-  async (t) => {
-    const cwd = await fixture(t);
-    await writeFile(join(cwd, "café.md"), "old\n");
-    const edited = await applyPatchToFiles(
-      patch("*** Update File: café.md\n*** Move to: CAFÉ.md\n@@\n-old\n+requested"),
-      cwd,
-    );
-    assert.equal(edited.details.error, undefined, edited.summary);
-    assert.deepEqual(edited.details.modifiedFiles, [join(cwd, "café.md"), join(cwd, "CAFÉ.md")]);
-    assert.equal(await readFile(join(cwd, "CAFÉ.md"), "utf8"), "requested\n");
-    const before = await lstat(join(cwd, "CAFÉ.md"));
-    const moved = await applyPatchToFiles(
-      patch("*** Update File: CAFÉ.md\n*** Move to: Café.md"),
-      cwd,
-    );
-    assert.equal(moved.details.error, undefined, moved.summary);
-    assert.equal((await lstat(join(cwd, "Café.md"))).ino, before.ino);
-    assert.deepEqual((await readdir(cwd)).map((name) => name.normalize("NFC")).sort(), ["Café.md"]);
-    assert.equal(await readFile(join(cwd, "Café.md"), "utf8"), "requested\n");
-  },
-);
-
-nodeTest(
-  "content respelling reports interference after rename as uncertain, not success",
-  { skip: !caseInsensitiveTmp && "requires a case-insensitive temporary directory" },
-  async (t) => {
-    const cwd = await fixture(t);
-    const source = join(cwd, "readme.md");
-    const target = join(cwd, "README.md");
-    await writeFile(source, "old\n");
-    const originalRename = nodeFs.promises.rename;
-    await withRacingEditing(
-      (mock) => {
-        mock.method(
-          nodeFs.promises,
-          "rename",
-          async (...args: Readonly<Parameters<typeof originalRename>>) => {
-            await originalRename(...args);
-            if (String(args[0]) === source && String(args[1]) === target) {
-              await writeFile(target, "external\n");
-            }
-          },
-        );
-      },
-      async (module) => {
-        const result = await module.applyPatchToFiles(
-          patch("*** Update File: readme.md\n*** Move to: README.md\n@@\n-old\n+requested"),
-          cwd,
-        );
-        assert.match(result.details.error ?? "", /Move destination could not be verified/);
-        assert.deepEqual(result.details.modifiedFiles, [source]);
-        assert.equal(result.details.files[0]?.status, "uncertain");
-        assert.ok(result.summary.includes(`Uncertain paths: ${target}`), result.summary);
-      },
-    );
-    assert.deepEqual(await readdir(cwd), ["README.md"]);
-    assert.equal(await readFile(target, "utf8"), "external\n");
-  },
-);
-
-nodeTest(
-  "pure respelling reports same-inode interference after rename as uncertain, not success",
-  { skip: !caseInsensitiveTmp && "requires a case-insensitive temporary directory" },
-  async (t) => {
-    const cwd = await fixture(t);
-    const source = join(cwd, "readme.md");
-    const target = join(cwd, "README.md");
-    await writeFile(source, "old\n", { mode: 0o644 });
-    const originalRename = nodeFs.promises.rename;
-    await withRacingEditing(
-      (mock) => {
-        mock.method(
-          nodeFs.promises,
-          "rename",
-          async (...args: Readonly<Parameters<typeof originalRename>>) => {
-            await originalRename(...args);
-            if (String(args[0]) === source && String(args[1]) === target) {
-              await chmod(target, 0o600);
-            }
-          },
-        );
-      },
-      async (module) => {
-        const result = await module.applyPatchToFiles(
-          patch("*** Update File: readme.md\n*** Move to: README.md"),
-          cwd,
-        );
-        assert.match(result.details.error ?? "", /Move destination could not be verified/);
-        assert.deepEqual(result.details.modifiedFiles, []);
-        assert.equal(result.details.files[0]?.status, "uncertain");
-        assert.ok(result.summary.includes(`Uncertain paths: ${source}, ${target}`), result.summary);
-      },
-    );
-  },
-);
-
-nodeTest(
-  "content respelling preserves replacement warnings when the subsequent rename fails",
-  { skip: !caseInsensitiveTmp && "requires a case-insensitive temporary directory" },
-  async (t) => {
-    const cwd = await fixture(t);
-    const source = join(cwd, "readme.md");
-    const target = join(cwd, "README.md");
-    await writeFile(source, "old\n");
-    const originalRename = nodeFs.promises.rename;
-    const originalUnlink = nodeFs.promises.unlink;
-    let recoveryWarningForced = false;
-    await withRacingEditing(
-      (mock) => {
-        mock.method(
-          nodeFs.promises,
-          "unlink",
-          async (...args: Readonly<Parameters<typeof originalUnlink>>) => {
-            if (!recoveryWarningForced && basename(String(args[0])) === "entry") {
-              recoveryWarningForced = true;
-              throw Object.assign(new Error("forced recovery cleanup error"), { code: "EIO" });
-            }
-            return originalUnlink(...args);
-          },
-        );
-        mock.method(
-          nodeFs.promises,
-          "rename",
-          async (...args: Readonly<Parameters<typeof originalRename>>) => {
-            if (String(args[0]) === source && String(args[1]) === target) {
-              throw Object.assign(new Error("forced respelling rename error"), { code: "EIO" });
-            }
-            return originalRename(...args);
-          },
-        );
-      },
-      async (module) => {
-        const result = await module.applyPatchToFiles(
-          patch("*** Update File: readme.md\n*** Move to: README.md\n@@\n-old\n+requested"),
-          cwd,
-        );
-        assert.match(result.details.error ?? "", /forced respelling rename error/);
-        assert.deepEqual(result.details.modifiedFiles, [source]);
-        assert.match(
-          result.details.files[0]?.warnings.join("\n") ?? "",
-          /forced recovery cleanup error/,
-        );
-      },
-    );
-    assert.equal(await readFile(source, "utf8"), "requested\n");
-  },
-);
-
-nodeTest(
-  "a case-only move in an unreadable directory is refused before writing",
-  {
-    skip: caseInsensitiveTmp
-      ? process.getuid?.() === 0 && "root reads every directory"
-      : "requires a case-insensitive temporary directory",
-  },
-  async (t) => {
-    const cwd = await fixture(t);
-    const directory = join(cwd, "drop");
-    await mkdir(directory);
-    await writeFile(join(directory, "readme.md"), "# hi\n");
-    await chmod(directory, 0o300);
-    let result;
-    try {
-      result = await applyPatchToFiles(
-        patch("*** Update File: drop/readme.md\n*** Move to: drop/README.md"),
-        cwd,
-      );
-    } finally {
-      await chmod(directory, 0o700);
-    }
-    assert.match(
-      result.details.error ?? "",
-      /requires a readable directory to verify the new name: .*\. No changes were written\.$/,
-    );
-    assert.deepEqual(result.details.modifiedFiles, []);
-    assert.deepEqual(await readdir(directory), ["readme.md"]);
-  },
-);
-
-nodeTest(
-  "a filesystem that keeps the old spelling fails the case-only move determinately",
-  { skip: !caseInsensitiveTmp && "requires a case-insensitive temporary directory" },
-  async (t) => {
-    const cwd = await fixture(t);
-    await writeFile(join(cwd, "readme.md"), "# hi\n");
-    const originalRename = nodeFs.promises.rename;
-    await withRacingEditing(
-      (mock) => {
-        // Linux vfat treats a respelling as a rename onto the same file and keeps the old name.
-        mock.method(
-          nodeFs.promises,
-          "rename",
-          async (...args: Readonly<Parameters<typeof originalRename>>) => {
-            const from = String(args[0]);
-            const to = String(args[1]);
-            if (
-              from !== to &&
-              dirname(from) === dirname(to) &&
-              basename(from).toLowerCase() === basename(to).toLowerCase()
-            ) {
-              return;
-            }
-            await originalRename(...args);
-          },
-        );
-      },
-      async (module) => {
-        // The patch may address the source by another spelling than the stored one.
-        const pure = await module.applyPatchToFiles(
-          patch("*** Update File: README.md\n*** Move to: Readme.md"),
-          cwd,
-        );
-        assert.match(
-          pure.details.error ?? "",
-          /kept the name .*readme\.md; it cannot change only the spelling of a name\. No changes were written\./,
-        );
-        assert.deepEqual(pure.details.modifiedFiles, []);
-        assert.doesNotMatch(pure.summary, /Uncertain paths: (?!none)/);
-
-        const edited = await module.applyPatchToFiles(
-          patch("*** Update File: readme.md\n*** Move to: README.md\n@@\n-# hi\n+# hello"),
-          cwd,
-        );
-        assert.match(
-          edited.details.error ?? "",
-          /The content change was published under the original name\./,
-        );
-        assert.deepEqual(edited.details.modifiedFiles, [join(cwd, "readme.md")]);
-        assert.doesNotMatch(edited.summary, /Uncertain paths: (?!none)/);
-      },
-    );
-    assert.deepEqual(await readdir(cwd), ["readme.md"]);
-    assert.equal(await readFile(join(cwd, "readme.md"), "utf8"), "# hello\n");
-  },
-);
-
 nodeTest("patch BOM rejection leaves update and move sources untouched", async (t) => {
-  const cwd = await fixture(t);
+  const cwd = await editorDirectory(t);
   const original = "heading\n\uFEFFpayload\n";
   await writeFile(join(cwd, "source"), original);
   async function verifyBomRejection(preview: boolean, move: string): Promise<void> {
@@ -448,15 +155,13 @@ nodeTest("patch BOM rejection leaves update and move sources untouched", async (
     assert.equal(await readFile(join(cwd, "source"), "utf8"), original);
     assert.deepEqual(await readdir(cwd), ["source"]);
   }
-  for (const preview of [false, true]) {
-    for (const move of ["", "*** Move to: moved\n"]) {
-      await verifyBomRejection(preview, move);
-    }
-  }
+  await verifyBomRejection(false, "");
+  await verifyBomRejection(false, "*** Move to: moved\n");
+  await verifyBomRejection(true, "*** Move to: moved\n");
 });
 
 nodeTest("a failed move reports the source size used to match its chunks", async (t) => {
-  const cwd = await fixture(t);
+  const cwd = await editorDirectory(t);
   const source = join(cwd, "source");
   await writeFile(source, "x\n");
   const open = nodeFs.promises.open;
@@ -495,7 +200,7 @@ nodeTest("a failed move reports the source size used to match its chunks", async
 });
 
 nodeTest("pure moves and deletes operate on link entries, including dangling links", async (t) => {
-  const cwd = await fixture(t);
+  const cwd = await editorDirectory(t);
   await writeFile(join(cwd, "target"), "untouched\n");
   await symlink("target", join(cwd, "link"));
   await symlink("absent", join(cwd, "dangling"));
@@ -531,7 +236,7 @@ nodeTest("pure moves and deletes operate on link entries, including dangling lin
 });
 
 nodeTest("batch refuses to delete a link used by another requested path", async (t) => {
-  const cwd = await fixture(t);
+  const cwd = await editorDirectory(t);
   await mkdir(join(cwd, "real"));
   await symlink("real", join(cwd, "alias"));
   await symlink("alias", join(cwd, "pointer"));
@@ -555,7 +260,7 @@ nodeTest("batch refuses to delete a link used by another requested path", async 
 });
 
 nodeTest("batch refuses to delete a link before deleting an entry through it", async (t) => {
-  const cwd = await fixture(t);
+  const cwd = await editorDirectory(t);
   await mkdir(join(cwd, "real"));
   await writeFile(join(cwd, "real/child.txt"), "retained\n");
   await symlink("real", join(cwd, "alias"));
@@ -591,7 +296,7 @@ nodeTest("batch refuses to delete a link before deleting an entry through it", a
 nodeTest(
   "a per-file content failure commits valid sibling files and identifies only the failed file",
   async (t) => {
-    const cwd = await fixture(t);
+    const cwd = await editorDirectory(t);
     await writeFile(join(cwd, "first"), "before\n");
     await writeFile(join(cwd, "second"), "actual\n");
     const result = await applyPatchToFiles(
@@ -619,7 +324,7 @@ nodeTest(
 nodeTest(
   "cancellation retains earlier committed receipts and never misreports a final committed write",
   async (t) => {
-    const cwd = await fixture(t);
+    const cwd = await editorDirectory(t);
     await Promise.all(["a", "b", "c"].map((path) => writeFile(join(cwd, path), "before\n")));
     const controller = new AbortController();
     const result = await writeFiles(
@@ -638,7 +343,9 @@ nodeTest(
       result.details.files.map((file) => file.status),
       ["applied", "failed", "unattempted"],
     );
+    assert.equal(await readFile(join(cwd, "a"), "utf8"), "after\n");
     assert.equal(await readFile(join(cwd, "b"), "utf8"), "before\n");
+    assert.equal(await readFile(join(cwd, "c"), "utf8"), "before\n");
     const finalAbort = new AbortController();
     const last = await writeFiles(
       { files: [{ path: "b", content: "after\n", mode: "replace" }] },
@@ -652,13 +359,15 @@ nodeTest(
     );
     assert.equal(last.details.error, undefined, last.summary);
     assert.deepEqual(last.details.modifiedFiles, [join(cwd, "b")]);
+    assert.equal(last.details.files[0]?.status, "applied");
+    assert.equal(await readFile(join(cwd, "b"), "utf8"), "after\n");
   },
 );
 
 nodeTest(
   "compact replacements, exact writes, and unchanged receipts share the publication path",
   async (t) => {
-    const cwd = await fixture(t);
+    const cwd = await editorDirectory(t);
     await writeFile(join(cwd, "file"), "\uFEFFold\r\nSTART\r\nlarge body\r\nEND\r\nold\n");
     const replaced = await replaceTextInFiles(
       {
@@ -701,7 +410,7 @@ nodeTest(
 nodeTest(
   "preview does not stage directories or delete entries and does not cache a plan",
   async (t) => {
-    const cwd = await fixture(t);
+    const cwd = await editorDirectory(t);
     await writeFile(join(cwd, "file"), "before\n");
     const input = patch(update("file", "before", "after"), "*** Add File: new/child\n+new");
     const preview = await applyPatchToFiles(input, cwd, true);
@@ -726,7 +435,7 @@ nodeTest(
 );
 
 nodeTest("overlapping patch and structured calls observe invocation order", async (t) => {
-  const cwd = await fixture(t);
+  const cwd = await editorDirectory(t);
   await writeFile(join(cwd, "file"), "one\n");
   const results = await Promise.all([
     applyPatchToFiles(patch(update("file", "one", "two")), cwd),

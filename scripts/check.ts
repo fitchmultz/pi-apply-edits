@@ -38,11 +38,18 @@ if (phase === undefined || phase === "runtime") {
     process.stdout.write(`Skipping check:roam: ${roamCliSkip}\n`);
   }
 }
-if (phase === "native") {
+let shard;
+if (phase === "shard") {
+  const parts = /^(\d+)\/(\d+)$/u.exec(process.argv[3] ?? "");
+  if (!parts || process.argv.length !== 4) {
+    throw new Error("Usage: npm run test:shard -- <index>/<total>");
+  }
+  shard = { index: Number(parts[1]), total: Number(parts[2]) };
+} else if (phase === "native") {
   checkNative();
   checkNativeSources();
 } else if (gates.length === 0) {
-  throw new Error("Expected static, runtime or native");
+  throw new Error("Expected static, runtime, native, or shard");
 }
 
 function checkGlibc(info: string): void {
@@ -319,9 +326,10 @@ for (const gate of gates) {
   }
 }
 
-if (phase === undefined || phase === "runtime") {
-  // The CLI alphabetizes even explicit paths. run({ files }) preserves scheduling order.
-  const tests = run({ files: runtimeTests(), concurrency: true });
+if (phase === undefined || phase === "runtime" || shard) {
+  // Node distributes the ordered list round-robin. Only the standalone command
+  // selects a shard: each host's qualification still exercises the full list.
+  const tests = run({ files: runtimeTests(), concurrency: true, isolation: "process", shard });
   tests.on("test:fail", () => {
     process.exitCode = 1;
   });

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -8,8 +7,6 @@ import { zstdDecompressSync } from "node:zlib";
 import {
   contentText,
   createProvider,
-  InMemoryCredentialStore,
-  InMemoryModelsStore,
   type FetchFunction,
   type Model,
   type StreamOptions,
@@ -19,12 +16,12 @@ import * as codex from "@earendil-works/pi-ai/api/openai-codex-responses";
 import {
   createAgentSession,
   DefaultResourceLoader,
-  ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../src/editing/contracts.ts";
 import { PATCH_GRAMMAR } from "../src/patch/parser.ts";
+import { forbidNetwork, offlineRuntime, runtimeWorkspace } from "./runtime-support.ts";
 
 type Api = "openai-responses" | "openai-codex-responses";
 type Reply = { readonly native: boolean; readonly input: string } | { readonly text: string };
@@ -143,12 +140,9 @@ function sse(reply: Reply, sequence: number): Response {
 }
 
 async function fixture(t: TestContext, api: Api) {
-  const cwd = await mkdtemp(join(await realpath(tmpdir()), "pi-edit-transport-"));
-  t.after(() => rm(cwd, { recursive: true, force: true }));
-  const network = t.mock.method(globalThis, "fetch", async () => {
-    throw new Error("Unexpected network request");
-  });
-  t.after(() => assert.equal(network.mock.callCount(), 0));
+  const { root: cwd, cleanup } = await runtimeWorkspace(t, "pi-edit-transport-");
+  const network = forbidNetwork(t);
+  cleanup.defer(() => assert.equal(network.callCount(), 0));
   await writeFile(join(cwd, "fixture.txt"), "before\n");
   const agentDir = join(cwd, "agent");
   const settings = SettingsManager.inMemory({
@@ -170,13 +164,7 @@ async function fixture(t: TestContext, api: Api) {
   await loader.reload({ resolveProjectTrust: async () => false });
   assert.deepEqual(loader.getExtensions().errors, []);
   assert.equal(loader.getExtensions().extensions.length, 1);
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsPath: null,
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-  });
+  const runtime = await offlineRuntime([]);
   const model: Model<Api> = {
     id: "grammar",
     name: "Fixture",
@@ -248,15 +236,16 @@ async function fixture(t: TestContext, api: Api) {
     settingsManager: settings,
     thinkingLevel: "off",
   });
-  t.after(() => session.dispose());
+  cleanup.defer(() => session.dispose());
   await session.bindExtensions({ mode: "print", onError: (error) => assert.fail(error.error) });
   const deltas: string[] = [];
-  session.subscribe((event) => {
+  const unsubscribe = session.subscribe((event) => {
     if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_delta") {
       deltas.push(event.assistantMessageEvent.delta);
     }
   });
-  t.after(() => {
+  cleanup.defer(unsubscribe);
+  cleanup.defer(() => {
     assert.equal(replies.length, 0, "All synthetic responses consumed");
     assert.deepEqual(
       session.messages.filter((m) => m.role === "assistant" && m.stopReason === "error"),
@@ -343,9 +332,7 @@ for (const api of ["openai-responses", "openai-codex-responses"] as const) {
                 },
           );
         }
-        const latest = f.requests.at(-1);
-        assert(latest);
-        const replay = latest.input;
+        const replay = completionRequest.input;
         const calls = replay.filter(
           (item) => item["type"] === "custom_tool_call" || item["type"] === "function_call",
         );
@@ -385,33 +372,26 @@ nodeTest(
     f.replies.push({ native: true, input: patch("before", "after") }, { text: "Edit complete." });
     await f.session.prompt("Apply the fixture patch.");
     await f.session.waitForIdle();
-    const assistant = f.session.messages.find(
-      (m) => m.role === "assistant" && m.stopReason === "toolUse",
-    );
-    assert(assistant?.role === "assistant");
     const partialPath = join(f.cwd, "partial.txt");
-    // Construct a recorded partial commit without provoking a filesystem failure or race.
-    await writeFile(partialPath, "committed\n");
-    f.session.sessionManager.appendMessage({
-      ...assistant,
-      content: [
-        {
-          type: "toolCall",
-          id: "partial",
-          name: "apply_patch",
-          arguments: { input: patch("before", "committed", "partial.txt") },
+    await writeFile(partialPath, "before\n");
+    const input =
+      "*** Begin Patch\n*** Update File: partial.txt\n@@\n-before\n+committed\n" +
+      "*** Update File: fixture.txt\n@@\n-missing\n+unwritten\n*** End Patch";
+    f.replies.push({ native: true, input }, { text: "One edit failed." });
+    await f.session.prompt("Apply both edits.");
+    await f.session.waitForIdle();
+    assert.partialDeepStrictEqual(
+      f.session.messages.findLast((m) => m.role === "toolResult"),
+      {
+        isError: true,
+        details: {
+          modifiedFiles: [partialPath],
+          files: [{ status: "applied" }, { status: "failed" }],
         },
-      ],
-    });
-    f.session.sessionManager.appendMessage({
-      role: "toolResult",
-      toolName: "apply_patch",
-      toolCallId: "partial",
-      isError: true,
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "One file committed; a later fixture operation failed." }],
-      details: { modifiedFiles: [partialPath], error: "Later fixture operation failed" },
-    });
+      },
+    );
+    assert.equal(await readFile(partialPath, "utf8"), "committed\n");
+    assert.equal(await readFile(join(f.cwd, "fixture.txt"), "utf8"), "after\n");
     f.session.sessionManager.appendMessage({
       role: "user",
       content: "Retain this recent turn.",
@@ -432,7 +412,7 @@ nodeTest(
     f.replies.push({ text: "Summary received." });
     await f.session.prompt("Continue from the compacted context.");
     await f.session.waitForIdle();
-    assert.equal(f.requests.length, 4);
+    assert.equal(f.requests.length, 6);
     const latest = f.requests.at(-1);
     assert(latest);
     for (const path of paths) {

@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import {
   chmod,
   lstat,
   mkdir,
-  mkdtemp,
+  mkdtempDisposable,
   readFile,
   readdir,
   rm,
@@ -13,16 +12,14 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test as nodeTest, type TestContext } from "node:test";
-import { promisify } from "node:util";
+import { test as nodeTest } from "node:test";
 import { verifyHistoryTree } from "../scripts/eval/history.ts";
-
-const exec = promisify(execFile);
+import { execFile as exec } from "./editing-support.ts";
 
 // Use real child processes with stable Git responses, including in shallow CI checkouts.
-async function withHistoryGit(context: TestContext, stub: string, script: string): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "pi-history-git-"));
-  context.after(() => rm(root, { recursive: true, force: true }));
+async function withHistoryGit(stub: string, script: string): Promise<string> {
+  await using temporary = await mkdtempDisposable(join(tmpdir(), "pi-history-git-"));
+  const root = temporary.path;
   const bin = join(root, "bin");
   await mkdir(bin);
   await writeFile(
@@ -68,9 +65,8 @@ ${script}
 
 nodeTest(
   "history Git ignores external config and reads blobs beyond the default exec buffer",
-  async (context) => {
+  async () => {
     const bytes = await withHistoryGit(
-      context,
       `
 const assert = require("node:assert/strict");
 assert.equal(process.env.GIT_CONFIG_GLOBAL, require("node:os").devNull);
@@ -93,12 +89,9 @@ try {
   },
 );
 
-nodeTest(
-  "history retries rejected source and target loads with the same signal",
-  async (context) => {
-    const passed = await withHistoryGit(
-      context,
-      `
+nodeTest("history retries rejected source and target loads with the same signal", async () => {
+  const passed = await withHistoryGit(
+    `
 if (command === "ls-tree") {
   const marker = require("node:path").join(process.env.TMPDIR, ref.endsWith("^") ? "source" : "target");
   try {
@@ -109,7 +102,7 @@ if (command === "ls-tree") {
   }
 }
 `,
-      `
+    `
 const { signal } = new AbortController();
 await assert.rejects(task.createWorkspace(signal), { code: 23 });
 const workspace = await task.createWorkspace(signal);
@@ -120,16 +113,14 @@ try {
   await workspace.clean();
 }
 `,
-    );
-    assert.equal(passed, "true");
-  },
-);
+  );
+  assert.equal(passed, "true");
+});
 
 nodeTest(
   "aborting history verification stops its Git load without cancelling another caller",
-  async (context) => {
+  async () => {
     const status = await withHistoryGit(
-      context,
       `
 if (command === "ls-tree" && !ref.endsWith("^")) {
   const marker = require("node:path").join(process.env.TMPDIR, "blocked");
@@ -179,35 +170,32 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "only declared creations use Git executability instead of exact permissions",
-  async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "pi-history-create-"));
-    t.after(async () => rm(dir, { recursive: true, force: true }));
-    const path = join(dir, "created.ts");
-    const root = { mode: 0o700 };
-    const file = { mode: 0o644, bytes: Buffer.from("created\n"), created: true };
-    const before = new Map([[".", root]]);
-    const after = new Map<string, typeof root | typeof file>([
-      [".", root],
-      ["created.ts", file],
-    ]);
-    await writeFile(path, file.bytes);
-    for (const mode of [0o664, 0o600]) {
-      await chmod(path, mode);
-      assert.equal((await verifyHistoryTree(dir, before, after)).passed, true);
-    }
-    await chmod(path, 0o700);
-    assert.equal(
-      (await verifyHistoryTree(dir, before, after)).behaviorError,
-      "created.ts: executable bit differs",
-    );
-  },
-);
+nodeTest("only declared creations use Git executability instead of exact permissions", async () => {
+  await using temporary = await mkdtempDisposable(join(tmpdir(), "pi-history-create-"));
+  const dir = temporary.path;
+  const path = join(dir, "created.ts");
+  const root = { mode: 0o700 };
+  const file = { mode: 0o644, bytes: Buffer.from("created\n"), created: true };
+  const before = new Map([[".", root]]);
+  const after = new Map<string, typeof root | typeof file>([
+    [".", root],
+    ["created.ts", file],
+  ]);
+  await writeFile(path, file.bytes);
+  for (const mode of [0o664, 0o600]) {
+    await chmod(path, mode);
+    assert.equal((await verifyHistoryTree(dir, before, after)).passed, true);
+  }
+  await chmod(path, 0o700);
+  assert.equal(
+    (await verifyHistoryTree(dir, before, after)).behaviorError,
+    "created.ts: executable bit differs",
+  );
+});
 
-nodeTest("directory permissions never hide nested edits or permit following a link", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-history-dir-"));
-  t.after(async () => rm(dir, { recursive: true, force: true }));
+nodeTest("directory permissions never hide nested edits or permit following a link", async () => {
+  await using temporary = await mkdtempDisposable(join(tmpdir(), "pi-history-dir-"));
+  const dir = temporary.path;
   const src = join(dir, "src");
   await mkdir(src, { mode: 0o700 });
   const file = { mode: 0o644, bytes: Buffer.from("done\n") };
@@ -244,9 +232,9 @@ nodeTest("directory permissions never hide nested edits or permit following a li
 // The CI checkout can be shallow. Exercise the same oracle without fetching history.
 nodeTest(
   "history verification distinguishes partial moves, collateral changes and exact bytes",
-  async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "pi-history-oracle-"));
-    t.after(async () => rm(dir, { recursive: true, force: true }));
+  async () => {
+    await using temporary = await mkdtempDisposable(join(tmpdir(), "pi-history-oracle-"));
+    const dir = temporary.path;
     const old = join(dir, "old.ts");
     const moved = join(dir, "new.ts");
     const neighbor = join(dir, "neighbor.ts");
@@ -299,9 +287,9 @@ nodeTest(
 
 nodeTest(
   "history verification allows non-022 umasks on newly created directories while enforcing existing directory modes",
-  async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "pi-history-newdir-"));
-    t.after(async () => rm(dir, { recursive: true, force: true }));
+  async () => {
+    await using temporary = await mkdtempDisposable(join(tmpdir(), "pi-history-newdir-"));
+    const dir = temporary.path;
     const root = { mode: 0o700 };
     const createdFile = { mode: 0o644, bytes: Buffer.from("new\n"), created: true };
     const before = new Map([[".", root]]);
@@ -328,9 +316,9 @@ nodeTest(
 
 nodeTest(
   "history verification allows empty leftover directories after deleting the last file while scanning for unexpected entries",
-  async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "pi-history-leftover-"));
-    t.after(async () => rm(dir, { recursive: true, force: true }));
+  async () => {
+    await using temporary = await mkdtempDisposable(join(tmpdir(), "pi-history-leftover-"));
+    const dir = temporary.path;
     const root = { mode: 0o700 };
     const oldFile = { mode: 0o644, bytes: Buffer.from("old\n") };
     const before = new Map<string, typeof root | typeof oldFile>([

@@ -2,11 +2,22 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { pathToFileURL } from "node:url";
+import {
+  APPLY_EDITS_TOOLS,
+  ApplyEditsSwitches,
+  ApplyEditsToolsKind,
+  messages,
+} from "../roam/contract.ts";
+import { roamCliSkip } from "../scripts/roam-cli.ts";
+import { isRecord } from "../src/editing/contracts.ts";
+import { readJsonRecord, REPO_ROOT } from "./roam-plugin-stage.ts";
 
-const REPO_ROOT = resolve(import.meta.dirname, "..");
+function isMessageCatalog(value: unknown): value is typeof messages {
+  return typeof value === "function" && "namespace" in value;
+}
 
 nodeTest(
   "built Node entries share queue state and one diff worker while staying lazy at startup",
@@ -161,5 +172,77 @@ nodeTest(
       editIsError: false,
     });
     assert.equal(await readFile(join(cwd, "created.txt"), "utf8"), "created\n");
+  },
+);
+
+nodeTest("roam manifest, package metadata, and contract export stay aligned", async () => {
+  const [pkgText, manifestText] = await Promise.all([
+    readFile(join(REPO_ROOT, "package.json"), "utf8"),
+    readFile(join(REPO_ROOT, "roam", "plugin.json"), "utf8"),
+  ]);
+  const pkg = readJsonRecord(pkgText, "package.json");
+  const manifest = readJsonRecord(manifestText, "roam/plugin.json");
+
+  assert.equal(manifest["name"], "fitchmultz.apply-edits");
+  assert.equal(manifest["title"], "Apply Edits");
+  assert.equal(manifest["default"], "on");
+  assert.equal(manifest["version"], pkg["version"]);
+  assert.equal(manifest["description"], pkg["description"]);
+
+  const chordConfig = isRecord(pkg["chord"]) ? pkg["chord"] : undefined;
+  const chordPlugins = Array.isArray(chordConfig?.["plugins"]) ? chordConfig["plugins"] : [];
+  assert.equal(chordPlugins.includes("./roam"), true);
+
+  const keywords = Array.isArray(pkg["keywords"]) ? pkg["keywords"] : [];
+  assert.equal(keywords.includes("pi-roam-plugin"), true);
+
+  const exportsField = isRecord(pkg["exports"]) ? pkg["exports"] : undefined;
+  assert.deepEqual(exportsField?.["./roam/contract"], {
+    source: "./roam/contract.ts",
+    types: "./dist/roam/contract.d.ts",
+    import: "./dist/roam/contract.js",
+  });
+
+  const contractViaExport: unknown = await import("@fitchmultz/pi-apply-edits/roam/contract");
+  assert(isRecord(contractViaExport), "roam/contract export must resolve to a module namespace");
+  assert.deepEqual(contractViaExport["APPLY_EDITS_TOOLS"], APPLY_EDITS_TOOLS);
+  const exportedKind = contractViaExport["ApplyEditsToolsKind"];
+  assert(isRecord(exportedKind) && isRecord(exportedKind["contract"]));
+  assert.equal(exportedKind["name"], ApplyEditsToolsKind.name);
+  assert.equal(exportedKind["contract"]["name"], ApplyEditsToolsKind.contract.name);
+  const exportedSwitches = contractViaExport["ApplyEditsSwitches"];
+  assert(isRecord(exportedSwitches));
+  assert.equal(exportedSwitches["name"], ApplyEditsSwitches.name);
+  const exportedMessages = contractViaExport["messages"];
+  assert(isMessageCatalog(exportedMessages));
+  assert.equal(exportedMessages.namespace, messages.namespace);
+});
+
+nodeTest(
+  "pi-roam plugin check . succeeds offline with zero error findings",
+  { skip: roamCliSkip },
+  () => {
+    const cliPath = join(
+      REPO_ROOT,
+      "node_modules",
+      "@earendil-works",
+      "pi-roam",
+      "dist",
+      "pi-roam.js",
+    );
+    const run = spawnSync(process.execPath, [cliPath, "plugin", "check", ".", "--json"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: { ...process.env, PI_OFFLINE: "1" },
+    });
+    assert.equal(run.error, undefined);
+    assert.equal(run.status, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
+
+    const parsed: unknown = JSON.parse(run.stdout);
+    if (!Array.isArray(parsed)) {
+      throw new Error(`Expected JSON array from pi-roam plugin check --json, got: ${run.stdout}`);
+    }
+    const errors = parsed.filter((entry) => isRecord(entry) && entry["level"] === "error");
+    assert.deepEqual(errors, []);
   },
 );
