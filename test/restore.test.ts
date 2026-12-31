@@ -1,52 +1,32 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
-import {
-  createAgentSession,
-  DefaultResourceLoader,
-  ModelRuntime,
-  SessionManager,
-  SettingsManager,
-  type AgentSession,
-  type ExtensionAPI,
-} from "@earendil-works/pi-coding-agent";
-import editingExtension from "../extensions/apply-edits.ts";
 import type { Tool } from "@earendil-works/pi-ai";
+import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import editingExtension from "../extensions/apply-edits.ts";
+import {
+  createOfflineSession,
+  forbidNetwork,
+  offlineRuntime,
+  runtimeWorkspace,
+} from "./runtime-support.ts";
 
-// Journal recovery remains a supported contract; the dropped fork checkpoint API is not.
 nodeTest(
   "native reload and journal restore preserve history and explicit tool selection",
   async (t) => {
-    const cwd = await mkdtemp(join(tmpdir(), "pi-apply-edits-restore-"));
-    let session: AgentSession | undefined;
-    t.after(async () => {
-      session?.dispose();
-      await rm(cwd, { recursive: true, force: true });
-    });
-    t.mock.method(globalThis, "fetch", async () => {
-      throw new Error("No network in restore test");
-    });
+    const { root: cwd, cleanup } = await runtimeWorkspace(t, "pi-apply-edits-restore-");
+    forbidNetwork(t);
     const agentDir = join(cwd, "agent");
-    const runtime = await ModelRuntime.create({
-      authPath: join(agentDir, "empty-auth.json"),
-      modelsPath: null,
-      refreshOnCreate: false,
-      allowModelNetwork: false,
-    });
+    const runtime = await offlineRuntime([]);
     let api: ExtensionAPI | undefined;
     const create = async (manager: SessionManager) => {
-      const settings = SettingsManager.inMemory();
-      const loader = new DefaultResourceLoader({
+      const { session } = await createOfflineSession({
         cwd,
         agentDir,
-        settingsManager: settings,
-        noExtensions: true,
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-        noContextFiles: true,
+        cleanup,
+        runtime,
+        sessionManager: manager,
+        tools: ["read", "apply_patch"],
         extensionFactories: [
           editingExtension,
           (pi) => {
@@ -54,31 +34,20 @@ nodeTest(
           },
         ],
       });
-      await loader.reload({ resolveProjectTrust: async () => false });
-      assert.deepEqual(loader.getExtensions().errors, []);
-      const created = await createAgentSession({
-        cwd,
-        agentDir,
-        modelRuntime: runtime,
-        settingsManager: settings,
-        resourceLoader: loader,
-        sessionManager: manager,
-        tools: ["read", "apply_patch"],
-      });
-      await created.session.bindExtensions({
+      await session.bindExtensions({
         mode: "print",
         onError: (error) => assert.fail(error.error),
       });
-      return created.session;
+      return session;
     };
-    session = await create(SessionManager.create(cwd, join(cwd, "sessions")));
+    const first = await create(SessionManager.create(cwd, join(cwd, "sessions")));
     assert(api);
     api.setActiveTools(["read", "apply_patch"]);
     // Persist the native loadout without a provider request.
-    session.sessionManager.appendMessage({
+    first.sessionManager.appendMessage({
       role: "system",
       content: "fixture",
-      toolsAdded: session.agent.state.tools.map(
+      toolsAdded: first.agent.state.tools.map(
         ({ name, description, parameters, constrainedSampling }: Tool) => ({
           name,
           description,
@@ -88,24 +57,23 @@ nodeTest(
       ),
       timestamp: 1,
     });
-    session.sessionManager.appendMessage({
+    first.sessionManager.appendMessage({
       role: "user",
       content: "synthetic history",
       timestamp: 2,
     });
-    const file = session.sessionManager.getSessionFile();
+    const file = first.sessionManager.getSessionFile();
     assert(file !== undefined && file.length > 0);
-    // A host may journal its own records at a session start: fitchmultz/pi appends `pi.runtime`.
-    // Custom entries never enter model context, so the history is every other entry.
+    // Custom entries never enter model context (e.g. fitchmultz/pi appends `pi.runtime`).
     const history = (manager: SessionManager) =>
       manager.getEntries().filter((entry) => entry.type !== "custom");
-    const before = history(session.sessionManager);
-    await session.reload();
-    assert.deepEqual(history(session.sessionManager), before);
+    const before = history(first.sessionManager);
+    await first.reload();
+    assert.deepEqual(history(first.sessionManager), before);
     assert.deepEqual(api.getActiveTools(), ["read", "apply_patch"]);
-    session.dispose();
-    session = await create(SessionManager.open(file));
-    assert.deepEqual(history(session.sessionManager), before);
+    first.dispose();
+    const reopened = await create(SessionManager.open(file));
+    assert.deepEqual(history(reopened.sessionManager), before);
     assert.deepEqual(api.getActiveTools(), ["read", "apply_patch"]);
   },
 );

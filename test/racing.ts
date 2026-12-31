@@ -1,176 +1,112 @@
 import assert from "node:assert/strict";
-import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
+import { cp, mkdtempDisposable, symlink } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mock, type MockTracker } from "node:test";
+import { getTestContext, type MockTracker } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import * as pi from "@earendil-works/pi-coding-agent";
-import * as filesystem from "../src/file-system.ts";
 import * as editing from "../src/apply-edits.ts";
-import type { registerMutation, setDefaultMutationQueueAdapter } from "../src/editing/queue.ts";
+import * as queue from "../src/editing/queue.ts";
+import * as filesystem from "../src/file-system.ts";
+import * as platform from "../src/fs/platform.ts";
+import * as volume from "../src/fs/volume-support.ts";
 
-type FileSystemModule = Readonly<
-  Pick<
-    typeof filesystem,
-    | "captureEntrySnapshot"
-    | "captureSnapshot"
-    | "planEntryMove"
-    | "planNewFile"
-    | "preparePlannedNestedFiles"
-    | "publishEntryMove"
-    | "publishNewFile"
-    | "publishPreparedNestedFiles"
-    | "publishReplacement"
-    | "supportsExistingFileReplacement"
-  >
->;
-type EditingModule = Readonly<typeof editing>;
-
-interface VolumeSupportModule {
-  readonly assertPublicationFilesystem: (
-    directory: string,
-    label: string,
-    requireLinks: boolean,
-  ) => Promise<void>;
-}
-
-interface PlatformSupportModule {
-  readonly replacementSupportInfo: () => Promise<unknown>;
-}
-
-function isNamespace(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === "object" && value !== null;
-}
-
-// Only repository-controlled modules copied below are loaded. Verify their export
-// shape before exposing the corresponding compile-time module contract.
-function isFileSystemModule(value: unknown): value is FileSystemModule {
-  return (
-    isNamespace(value) &&
-    Object.entries(filesystem).every(([name, original]) => typeof value[name] === typeof original)
-  );
-}
-
-function isEditingModule(value: unknown): value is EditingModule {
-  return (
-    isNamespace(value) &&
-    Object.entries(editing).every(([name, original]) => typeof value[name] === typeof original)
-  );
-}
-
-function isVolumeSupportModule(value: unknown): value is VolumeSupportModule {
-  return isNamespace(value) && typeof value["assertPublicationFilesystem"] === "function";
-}
-
-function isPlatformSupportModule(value: unknown): value is PlatformSupportModule {
-  return isNamespace(value) && typeof value["replacementSupportInfo"] === "function";
-}
-
-/**
- * Private modules probe each filesystem once, before their first publication there. Probing the
- * temporary filesystem first keeps the probe's private files out of the syscalls a test intercepts.
- */
-async function probeTemporaryFilesystem(source: string): Promise<void> {
-  const volume: unknown = await import(pathToFileURL(join(source, "fs", "volume-support.ts")).href);
-  assert(isVolumeSupportModule(volume), "private volume-support module exports differ from source");
-  const platform: unknown = await import(pathToFileURL(join(source, "fs", "platform.ts")).href);
-  assert(isPlatformSupportModule(platform), "private platform module exports differ from source");
-  const directory = await mkdtemp(join(tmpdir(), "pi-edit-race-probe-"));
-  try {
-    await platform.replacementSupportInfo();
-    await volume.assertPublicationFilesystem(directory, "probe", false);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
+/** Verify the copied module against its real exports before exposing its source types. */
+export async function loadPrivateModule<M extends Readonly<Record<string, unknown>>>(
+  source: string,
+  name: string,
+  original: M,
+): Promise<M> {
+  const candidate: unknown = await import(pathToFileURL(join(source, `${name}.ts`)).href);
+  function matches(value: unknown): value is M {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      Object.entries(original).every(
+        ([key, expected]) =>
+          Object.hasOwn(value, key) && typeof Reflect.get(value, key) === typeof expected,
+      )
+    );
   }
+  assert(matches(candidate), `Private module exports differ from source: ${name}`);
+  return candidate;
 }
 
 interface PrivateSourceOptions {
   readonly native?: boolean | undefined;
   /** Install the interception before the first platform and volume capability checks. */
-  readonly coldStart?: boolean;
+  readonly coldStart?: boolean | undefined;
+  readonly setup?: (root: string, mock: MockTracker) => Promise<void>;
 }
 
-async function withPrivateSources(
+export async function withPrivateSources(
   patch: (tracker: MockTracker) => void,
   run: (source: string) => Promise<void>,
   options: PrivateSourceOptions = {},
 ): Promise<void> {
-  const directory = await mkdtemp(join(tmpdir(), "pi-edit-race-modules-"));
-  try {
-    // Copy the entire relative graph: publication and queue owners must have private
-    // module state even after production decomposition. Native modules stay shared.
-    await cp(new URL("../src", import.meta.url), join(directory, "src"), { recursive: true });
+  const t = getTestContext();
+  assert(t && "mock" in t);
+  await using directory = await mkdtempDisposable(join(tmpdir(), "pi-edit-race-"));
+  const source = join(directory.path, "src");
+  // Copy the entire graph so queues and capability caches are private to this fixture.
+  await cp(new URL("../src", import.meta.url), source, { recursive: true });
+  for (const name of options.native === false ? ["node_modules"] : ["node_modules", "native"]) {
     await symlink(
-      fileURLToPath(new URL("../node_modules", import.meta.url)),
-      join(directory, "node_modules"),
+      fileURLToPath(new URL(`../${name}`, import.meta.url)),
+      join(directory.path, name),
       "junction",
     );
-    if (options.native !== false) {
-      await symlink(
-        fileURLToPath(new URL("../native", import.meta.url)),
-        join(directory, "native"),
-        "junction",
-      );
-    }
+  }
+  try {
+    await options.setup?.(directory.path, t.mock);
     if (options.coldStart !== true) {
-      await probeTemporaryFilesystem(join(directory, "src"));
+      // Keep one-time probe syscalls out of the interception unless the probe is under test.
+      const privatePlatform = await loadPrivateModule(source, "fs/platform", platform);
+      const privateVolume = await loadPrivateModule(source, "fs/volume-support", volume);
+      await privatePlatform.replacementSupportInfo();
+      await privateVolume.assertPublicationFilesystem(directory.path, "probe", false);
     }
-    patch(mock);
+    patch(t.mock);
     syncBuiltinESMExports();
-    await run(join(directory, "src"));
+    await run(source);
   } finally {
-    mock.restoreAll();
+    t.mock.reset();
     syncBuiltinESMExports();
-    await rm(directory, { recursive: true, force: true });
   }
 }
 
 export async function withRacingFileSystem(
   patch: (tracker: MockTracker) => void,
-  run: (module: FileSystemModule) => Promise<void>,
-  options: PrivateSourceOptions = {},
+  run: (module: typeof filesystem) => Promise<void>,
+  options?: PrivateSourceOptions,
 ): Promise<void> {
   await withPrivateSources(
     patch,
-    async (source) => {
-      const loaded: unknown = await import(pathToFileURL(join(source, "file-system.ts")).href);
-      assert(isFileSystemModule(loaded), "private filesystem module exports differ from source");
-      await run(loaded);
-    },
+    async (source) => run(await loadPrivateModule(source, "file-system", filesystem)),
     options,
   );
 }
 
 export async function withRacingEditing(
   patch: (tracker: MockTracker) => void,
-  run: (module: EditingModule, registered: () => Promise<void>) => Promise<void>,
-  options: PrivateSourceOptions = {},
+  run: (module: typeof editing, registered: () => Promise<void>) => Promise<void>,
+  options?: PrivateSourceOptions,
 ): Promise<void> {
+  // Only editing races need the real host queue. Load it before intercepting filesystem calls.
+  const pi = await import("@earendil-works/pi-coding-agent");
   await withPrivateSources(
     patch,
     async (source) => {
-      const loaded: unknown = await import(pathToFileURL(join(source, "apply-edits.ts")).href);
-      assert(isEditingModule(loaded), "private editing module exports differ from source");
-      const queue: unknown = await import(pathToFileURL(join(source, "editing/queue.ts")).href);
-      assert(isQueue(queue));
-      queue.setDefaultMutationQueueAdapter(pi);
+      const loaded = await loadPrivateModule(source, "apply-edits", editing);
+      const privateQueue = await loadPrivateModule(source, "editing/queue", queue);
+      privateQueue.setDefaultMutationQueueAdapter(pi);
       await run(loaded, async () => {
-        // Queue a marker behind discovery, without waiting for publication of held keys.
-        await queue.registerMutation(() => Promise.resolve({ operation: Promise.resolve() }));
+        // Queue a marker behind discovery without waiting for publication of held keys.
+        await privateQueue.registerMutation(() =>
+          Promise.resolve({ operation: Promise.resolve() }),
+        );
       });
     },
     options,
-  );
-}
-
-function isQueue(value: unknown): value is {
-  readonly registerMutation: typeof registerMutation;
-  readonly setDefaultMutationQueueAdapter: typeof setDefaultMutationQueueAdapter;
-} {
-  return (
-    isNamespace(value) &&
-    typeof value["registerMutation"] === "function" &&
-    typeof value["setDefaultMutationQueueAdapter"] === "function"
   );
 }

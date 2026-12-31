@@ -19,7 +19,7 @@ The development install overrides `ws` only under `@earendil-works/pi-roam@1.12.
 
 `skipLibCheck: true` is limited to the host typecheck and its declaration build. With `skipLibCheck: false` and exact optional properties enabled, the official 1.12.0 SDKs report `TS2344` at `@earendil-works/chord/dist/contracts/evolve.d.ts:24` (`MembersShape`) and `@earendil-works/pi-roam/dist/src/api/v1/index.d.ts:90` (`Principal`), plus `TS7016` for `ws` in `pi-roam/dist/src/api/v1/server.d.ts`. The UI declarations also reference DOM globals absent from the Node project. Recheck both projects with `--noEmit --skipLibCheck false` on SDK updates.
 
-The [host tests](../test/roam-plugin.test.ts) exercise all three packed runtime imports and strictly check the independent root declarations. Official 1.12.0 cannot strictly check the Durable and Roam subpaths because of the SDK errors above.
+The [host tests](../test/roam-plugin-pack.test.ts) exercise all three packed runtime imports and strictly check the independent root declarations. Official 1.12.0 cannot strictly check the Durable and Roam subpaths because of the SDK errors above.
 
 On pull requests and again for the retained release candidate, [the external consumer](../scripts/check-packed.ts) installs the actual `.tgz` with the corrected SDK packages built from the resolved Fitch Pi commit. It checks `.`, `./durable`, and `./roam/contract` together using NodeNext, `strict: true`, `exactOptionalPropertyTypes: true`, and `skipLibCheck: false`, then loads them in Node. The SDK cache includes Roam and is separate from the public coding host artifact.
 

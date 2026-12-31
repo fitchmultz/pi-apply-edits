@@ -1,15 +1,46 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test as nodeTest } from "node:test";
-import { inProbe } from "./quality-probe-support.ts";
+import { pathToFileURL } from "node:url";
+import { inProbe, probeTsconfig, repoPath } from "./quality-probe-support.ts";
 
-const format = readFileSync(new URL("../.oxfmtrc.json", import.meta.url), "utf8");
+const format = readFileSync(repoPath(".oxfmtrc.json"), "utf8");
+const lintConfig = readFileSync(repoPath(".oxlintrc.json"), "utf8");
+const qualityConfigUrl = pathToFileURL(repoPath("scripts/quality-config.ts")).href;
+const checkPolicyPath = repoPath("scripts/check-policy.ts");
 
-const cases = [
-  { name: "baseline", inputs: {}, expected: [] },
+const unexpectedProjects = [
+  "tsconfig.other.json",
+  "tsconfig-ci.json",
+  "tsconfig.jsonc",
+  "roam/tsconfig.build.json",
+  "jsconfig.jsonc",
+];
+
+const configCases = [
+  {
+    name: "baseline",
+    files: [".oxfmtrc.json", "tsconfig.json", "tsconfig.build.json"],
+    inputs: {},
+    expected: [],
+  },
+  {
+    name: "unexpected compiler projects",
+    files: [".oxfmtrc.json", "tsconfig.json", "tsconfig.build.json", ...unexpectedProjects],
+    inputs: {},
+    expected: unexpectedProjects.map((path) => ({
+      path,
+      line: 1,
+      message:
+        "Add the compiler project to the real acceptance gates before assigning source to it",
+    })),
+  },
   {
     name: "nested configuration",
+    files: [".oxfmtrc.json", "src/.oxlintrc.json"],
     inputs: { "src/.oxlintrc.json": "{}" },
     expected: [
       {
@@ -22,6 +53,7 @@ const cases = [
   },
   {
     name: "formatter ownership",
+    files: [".oxfmtrc.json"],
     inputs: { ".oxfmtrc.json": '{"ignorePatterns":["src/**"]}' },
     expected: [
       {
@@ -33,6 +65,7 @@ const cases = [
   },
   {
     name: "bulk suppression",
+    files: [".oxfmtrc.json", "oxlint-suppressions.json"],
     inputs: { "oxlint-suppressions.json": "{}" },
     expected: [
       {
@@ -44,20 +77,81 @@ const cases = [
   },
 ];
 
-for (const probe of cases) {
-  nodeTest(`quality-gate coverage: ${probe.name}`, async () => {
-    const files = { ".oxfmtrc.json": format, ...probe.inputs };
-    await inProbe(files, async (directory) => {
-      const module = new URL("../scripts/quality-config.ts", import.meta.url).href;
-      const script = `import { checkQualityConfig } from ${JSON.stringify(module)}; const findings = checkQualityConfig(${JSON.stringify(Object.keys(files))}); console.log(JSON.stringify(findings)); process.exitCode = findings.length === 0 ? 0 : 1;`;
+nodeTest(
+  "quality-gate config checks cover nested configs, formatter ownership, compiler projects, and suppressions",
+  async () => {
+    const probeFiles: Record<string, string> = {};
+    const specs = configCases.map((probe, index) => {
+      const subdir = `case-${index}`;
+      const caseInputs: Record<string, string> = { ".oxfmtrc.json": format, ...probe.inputs };
+      for (const [path, content] of Object.entries(caseInputs)) {
+        probeFiles[`${subdir}/${path}`] = content;
+      }
+      return { subdir, files: probe.files };
+    });
+    await inProbe(probeFiles, (directory) => {
+      const script = [
+        `import { join } from "node:path";`,
+        `import { checkQualityConfig } from ${JSON.stringify(qualityConfigUrl)};`,
+        `const root = process.cwd();`,
+        `const specs = ${JSON.stringify(specs)};`,
+        `const results = specs.map(({ subdir, files }) => { process.chdir(join(root, subdir)); return checkQualityConfig(files); });`,
+        `process.stdout.write(JSON.stringify(results));`,
+      ].join(" ");
       const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
         cwd: directory,
         encoding: "utf8",
       });
       assert.equal(result.error, undefined);
-      assert.equal(result.status, probe.expected.length === 0 ? 0 : 1, result.stderr);
-      const output: unknown = JSON.parse(result.stdout);
-      assert.deepEqual(output, probe.expected);
+      assert.equal(result.status, 0, result.stderr);
+      const actual: unknown = JSON.parse(result.stdout);
+      assert(Array.isArray(actual));
+      assert.equal(actual.length, configCases.length);
+      for (const [index, probe] of configCases.entries()) {
+        assert.deepEqual(actual[index], probe.expected, probe.name);
+      }
     });
-  });
-}
+  },
+);
+
+nodeTest("check-policy flags tracked files hidden by .git/info/exclude", async () => {
+  const configText = probeTsconfig({ files: ["src/probe.ts"], include: [] });
+  await inProbe(
+    {
+      ".gitignore": "node_modules/\n",
+      "package.json": JSON.stringify({
+        private: true,
+        type: "module",
+        scripts: { lint: "oxlint --type-aware --deny-warnings ." },
+      }),
+      "tsconfig.json": configText,
+      "tsconfig.build.json": configText,
+      ".oxlintrc.json": lintConfig,
+      ".oxfmtrc.json": format,
+      "src/probe.ts": "export const value = 1;\n",
+    },
+    async (directory) => {
+      const git = (...args: string[]): void => {
+        const result = spawnSync("git", args, { cwd: directory, encoding: "utf8" });
+        assert.equal(result.error, undefined);
+        assert.equal(result.status, 0, result.stderr);
+      };
+      const runPolicy = () =>
+        spawnSync(process.execPath, [checkPolicyPath], { cwd: directory, encoding: "utf8" });
+      git("init", "--quiet", "--template=");
+      git("add", "src/probe.ts");
+      const baseline = runPolicy();
+      assert.equal(baseline.error, undefined);
+      assert.equal(baseline.status, 0, baseline.stderr);
+      await mkdir(join(directory, ".git", "info"), { recursive: true });
+      await writeFile(join(directory, ".git", "info", "exclude"), "src/probe.ts\n");
+      const hidden = runPolicy();
+      assert.equal(hidden.error, undefined);
+      assert.equal(hidden.status, 1, hidden.stderr);
+      assert.match(
+        hidden.stderr,
+        /src\/probe\.ts:1: Tracked files must remain visible to quality tools/u,
+      );
+    },
+  );
+});

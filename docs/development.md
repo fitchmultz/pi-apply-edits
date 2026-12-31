@@ -16,6 +16,8 @@ The install skips the `prepare` lifecycle build because the verification command
 - `npm run check:static` checks native sources and prebuilds, repository policy, file sizes, waivers, type-aware lint, formatting, and quality probes. `pack:check` lists package contents with `npm pack --dry-run`.
 - `npm run check:runtime` runs C23 checks on macOS and Linux, type-checks the host programs through the build and `typecheck`, runs `check:roam`, and runs the non-quality test files concurrently. Those tests include the packed runtime and strict root declaration checks. On older supported Node versions, a local run skips the Roam CLI check and its CLI subtest; CI requires them.
 
+To split the runtime tests across workers, run `npm run build` once before starting them, then run `npm run test:shard -- 1/2` and `npm run test:shard -- 2/2` in parallel against the same build. Node distributes files largest-first, round-robin, with a separate process per file. The static checks own `test/quality*.test.ts`. CI runs the complete runtime suite on each host.
+
 CI also runs the [strict external consumer](quality-qualification.md#declaration-qualification) against every typed export. To reproduce with a checkout of the same Fitch Pi revision and its local SDK set (`scripts/pack-packages.mjs --include-roam --out .artifacts/sdk` in that checkout), run `node scripts/check-packed.ts <fork> <fork>/.artifacts/sdk/manifest.json <package.tgz>`. This check installs the tarball and real peers in a temporary project and needs registry access.
 
 Use `npm run lint:agent`, `npm run lint:fix`, `npm run format`, and `npm run check:roam` (`pi-roam plugin check .`) during iteration.
@@ -51,7 +53,7 @@ npm run check:size
 npm run check:waivers
 npm run check:workflows
 npm run check:roam
-node --test test/macos-acl.test.ts test/linux-fs.test.ts test/native-metadata.test.ts
+node --test test/macos-acl.test.ts test/linux-fs.test.ts test/native-*.test.ts
 ```
 
 `npm run check:workflows` requires actionlint, ShellCheck, `yq`, and `jq`. Update the shared automation pin across the compatibility, release, and version workflows together. See [workflow policy](quality-qualification.md#workflow-policy).

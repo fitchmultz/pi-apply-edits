@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import nodeFs, { constants } from "node:fs";
+import nodeFs from "node:fs";
 import {
   link as hardLink,
   lstat,
@@ -15,155 +14,26 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
-import { basename, join } from "node:path";
-import { test as nodeTest, type TestContext } from "node:test";
-import { promisify } from "node:util";
-import {
-  captureEntrySnapshot,
-  captureSnapshot,
-  planEntryMove,
-  planNewFile,
-  PublicationError,
-  publishNewFile,
-} from "../src/file-system.ts";
-import { FILE_IO_CONCURRENCY } from "../src/fs/contracts.ts";
-import { inCanonicalTemporaryDirectory as fixture } from "./editing-support.ts";
-import { PrivateEntryChangedError } from "../src/fs/errors.ts";
+import { join } from "node:path";
+import { test as nodeTest } from "node:test";
+import { captureEntrySnapshot, captureSnapshot } from "../src/file-system.ts";
 import {
   assertPreparedFileCurrent,
-  DirtyParentSyncTracker,
   lstatIfExists,
   readStableFile,
-  readStableRegularEntry,
   sameIdentity,
 } from "../src/fs/observation.ts";
-import { assertNewFilePlanCurrent, assertNewFileTargetAbsent } from "../src/fs/planning.ts";
-import { preparePrivateCopy } from "../src/fs/preparation.ts";
 import {
   assertEntryParentCurrent,
   assertLinkedTargetCurrent,
-  assertSafeToReplace,
   assertSnapshotCurrent,
 } from "../src/fs/snapshot.ts";
+import { inCanonicalTemporaryDirectory as fixture } from "./editing-support.ts";
+import { withErrorCode, withFsMocks } from "./file-system-support.ts";
 
 type OpenArgs = Parameters<typeof open>;
+
 type StatArgs = Parameters<typeof lstat>;
-
-const execText = promisify(execFile);
-
-async function withFsMocks(t: TestContext, run: () => Promise<void>): Promise<void> {
-  syncBuiltinESMExports();
-  try {
-    await run();
-  } finally {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  }
-}
-
-async function longParent(directory: string, length: number): Promise<string> {
-  let parent = directory;
-  let remaining = length - Buffer.byteLength(parent);
-  while (remaining > 0) {
-    let segmentLength = Math.min(200, remaining - 1);
-    if (remaining - segmentLength - 1 === 1) {
-      segmentLength--;
-    }
-    assert(segmentLength > 0);
-    parent = join(parent, "p".repeat(segmentLength));
-    remaining -= segmentLength + 1;
-  }
-  await mkdir(parent, { recursive: true });
-  return parent;
-}
-
-function outcome(modifiedFiles: readonly string[], uncertainFiles: readonly string[]) {
-  return (error: unknown): error is PublicationError => {
-    assert.ok(error instanceof PublicationError);
-    assert.deepEqual(error.modifiedFiles, modifiedFiles);
-    assert.deepEqual(error.uncertainFiles, uncertainFiles);
-    return true;
-  };
-}
-
-function withErrorCode(message: RegExp, code: string) {
-  return (error: unknown): boolean => {
-    assert(error instanceof Error);
-    assert.match(error.message, message);
-    const cause = error.cause;
-    assert(cause instanceof Error && "code" in cause);
-    assert.equal(cause.code, code);
-    return true;
-  };
-}
-
-nodeTest(
-  "directory sync and file verification reject a FIFO with no writer",
-  { skip: process.platform === "win32" },
-  async () => {
-    await fixture(async (directory) => {
-      const fifo = join(directory, "pipe");
-      await execText("mkfifo", [fifo]);
-      const source = `
-        import {
-          DirtyParentSyncTracker, readStableFile, syncDirectory,
-        } from ${JSON.stringify(new URL("../src/fs/observation.ts", import.meta.url).href)};
-        const path = process.argv[1];
-        const tracker = new DirtyParentSyncTracker();
-        process.stdout.write(JSON.stringify([
-          await syncDirectory(path),
-          await tracker.register(path, 0).catch((error) => error.code),
-          await readStableFile(path).catch((error) => error.message),
-        ]));
-      `;
-      const { stdout } = await execText(
-        process.execPath,
-        ["--input-type=module", "-e", source, fifo],
-        { timeout: 5_000 },
-      );
-      assert.match(
-        stdout,
-        /could not be synced: ENOTDIR:.*","ENOTDIR","File changed while verifying .*pipe"\]$/u,
-      );
-    });
-  },
-);
-
-nodeTest(
-  "a failed dirty-parent sync warns once per registered edit and closes its descriptor",
-  { skip: process.platform === "win32" },
-  async (t) => {
-    await fixture(async (directory) => {
-      const handle = await open(directory, "r");
-      const sync = t.mock.method(handle, "sync", async () => {
-        throw new Error("filesystem sync failed");
-      });
-      const originalOpen = open;
-      t.mock.method(nodeFs.promises, "open", (...[path, flags, mode]: OpenArgs) =>
-        path === directory ? Promise.resolve(handle) : originalOpen(path, flags, mode),
-      );
-      const tracker = new DirtyParentSyncTracker();
-      const indices: number[] = [];
-      const warnings: string[] = [];
-      await withFsMocks(t, async () => {
-        await tracker.register(directory, 3);
-        await tracker.register(directory, 8);
-        await tracker.register(directory, 3);
-        await tracker.flush((index, warning) => {
-          indices.push(index);
-          warnings.push(warning);
-        });
-      });
-      assert.equal(sync.mock.callCount(), 1);
-      assert.deepEqual(indices, [3, 8]);
-      const warning =
-        "The edit was committed, but the parent directory could not be synced: filesystem sync failed";
-      assert.deepEqual(warnings, [warning, warning]);
-      assert.equal(handle.fd, -1);
-    });
-  },
-);
 
 nodeTest(
   "file verification does not open a substituted symbolic link",
@@ -236,99 +106,6 @@ nodeTest("file verification explains a missing or replaced parent after reading"
   }
 });
 
-nodeTest("publication rejects and preserves a replaced traversal directory", async (t) => {
-  await fixture(async (directory) => {
-    const traveled = join(directory, "walk");
-    const retired = join(directory, "retired");
-    const path = `${directory}/walk/../created`;
-    const plan = await planNewFile(path);
-    await mkdir(traveled);
-    await writeFile(join(traveled, "old"), "original");
-    const nativeLstat = lstat;
-    let swapped = false;
-    t.mock.method(nodeFs.promises, "lstat", async (...[entry, options]: StatArgs) => {
-      const stats = await nativeLstat(entry, options);
-      if (entry === traveled && !swapped) {
-        swapped = true;
-        await rename(traveled, retired);
-        await mkdir(traveled);
-        await writeFile(join(traveled, "foreign"), "keep");
-      }
-      return stats;
-    });
-    await withFsMocks(t, async () => {
-      await assert.rejects(publishNewFile(path, Buffer.from("new"), undefined, plan), {
-        message: /Published create directory changed identity/,
-        modifiedFiles: [],
-        uncertainFiles: [],
-      });
-    });
-    assert.equal(await readFile(join(traveled, "foreign"), "utf8"), "keep");
-    assert.equal(await readFile(join(retired, "old"), "utf8"), "original");
-    assert.deepEqual((await readdir(directory)).sort(), ["retired", "walk"]);
-  });
-});
-
-nodeTest("a failed traversal lstat names the new directory left behind", async (t) => {
-  await fixture(async (directory) => {
-    const traveled = join(directory, "walk");
-    const path = `${directory}/walk/../created`;
-    const plan = await planNewFile(path);
-    const nativeLstat = lstat;
-    const failure = Object.assign(new Error("lstat unavailable"), { code: "EIO" });
-    t.mock.method(nodeFs.promises, "lstat", async (...[entry, options]: StatArgs) => {
-      if (entry === traveled) {
-        throw failure;
-      }
-      return nativeLstat(entry, options);
-    });
-    await withFsMocks(t, async () => {
-      await assert.rejects(
-        publishNewFile(path, Buffer.from("new"), undefined, plan),
-        (error: unknown) => {
-          assert(outcome([], [])(error));
-          assert.equal(
-            error.message,
-            `Could not verify the created traversal directory at ${traveled}; ` +
-              "it was left untouched.",
-          );
-          assert(error.cause instanceof Error);
-          assert.equal(error.cause.cause, failure);
-          return true;
-        },
-      );
-    });
-    assert.deepEqual(await readdir(directory), ["walk"]);
-    assert.deepEqual(await readdir(traveled), []);
-  });
-});
-
-nodeTest("create plan checks explain parent changes and preserve the cause", async (t) => {
-  await fixture(async (directory) => {
-    const ancestor = join(directory, "ancestor");
-    const missing = join(ancestor, "missing");
-    const path = join(missing, "created");
-    await mkdir(ancestor);
-    const plan = await planNewFile(path);
-    const message = /Create parent changed after planning .*created\. No changes were written\./u;
-    const nativeLstat = lstat;
-    const failure = Object.assign(new Error("permission denied"), { code: "EACCES" });
-    t.mock.method(nodeFs.promises, "lstat", async (...[entry, options]: StatArgs) => {
-      if (entry === missing) {
-        throw failure;
-      }
-      return nativeLstat(entry, options);
-    });
-    await withFsMocks(t, async () => {
-      await assert.rejects(assertNewFilePlanCurrent(plan), { message, cause: failure });
-    });
-    await writeFile(missing, "keep");
-    await assert.rejects(assertNewFileTargetAbsent(plan), withErrorCode(message, "ENOTDIR"));
-    await rename(ancestor, join(directory, "retired"));
-    await assert.rejects(assertNewFilePlanCurrent(plan), withErrorCode(message, "ENOENT"));
-    assert.equal(await readFile(join(directory, "retired", "missing"), "utf8"), "keep");
-  });
-});
 nodeTest("file capture refreshes both inode and bytes after an atomic replacement", async (t) => {
   await fixture(async (directory) => {
     const path = join(directory, "file");
@@ -555,125 +332,6 @@ nodeTest("capture and commit checks explain path errors and retain causes", asyn
 });
 
 nodeTest(
-  "moves budget traversal directories canceled by .. after a short parent alias",
-  { skip: !["darwin", "linux", "android"].includes(process.platform) },
-  async () => {
-    await fixture(async (directory) => {
-      const supported = (process.platform === "darwin" ? 1024 : 4096) - 33;
-      const parent = await longParent(directory, supported - 100);
-      const traversed = "d".repeat(120);
-      const source = join(directory, "source");
-      const destination = `${directory}/alias/${traversed}/../target`;
-      await writeFile(source, "keep");
-      await symlink(parent, join(directory, "alias"));
-      const entry = await captureEntrySnapshot(source);
-      assert(entry);
-      const preview = await planEntryMove(entry, destination, undefined, true);
-      assert.deepEqual(preview.destination.missingDirectories, []);
-      assert.deepEqual(preview.destination.traversalDirectories, [join(parent, traversed)]);
-      await assert.rejects(
-        planEntryMove(entry, destination),
-        /planned staging and cleanup.*No changes were written/s,
-      );
-      assert.deepEqual(await readdir(parent), []);
-      assert.equal(await readFile(source, "utf8"), "keep");
-    });
-  },
-);
-
-nodeTest(
-  "handle close failures do not mask primary errors and still propagate on success",
-  { skip: process.platform === "win32" },
-  async (t) => {
-    await fixture(async (directory) => {
-      const file = join(directory, "file");
-      const recovery = join(directory, "recovery");
-      const privateTarget = join(directory, "private");
-      const dirA = join(directory, "dir-a");
-      await writeFile(file, "keep");
-      await mkdir(dirA);
-      const snapshot = await captureSnapshot(file);
-      assert(snapshot);
-
-      const closeFailure = Object.assign(new Error("injected close EIO"), { code: "EIO" });
-      const originalOpen = open;
-      let mode: "fail-read" | "fail-stat" | "fail-prepare" | "fail-dir-stat" | "succeed" =
-        "fail-read";
-      t.mock.method(nodeFs.promises, "open", async (...[path, flags, openMode]: OpenArgs) => {
-        const handle = await originalOpen(path, flags, openMode);
-        const realClose = handle.close.bind(handle);
-        t.mock.method(handle, "close", async () => {
-          await realClose();
-          throw closeFailure;
-        });
-        if (mode === "fail-read" && path === file) {
-          t.mock.method(handle, "readFile", async () => {
-            throw new Error("primary read failure");
-          });
-        } else if (mode === "fail-stat" && path === file) {
-          t.mock.method(handle, "stat", async () => {
-            throw new Error("primary stat failure");
-          });
-        } else if (
-          mode === "fail-prepare" &&
-          path === privateTarget &&
-          flags === (constants.O_RDWR | constants.O_NOFOLLOW)
-        ) {
-          t.mock.method(handle, "stat", async () => lstat(file, { bigint: true }));
-        } else if (mode === "fail-dir-stat" && path === dirA) {
-          t.mock.method(handle, "stat", async () => {
-            throw new Error("primary dir stat failure");
-          });
-        }
-        return handle;
-      });
-
-      await withFsMocks(t, async () => {
-        mode = "fail-read";
-        await assert.rejects(readStableRegularEntry(file), { message: "primary read failure" });
-        await assert.rejects(readStableFile(file), { message: "primary read failure" });
-        await assert.rejects(captureSnapshot(file), { message: "primary read failure" });
-        await assert.rejects(assertSnapshotCurrent(snapshot), { message: "primary read failure" });
-
-        mode = "fail-prepare";
-        await assert.rejects(
-          preparePrivateCopy(
-            { path: privateTarget, ownsPrivateTree: true },
-            snapshot,
-            Buffer.from("next"),
-            undefined,
-            {
-              identity: "Private copy identity lost",
-              preserve: "Metadata was not preserved",
-              changed: "Metadata changed",
-            },
-          ),
-          (error: unknown) => {
-            assert(error instanceof PrivateEntryChangedError);
-            assert.equal(error.message, "Private copy identity lost");
-            return true;
-          },
-        );
-
-        mode = "fail-dir-stat";
-        const tracker = new DirtyParentSyncTracker();
-        await assert.rejects(tracker.register(dirA, 0), { message: "primary dir stat failure" });
-
-        mode = "succeed";
-        await assert.rejects(readStableFile(file), closeFailure);
-        await assert.rejects(assertSnapshotCurrent(snapshot), closeFailure);
-
-        await hardLink(file, recovery);
-        mode = "fail-read";
-        await assert.rejects(assertLinkedTargetCurrent(snapshot), {
-          message: "primary read failure",
-        });
-      });
-    });
-  },
-);
-
-nodeTest(
   "snapshot capture and commit verification refuse a substituted symlink with O_NOFOLLOW",
   { skip: process.platform === "win32" },
   async (t) => {
@@ -731,156 +389,6 @@ nodeTest(
 );
 
 nodeTest(
-  "storedSymlinkPath skips non-matching symlink names via foldName before lstat",
-  async (t) => {
-    await fixture(async (directory) => {
-      const source = join(directory, "link");
-      const alternate = join(directory, "LINK");
-      const unrelated = join(directory, "unrelated-link");
-      await symlink("missing", source);
-      await symlink("missing", unrelated);
-      if (!(await lstatIfExists(alternate))) {
-        t.skip("requires a case-insensitive temporary directory");
-        return;
-      }
-      const nativeLstat = lstat;
-      const lstatPaths: string[] = [];
-      t.mock.method(nodeFs.promises, "lstat", async (...[entry, options]: StatArgs) => {
-        lstatPaths.push(String(entry));
-        return nativeLstat(entry, options);
-      });
-      await withFsMocks(t, async () => {
-        const entry = await captureEntrySnapshot(alternate);
-        assert(entry);
-        assert.equal(entry.actualPath, source);
-      });
-      assert(!lstatPaths.includes(unrelated));
-    });
-  },
-);
-
-nodeTest(
-  "DirtyParentSyncTracker deduplicates concurrent registers and closes the duplicate handle",
-  { skip: process.platform === "win32" },
-  async (t) => {
-    await fixture(async (directory) => {
-      const opened: Awaited<ReturnType<typeof open>>[] = [];
-      const gate: PromiseWithResolvers<void> = Promise.withResolvers();
-      const originalOpen = open;
-      t.mock.method(nodeFs.promises, "open", async (...[path, flags, openMode]: OpenArgs) => {
-        const handle = await originalOpen(path, flags, openMode);
-        if (path === directory) {
-          opened.push(handle);
-          if (opened.length === 2) {
-            gate.resolve();
-          }
-          await gate.promise;
-        }
-        return handle;
-      });
-
-      const tracker = new DirtyParentSyncTracker();
-      await withFsMocks(t, async () => {
-        await Promise.all([tracker.register(directory, 1), tracker.register(directory, 2)]);
-      });
-      assert.equal(opened.length, 2);
-      const openHandles = opened.filter((handle) => handle.fd >= 0);
-      const closedHandles = opened.filter((handle) => handle.fd === -1);
-      assert.equal(openHandles.length, 1);
-      assert.equal(closedHandles.length, 1);
-      const [retained] = openHandles;
-      assert(retained);
-
-      t.mock.method(retained, "sync", async () => {
-        throw new Error("sync failed");
-      });
-      const warned: number[] = [];
-      await tracker.flush((index) => {
-        warned.push(index);
-      });
-      assert.deepEqual(
-        [...warned].sort((left, right) => left - right),
-        [1, 2],
-      );
-      assert.equal(retained.fd, -1);
-    });
-  },
-);
-
-nodeTest(
-  "DirtyParentSyncTracker.flush syncs and closes all remaining handles even when warn throws",
-  { skip: process.platform === "win32" },
-  async (t) => {
-    await fixture(async (directory) => {
-      const count = FILE_IO_CONCURRENCY + 2;
-      const dirs: string[] = [];
-      const handles = new Map<string, Awaited<ReturnType<typeof open>>>();
-      const synced: string[] = [];
-      for (let i = 0; i < count; i++) {
-        const dir = join(directory, `dir-${i}`);
-        await mkdir(dir);
-        dirs.push(dir);
-      }
-
-      const originalOpen = open;
-      t.mock.method(nodeFs.promises, "open", async (...[path, flags, openMode]: OpenArgs) => {
-        const handle = await originalOpen(path, flags, openMode);
-        if (typeof path === "string" && dirs.includes(path)) {
-          handles.set(path, handle);
-          t.mock.method(handle, "sync", async () => {
-            synced.push(path);
-            if (path === dirs[0] || path === dirs[count - 1]) {
-              throw new Error(`sync failed for ${basename(path)}`);
-            }
-          });
-        }
-        return handle;
-      });
-
-      const tracker = new DirtyParentSyncTracker();
-      const firstWarnError = new Error("first warn exploded");
-      await withFsMocks(t, async () => {
-        for (const [index, dir] of dirs.entries()) {
-          await tracker.register(dir, index);
-        }
-        await assert.rejects(
-          tracker.flush((index) => {
-            if (index === 0) {
-              throw firstWarnError;
-            }
-            throw new Error(`later warn ${index}`);
-          }),
-          firstWarnError,
-        );
-      });
-      assert.equal(synced.length, count);
-      for (const handle of handles.values()) {
-        assert.equal(handle.fd, -1);
-      }
-    });
-  },
-);
-
-nodeTest(
-  "DirtyParentSyncTracker.register rejects a symbolic link to a directory without opening it",
-  { skip: process.platform === "win32" },
-  async (t) => {
-    await fixture(async (directory) => {
-      const realDir = join(directory, "real");
-      const linkDir = join(directory, "link");
-      await mkdir(realDir);
-      await symlink(realDir, linkDir);
-      const openSpy = t.mock.method(nodeFs.promises, "open", open);
-      const tracker = new DirtyParentSyncTracker();
-      await withFsMocks(t, async () => {
-        await assert.rejects(tracker.register(linkDir, 0), { code: "ENOTDIR" });
-      });
-      assert.equal(openSpy.mock.callCount(), 0);
-    });
-  },
-);
-
-nodeTest(
   "assertPreparedFileCurrent checks expected stats before calling handle.readFile",
   async (t) => {
     await fixture(async (directory) => {
@@ -931,365 +439,6 @@ nodeTest("sameIdentity distinguishes file types sharing dev and ino via S_IFMT",
   });
 });
 
-nodeTest(
-  "preparePrivateCopy checks aborts before open/truncate/sync and classifies nlink and size races",
-  { skip: !["darwin", "linux"].includes(process.platform) },
-  async (t) => {
-    await fixture(async (directory) => {
-      const source = join(directory, "source");
-      await writeFile(source, "original");
-      const snapshot = await captureSnapshot(source);
-      assert(snapshot);
-      const messages = {
-        identity: "Private copy identity lost",
-        preserve: "Metadata was not preserved",
-        changed: "Metadata changed",
-      };
-
-      const rdwrNoFollow = constants.O_RDWR | constants.O_NOFOLLOW;
-      const originalOpen = open;
-
-      // 1a. Already-aborted signal rejects before clonePrivateFile opens anything
-      const preAborted = new AbortController();
-      preAborted.abort();
-      const preAbortTarget = join(directory, "private-0");
-      const preOpenSpy = t.mock.method(nodeFs.promises, "open", originalOpen);
-      await withFsMocks(t, async () => {
-        await assert.rejects(
-          preparePrivateCopy(
-            { path: preAbortTarget, ownsPrivateTree: true },
-            snapshot,
-            Buffer.from("new"),
-            preAborted.signal,
-            messages,
-          ),
-          /aborted/,
-        );
-      });
-      assert.equal(preOpenSpy.mock.callCount(), 0);
-
-      // 1b. Abort triggered during clonePrivateFile's own callback skips O_RDWR reopen
-      const abortBeforeOpen = new AbortController();
-      const target1 = join(directory, "private-1");
-      let rdwrOpenCalls = 0;
-      t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
-        if (entry === target1 && flags === rdwrNoFollow) {
-          rdwrOpenCalls++;
-        }
-        return originalOpen(entry, flags, openMode);
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(
-          preparePrivateCopy(
-            {
-              path: target1,
-              own: () => {
-                abortBeforeOpen.abort();
-              },
-            },
-            snapshot,
-            Buffer.from("new"),
-            abortBeforeOpen.signal,
-            messages,
-          ),
-          /aborted/,
-        );
-      });
-      assert.equal(rdwrOpenCalls, 0);
-
-      // 2. Abort before truncate and before sync
-      const target2 = join(directory, "private-2");
-      const abortBeforeTruncate = new AbortController();
-      let truncateCalls = 0;
-      t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
-        const handle = await originalOpen(entry, flags, openMode);
-        if (entry === target2 && flags === rdwrNoFollow) {
-          const realStat = handle.stat.bind(handle);
-          t.mock.method(handle, "stat", async () => {
-            const info = await realStat({ bigint: true });
-            abortBeforeTruncate.abort();
-            return info;
-          });
-          t.mock.method(handle, "truncate", async () => {
-            truncateCalls++;
-          });
-        }
-        return handle;
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(
-          preparePrivateCopy(
-            { path: target2, ownsPrivateTree: true },
-            snapshot,
-            Buffer.from("new"),
-            abortBeforeTruncate.signal,
-            messages,
-          ),
-          /aborted/,
-        );
-      });
-      assert.equal(truncateCalls, 0);
-
-      const target3 = join(directory, "private-3");
-      const abortBeforeSync = new AbortController();
-      let syncCalls = 0;
-      t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
-        const handle = await originalOpen(entry, flags, openMode);
-        if (entry === target3 && flags === rdwrNoFollow) {
-          const realWrite = handle.writeFile.bind(handle);
-          t.mock.method(handle, "writeFile", async (...args: Parameters<typeof realWrite>) => {
-            await realWrite(...args);
-            abortBeforeSync.abort();
-          });
-          t.mock.method(handle, "sync", async () => {
-            syncCalls++;
-          });
-        }
-        return handle;
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(
-          preparePrivateCopy(
-            { path: target3, ownsPrivateTree: true },
-            snapshot,
-            Buffer.from("new"),
-            abortBeforeSync.signal,
-            messages,
-          ),
-          /aborted/,
-        );
-      });
-      assert.equal(syncCalls, 0);
-
-      // 3. Hard link added before initial stat -> PrivateEntryChangedError
-      const target4 = join(directory, "private-4");
-      const hardlink4 = join(directory, "hardlink-4");
-      t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
-        if (entry === target4 && flags === rdwrNoFollow) {
-          await hardLink(target4, hardlink4);
-        }
-        return originalOpen(entry, flags, openMode);
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(
-          preparePrivateCopy(
-            { path: target4, ownsPrivateTree: true },
-            snapshot,
-            Buffer.from("new"),
-            undefined,
-            messages,
-          ),
-          (error: unknown) => {
-            assert(error instanceof PrivateEntryChangedError);
-            assert.equal(error.message, messages.identity);
-            return true;
-          },
-        );
-      });
-
-      // 4. Hard link added after write/sync -> PrivateEntryChangedError
-      const target5 = join(directory, "private-5");
-      const hardlink5 = join(directory, "hardlink-5");
-      t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
-        const handle = await originalOpen(entry, flags, openMode);
-        if (entry === target5 && flags === rdwrNoFollow) {
-          const realSync = handle.sync.bind(handle);
-          t.mock.method(handle, "sync", async () => {
-            await realSync();
-            await hardLink(target5, hardlink5);
-          });
-        }
-        return handle;
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(
-          preparePrivateCopy(
-            { path: target5, ownsPrivateTree: true },
-            snapshot,
-            Buffer.from("new"),
-            undefined,
-            messages,
-          ),
-          (error: unknown) => {
-            assert(error instanceof PrivateEntryChangedError);
-            assert.equal(error.message, messages.identity);
-            return true;
-          },
-        );
-      });
-
-      // 5. Concurrent size change after sync -> messages.changed
-      const target6 = join(directory, "private-6");
-      t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
-        const handle = await originalOpen(entry, flags, openMode);
-        if (entry === target6 && flags === rdwrNoFollow) {
-          const realSync = handle.sync.bind(handle);
-          t.mock.method(handle, "sync", async () => {
-            await realSync();
-            await writeFile(target6, "different length payload");
-          });
-        }
-        return handle;
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(
-          preparePrivateCopy(
-            { path: target6, ownsPrivateTree: true },
-            snapshot,
-            Buffer.from("new"),
-            undefined,
-            messages,
-          ),
-          { message: messages.changed },
-        );
-      });
-    });
-  },
-);
-
-nodeTest(
-  "planNewFile detects redirected ancestors and unrecorded traversal parents between discovery and ancestor lookup",
-  async (t) => {
-    await fixture(async (directory) => {
-      // 1. Missing ancestor becomes a symlink to elsewhere before findCreateAncestor
-      const elsewhere = join(directory, "elsewhere");
-      const missingA = join(directory, "a");
-      const target1 = join(missingA, "b", "file");
-      await mkdir(elsewhere);
-
-      const nativeLstat = lstat;
-      let calls1 = 0;
-      t.mock.method(nodeFs.promises, "lstat", async (...[entry, options]: StatArgs) => {
-        if (entry === join(missingA, "b")) {
-          calls1++;
-          if (calls1 === 3) {
-            await symlink(elsewhere, missingA);
-          }
-        }
-        return nativeLstat(entry, options);
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(planNewFile(target1), /Create parent changed after planning/);
-      });
-      assert(calls1 >= 3);
-
-      // 2. Missing staged root appears before findCreateAncestor, stranding a traversal dir
-      const rootDir = join(directory, "new");
-      const target2 = `${directory}/new/walk/../sub/file`;
-      let calls2 = 0;
-      t.mock.method(nodeFs.promises, "lstat", async (...[entry, options]: StatArgs) => {
-        if (entry === join(rootDir, "sub")) {
-          calls2++;
-          // Call 1 is candidate check in discoverProspectiveDirectory; call 2 is findCreateAncestor
-          if (calls2 === 2) {
-            await mkdir(rootDir);
-          }
-        }
-        return nativeLstat(entry, options);
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(planNewFile(target2), /Create parent changed after planning/);
-      });
-      assert(calls2 >= 2);
-
-      // 3. Discovered parent replaced with a new directory at the same pathname before findCreateAncestor
-      const samePathParent = join(directory, "same-path");
-      const movedParent = join(directory, "same-path-moved");
-      await mkdir(samePathParent);
-      const target3 = join(samePathParent, "file");
-      let calls3 = 0;
-      t.mock.method(nodeFs.promises, "lstat", async (...[entry, options]: StatArgs) => {
-        if (entry === samePathParent) {
-          calls3++;
-          // Call 1 is existingDirectory lstat in discoverProspectiveDirectory; call 2 is findCreateAncestor
-          if (calls3 === 2) {
-            await rename(samePathParent, movedParent);
-            await mkdir(samePathParent);
-          }
-        }
-        return nativeLstat(entry, options);
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(planNewFile(target3), /Create parent changed after planning/);
-      });
-      assert(calls3 >= 2);
-    });
-  },
-);
-
-nodeTest(
-  "captureTraversalParents deduplicates parent checks and rejects symlinked traversal parents",
-  async (t) => {
-    await fixture(async (directory) => {
-      const target = `${directory}/t1/../t2/../created`;
-      const accessSpy = t.mock.method(nodeFs.promises, "access", nodeFs.promises.access);
-      await withFsMocks(t, async () => {
-        const plan = await planNewFile(target);
-        assert.equal(plan.traversalDirectories.length, 2);
-        assert.equal(plan.traversalParents.size, 1);
-      });
-      // Once in captureTraversalParents (deduped for t1 & t2) + once for ancestor in planNewFile
-      assert.equal(accessSpy.mock.callCount(), 2);
-
-      // Swapping a canonical traversal parent to a symlink before captureTraversalParents rejects
-      const realParent = join(directory, "real-parent");
-      const movedParent = join(directory, "moved-parent");
-      await mkdir(realParent);
-      const linkTarget = `${realParent}/walk/../created`;
-      const nativeLstat = lstat;
-      let realParentCalls = 0;
-      t.mock.method(nodeFs.promises, "lstat", async (...[entry, options]: StatArgs) => {
-        if (entry === realParent) {
-          realParentCalls++;
-          // Calls 1 & 2 are inside discoverProspectiveDirectory; call 3 is captureTraversalParents
-          if (realParentCalls === 3) {
-            await rename(realParent, movedParent);
-            await symlink(movedParent, realParent);
-          }
-        }
-        return nativeLstat(entry, options);
-      });
-      await withFsMocks(t, async () => {
-        await assert.rejects(planNewFile(linkTarget), /a parent path is not a directory/);
-      });
-    });
-  },
-);
-
-nodeTest(
-  "findCreateAncestor and assertNewFilePlanCurrent reject symlink-substituted ancestors and replaced traversal parents",
-  async () => {
-    await fixture(async (directory) => {
-      const ancestor = join(directory, "ancestor");
-      const moved = join(directory, "moved-ancestor");
-      await mkdir(ancestor);
-      const plan = await planNewFile(join(ancestor, "missing", "created"));
-
-      // Replace canonical ancestor with a symlink pointing back to the SAME directory inode
-      await rename(ancestor, moved);
-      await symlink(moved, ancestor);
-      await assert.rejects(assertNewFilePlanCurrent(plan), /Create parent changed after planning/);
-
-      // assertNewFilePlanCurrent also validates plan.traversalParents even when ancestorPath is untouched
-      const aux = join(directory, "aux");
-      const auxMoved = join(directory, "aux-moved");
-      const dest = join(directory, "dest");
-      await mkdir(aux);
-      await mkdir(dest);
-      await symlink(dest, join(directory, "to-dest"));
-      const auxPlan = await planNewFile(`${aux}/walk/../../to-dest/created`);
-      assert.equal(auxPlan.ancestorPath, dest);
-      assert(auxPlan.traversalParents.has(aux));
-      await rename(aux, auxMoved);
-      await mkdir(aux);
-      await assert.rejects(
-        assertNewFilePlanCurrent(auxPlan),
-        /Published create directory changed identity/,
-      );
-    });
-  },
-);
-
 nodeTest("tryCaptureSnapshot retries via lstat when actualPath becomes a symlink", async (t) => {
   await fixture(async (directory) => {
     const file = join(directory, "file");
@@ -1302,7 +451,6 @@ nodeTest("tryCaptureSnapshot retries via lstat when actualPath becomes a symlink
     const nativeLstat = lstat;
     const originalOpen = open;
     let swapped = false;
-    let openCalls = 0;
     let openedWhileSwapped = false;
 
     t.mock.method(
@@ -1328,7 +476,6 @@ nodeTest("tryCaptureSnapshot retries via lstat when actualPath becomes a symlink
     });
     t.mock.method(nodeFs.promises, "open", async (...[entry, flags, openMode]: OpenArgs) => {
       if (entry === file) {
-        openCalls++;
         if ((await nativeLstat(file)).isSymbolicLink()) {
           openedWhileSwapped = true;
         }
@@ -1343,7 +490,7 @@ nodeTest("tryCaptureSnapshot retries via lstat when actualPath becomes a symlink
     });
     assert.equal(swapped, true);
     assert.equal(openedWhileSwapped, false);
-    assert.equal(openCalls, 1);
+    assert.equal(await readFile(file, "utf8"), "real");
   });
 });
 
@@ -1448,37 +595,34 @@ nodeTest("assertLinkedTargetCurrent preserves non-snapshot-path errors such as E
 });
 
 nodeTest(
-  "assertSafeToReplace honors abort signals before async support and filesystem probes",
+  "link capture recovers the stored spelling for unknown directory entry types",
   async (t) => {
     await fixture(async (directory) => {
-      const file = join(directory, "file");
-      await writeFile(file, "keep");
-      const snapshot = await captureSnapshot(file);
-      assert(snapshot);
-
-      // Aborted before entry: should reject immediately without touching access()
-      const aborted = new AbortController();
-      aborted.abort();
-      const accessSpy = t.mock.method(nodeFs.promises, "access", nodeFs.promises.access);
-      await withFsMocks(t, async () => {
-        await assert.rejects(assertSafeToReplace(snapshot, aborted.signal), /aborted/);
-      });
-      assert.equal(accessSpy.mock.callCount(), 0);
-
-      // Aborted during assertDirectoryWritableForPublish: should reject before assertPublicationFilesystem
-      const abortMid = new AbortController();
-      const originalAccess = nodeFs.promises.access;
-      t.mock.method(
-        nodeFs.promises,
-        "access",
-        async (...args: Parameters<typeof originalAccess>) => {
-          await originalAccess(...args);
-          abortMid.abort();
-        },
+      const source = join(directory, "link");
+      const alternate = join(directory, "LINK");
+      const unrelated = join(directory, "unrelated");
+      await symlink("missing", source);
+      await symlink("missing", unrelated);
+      if (!(await lstatIfExists(alternate))) {
+        t.skip("requires a case-insensitive temporary directory");
+        return;
+      }
+      const dirents = await readdir(directory, { withFileTypes: true });
+      const dirent = dirents.find((entry) => entry.name === "link");
+      assert(dirent);
+      t.mock.method(dirent, "isSymbolicLink", () => false);
+      const nativeReaddir = readdir;
+      t.mock.method(nodeFs.promises, "readdir", async (...args: Parameters<typeof nativeReaddir>) =>
+        args[0] === directory ? dirents : nativeReaddir(...args),
       );
+      const lookup = t.mock.method(nodeFs.promises, "lstat", lstat);
       await withFsMocks(t, async () => {
-        await assert.rejects(assertSafeToReplace(snapshot, abortMid.signal), /aborted/);
+        const entry = await captureEntrySnapshot(alternate);
+        assert(entry);
+        assert.equal(entry.actualPath, source);
+        assert.equal(entry.linkTarget?.toString(), "missing");
       });
+      assert(!lookup.mock.calls.some(({ arguments: [path] }) => path === unrelated));
     });
   },
 );

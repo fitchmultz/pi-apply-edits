@@ -1,21 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { test as nodeTest } from "node:test";
 import { pathToFileURL } from "node:url";
-import { build as esbuild } from "esbuild";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  buildFacet,
-  discoverPlugins,
-  evaluateFacet,
-  HostExports,
-  type AppApi,
-  type BuiltScript,
-} from "@earendil-works/chord/plugins";
 import {
   createModels,
   fauxAssistantMessage,
@@ -34,13 +24,9 @@ import {
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import * as roamV1 from "@earendil-works/pi-roam/v1";
 import { BACKGROUND_CONTEXT as context, type JsonValue } from "@earendil-works/pi-roam/v1";
-import * as roamServer from "@earendil-works/pi-roam/v1/server";
 import { ids, kindServer, type KindServer } from "@earendil-works/pi-roam/v1/testing";
-import * as roamWeb from "@earendil-works/pi-roam/v1/web";
 import type { CallStatus, ToolCall } from "@earendil-works/pi-roam/v1/web/transcript";
-import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import type { HarnessPart, HarnessTool } from "@earendil-works/pi-roam/v1/worker/harness";
 import type {
   APPLY_EDITS_CARDS as ApplyEditsCards,
@@ -48,238 +34,11 @@ import type {
   mergeDiffColors as MergeDiffColorsFn,
   sideShown as SideShownFn,
 } from "../roam/cards.tsx";
-import { ApplyEditsToolsKind, type ApplyEditsTool, type messages } from "../roam/contract.ts";
+import { createEditingCardWords } from "../roam/card-words.ts";
+import { ApplyEditsToolsKind, type ApplyEditsTool } from "../roam/contract.ts";
 import serverFacet from "../roam/server.ts";
 import { isRecord } from "../src/editing/contracts.ts";
-
-export const REPO_ROOT = resolve(import.meta.dirname, "..");
-
-const ROAM_FACET_SPECS = {
-  server: {
-    platform: "node",
-    hostPackages: ["@earendil-works/pi-roam/v1", "@earendil-works/pi-roam/v1/server"],
-  },
-  worker: {
-    platform: "node",
-    hostPackages: ["@earendil-works/pi-roam/v1", "@earendil-works/pi-roam/v1/worker"],
-  },
-  web: {
-    platform: "browser",
-    hostPackages: [
-      "@earendil-works/pi-roam/v1",
-      "@earendil-works/pi-roam/v1/web",
-      "@earendil-works/pi-roam/v1/web/kit",
-      "react",
-      "react/jsx-runtime",
-      "react-dom",
-      "react-dom/client",
-      "@earendil-works/elanor-react",
-      "marked",
-      "@earendil-works/elanor-markdown/core",
-      "@earendil-works/elanor-markdown/react",
-      "@base-ui/react/accordion",
-      "@base-ui/react/autocomplete",
-      "@base-ui/react/button",
-      "@base-ui/react/collapsible",
-      "@base-ui/react/context-menu",
-      "@base-ui/react/popover",
-      "@base-ui/react/tooltip",
-    ],
-  },
-} as const;
-
-type FacetKind = keyof typeof ROAM_FACET_SPECS;
-
-interface CompiledFacetSummary {
-  readonly digest: string;
-  readonly sourceLength: number;
-  readonly cssName: string | undefined;
-  readonly cssText: string | undefined;
-  readonly inputFiles: readonly string[];
-  readonly copiedCount: number;
-  readonly evaluatedType: string;
-}
-
-export function readJsonRecord(text: string, label: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(text);
-  if (!isRecord(parsed)) {
-    throw new Error(`${label} must parse to a JSON object`);
-  }
-  return parsed;
-}
-
-export function isMessageCatalog(value: unknown): value is typeof messages {
-  return typeof value === "function" && "namespace" in value;
-}
-
-async function copyRuntimeDiffDependency(pkgDir: string): Promise<void> {
-  await mkdir(join(pkgDir, "node_modules"), { recursive: true });
-  await cp(join(REPO_ROOT, "node_modules", "diff"), join(pkgDir, "node_modules", "diff"), {
-    recursive: true,
-  });
-}
-
-export async function stageLocalCheckout(pkgDir: string): Promise<void> {
-  await mkdir(pkgDir, { recursive: true });
-  await cp(join(REPO_ROOT, "package.json"), join(pkgDir, "package.json"));
-  await cp(join(REPO_ROOT, "roam"), join(pkgDir, "roam"), { recursive: true });
-  await mkdir(join(pkgDir, "src"), { recursive: true });
-  await cp(join(REPO_ROOT, "src", "editing"), join(pkgDir, "src", "editing"), { recursive: true });
-  await cp(join(REPO_ROOT, "src", "env"), join(pkgDir, "src", "env"), { recursive: true });
-  await cp(join(REPO_ROOT, "src", "patch"), join(pkgDir, "src", "patch"), { recursive: true });
-  await copyRuntimeDiffDependency(pkgDir);
-}
-
-export async function stagePackedTarball(scratchDir: string, pkgDir: string): Promise<string> {
-  const packOutput = execFileSync(
-    "npm",
-    ["pack", "--ignore-scripts", "--pack-destination", scratchDir],
-    {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, PI_OFFLINE: "1" },
-    },
-  );
-  const tarballName = packOutput
-    .trim()
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .findLast((line) => line.endsWith(".tgz"));
-  if (tarballName === undefined) {
-    throw new Error(`npm pack did not report a tarball name:\n${packOutput}`);
-  }
-  const tarballPath = join(scratchDir, tarballName);
-  await mkdir(pkgDir, { recursive: true });
-  execFileSync("tar", ["-xzf", tarballPath, "-C", pkgDir, "--strip-components=1"], {
-    encoding: "utf8",
-  });
-  await copyRuntimeDiffDependency(pkgDir);
-  return tarballName;
-}
-
-export function roamApi(roamRoot: string): AppApi {
-  return {
-    name: "@earendil-works/pi-roam",
-    versions: ["v1"],
-    files: {
-      dir: roamRoot,
-      modules: [
-        "server",
-        "worker",
-        "web",
-        "web/kit",
-        "testing",
-        "testing/component",
-        "testing/register",
-      ],
-      conditions: ["source"],
-    },
-  };
-}
-
-export async function compileAndEvaluateAllFacets(pluginsRoot: string): Promise<{
-  readonly pluginName: string;
-  readonly facetKinds: readonly string[];
-  readonly problemCount: number;
-  readonly compiled: Readonly<Record<FacetKind, CompiledFacetSummary>>;
-}> {
-  const roamRoot = await realpath(join(REPO_ROOT, "node_modules", "@earendil-works", "pi-roam"));
-  const discovery = await discoverPlugins(
-    [pluginsRoot],
-    { kinds: ["server", "worker", "web"] },
-    context,
-  );
-  const plugin = discovery.plugins[0];
-  if (discovery.problems.length > 0 || discovery.plugins.length !== 1 || plugin === undefined) {
-    const details = discovery.problems
-      .map((problem) => `${problem.path}: ${problem.error}`)
-      .join("; ");
-    throw new Error(
-      `Expected exactly 1 discovered plugin with 0 problems; found ${discovery.plugins.length} plugins and ${discovery.problems.length} problems (${details})`,
-    );
-  }
-
-  const api = roamApi(roamRoot);
-  const hostExports = new HostExports(
-    { dir: roamRoot, conditions: [] },
-    {
-      "@earendil-works/pi-roam/v1": roamV1,
-      "@earendil-works/pi-roam/v1/server": roamServer,
-      "@earendil-works/pi-roam/v1/worker": roamWorker,
-    },
-  );
-  const [reactMod, jsxRuntimeMod, elanorMod]: readonly [unknown, unknown, unknown] =
-    await Promise.all([
-      import("react"),
-      import("react/jsx-runtime"),
-      import("@earendil-works/elanor-react"),
-    ]);
-
-  const evalHostPackages: Readonly<Record<FacetKind, Readonly<Record<string, unknown>>>> = {
-    server: {
-      "@earendil-works/pi-roam/v1": roamV1,
-      "@earendil-works/pi-roam/v1/server": roamServer,
-    },
-    worker: {
-      "@earendil-works/pi-roam/v1": roamV1,
-      "@earendil-works/pi-roam/v1/worker": roamWorker,
-    },
-    web: {
-      "@earendil-works/pi-roam/v1": roamV1,
-      "@earendil-works/pi-roam/v1/web": roamWeb,
-      react: reactMod,
-      "react/jsx-runtime": jsxRuntimeMod,
-      "@earendil-works/elanor-react": elanorMod,
-    },
-  };
-
-  const buildOne = async (kind: FacetKind): Promise<CompiledFacetSummary> => {
-    const spec = ROAM_FACET_SPECS[kind];
-    const built = await buildFacet(
-      plugin,
-      kind,
-      {
-        hostPackages: spec.hostPackages,
-        platform: spec.platform,
-        plugins: discovery.plugins,
-        api,
-        hostExports,
-      },
-      context,
-    );
-    if (built.kind !== "script") {
-      throw new Error(`Facet "${kind}" failed to build:\n${built.errors.join("\n")}`);
-    }
-    const script: BuiltScript = built;
-    const evaluated = evaluateFacet(script, {
-      hostPackages: evalHostPackages[kind],
-      plugin,
-    });
-    return {
-      digest: script.digest,
-      sourceLength: script.source.length,
-      cssName: script.css?.name,
-      cssText: script.css?.text,
-      inputFiles: script.inputs.map((input) => input.file),
-      copiedCount: script.copied.length,
-      evaluatedType: typeof evaluated,
-    };
-  };
-
-  const [server, worker, web] = await Promise.all([
-    buildOne("server"),
-    buildOne("worker"),
-    buildOne("web"),
-  ]);
-
-  return {
-    pluginName: plugin.name,
-    facetKinds: Object.keys(plugin.facets).sort((a, b) => a.localeCompare(b)),
-    problemCount: discovery.problems.length,
-    compiled: { server, worker, web },
-  };
-}
+import { REPO_ROOT, stageLocalCheckout } from "./roam-plugin-stage.ts";
 
 export interface ApplyEditsWorld {
   readonly server: KindServer<typeof ApplyEditsToolsKind>;
@@ -488,9 +247,7 @@ export interface CompiledCardsModule {
   readonly mergeDiffColors: typeof MergeDiffColorsFn;
   readonly cardTrace: {
     readonly links: string[];
-    readonly messages: unknown[];
     readonly colors: { readonly text: string; readonly language: string | undefined }[];
-    readonly memo: { readonly dependencies: readonly unknown[]; readonly result: unknown }[];
   };
 }
 
@@ -503,9 +260,7 @@ function isCompiledCardsModule(value: unknown): value is CompiledCardsModule {
     Array.isArray(value["APPLY_EDITS_CARDS"]) &&
     isRecord(trace) &&
     Array.isArray(trace["links"]) &&
-    Array.isArray(trace["messages"]) &&
     Array.isArray(trace["colors"]) &&
-    Array.isArray(trace["memo"]) &&
     typeof value["effectiveShownLines"] === "function" &&
     typeof value["sideShown"] === "function" &&
     typeof value["mergeDiffColors"] === "function"
@@ -515,6 +270,7 @@ function isCompiledCardsModule(value: unknown): value is CompiledCardsModule {
 export async function loadCompiledCardsModule(
   t: nodeTest.TestContext,
 ): Promise<CompiledCardsModule> {
+  const { build: esbuild } = await import("esbuild");
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "pi-apply-edits-cards-test-"));
   t.after(() => rm(scratch, { recursive: true, force: true }));
 
@@ -545,7 +301,6 @@ export async function loadCompiledCardsModule(
           const filesFilter = new RegExp("^@earendil-works/pi-roam/v1/web/files$");
           const webFilter = new RegExp("^@earendil-works/pi-roam/v1/web$");
           const traceFilter = new RegExp("^test-card-trace$");
-          const reactFilter = new RegExp("^react$");
           const externalFilter = new RegExp(
             "^(?:react(?:/jsx-runtime)?|@earendil-works/(?:elanor-react|pi-roam/v1))$",
           );
@@ -563,25 +318,7 @@ export async function loadCompiledCardsModule(
             namespace: "trace-stub",
           }));
           pluginBuild.onLoad({ filter: anyFilter, namespace: "trace-stub" }, () => ({
-            contents: "export const cardTrace = { links: [], messages: [], colors: [], memo: [] };",
-            loader: "js",
-          }));
-          pluginBuild.onResolve({ filter: reactFilter }, (args) =>
-            args.importer === join(REPO_ROOT, "roam", "cards.tsx")
-              ? { path: args.path, namespace: "react-trace" }
-              : undefined,
-          );
-          pluginBuild.onLoad({ filter: anyFilter, namespace: "react-trace" }, () => ({
-            contents: [
-              'export * from "react";',
-              'import { useMemo as realUseMemo } from "react";',
-              'import { cardTrace } from "test-card-trace";',
-              "export function useMemo(calculate, dependencies) {",
-              "  const result = realUseMemo(calculate, dependencies);",
-              "  cardTrace.memo.push({ dependencies, result });",
-              "  return result;",
-              "}",
-            ].join("\n"),
+            contents: "export const cardTrace = { links: [], colors: [] };",
             loader: "js",
           }));
           pluginBuild.onResolve({ filter: filesFilter }, (args) => ({
@@ -602,9 +339,9 @@ export async function loadCompiledCardsModule(
           }));
           pluginBuild.onLoad({ filter: anyFilter, namespace: "web-stub" }, () => ({
             contents: [
+              'import { createElement, Fragment } from "react";',
               'import { cardTrace } from "test-card-trace";',
               "export function useMessages(catalog) {",
-              "  cardTrace.messages.push(catalog);",
               "  return { t: (key, ...params) => catalog.render(catalog.message(key, ...params)) };",
               "}",
               'export function codeLanguage() { return "typescript"; }',
@@ -617,7 +354,6 @@ export async function loadCompiledCardsModule(
               "}",
               "export function ExpandLessIcon() { return null; }",
               "export function ExpandMoreIcon() { return null; }",
-              'import { createElement, Fragment } from "react";',
             ].join("\n"),
             loader: "js",
           }));
@@ -641,4 +377,20 @@ export function renderCardDetail(cards: CompiledCardsModule, call: ToolCall): st
   const detail = cards.APPLY_EDITS_CARDS.find(({ tool }) => tool === call.name)?.card.detail;
   assert.ok(detail);
   return renderToStaticMarkup(createElement(detail, { call }));
+}
+
+export function getWords(
+  tool: ApplyEditsTool,
+): Required<ReturnType<typeof createEditingCardWords>> {
+  const { describe, running, description, file, summary } = createEditingCardWords(tool);
+  if (
+    describe === undefined ||
+    running === undefined ||
+    description === undefined ||
+    file === undefined ||
+    summary === undefined
+  ) {
+    throw new Error(`Missing card word callbacks for ${tool}`);
+  }
+  return { describe, running, description, file, summary };
 }

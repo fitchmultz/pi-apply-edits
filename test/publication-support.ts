@@ -3,14 +3,18 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MockTracker } from "node:test";
+import type { ReadonlyApplyEditsBatchDetails } from "../src/editing/contracts.ts";
 import { filePath } from "./editing-support.ts";
 
-export interface FakeAndroidEnvironment {
-  readonly bin: string;
-  readonly close: () => Promise<void>;
+export interface FileOutcomeSummary {
+  readonly path: string;
+  readonly status: string;
+  readonly editsApplied: number;
 }
 
-export async function openFakeAndroidEnvironment(): Promise<FakeAndroidEnvironment> {
+export async function withFakeAndroidEnvironment(
+  run: (bin: string) => Promise<void>,
+): Promise<void> {
   const bin = await mkdtemp(join(tmpdir(), "pi-fake-android-"));
   const originalPath = process.env["PATH"];
   const originalPrefix = process.env["PREFIX"];
@@ -81,7 +85,19 @@ if (
     ["getfattr", versionScript],
     ["mv", mvScript],
   ];
-  const close = async (): Promise<void> => {
+  try {
+    await Promise.all(
+      scripts.map(async ([name, body]) => {
+        const path = join(bin, name);
+        await writeFile(path, body);
+        await chmod(path, 0o755);
+      }),
+    );
+    process.env["PATH"] = `${bin}:${originalPath ?? ""}`;
+    delete process.env["PREFIX"];
+    Object.defineProperty(process, "platform", { value: "android", configurable: true });
+    await run(bin);
+  } finally {
     Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
     if (originalPath === undefined) {
       delete process.env["PATH"];
@@ -97,22 +113,6 @@ if (
     delete process.env["FAKE_MV_MARKER"];
     delete process.env["FAKE_MV_TARGET"];
     await rm(bin, { recursive: true, force: true });
-  };
-  try {
-    await Promise.all(
-      scripts.map(async ([name, body]) => {
-        const path = join(bin, name);
-        await writeFile(path, body);
-        await chmod(path, 0o755);
-      }),
-    );
-    process.env["PATH"] = `${bin}:${originalPath ?? ""}`;
-    delete process.env["PREFIX"];
-    Object.defineProperty(process, "platform", { value: "android", configurable: true });
-    return { bin, close };
-  } catch (error) {
-    await close();
-    throw error;
   }
 }
 
@@ -128,6 +128,10 @@ export function refuseLinkTo(mock: MockTracker, target: string): void {
       return originalLink(...args);
     },
   );
+}
+
+export function fileOutcomes(details: ReadonlyApplyEditsBatchDetails): FileOutcomeSummary[] {
+  return details.files.map(({ path, status, editsApplied }) => ({ path, status, editsApplied }));
 }
 
 export async function existingText(path: string): Promise<string | null> {

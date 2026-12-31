@@ -1,12 +1,7 @@
-import { execFile, type spawn } from "node:child_process";
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { promisify } from "node:util";
-import { parseMetrics } from "../scripts/eval/metrics.ts";
 import { evalTasks } from "../scripts/eval/tasks.ts";
-import type { ArmName, EvalTask, RunResult } from "../scripts/eval/types.ts";
-
-export const exec = promisify(execFile);
+import type { EvalTask, Observation } from "../scripts/eval/types.ts";
 
 export async function replace(
   workdir: string,
@@ -62,7 +57,7 @@ export const QuoteAgent = { estimateDelivery };\n`,
   );
 }
 
-export async function repeated(workdir: string): Promise<void> {
+async function repeated(workdir: string): Promise<void> {
   await replace(
     workdir,
     "src/jobs.ts",
@@ -76,7 +71,7 @@ export async function largeFile(workdir: string): Promise<void> {
   await replace(workdir, "src/ingest.ts", "retryDelayMs = 750", "retryDelayMs = 1250");
 }
 
-export async function sliced(workdir: string): Promise<void> {
+async function sliced(workdir: string): Promise<void> {
   await replace(
     workdir,
     "src/aliases.ts",
@@ -92,7 +87,7 @@ export async function bulkRename(workdir: string): Promise<void> {
   }
 }
 
-export async function moveEdit(workdir: string): Promise<void> {
+async function moveEdit(workdir: string): Promise<void> {
   await mkdir(join(workdir, "src/text"));
   await rename(join(workdir, "src/slug.ts"), join(workdir, "src/text/slug.ts"));
   await writeFile(
@@ -195,82 +190,22 @@ export function end(
   };
 }
 
-export const fiveModels = ["neon", "carbon", "hydrogen", "sol", "terra"];
-export const emptyMetrics = parseMetrics("");
-
-export function run(model: string, arm: ArmName, runIndex: number, passed: boolean): RunResult {
-  const verification = { passed, behaviorPassed: passed, unexpectedFiles: [], missingEdits: [] };
-  return {
-    model,
-    arm,
-    runIndex,
-    task: "single-file-multi-hunk",
-    passed,
-    wallTimeMs: 100,
-    verification,
-    firstMutation: verification,
-    metrics: {
-      ...emptyMetrics,
-      usageComplete: true,
-      editCalls: 1,
-      firstTryEditCalls: 1,
-      firstTryEditSuccesses: passed ? 1 : 0,
-      totalTokens: 50,
-    },
-  };
-}
-
-export function fiveModelRuns(regressed: boolean): RunResult[] {
-  return fiveModels.flatMap((model) => [
-    run(model, "baseline", 1, true),
-    run(model, "baseline", 2, model === "terra"),
-    run(model, "candidate", 1, true),
-    run(model, "candidate", 2, model !== "terra" || !regressed),
-  ]);
-}
-
-export const scriptedProvider = `  pi.registerProvider("regression-probe", {
-    api: "regression-probe", baseUrl: "http://127.0.0.1:1", apiKey: "offline",
-    streamSimple(model) {
-      const calls = steps.shift();
-      const reason = calls ? "toolUse" : "stop";
-      const message = {role: "assistant", content: calls ?? [{type: "text", text: "done"}],
-        api: model.api, provider: model.provider, model: model.id, stopReason: reason,
-        usage: {input: 8, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 10,
-          cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}},
-        timestamp: Date.now()};
-      const stream = createAssistantMessageEventStream();
-      stream.push({type: "done", reason, message});
-      return stream;
-    },
-    models: [{ id: "scripted", name: "Scripted", input: ["text"], reasoning: false,
-      contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-  });`;
-
-export async function waitUntil(
-  predicate: () => Promise<boolean>,
-  timeoutMs = 10_000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) {
-      return;
-    }
-    await new Promise<void>((complete) => {
-      setTimeout(complete, 25);
-    });
-  }
-  throw new Error("Timed out waiting for condition.");
-}
-
-export function closeCode(child: ReturnType<typeof spawn>): Promise<number | null> {
-  return new Promise((complete) => {
-    child.once("close", (code: number | null) => {
-      complete(code);
-    });
+export function observationJson(overrides: Partial<Observation> = {}): string {
+  return JSON.stringify({
+    host: "test",
+    model: "test/model",
+    thinking: "off",
+    toolsMatch: true,
+    extensionMatch: true,
+    mutationTurns: 0,
+    bypassTurns: 0,
+    unattributedTurns: 0,
+    firstMutationShell: "none",
+    firstMutationTurn: null,
+    ...overrides,
   });
 }
 
-export function shellFallbacks(command: string): number {
-  return parseMetrics(stream(start("shell", "bash", { command }))).bashEditFallbacks;
+export async function writeFakePi(path: string, body: string): Promise<void> {
+  await writeFile(path, `#!/usr/bin/env node\n${body}\n`, { mode: 0o700 });
 }

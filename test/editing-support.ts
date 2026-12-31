@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdtemp, mkdtempDisposable, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import type { BigIntStats, Stats } from "node:fs";
+import { mkdtempDisposable, realpath, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { EditingExecution } from "../src/apply-edits.ts";
 import type {
   ReadonlyApplyEditsBatchDetails,
-  ReadonlyApplyEditsDetails,
+  ReadonlyFileReceipt,
 } from "../src/editing/contracts.ts";
-
 import { lstatIfExists } from "../src/fs/observation.ts";
 
 export async function inCanonicalTemporaryDirectory(
@@ -47,7 +48,22 @@ export function filePath(value: unknown): string {
   throw new Error("Expected a native filesystem path");
 }
 
-export function singleDetails(details: ReadonlyApplyEditsBatchDetails): ReadonlyApplyEditsDetails {
+export function spoofStatField<T extends Stats | BigIntStats>(
+  stats: T,
+  field: "dev" | "ino" | "uid",
+): T {
+  return new Proxy(stats, {
+    get(target, property, receiver): unknown {
+      if (property === field) {
+        const current = target[field];
+        return typeof current === "bigint" ? current + 1n : current + 1;
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  });
+}
+
+export function singleDetails(details: ReadonlyApplyEditsBatchDetails): ReadonlyFileReceipt {
   assert.equal(details.error, undefined);
   assert.equal(details.files.length, 1);
   const [file] = details.files;
@@ -78,10 +94,20 @@ export async function assertFailure(
 export async function inTemporaryDirectory(
   run: (directory: string) => Promise<void>,
 ): Promise<void> {
-  const directory = await mkdtemp(join(tmpdir(), "pi-apply-edits-test-"));
+  await using directory = await mkdtempDisposable(join(tmpdir(), "pi-apply-edits-test-"));
+  await run(directory.path);
+}
+
+export async function withTimeout<T>(promise: Promise<T>, message: string): Promise<T> {
+  const controller = new AbortController();
   try {
-    await run(directory);
+    return await Promise.race([
+      promise,
+      delay(15_000, undefined, { signal: controller.signal }).then(() => {
+        throw new Error(`Timed out: ${message}`);
+      }),
+    ]);
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    controller.abort();
   }
 }

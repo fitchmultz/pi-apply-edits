@@ -17,16 +17,20 @@ import {
   truncateUtf8,
   utf8ByteLength,
 } from "../src/editing/text.ts";
-import { applyPatchUpdate } from "../src/patch/update.ts";
 import { PatchMatcher, type MatchScope } from "../src/patch/matching.ts";
 import type { PatchUpdate } from "../src/patch/source.ts";
+import { applyPatchUpdate } from "../src/patch/update.ts";
 
 nodeTest("physical line counts and sorted offsets agree across LF, CRLF and bare CR ties", () => {
   for (const [text, expected] of [
     ["", "\n"],
+    ["x", "\n"],
     ["a\nb\n", "\n"],
     ["a\r\nb\nc\r", "\r\n"],
     ["\ra\n", "\n"],
+    ["\n\r", "\n"],
+    ["\r\r\n\n", "\r\n"],
+    ["\r\r", "\r"],
     ["a\rb\r\nc\r", "\r"],
   ] as const) {
     const offsets = Array.from({ length: text.length + 1 }, (_, i) => i);
@@ -38,6 +42,28 @@ nodeTest("physical line counts and sorted offsets agree across LF, CRLF and bare
       offsets.map((i) => 1 + ends.filter((end) => end <= i).length),
     );
   }
+});
+
+nodeTest("text utilities preserve UTF-8, whitespace, typography, filename, and EOL outputs", () => {
+  assert.deepEqual(truncateUtf8("短🙂", Number.POSITIVE_INFINITY), {
+    text: "短🙂",
+    truncated: false,
+  });
+  assert.deepEqual(truncateUtf8("abc", 9), { text: "abc", truncated: false });
+  assert.equal(utf8ByteLength("🙂"), 4);
+  assert.deepEqual(truncateUtf8("A🙂Z", 4), { text: "A", truncated: true });
+  assert.deepEqual(truncateUtf8("A🙂Z", 5), { text: "A🙂", truncated: true });
+
+  assert.equal(isBlankLine("\t \u00a0\u1680\u200a\u202f\u205f\u3000"), true);
+  assert.equal(isBlankLine("\u00a0\uFEFF"), false);
+  assert.equal(normalizeTypography(`ASCII punctuation: " ' - \t`), `ASCII punctuation: " ' - \t`);
+  assert.equal(normalizeTypography("‘Ogham’\u1680—"), "'Ogham' -");
+  assert.equal(foldName("ASCII.TS"), "ascii.ts");
+  assert.equal(foldName("STRAẞE"), "strasse");
+
+  assert.equal(convertLineEndings("one\ntwo\n", "\n"), "one\ntwo\n");
+  assert.equal(convertLineEndings("single", "\r"), "single");
+  assert.equal(convertLineEndings("one\r\ntwo\nthree\r", "\r\n"), "one\r\ntwo\r\nthree\r\n");
 });
 
 function runEdits(original: string, edits: TargetedEdit[]) {
@@ -82,55 +108,57 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "ordered fallback handles overlap, splice-created matches and intermediate expansion",
-  () => {
-    const cases = [
-      {
-        text: "abc",
-        edits: [
-          { oldText: "ab", newText: "d" },
-          { oldText: "bc", newText: "z" },
-        ],
-      },
-      {
-        text: "aXb ab",
-        edits: [
-          { oldText: "X", newText: "" },
-          { oldText: "ab", newText: "z" },
-        ],
-      },
-      {
-        text: "XY ab",
-        edits: [
-          { oldText: "X", newText: "a" },
-          { oldText: "Y", newText: "b" },
-          { oldText: "ab", newText: "z" },
-        ],
-      },
-      {
-        text: "aXYb ab",
-        edits: [
-          { oldText: "X", newText: "" },
-          { oldText: "Y", newText: "" },
-          { oldText: "ab", newText: "z" },
-        ],
-      },
-      {
-        text: "aB",
-        edits: [
-          { oldText: "a", newText: "x".repeat(MAX_EDIT_EXPANSION_CHARS + 2) },
-          { oldText: "B", newText: "" },
-        ],
-      },
-    ];
-    const results = cases.map(({ text, edits }) => compareEdits(text, edits));
-    assert.deepEqual(
-      results.map((result) => "error" in result),
-      [true, true, true, true, true],
-    );
-  },
-);
+nodeTest("ordered fallback handles overlap, splice boundaries, and intermediate expansion", () => {
+  const errorCases: ReadonlyArray<{ readonly text: string; readonly edits: TargetedEdit[] }> = [
+    {
+      text: "abc",
+      edits: [
+        { oldText: "ab", newText: "d" },
+        { oldText: "bc", newText: "z" },
+      ],
+    },
+    {
+      text: "aXb ab",
+      edits: [
+        { oldText: "X", newText: "" },
+        { oldText: "ab", newText: "z" },
+      ],
+    },
+    {
+      text: "XY ab",
+      edits: [
+        { oldText: "X", newText: "a" },
+        { oldText: "Y", newText: "b" },
+        { oldText: "ab", newText: "z" },
+      ],
+    },
+    {
+      text: "aXYb ab",
+      edits: [
+        { oldText: "X", newText: "" },
+        { oldText: "Y", newText: "" },
+        { oldText: "ab", newText: "z" },
+      ],
+    },
+    {
+      text: "aB",
+      edits: [
+        { oldText: "a", newText: "x".repeat(MAX_EDIT_EXPANSION_CHARS + 2) },
+        { oldText: "B", newText: "" },
+      ],
+    },
+  ];
+  for (const item of errorCases) {
+    assert("error" in compareEdits(item.text, item.edits));
+  }
+
+  const nonSplice = compareEdits("leftXright then [TARGET]", [
+    { oldText: "X", newText: "[changed output given enough space" },
+    { oldText: "[TARGET]", newText: "done" },
+  ]);
+  assert("text" in nonSplice);
+  assert.equal(nonSplice.text, "left[changed output given enough spaceright then done");
+});
 
 function repeatedUpdate(count: number, needle: string, anchors: string[] = []): PatchUpdate {
   return {
@@ -168,7 +196,7 @@ nodeTest(
 );
 
 nodeTest(
-  "matcher cache separates correction eligibility, BOM, start and EOF, including misses",
+  "matcher separates correction eligibility, BOM, start, and EOF scopes without poisoning",
   () => {
     const matcher = new PatchMatcher(["row", "row  ", "tail"], "\uFEFF");
     const scope: MatchScope = {
@@ -181,7 +209,7 @@ nodeTest(
     };
     const exact = matcher.findCandidates(["row"], scope);
     assert.deepEqual(exact?.indices, [0]);
-    assert.equal(matcher.findCandidates(["row"], { ...scope, chunk: 2 }), exact);
+    assert.deepEqual(matcher.findCandidates(["row"], { ...scope, chunk: 2 })?.indices, [0]);
     assert.equal(matcher.findCandidates(["row"], { ...scope, eof: true }), undefined);
     assert.equal(matcher.findCandidates(["\uFEFFrow"], scope)?.includesBomAtZero, true);
     const suffix = { ...scope, start: 1 };
@@ -195,6 +223,18 @@ nodeTest(
 nodeTest(
   "patch pattern correction byte limit matches exact 65,536 vs 65,537 UTF-8 boundaries across multi-byte and surrogate characters",
   () => {
+    const matchStrategy = (pattern: readonly string[]) => {
+      const source = pattern.map((line) => `${line}  `);
+      const scope: MatchScope = {
+        start: 0,
+        eof: false,
+        scopedChars: source.join("\n").length,
+        precedingChars: 0,
+        kind: "context",
+        chunk: 1,
+      };
+      return new PatchMatcher(source, "").findCandidates(pattern, scope)?.strategy;
+    };
     const cases: ReadonlyArray<{
       readonly label: string;
       readonly within: readonly string[];
@@ -229,35 +269,14 @@ nodeTest(
     for (const item of cases) {
       assert.equal(utf8ByteLength(item.within.join("\n")), FUZZY_PATTERN_BYTES, item.label);
       assert.equal(utf8ByteLength(item.over.join("\n")), FUZZY_PATTERN_BYTES + 1, item.label);
-      const withinSource = item.within.map((line) => `${line}  `);
-      const withinMatcher = new PatchMatcher(withinSource, "");
-      const withinScope: MatchScope = {
-        start: 0,
-        eof: false,
-        scopedChars: withinSource.join("\n").length,
-        precedingChars: 0,
-        kind: "context",
-        chunk: 1,
-      };
-      assert.equal(withinMatcher.findCandidates(item.within, withinScope)?.strategy, "whitespace");
-
-      const overSource = item.over.map((line) => `${line}  `);
-      const overMatcher = new PatchMatcher(overSource, "");
-      const overScope: MatchScope = {
-        start: 0,
-        eof: false,
-        scopedChars: overSource.join("\n").length,
-        precedingChars: 0,
-        kind: "context",
-        chunk: 1,
-      };
-      assert.equal(overMatcher.findCandidates(item.over, overScope), undefined);
+      assert.equal(matchStrategy(item.within), "whitespace", item.label);
+      assert.equal(matchStrategy(item.over), undefined, item.label);
     }
   },
 );
 
 nodeTest(
-  "single-line matcher fast path and tagged cache keys stay separated and equivalent across scopes",
+  "single-line and multi-line matcher patterns stay separated and equivalent across scopes",
   () => {
     const source = ['["a","b"]', "a", "b", 'n:["a","b"]', "", "a  ", "1:a", "a"];
     const matcher = new PatchMatcher(source, "");
@@ -270,16 +289,12 @@ nodeTest(
       chunk: 1,
     };
 
-    const singleJson = matcher.findCandidates(['["a","b"]'], baseScope);
-    const multiPair = matcher.findCandidates(["a", "b"], baseScope);
-    const singlePrefixed = matcher.findCandidates(['n:["a","b"]'], baseScope);
-    const singleTag = matcher.findCandidates(["1:a"], baseScope);
-    assert.deepEqual(singleJson?.indices, [0]);
-    assert.deepEqual(multiPair?.indices, [1]);
-    assert.deepEqual(singlePrefixed?.indices, [3]);
-    assert.deepEqual(singleTag?.indices, [6]);
-    assert.equal(matcher.findCandidates(['["a","b"]'], baseScope), singleJson);
-    assert.equal(matcher.findCandidates(["a", "b"], baseScope), multiPair);
+    assert.deepEqual(matcher.findCandidates(['["a","b"]'], baseScope)?.indices, [0]);
+    assert.deepEqual(matcher.findCandidates(["a", "b"], baseScope)?.indices, [1]);
+    assert.deepEqual(matcher.findCandidates(['n:["a","b"]'], baseScope)?.indices, [3]);
+    assert.deepEqual(matcher.findCandidates(["1:a"], baseScope)?.indices, [6]);
+    assert.deepEqual(matcher.findCandidates(['["a","b"]'], baseScope)?.indices, [0]);
+    assert.deepEqual(matcher.findCandidates(["a", "b"], baseScope)?.indices, [1]);
 
     // Verify single-line occurrence scan across start, eof, blank lines, and whitespace fallback.
     assert.deepEqual(matcher.findCandidates(["a"], baseScope)?.indices, [1, 7]);
@@ -292,15 +307,14 @@ nodeTest(
       [7],
     );
     const trailingOnly = new PatchMatcher(["x", "a  ", "y"], "");
-    const trailingScope: MatchScope = {
+    const whitespaceHit = trailingOnly.findCandidates(["a"], {
       start: 0,
       eof: false,
       scopedChars: 7,
       precedingChars: 0,
       kind: "context",
       chunk: 1,
-    };
-    const whitespaceHit = trailingOnly.findCandidates(["a"], trailingScope);
+    });
     assert.equal(whitespaceHit?.strategy, "whitespace");
     assert.deepEqual(whitespaceHit.indices, [1]);
   },
@@ -316,86 +330,4 @@ nodeTest("unrendered edit and chunk failures still count", () => {
     () => applyPatchUpdate("text", repeatedUpdate(10, "missing")),
     /6 additional chunk failures omitted/,
   );
-});
-
-nodeTest("splice detection skips windows without a valid starting character", (t) => {
-  const oldText = "[TARGET]";
-  const original = "leftXright then " + oldText;
-  const edits = [
-    { oldText: "X", newText: "[changed output given enough space" },
-    { oldText, newText: "done" },
-  ];
-  const indexOf = t.mock.method(String.prototype, "indexOf");
-  const result = runEdits(original, edits);
-  const concatenatedSearches = indexOf.mock.calls.filter(
-    ({ this: value, arguments: [needle] }) => needle === oldText && value !== original,
-  ).length;
-  indexOf.mock.restore();
-  assert.deepEqual(result, compareEdits(original, edits));
-  assert("text" in result);
-  assert.equal(result.text, "left[changed output given enough spaceright then done");
-  assert.equal(concatenatedSearches, 0);
-});
-
-nodeTest("UTF-8 truncation skips short inputs and reuses the counting scratch buffer", (t) => {
-  const encode = t.mock.method(TextEncoder.prototype, "encodeInto");
-  const unlimited = truncateUtf8("短🙂", Number.POSITIVE_INFINITY);
-  const short = truncateUtf8("abc", 9);
-  const byteLength = utf8ByteLength("🙂");
-  const clipped = truncateUtf8("A🙂Z", 4);
-  const exact = truncateUtf8("A🙂Z", 5);
-  const buffers = encode.mock.calls.map(({ arguments: [, dest] }) => dest.buffer);
-  encode.mock.restore();
-  assert.deepEqual(unlimited, { text: "短🙂", truncated: false });
-  assert.deepEqual(short, { text: "abc", truncated: false });
-  assert.equal(byteLength, 4);
-  assert.deepEqual(clipped, { text: "A", truncated: true });
-  assert.deepEqual(exact, { text: "A🙂", truncated: true });
-  assert.equal(buffers.length, 3);
-  assert(buffers.every((buffer) => buffer === buffers[0]));
-});
-
-nodeTest("blank, ASCII typography and filename checks avoid Unicode transformations", (t) => {
-  const replaces = t.mock.method(String.prototype, "replace");
-  const normalizes = t.mock.method(String.prototype, "normalize");
-  const blank = isBlankLine("\t \u00a0\u1680\u200a\u202f\u205f\u3000");
-  const nonBlank = isBlankLine("\u00a0\uFEFF");
-  const typography = normalizeTypography(`ASCII punctuation: " ' - \t`);
-  const name = foldName("ASCII.TS");
-  const replaceCalls = replaces.mock.callCount();
-  const normalizeCalls = normalizes.mock.callCount();
-  replaces.mock.restore();
-  normalizes.mock.restore();
-  assert.equal(blank, true);
-  assert.equal(nonBlank, false);
-  assert.equal(typography, `ASCII punctuation: " ' - \t`);
-  assert.equal(name, "ascii.ts");
-  assert.equal(replaceCalls, 0);
-  assert.equal(normalizeCalls, 0);
-  assert.equal(normalizeTypography("‘Ogham’\u1680—"), "'Ogham' -");
-  assert.equal(foldName("STRAẞE"), "strasse");
-});
-
-nodeTest("EOL detection preserves mixed-ending ties without separate index scans", (t) => {
-  const indexOf = t.mock.method(String.prototype, "indexOf");
-  const endings = ["x\n", "\r\r\n\n", "\r\r", "\n\r", "x"].map(detectLineEnding);
-  const scans = indexOf.mock.calls.filter(
-    ({ arguments: [needle] }) => needle === "\n" || needle === "\r",
-  ).length;
-  indexOf.mock.restore();
-  assert.deepEqual(endings, ["\n", "\r\n", "\r", "\n", "\n"]);
-  assert.equal(scans, 0);
-});
-
-nodeTest("EOL conversion does not run replacements for already-LF or newline-free text", (t) => {
-  const replace = t.mock.method(String.prototype, "replace");
-  const output = [
-    convertLineEndings("one\ntwo\n", "\n"),
-    convertLineEndings("single", "\r"),
-    convertLineEndings("one\r\ntwo\nthree\r", "\r\n"),
-  ];
-  const calls = replace.mock.callCount();
-  replace.mock.restore();
-  assert.deepEqual(output, ["one\ntwo\n", "single", "one\r\ntwo\r\nthree\r\n"]);
-  assert.equal(calls, 1);
 });

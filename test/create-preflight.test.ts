@@ -23,6 +23,8 @@ nodeTest(
           "*** Begin Patch\n*** Delete File: existing\n*** Add File: created\n+new\n*** End Patch";
         const preview = await applyPatchToFiles(patch, cwd, true);
         assert.equal(preview.details.error, undefined, preview.summary);
+        assert.deepEqual(preview.details.modifiedFiles, []);
+        assert.deepEqual(await readdir(cwd), ["existing"]);
         assert.equal(link.mock.callCount(), 0);
         const result = await applyPatchToFiles(patch, cwd);
         assert.match(result.details.error ?? "", /does not keep file identity and link counts/);
