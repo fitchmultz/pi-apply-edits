@@ -36,33 +36,59 @@ yaml_to_json() {
   fi
 }
 
+# Fold only GitHub repository names, never workflow paths or revisions.
+automation_pins() {
+  jq -r '
+    def resolved: test("^\\$\\{\\{\\s*needs\\.(hosts|plan)\\.outputs\\.automation-ref\\s*\\}\\}$");
+    def shared: test("^(?i:fitchmultz/\\.github)/\\.github/workflows/(npm-release-[^/@]+|resolve-hosts)\\.ya?ml@");
+    .jobs[] | (
+      (.uses? | strings | select(shared) | split("@")[-1]),
+      (select(.uses? | strings | shared or startswith("./")) |
+        .with["automation-ref"]? | strings | select(. != "" and
+          (resolved or test("^\\$\\{\\{\\s*inputs\\.automation-ref\\s*\\}\\}$") | not))),
+      (.steps[]? | select(.uses? | strings | test("^actions/checkout@"; "i")) |
+        select((.with.repository // "" | gsub("^\\s+|\\s+$"; "") | ascii_downcase) == "fitchmultz/.github") |
+        .with.ref // "" | select(resolved | not))
+    ) | if test("^[0-9a-f]{40}\\z") then . else error("unresolved automation ref: \(.)") end
+  '
+}
+
+# A mixed-case caller and checkout must both contribute their original pins.
+printf -v first '%040d' 1
+printf -v second '%040d' 2
+probe="$(automation_pins <<EOF
+{"jobs":{
+  "bump":{"uses":"FitchMultz/.GitHub/.github/workflows/npm-release-bump.yml@$first"},
+  "build":{"steps":[{"uses":"actions/checkout@$first","with":{"repository":"  FitchMultz/.GitHub  ","ref":"$second"}}]}
+}}
+EOF
+)"
+[[ $probe == "$first"$'\n'"$second" ]]
+
 # External actions and reusable workflows require full commit SHAs, and
 # container and service images require digests. Relative workflows use the caller commit.
 bad=0
 automation_ref=''
 for file in "${all_workflows[@]}"; do
   json="$(yaml_to_json "$file")"
-  uses_list="$(jq -r '
-    .jobs[] | (
-      (.uses? | strings | ["job", .]),
-      (.steps[]? | .uses? | strings | ["step", .])
-    ) | @tsv
-  ' <<< "$json")"
-  while IFS=$'\t' read -r kind val; do
+  pins="$(automation_pins <<< "$json")"
+  while IFS= read -r ref; do
+    [[ -n $ref ]] || continue
+    if [[ -z $automation_ref ]]; then
+      automation_ref="$ref"
+    elif [[ $ref != "$automation_ref" ]]; then
+      printf '%s: inconsistent automation pin: %s (expected %s)\n' "$file" "$ref" "$automation_ref" >&2
+      bad=1
+    fi
+  done <<< "$pins"
+
+  uses_list="$(jq -r '.jobs[] | (.uses?, .steps[]?.uses?) | strings | [.] | @tsv' <<< "$json")"
+  while IFS= read -r val; do
     [[ -n $val ]] || continue
     if [[ $val =~ ^\./\.github/workflows/[^[:space:]]+$ ]]; then
       continue
     fi
     if [[ $val =~ ^[^[:space:]@]+@[0-9a-f]{40}$ ]]; then
-      if [[ $kind == job && $val =~ ^fitchmultz/\.github/\.github/workflows/(npm-release-[^/@]+|resolve-hosts)\.ya?ml@ ]]; then
-        ref="${val##*@}"
-        if [[ -z $automation_ref ]]; then
-          automation_ref="$ref"
-        elif [[ $ref != "$automation_ref" ]]; then
-          printf '%s: inconsistent automation pin: %s (expected @%s)\n' "$file" "$val" "$automation_ref" >&2
-          bad=1
-        fi
-      fi
       continue
     fi
     printf '%s: unpinned uses: %s (expected 40-char lowercase hex commit SHA)\n' "$file" "$val" >&2
