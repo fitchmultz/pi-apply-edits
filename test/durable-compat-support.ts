@@ -9,8 +9,6 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
-  type SystemMessage,
-  type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { InlineCodemodeSandbox, loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import {
@@ -20,6 +18,7 @@ import {
   SystemEntry,
   ToolResultEntry,
   type Conversation,
+  type EntryRecord,
   type Extension,
   type JsonObject,
 } from "@earendil-works/pi-durable";
@@ -105,9 +104,12 @@ export async function chat(
   return { root, harness, env, cwd, storage, open, turn, faux };
 }
 
+type StoredMessage = NonNullable<EntryRecord["model"]>[number];
+type StoredResult = Extract<StoredMessage, { role: "toolResult" }>;
+
 export async function transcript(root: Conversation): Promise<{
-  readonly system: SystemMessage[];
-  readonly results: ToolResultMessage[];
+  readonly system: Extract<StoredMessage, { role: "system" }>[];
+  readonly results: StoredResult[];
 }> {
   const entries = [...(await root.entries({}, 200, undefined, context)).items].reverse();
   const system = entries
@@ -121,7 +123,7 @@ export async function transcript(root: Conversation): Promise<{
   return { system, results };
 }
 
-export async function lastResult(root: Conversation): Promise<ToolResultMessage> {
+export async function lastResult(root: Conversation): Promise<StoredResult> {
   const result = (await transcript(root)).results.at(-1);
   if (result === undefined) {
     throw new Error("No tool result committed");
@@ -129,7 +131,7 @@ export async function lastResult(root: Conversation): Promise<ToolResultMessage>
   return result;
 }
 
-export function scriptOutput(result: Awaited<ReturnType<typeof lastResult>>): {
+export function scriptOutput(result: StoredResult): {
   readonly value: unknown;
   readonly calls: Record<string, unknown>[];
 } {

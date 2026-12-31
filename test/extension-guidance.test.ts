@@ -37,8 +37,9 @@ nodeTest(
 nodeTest("Gemini guidance mentions grep only when code mode can reach it", async (t) => {
   const active = ["read", "codemode", ...EDITING_TOOL_NAMES];
   type Exposure = "codemode" | "direct" | "hidden" | "model-only";
+  type Callers = readonly ("model" | "tools")[];
   let exposure: Exposure = "codemode";
-  let callers: readonly string[] | undefined;
+  let callers: Callers | undefined;
   const { session, state } = await harness(t, active, false, undefined, {
     modelId: "gemini-4-neon",
     catalog: (items) => [
@@ -55,7 +56,7 @@ nodeTest("Gemini guidance mentions grep only when code mode can reach it", async
   });
   const cases: readonly {
     exposure?: Exposure;
-    callers?: readonly string[];
+    callers?: Callers;
     hiddenTools?: string[];
     codemode?: false;
     visible: boolean;
