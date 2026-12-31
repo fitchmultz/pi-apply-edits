@@ -15,6 +15,8 @@
 
 The [host typecheck](../tsconfig.json) checks maintained TypeScript, Roam web JSX, and JavaScript tooling. The [build project](../tsconfig.build.json) emits the shipped declarations. `scripts/check-policy.ts` verifies effective compiler options, import closure, and the absence of handwritten `.d.ts` files.
 
+The development install overrides `ws` only under `@earendil-works/pi-roam@1.12.0`, which pins 8.23.2. Remove the override when updating to a Roam release that resolves a fixed version, then verify with `npm ci`, `npm ls ws`, `npm audit`, and `npm run check:roam`.
+
 `skipLibCheck: true` is limited to the host typecheck and its declaration build. With `skipLibCheck: false` and exact optional properties enabled, the official 1.12.0 SDKs report `TS2344` at `@earendil-works/chord/dist/contracts/evolve.d.ts:24` (`MembersShape`) and `@earendil-works/pi-roam/dist/src/api/v1/index.d.ts:90` (`Principal`), plus `TS7016` for `ws` in `pi-roam/dist/src/api/v1/server.d.ts`. The UI declarations also reference DOM globals absent from the Node project. Recheck both projects with `--noEmit --skipLibCheck false` on SDK updates.
 
 The [host tests](../test/roam-plugin.test.ts) exercise all three packed runtime imports and strictly check the independent root declarations. Official 1.12.0 cannot strictly check the Durable and Roam subpaths because of the SDK errors above.
@@ -29,6 +31,6 @@ On pull requests and again for the retained release candidate, [the external con
 
 ## Workflow policy
 
-[`scripts/check-workflows.sh`](../scripts/check-workflows.sh) verifies full 40-character commit SHAs for external actions and reusable workflows, including first-party calls. Container images require a digest, and relative workflow calls resolve to the caller commit. Host qualification, release, and versioning share one pinned automation commit.
+[`scripts/check-workflows.sh`](../scripts/check-workflows.sh) verifies full 40-character commit SHAs for external actions and reusable workflows, including first-party calls. Container images require a digest, and relative workflow calls resolve to the caller commit. Host qualification, release, and versioning share one pinned automation commit across reusable calls, literal inputs, and checkouts. Repository and input names are case-insensitive; paths and revisions are not.
 
 The check runs `shellcheck -x` on the workflow and size scripts and runs `actionlint` on all workflows. The sole parser workaround is the exact `concurrency.queue` diagnostic in [`npm-version.yml`](../.github/workflows/npm-version.yml): `yq` verifies `queue: max` with no cancellation before `actionlint` ignores that diagnostic in that file.
