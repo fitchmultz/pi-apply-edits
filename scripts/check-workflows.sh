@@ -36,34 +36,36 @@ yaml_to_json() {
   fi
 }
 
-# Fold only GitHub repository names, never workflow paths or revisions.
+# GitHub ignores case in input names and repository identity, not paths or revisions.
 automation_pins() {
   jq -r '
+    def parameters: (.with // {}) | with_entries(.key |= ascii_downcase);
     def resolved: test("^\\$\\{\\{\\s*needs\\.(hosts|plan)\\.outputs\\.automation-ref\\s*\\}\\}$");
     def shared: test("^(?i:fitchmultz/\\.github)/\\.github/workflows/(npm-release-[^/@]+|resolve-hosts)\\.ya?ml@");
     .jobs[] | (
       (.uses? | strings | select(shared) | split("@")[-1]),
       (select(.uses? | strings | shared or startswith("./")) |
-        .with["automation-ref"]? | strings | select(. != "" and
+        parameters["automation-ref"]? | strings | select(. != "" and
           (resolved or test("^\\$\\{\\{\\s*inputs\\.automation-ref\\s*\\}\\}$") | not))),
       (.steps[]? | select(.uses? | strings | test("^actions/checkout@"; "i")) |
-        select((.with.repository // "" | gsub("^\\s+|\\s+$"; "") | ascii_downcase) == "fitchmultz/.github") |
-        .with.ref // "" | select(resolved | not))
+        parameters | select((.repository // "" | gsub("^\\s+|\\s+$"; "") | ascii_downcase) == "fitchmultz/.github") |
+        .ref // "" | select(resolved | not))
     ) | if test("^[0-9a-f]{40}\\z") then . else error("unresolved automation ref: \(.)") end
   '
 }
 
-# A mixed-case caller and checkout must both contribute their original pins.
+# Mixed-case calls, local inputs, and checkout inputs must retain their original pins.
 printf -v first '%040d' 1
 printf -v second '%040d' 2
 probe="$(automation_pins <<EOF
 {"jobs":{
   "bump":{"uses":"FitchMultz/.GitHub/.github/workflows/npm-release-bump.yml@$first"},
-  "build":{"steps":[{"uses":"actions/checkout@$first","with":{"repository":"  FitchMultz/.GitHub  ","ref":"$second"}}]}
+  "checks":{"uses":"./.github/workflows/pi-compatibility.yml","with":{"AUTOMATION-REF":"$first"}},
+  "build":{"steps":[{"uses":"actions/checkout@$first","with":{"Repository":"  FitchMultz/.GitHub  ","Ref":"$second"}}]}
 }}
 EOF
 )"
-[[ $probe == "$first"$'\n'"$second" ]]
+[[ $probe == "$first"$'\n'"$first"$'\n'"$second" ]]
 
 # External actions and reusable workflows require full commit SHAs, and
 # container and service images require digests. Relative workflows use the caller commit.
