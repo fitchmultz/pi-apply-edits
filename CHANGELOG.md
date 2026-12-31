@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 1.1.39 - 2026-12-31
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(standards): adopt FitchHub engineering standards v1.8, Oxlint/Oxfmt v6.4, and ISO C23 v1.4 (#227) ([3d8f838](https://github.com/fitchmultz/pi-apply-edits/commit/3d8f83853e48db1ba0894779db27af141009dad1))
+
+### What's Changed
+
+- chore(standards): adopt FitchHub engineering standards v1.8, Oxlint/Oxfmt v6.4, and ISO C23 v1.4 by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/227
+- Fix dependency and CI audit findings from #227 by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/228
+- Adopt FitchHub v1.9 and verify packed editing APIs through release by @fitchmultz in https://github.com/fitchmultz/pi-apply-edits/pull/229
+
+**Full Changelog**: https://github.com/fitchmultz/pi-apply-edits/compare/v1.1.38...v1.1.39
+
 ## 1.1.38 - 2026-12-30
 
 <!-- npm-release:unreleased:start -->
