@@ -55,7 +55,7 @@ concurrency:
 jobs:
   hosts:
     if: ${{ !inputs.mac_worker }}
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@e2b5b5675c6e40624bce6f5fbcd58087bc20b3d4
     with:
       automation-ref: ${{ inputs.automation-ref }}
       official-version: ${{ inputs.official-version }}
@@ -63,20 +63,54 @@ jobs:
 
   manifest:
     if: ${{ !inputs.mac_worker }}
+    needs: hosts
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       declared: ${{ steps.package.outputs.declared }}
+      declared-installer-sha256: ${{ steps.package.outputs.declared-installer-sha256 || steps.declared-installer.outputs.official-installer-sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: extension
           sparse-checkout: package.json
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - id: package
+        env:
+          LC_ALL: C
+          OFFICIAL_VERSION: ${{ needs.hosts.outputs.official-version }}
+          OFFICIAL_INSTALLER_SHA256: ${{ needs.hosts.outputs.official-installer-sha256 }}
         run: |
           set -euo pipefail
-          node -p '"declared=" + require("./package.json").devDependencies["@earendil-works/pi-coding-agent"]' >> "$GITHUB_OUTPUT"
+          declared="$(node -p 'require("./extension/package.json").devDependencies["@earendil-works/pi-coding-agent"]')"
+          printf 'declared=%s\n' "$declared" >> "$GITHUB_OUTPUT"
+          if [[ "$declared" == "$OFFICIAL_VERSION" && "$OFFICIAL_INSTALLER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'declared-installer-sha256=%s\n' "$OFFICIAL_INSTALLER_SHA256" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.package.outputs.declared-installer-sha256 == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fitchmultz/.github
+          ref: ${{ needs.hosts.outputs.automation-ref }}
+          path: automation
+          persist-credentials: false
+      - if: steps.package.outputs.declared-installer-sha256 == ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          check-latest: true
+          package-manager-cache: false
+      - id: declared-installer
+        if: steps.package.outputs.declared-installer-sha256 == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECLARED: ${{ steps.package.outputs.declared }}
+          PI_OFFICIAL_INSTALLER_CACHE: ${{ runner.temp }}/declared-official-installer.json
+        run: |
+          set -euo pipefail
+          node automation/scripts/resolve-hosts.mjs --host official --official-version "$DECLARED" \
+            | jq -e '.officialInstallerSha256 | strings | test("^[0-9a-f]{64}$")' >/dev/null
 
   static:
     if: ${{ !inputs.mac_worker }}
@@ -134,10 +168,13 @@ jobs:
         suite: >-
           ${{ fromJSON(
             needs.manifest.outputs.declared == needs.hosts.outputs.official-version &&
-              format('[{0}]', toJSON(needs.hosts.outputs.official-installer-sha256 != '' && format('official-declared.{0}', needs.hosts.outputs.official-installer-sha256) || 'official-declared')) ||
-              format('["official-declared",{0}]', toJSON(needs.hosts.outputs.official-installer-sha256 != '' && format('official-latest.{0}.{1}', needs.hosts.outputs.official-version, needs.hosts.outputs.official-installer-sha256) || format('official-latest.{0}', needs.hosts.outputs.official-version)))
+              format('[{0}]', toJSON(format('official-declared.{0}', needs.manifest.outputs.declared-installer-sha256))) ||
+              format('[{0},{1}]',
+                toJSON(format('official-declared.{0}', needs.manifest.outputs.declared-installer-sha256)),
+                toJSON(format('official-latest.{0}.{1}', needs.hosts.outputs.official-version, needs.hosts.outputs.official-installer-sha256))
+              )
           ) }}
-    uses: fitchmultz/.github/.github/workflows/macos-run.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@e2b5b5675c6e40624bce6f5fbcd58087bc20b3d4
     with:
       profile: macos-26
       suite: ${{ matrix.suite }}
@@ -297,7 +334,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker }}
     permissions:
       contents: read
-    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@e2b5b5675c6e40624bce6f5fbcd58087bc20b3d4
     with:
       sha: ${{ inputs.mac_sha }}
       profile: ${{ inputs.mac_profile }}

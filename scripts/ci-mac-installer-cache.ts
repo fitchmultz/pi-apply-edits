@@ -240,10 +240,8 @@ async function main(): Promise<void> {
   const automation = resolve(asString(values.automation, "Missing --automation"));
   const output = resolve(asString(values.output, "Missing --output"));
   const version = values["official-version"];
-  const expectedSha256 = values["expected-sha256"];
-  if (expectedSha256 !== undefined) {
-    assert.match(expectedSha256, SHA256_RE, "Invalid --expected-sha256");
-  }
+  const expectedSha256 = asString(values["expected-sha256"], "Missing --expected-sha256");
+  assert.match(expectedSha256, SHA256_RE, "Invalid --expected-sha256");
 
   const { officialRelease, releaseFetch } = await loadAutomationHelpers(automation);
   const { raw: rawRelease, parsed: release } = await officialRelease(version);
@@ -315,12 +313,10 @@ async function main(): Promise<void> {
 
   const bytes = Buffer.from(`${JSON.stringify(bundle)}\n`, "utf8");
   const bundleSha256 = sha256Hex(bytes);
-  if (expectedSha256 !== undefined) {
-    assert.ok(
-      bundleSha256 === expectedSha256,
-      `Official installer bundle SHA-256 mismatch: expected ${expectedSha256}, got ${bundleSha256}`,
-    );
-  }
+  assert.ok(
+    bundleSha256 === expectedSha256,
+    `Official installer bundle SHA-256 mismatch: expected ${expectedSha256}, got ${bundleSha256}`,
+  );
   mkdirSync(dirname(output), { recursive: true });
   writeFileSync(output, bytes);
   process.stdout.write(`${release.version}\t${bundleSha256}\n`);

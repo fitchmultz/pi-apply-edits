@@ -3,7 +3,7 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-  printf 'Usage: %s <official-declared[.<sha256>]|official-latest[.<x.y.z>[.<sha256>]]>\n' "$0" >&2
+  printf 'Usage: %s <official-declared.<sha256>|official-latest.<x.y.z>.<sha256>>\n' "$0" >&2
 }
 
 if [[ $# -ne 1 ]]; then
@@ -19,10 +19,6 @@ semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 sha256_re='^[0-9a-f]{64}$'
 
 case "$suite" in
-  official-declared)
-    target="$(node -p 'require("./package.json").devDependencies["@earendil-works/pi-coding-agent"]')"
-    rebuild_addon=1
-    ;;
   official-declared.*)
     expected_sha256="${suite#official-declared.}"
     if [[ ! "$expected_sha256" =~ $sha256_re ]]; then
@@ -32,23 +28,16 @@ case "$suite" in
     target="$(node -p 'require("./package.json").devDependencies["@earendil-works/pi-coding-agent"]')"
     rebuild_addon=1
     ;;
-  official-latest)
-    target='latest'
-    ;;
   official-latest.*)
     suffix="${suite#official-latest.}"
-    if [[ "$suffix" =~ $semver_re ]]; then
-      target="$suffix"
+    maybe_sha="${suffix##*.}"
+    maybe_ver="${suffix%.*}"
+    if [[ "$maybe_ver" != "$suffix" && "$maybe_ver" =~ $semver_re && "$maybe_sha" =~ $sha256_re ]]; then
+      target="$maybe_ver"
+      expected_sha256="$maybe_sha"
     else
-      maybe_sha="${suffix##*.}"
-      maybe_ver="${suffix%.*}"
-      if [[ "$maybe_ver" != "$suffix" && "$maybe_ver" =~ $semver_re && "$maybe_sha" =~ $sha256_re ]]; then
-        target="$maybe_ver"
-        expected_sha256="$maybe_sha"
-      else
-        printf 'Invalid official-latest suite suffix: %s\n' "$suffix" >&2
-        exit 1
-      fi
+      printf 'Invalid official-latest suite suffix (expected <x.y.z>.<sha256>): %s\n' "$suffix" >&2
+      exit 1
     fi
     ;;
   *)
@@ -91,10 +80,6 @@ export GIT_TERMINAL_PROMPT=0
 if [[ -z "${GH_TOKEN:-}" ]]; then
   unset GH_TOKEN
 fi
-if [[ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}${http_proxy:-}${https_proxy:-}" ]]; then
-  export NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}"
-fi
-
 pm="$(node -p 'require("./package.json").packageManager || ""')"
 if [[ "$pm" == npm@* ]]; then
   expected_npm="${pm#npm@}"
@@ -140,16 +125,11 @@ git -C "$automation_dir" fetch --quiet --depth 1 origin "$automation_ref"
 git -C "$automation_dir" checkout --quiet --detach FETCH_HEAD
 
 installer_cache="$root/official-installer.json"
-cache_args=(
-  --automation "$automation_dir"
-  --official-version "$target"
-  --output "$installer_cache"
-)
-if [[ -n "$expected_sha256" ]]; then
-  cache_args+=(--expected-sha256 "$expected_sha256")
-fi
-
-resolved_installer="$(node "$repo_root/scripts/ci-mac-installer-cache.ts" "${cache_args[@]}")"
+resolved_installer="$(node "$repo_root/scripts/ci-mac-installer-cache.ts" \
+  --automation "$automation_dir" \
+  --official-version "$target" \
+  --expected-sha256 "$expected_sha256" \
+  --output "$installer_cache")"
 IFS=$'\t' read -r resolved_version installer_sha256 <<< "$resolved_installer"
 
 PI_OFFICIAL_INSTALLER_CACHE="$installer_cache" \
