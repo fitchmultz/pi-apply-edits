@@ -50,6 +50,7 @@ function resolveTagCommit(tag: string): string {
   const result = spawnSync("git", ["ls-remote", "--tags", PI_REPO_GIT, ref, peeled], {
     encoding: "utf8",
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    timeout: 30_000,
   });
   assert.equal(result.error, undefined, `git ls-remote failed: ${String(result.error)}`);
   const detail = result.stderr.trim();
