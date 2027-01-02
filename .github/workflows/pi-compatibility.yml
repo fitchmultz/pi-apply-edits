@@ -3,6 +3,27 @@ name: Pi compatibility
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      mac_worker:
+        description: Internal hosted macOS worker dispatch
+        type: boolean
+        default: false
+      mac_sha:
+        description: Commit SHA for hosted macOS worker
+        type: string
+        default: ''
+      mac_profile:
+        description: macOS runner profile for hosted macOS worker
+        type: string
+        default: ''
+      mac_suite:
+        description: Comma-separated macOS suites for hosted macOS worker
+        type: string
+        default: ''
+      mac_event:
+        description: Original caller event name for hosted macOS worker
+        type: string
+        default: ''
   workflow_call:
     inputs:
       automation-ref:
@@ -25,18 +46,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: pi-compatibility-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker &&
+      format('pi-compatibility-mac-worker-{0}-{1}-{2}', inputs.mac_sha, inputs.mac_profile, inputs.mac_suite) ||
+      format('pi-compatibility-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.mac_worker) }}
 
 jobs:
   hosts:
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@a89de505d7fa7fb1af1f5ed046cdda6ddd238180
+    if: ${{ !inputs.mac_worker }}
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
     with:
       automation-ref: ${{ inputs.automation-ref }}
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
 
   manifest:
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -53,6 +79,7 @@ jobs:
           node -p '"declared=" + require("./package.json").devDependencies["@earendil-works/pi-coding-agent"]' >> "$GITHUB_OUTPUT"
 
   static:
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -94,68 +121,32 @@ jobs:
       - run: npm run check:static
 
   official:
+    if: ${{ !inputs.mac_worker }}
     needs: [hosts, manifest]
-    name: ${{ matrix.target == 'declared' && 'Official Pi' || 'Latest official Pi' }} / macOS / Node ${{ matrix.node }}
-    runs-on: macos-latest
-    timeout-minutes: 30
+    name: ${{ startsWith(matrix.suite, 'official-declared') && 'Official Pi' || 'Latest official Pi' }} / macOS / Node 26
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(needs.manifest.outputs.declared == needs.hosts.outputs.official-version && '["declared"]' || '["declared","latest"]') }}
-        node: ['26']
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: extension
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: fitchmultz/.github
-          ref: ${{ needs.hosts.outputs.automation-ref }}
-          path: automation
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node }}
-          check-latest: true
-          cache: npm
-          cache-dependency-path: extension/package-lock.json
-      - name: Use the declared npm version
-        run: |
-          set -euo pipefail
-          PM="$(node -p 'require("./extension/package.json").packageManager')"
-          NPM_CONFIG_IGNORE_SCRIPTS=true npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM" --no-audit --no-fund
-      - name: Qualify official Pi and Git consumer
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OFFICIAL_VERSION: ${{ matrix.target == 'declared' && needs.manifest.outputs.declared || needs.hosts.outputs.official-version }}
-        run: |
-          set -euo pipefail
-          GITHUB_STEP_SUMMARY='' node automation/scripts/qualify.mjs --repo pi-apply-edits --runtime-only \
-            --source "$GITHUB_WORKSPACE/extension" --host official --target "$OFFICIAL_VERSION" \
-            --output "$RUNNER_TEMP/qualification"
-      - name: Rebuild and exercise the macOS addon after qualifying the shipped binary
-        if: matrix.target == 'declared' && matrix.node == '26'
-        working-directory: extension
-        run: |
-          set -euo pipefail
-          npm run build:macos -- --out "$RUNNER_TEMP/darwin-arm64.node"
-          fixture="$RUNNER_TEMP/addon-test"
-          mkdir "$fixture"
-          git archive HEAD | tar -x -C "$fixture"
-          mv "$RUNNER_TEMP/darwin-arm64.node" "$fixture/native/darwin-arm64.node"
-          node --test "$fixture/test/macos-acl.test.ts"
-      - name: Retain qualification evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: official-qualification-${{ matrix.target }}-node-${{ matrix.node }}
-          path: ${{ runner.temp }}/qualification
-          if-no-files-found: error
-          retention-days: 3
+        suite: >-
+          ${{ fromJSON(
+            needs.manifest.outputs.declared == needs.hosts.outputs.official-version &&
+              format('[{0}]', toJSON(needs.hosts.outputs.official-installer-sha256 != '' && format('official-declared.{0}', needs.hosts.outputs.official-installer-sha256) || 'official-declared')) ||
+              format('["official-declared",{0}]', toJSON(needs.hosts.outputs.official-installer-sha256 != '' && format('official-latest.{0}.{1}', needs.hosts.outputs.official-version, needs.hosts.outputs.official-installer-sha256) || format('official-latest.{0}', needs.hosts.outputs.official-version)))
+          ) }}
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    with:
+      profile: macos-26
+      suite: ${{ matrix.suite }}
+      workflow: pi-compatibility.yml
+      mode: hosted-first
+      timeout-minutes: 95
 
   fork:
+    if: ${{ !inputs.mac_worker }}
     needs: hosts
     name: Fitch fork / Linux / Node ${{ matrix.node }}
     runs-on: ubuntu-latest
@@ -268,7 +259,7 @@ jobs:
 
   compatibility:
     name: compatibility / compatibility
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.mac_worker }}
     needs: [hosts, manifest, static, official, fork]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -301,3 +292,15 @@ jobs:
           path: qualification-receipt.json
           if-no-files-found: error
           retention-days: 7
+
+  macos-worker:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker }}
+    permissions:
+      contents: read
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    with:
+      sha: ${{ inputs.mac_sha }}
+      profile: ${{ inputs.mac_profile }}
+      suite: ${{ inputs.mac_suite }}
+      event: ${{ inputs.mac_event || 'workflow_dispatch' }}
+      timeout-minutes: 95
