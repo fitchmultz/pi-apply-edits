@@ -3,7 +3,7 @@ set -euo pipefail
 
 shellcheck_bin="$(command -v shellcheck)"
 "$shellcheck_bin" --version >/dev/null
-"$shellcheck_bin" -x "$0" scripts/check-size.sh
+"$shellcheck_bin" -x "$0" scripts/check-size.sh scripts/ci-mac.sh
 command -v jq >/dev/null
 
 version=.github/workflows/npm-version.yml
@@ -41,7 +41,7 @@ automation_pins() {
   jq -r '
     def parameters: (.with // {}) | with_entries(.key |= ascii_downcase);
     def resolved: test("^\\$\\{\\{\\s*needs\\.(hosts|plan)\\.outputs\\.automation-ref\\s*\\}\\}$");
-    def shared: test("^(?i:fitchmultz/\\.github)/\\.github/workflows/(npm-release-[^/@]+|resolve-hosts)\\.ya?ml@");
+    def shared: test("^(?i:fitchmultz/\\.github)/\\.github/workflows/(npm-release-[^/@]+|resolve-hosts|macos-run|macos-worker)\\.ya?ml@");
     .jobs[] | (
       (.uses? | strings | select(shared) | split("@")[-1]),
       (select(.uses? | strings | shared or startswith("./")) |

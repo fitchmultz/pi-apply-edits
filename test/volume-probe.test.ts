@@ -264,7 +264,9 @@ nodeTest(
     const first = await fixture(t);
     const second = await fixture(t);
     const probe = await freshVolumeProbe("coalesced-failure");
+    const firstKeyRead = Promise.withResolvers<undefined>();
     const secondKeyRead = Promise.withResolvers<undefined>();
+    const probeStarted = Promise.withResolvers<undefined>();
     const continueProbe = Promise.withResolvers<undefined>();
     const nativeOpen = nodeFs.promises.open;
     const nativeStat = nodeFs.promises.stat;
@@ -273,6 +275,7 @@ nodeTest(
     t.mock.method(nodeFs.promises, "open", async (...args: Parameters<typeof nativeOpen>) => {
       if (args[1] === "wx") {
         opens++;
+        probeStarted.resolve(undefined);
         await continueProbe.promise;
         throw failure;
       }
@@ -280,7 +283,9 @@ nodeTest(
     });
     t.mock.method(nodeFs.promises, "stat", async (...args: Parameters<typeof nativeStat>) => {
       const stats = await nativeStat(...args);
-      if (args[0] === second) {
+      if (args[0] === first) {
+        firstKeyRead.resolve(undefined);
+      } else if (args[0] === second) {
         secondKeyRead.resolve(undefined);
       }
       return stats;
@@ -299,7 +304,7 @@ nodeTest(
           },
         );
       });
-      await secondKeyRead.promise;
+      await Promise.all([firstKeyRead.promise, secondKeyRead.promise, probeStarted.promise]);
       await setImmediate();
       continueProbe.resolve(undefined);
       const results = await Promise.allSettled(checks);
